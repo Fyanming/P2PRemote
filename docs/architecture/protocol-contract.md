@@ -1,6 +1,6 @@
 # P2PRemote 客户端—服务端协议对接契约（草案）
 
-> 状态：草案 v0.1（2026-12-25）
+> 状态：草案 v0.2（2026-12-25，新增局域网发现与 LAN 直连）
 > 配套文档：[客户端架构设计](./client-architecture.md)
 > 重要前提：服务端源码未入库，仓库 `main` 只有 README 与 LICENSE。除「已确认」外，本文所有消息名、字段、帧格式、超时、错误码均为**客户端语义提案**，不是线上协议。
 
@@ -19,10 +19,12 @@
 | 登录/注册 | `8.163.29.60:10163/TCP`；注册、登录、设备申领可用；scrypt 加盐密码哈希；设备 ID 为 9 位数字；token 有效期 30 天；纯 Node.js 零依赖 | TCP 帧格式、是否 TLS、消息名/字段、token 结构与刷新/注销、设备列表与在线状态、设备密码由谁保存、错误码、限流、协议版本 |
 | 打洞协调 | `47.114.87.165:3478/UDP`；设备上线登记、NAT 映射上报、两端互发打洞指令、失败自动下发中继地址；每 10 秒处理心跳 | UDP 报文格式、token 如何校验、sessionId 由谁生成、准入/接受消息、打洞指令字段与超时、失败判定、局域网候选、IPv6、应答/重试、速率限制 |
 | 中继 | `8.163.29.60:63187/UDP`；转发正常；空闲 2 分钟清理 session | 绑定/配对握手、鉴权、转发头格式、保活字段、MTU、会话中失效能否重新申请、容量与限速 |
-| 对端数据 | 直连或中继 UDP；M2c 编码帧走 mux 信道 1；Annex-B 码流已验证 | 信道 1 以外的编号为客户端提案；ARQ 帧格式/MTU 由 M1 现状决定；对端加密尚未实现 |
+| 对端数据 | 直连（LAN/WAN）或中继 UDP；M2c 编码帧走 mux 信道 1；原实现 Annex-B 已验证 | 信道 1 以外的编号为客户端提案；ARQ 帧格式/MTU 由重建的 M1 定义；对端加密尚未实现 |
+| 局域网直连 | 新增需求：同局域网 UDP 发现设备后优先 LAN 直连，直连不通再回退打洞或中继 | 端口/报文/发现与鉴权细节为客户端提案；服务端是否保存设备公钥、同账号 LAN 准入如何复核待核对 |
+| 客户端现状 | 原 M1/M2 代码已于 2026-12-25 丢失，改为从零重新实现；技术约束不变（DXGI、硬编优先软编回退、.NET 10 自包含） | 新实现进度与性能；原实现 2560×1600 30.2fps 仅作参考，不代表新实现或 4K60 达标 |
 | 网络现状 | 2026-12-25 公网 `8.163.29.60:10163` 可建立 TCP 但返回空，定位为 frpc→frps 隧道中断；计划更换中继网络 | 新服务器地址与可达性；M2c 端到端验证环境 |
 
-> 结论：**登录/上线/发起/打洞/转中继的流程已确认，线上 wire 细节全部待核对。** 客户端用 `Signaling/Wire/V1` 隔离不确定性；业务层只依赖本文的语义消息。
+> 结论：**登录/上线/发起/打洞/转中继的流程已确认，线上 wire 细节全部待核对；LAN 发现与直连是新增客户端能力，不改服务端流程。** 客户端用 `Signaling/Wire/V1` 隔离服务端不确定性；LAN 发现报文由客户端自定义，业务层只依赖本文的语义消息。
 
 ---
 
@@ -46,6 +48,7 @@ Wire Adapter（Signaling/Wire/V1）
 - 业务代码不得出现服务端 JSON 字段名、opcode 数字或错误码字符串。
 - wire 适配层负责：编解码、字段缺失默认值、错误码映射、版本差异、日志脱敏。
 - 服务端源码入库后，先补契约测试（录制真实请求/响应），再改适配层；语义接口尽量不变。
+- LAN 发现（`lan.query` / `lan.reply` / `lan.connect`）是客户端自定义的对端协议，不经服务端 wire 适配；它仍遵守统一版本、签名、限流与日志脱敏规则。
 
 ### 1.2 标识与编码
 
@@ -58,6 +61,8 @@ Wire Adapter（Signaling/Wire/V1）
 | `requestId` | 客户端生成的单调递增 ID，用于请求/响应关联；事件可为 0 |
 | 时间 | 客户端内部统一 UTC 毫秒；服务端时间戳按 wire 适配 |
 | 端点 | `IP:port` + 地址族；首版 IPv4 优先，IPv6 字段保留 |
+| LAN 端口 | `47820/UDP`（提案，可配置 `LanPort`）；LAN 发现、协调、打洞、LAN/WAN 数据、中继默认共用同一 socket |
+| LAN 端点 | `LAN IP:dataPort`，仅同一广播/组播域可达；不作为 WAN 候选地址使用 |
 
 ### 1.3 信任模型
 
@@ -65,7 +70,8 @@ Wire Adapter（Signaling/Wire/V1）
 - **协调服务**：在线状态、会话路由、打洞指令、中继兜底的权威源；不接触媒体明文。
 - **中继**：只转发密文与路由元数据；不得解析视频/输入/文件/终端内容。
 - **对端**：通过 E2E 密钥交换与会话认证互相验证；中继或协调服务不能冒充对端。
-- **待核对**：设备长期公钥是否随设备申领注册到服务端；若没有，首版只能 TOFU + 本地指纹缓存，无法完全防中继 MITM，需在安全评审中明确。
+- **局域网**：不可信。LAN 发现查询/应答是明文 UDP，只含设备码、在线状态、公钥等元数据；应答有签名但不加密。**控制端必须先验证被控端设备公钥（服务端注册公钥或 TOFU 缓存），再发送 `peer.auth` 的 token/密码**；无法验证时回退 WAN，公钥不匹配时终止告警。
+- **待核对**：设备长期公钥是否随设备申领注册到服务端；若没有，首版只能 TOFU + 本地指纹缓存，首次 LAN-only 无法验证主机身份，必须回退 WAN 或后续增加指纹确认，无法完全防 MITM，需在安全评审中明确。
 
 ### 1.4 客户端服务端口（草案）
 
@@ -96,10 +102,17 @@ public interface IRelayGateway
     ValueTask SendAsync(ReadOnlyMemory<byte> ciphertext, CancellationToken ct);
     IAsyncEnumerable<ReadOnlyMemory<byte>> ReceiveAsync(CancellationToken ct);
 }
+
+public interface ILanDiscovery
+{
+    Task<LanPeer?> FindAsync(string targetDeviceId, CancellationToken ct);
+    Task<LanConnectResult> ConnectAsync(LanPeer peer, LanConnectRequest request, CancellationToken ct);
+    event Action<LanPeer> PeerSeen;
+}
 ```
 
-- `IAuthGateway` 对应 TCP 10163；`IRendezvousGateway` 与 `IRelayGateway` 共用 `IUdpDatagramEndpoint`。
-- 同一个 socket 只能有一个接收者：由 `p2pr-core` 的 UDP demux 统一读包，按远端地址/上下文分发给协调事件、打洞探测或中继/对端数据；两个 gateway 不得各自并发调用 `ReceiveAsync`。
+- `IAuthGateway` 对应 TCP 10163；`IRendezvousGateway`、`IRelayGateway`、`ILanDiscovery` 共用同一个 `IUdpDatagramEndpoint`（首选 `0.0.0.0:47820`）。
+- 同一个 socket 只能有一个接收者：由 `p2pr-core` 的 UDP demux 统一读包，先按魔数把 `P2PL` 发现帧交给 `ILanDiscovery`，其余按远端地址/上下文分发给协调事件、打洞探测或中继/对端数据；任何 gateway 不得各自并发调用 `ReceiveAsync`。
 - `Events` 只投递已解码的语义事件；未知/可选事件由适配层过滤并记录。
 - 所有 `*Request/*Result` 的字段以 §3 的语义目录为准；线上字段名、枚举值与错误码待核对。
 
@@ -138,6 +151,8 @@ sequenceDiagram
 3. 服务使用**同一个 UDP socket** 向协调服务注册/心跳，并用于后续打洞与数据转发；协调服务观察到的 `observedEndpoint` 必须对应这个 socket 的公网映射。
 
 ### 2.2 发起远控与准入
+
+> 本节描述 WAN 路径。实际发起时先按 §2.6 尝试 LAN 发现/LAN 直连；LAN 无应答、超时或不可用时才进入本节的协调流程。协调服务显示目标离线也不阻止先尝试 LAN 直连。
 
 ```mermaid
 sequenceDiagram
@@ -233,6 +248,7 @@ sequenceDiagram
 - 中继只看到 `sessionId`、端点与密文；E2E 加密在进入中继前完成。中继绑定鉴权字段待核对。
 - 绑定失败（`E_RELAY_UNAVAILABLE` 等）最多重试 2 次，随后向用户报错并结束会话，不无限重试。
 - 若首版没有“会话中申请中继”的服务端接口，路径失效时由控制端重新发起一次新会话，重新走 `session.request → punch → relay.fallback`。
+- LAN 发现/直连失败的回退也进入本节之后的打洞流程；LAN 直连本身不经过协调服务。
 
 ### 2.5 对端 E2E 握手、准入与会话启动
 
@@ -264,6 +280,52 @@ sequenceDiagram
 - 同账号准入失败、密码错误、协议版本不兼容、模式不被接受，均返回明确错误并关闭；不允许“降级为无认证”。
 - `PeerAuth` 中的密码只出现在 E2E 加密信道内；被控端只比较 scrypt 哈希，使用恒定时间比较。
 - 能力协商结果由被控端最终确定；控制端只接受能力交集内的值。切换编码/分辨率/缩放后重新协商并请求 IDR。
+
+### 2.6 局域网发现与 LAN 直连（新增）
+
+**路径优先级**：`LAN Direct > WAN Direct（协调打洞）> Relay`。LAN 直连不依赖协调服务分配 `sessionId`，由控制端生成 128-bit 随机 `sessionId`；被控端仍执行完整的 E2E 认证与准入，认证通过前不启动采集。
+
+```mermaid
+sequenceDiagram
+    participant C as 控制端 App
+    participant LAN as 局域网 UDP 47820
+    participant H as 被控端 HostService
+    participant RDV as 打洞协调
+
+    Note over C,H: 优先 LAN 直连；失败回退 WAN 打洞/中继
+    C->>LAN: lan.query(targetDeviceId, nonce) 广播/组播（t=0/250/500ms）
+    LAN->>H: 转发查询
+    H->>H: 目标匹配？策略允许？Private/Domain？限流？
+    H-->>C: lan.reply(deviceId, nonce, hostNonce, dataPort, pubKey, sig) 单播
+    C->>C: 验签 + 校验设备公钥（服务端注册值/TOFU 缓存）
+    alt 身份未验证
+        C->>C: 不发送 token/密码；回退 WAN
+    else 身份不匹配
+        C->>C: 终止并告警“设备身份校验失败”
+    else 身份可信
+        C->>H: lan.connect(sessionId(C 生成), controllerDeviceId, ephemeralPub, nonce, sig, authMode)
+        H-->>C: peer.hello.ack(sessionId, deviceId, ephemeralPub, nonce, sig, accepted)
+        Note over C,H: X25519/HKDF + AEAD；与 WAN 相同
+        C->>H: peer.auth(token/票据 或 deviceCode+password)（AEAD 内）
+        H-->>C: peer.auth.result(ok, sessionMode)
+        C->>H: session.capabilities → session.profile → session.start
+        H-->>C: 首帧 IDR（信道 1）
+    end
+    alt 发现无应答 / 直连超时 / 主机禁用 LAN / 身份未验证
+        C->>RDV: session.request → punch.start → (relay.fallback)
+        Note over C,H: 后续流程同 §2.2~§2.4；认证被拒/忙不进入回退
+    end
+```
+
+说明：
+
+1. **发现窗口**：`lan.query` 在 t=0/250/500ms 发送，800ms 内无合法应答即结束发现并进入 WAN 流程；不发送被动 announce，不枚举局域网设备。
+2. **LAN 建链超时**：`lan.connect` → `peer.hello.ack` 默认 1200ms（重试间隔 200ms）；重试复用同一 `sessionId`/`nonce`，被控端幂等处理；超时作废缓存并回退 WAN。准入（同账号服务端复核/密码校验）最长 5s，不计入路径超时。
+3. **身份优先**：未验证设备公钥时不得发送 `peer.auth`；公钥不匹配时终止，不得静默回退。首次 LAN-only 且无服务端公钥/TOFU 缓存时，默认回退 WAN。
+4. **回退边界**：`E_LAN_DISABLED`、`E_LAN_UNREACHABLE`、`E_LAN_IDENTITY_UNVERIFIED`、无应答/超时 → WAN；`E_LAN_IDENTITY_MISMATCH` → 终止告警；`E_PASSWORD_INVALID`、`E_SESSION_DENIED`、`E_SESSION_BUSY`、`E_NO_ACTIVE_DESKTOP` → 停止报错，不回退。
+5. **协调不可用**：LAN 直连不经过协调服务；若协调不可用但登录服务可用，同账号仍可由被控端向登录服务复核后建立 LAN 会话（接口待核对）；跨账号依赖本地密码哈希。
+6. **放弃 LAN**：控制端决定回退 WAN 时向被控端发 `session.stop` 释放 provisional 会话；被控端 3s 超时也会自动释放。
+7. **多网卡/Public 网络**：只在本机 Private/Domain IPv4 接口收发；Public 网络不监听、不应答；端口绑定失败回退临时端口并禁用被控端 LAN 应答，WAN 不受影响。
 
 ---
 
@@ -334,7 +396,7 @@ Message {
 
 | 语义消息 | 方向 | 关键字段（草案） | 说明 |
 |---|---|---|---|
-| `peer.hello` / `peer.hello.ack` | 双向 | `version, sessionId, deviceId, ephemeralPub, nonce, identitySig, timestamp` | E2E 握手；签名覆盖双方 nonce 与 sessionId |
+| `peer.hello` / `peer.hello.ack` | 双向 | `version, sessionId, deviceId, ephemeralPub, nonce, identitySig, timestamp`；ack 额外 `accepted, code?` | E2E 握手；签名覆盖双方 nonce 与 sessionId；LAN 入口用 `lan.connect`，ack 复用本消息 |
 | `peer.auth` / `peer.auth.result` | C→H / H→C | `kind(account/deviceCode), token?/ticket?, deviceCode?, password?` → `ok, sessionMode, code?` | 密码只在加密信道内 |
 | `session.capabilities` / `session.profile` / `session.start` | C→H / H→C / C→H | 见 §4.1 | 能力交集由被控端确认 |
 | `video.keyframe.request` | C→H | `reason, frameId?` | 缺口/解码失败/首帧 |
@@ -346,6 +408,21 @@ Message {
 | `wallpaper.get` / `wallpaper.data` | C→H / H→C | `maxWidth, maxHeight` → `hash, width, height, jpegBase64` | 认证后返回；跨账号未认证拒绝 |
 | `ping` / `pong` / `stats` | 双向 | `nonce`；`rttMs, fps, bitrate, encodeMs, decodeMs, path, idrCount` | 路径探测/可观测 |
 | `session.stop` | 双向 | `reason` | 正常结束/本地用户断开 |
+
+### 3.6 局域网发现与 LAN 入口（新增，UDP 47820）
+
+| 语义消息 | 方向/载体 | 关键字段（草案） | 状态/说明 |
+|---|---|---|---|
+| `lan.query` | C→LAN 广播/组播，UDP 47820，明文 | `magic="P2PL", version, type=Query, flags, nonce, targetDeviceId(9 位), timestampMs, dataPort` | 新增；35B；定向查询，不枚举设备；不进入 mux/ARQ |
+| `lan.reply` | H→C 单播，UDP 47820，明文+签名 | `deviceId, nonce(回显), hostNonce, timestampMs, dataPort, capabilities, identityPubKey, signature` | 新增；143B；仅目标匹配/Private/Domain/策略允许时回复；不含账号/token/密码 |
+| `lan.connect` | C→H 单播，UDP 47820，签名 | `version, flags, sessionId(128-bit, C 生成), controllerDeviceId, authMode, nonce, timestampMs, ephemeralPub, identityPubKey, signature` | 新增；LAN 版 `peer.hello`；不携带 token/密码；失败按 §2.6 回退或终止 |
+| `peer.hello.ack` | H→C，UDP 47820 | `sessionId, deviceId(host), ephemeralPub(host), nonce(host), accepted, code?, identitySig` | **复用**；接受/拒绝 LAN 会话；拒绝可带 `E_LAN_DISABLED` / `E_SESSION_BUSY` / `E_VERSION_UNSUPPORTED` |
+| `peer.auth` / `peer.auth.result` | C↔H，E2E AEAD 内 | 同 §3.5 | **复用**；密码/token 只允许在加密后发送 |
+| `session.capabilities` / `session.profile` / `session.start` | C↔H，信道 0 | 同 §3.5；`SessionProfile` 可带 `path=lan` | **复用**；不新增媒体信道 |
+| `session.stop` | C↔H | `reason` | **复用**；放弃 LAN 尝试/正常结束，释放 provisional 会话 |
+| 信道 0~4 | LAN/WAN 共用 | 同 §4.1 | **复用**；LAN 与 WAN 只差路径，不差信道语义 |
+
+> `lan.query` / `lan.reply` 不是 mux 信道，也不经过 ARQ；`lan.connect` 是 LAN 路径上的第一个签名报文，之后进入与 WAN 相同的 E2E 握手。服务端协调消息（`session.request` / `punch.start` / `relay.fallback`）在 LAN 失败回退时原样复用。
 
 ---
 
@@ -368,7 +445,9 @@ Message {
     "terminal": true,
     "viewOnly": true,
     "wallpaper": true,
-    "multiMonitorSwitch": true
+    "multiMonitorSwitch": true,
+    "lanDirect": true,
+    "lanDiscovery": true
   },
   "displays": [
     { "id": "\\\\.\\DISPLAY1", "width": 2560, "height": 1600, "scale": 125, "primary": true, "virtual": false }
@@ -391,6 +470,7 @@ Message {
   "bitrateKbps": 30000,
   "encoder": "hardware",
   "displayId": "\\\\.\\DISPLAY1",
+  "path": "lan",
   "features": ["fileTransfer", "terminal", "virtualDisplay", "monitorOff", "wallpaper"]
 }
 ```
@@ -398,7 +478,9 @@ Message {
 规则：
 
 - 只选择双方交集的编码与特性；`hevc` 必须双方硬解支持，否则回落 `h264`。
-- `fps/分辨率/码率` 受编码器能力、网络路径（直连/中继）与实测帧时间约束；中继模式默认限制码率并允许自动降档。
+- `fps/分辨率/码率` 受编码器能力、网络路径（LAN 直连/WAN 直连/中继）与实测帧时间约束；中继模式默认限制码率并允许自动降档。
+- `lanDirect` / `lanDiscovery` 为能力位；任一方不支持或策略关闭时直接走 WAN，不影响既有流程。
+- `SessionProfile.path` 可为 `lan` / `wan` / `relay`（仅诊断/UI 展示，不改变信道语义）。
 - `View` 模式不得建立信道 2/3/4；`SessionProfile.sessionMode` 由被控端最终决定。
 - 能力 JSON 是客户端对端协议提案；服务端消息字段不沿用此结构。
 
@@ -413,6 +495,9 @@ Message {
 | 密码 | 只在 E2E 加密后的 `peer.auth` 中发送；被控端本地 scrypt 哈希恒定时间比较；失败指数退避 |
 | token | 仅发往登录/协调服务；若服务端无 TLS，token 在公网可被窃听，属 P0 风险，必须由服务端加 TLS 或可信隧道解决 |
 | 中继 | 只看到密文与路由元数据；不得要求客户端上传明文或会话密钥 |
+| LAN 发现 | `lan.query`/`lan.reply` 为明文 UDP，只含设备码、在线状态、dataPort、能力位、Ed25519 公钥与签名；不含账号、token、密码、壁纸、设备名；Public 网络禁用；限流防放大 |
+| LAN 身份 | 控制端先验证 `lan.reply` 签名并比对服务端注册公钥或 TOFU 缓存；未验证不得发 `peer.auth`，回退 WAN；公钥不匹配终止告警 |
+| LAN 数据 | `lan.connect`/`peer.hello.ack` 后与 WAN 完全相同的 X25519/HKDF/AEAD 会话加密；不因同局域网降级为明文或跳过准入 |
 
 ### 4.3 准入时序的待核对点
 
@@ -420,6 +505,27 @@ Message {
 2. 跨账号：设备密码哈希保存在被控端本地还是服务端？若服务端保存，`device.password.set` 与校验接口待核对；若本地保存，按本文流程。
 3. 临时接受阶段是否允许协调服务下发打洞指令？若协调要求先 accept 再 punch，`provisional=true` 的 accept 必须被服务端接受。
 4. 会话中路径失效：是否支持 `session.relay.request`；不支持则客户端以新会话重连。
+5. 设备公钥是否随 `device.claim` 注册并在 `device.list` / `punch.start` 返回；若没有，LAN 首次连接只能回退 WAN 或 TOFU。
+
+### 4.4 局域网身份校验与准入
+
+| 步骤 | 控制端（发起 LAN） | 被控端（接受 LAN） |
+|---|---|---|
+| 1. 发现 | 发 `lan.query`；校验收到的 `lan.reply` 中 `deviceId` 匹配、`nonce` 回显、时间戳在 ±30s 内、签名有效 | 仅当目标 `deviceId` 匹配、`LanDiscoveryMode` 允许、网络为 Private/Domain、未超限流时回复 |
+| 2. 主机身份 | 按优先级校验 `identityPubKey`：服务端注册公钥 > TOFU 缓存；无可用公钥→回退 WAN；不匹配→终止告警 | 不参与（主机无需证明给自身） |
+| 3. 发起连接 | 发 `lan.connect`（`sessionId` 128-bit 随机、临时 X25519 公钥、nonce、controller 身份签名、authMode）；不携带 token/密码 | 校验签名/时间戳/限流；创建 provisional 会话（最多 3 个）；回 `peer.hello.ack` |
+| 4. E2E | 用 `peer.hello.ack` 的主机临时公钥派生密钥；后续 AEAD 加密 | 同左；AEAD 建立前不接收任何媒体/输入/文件/终端帧 |
+| 5. 准入 | 在 `peer.auth` 发送账号 token/票据，或设备码+密码 | 同账号：校验票据或向登录服务复核；跨账号：本地 scrypt 哈希恒定时间比较；失败退避 |
+| 6. 启动 | 收 `peer.auth.result` 后发 `session.capabilities` | 返回 `session.profile`；`session.start` 后启动采集，首帧 IDR |
+
+规则：
+
+- **不信任 LAN 来源**：不因源 IP 在私网而跳过签名、身份校验或准入；`LanDiscoveryMode` 仅控制“是否应答/允许哪种 authMode”，不是免认证。
+- **不发送凭据给未验证主机**：设备公钥未验证（无服务端公钥且无 TOFU）时，控制端不得发送 `peer.auth`；默认回退 WAN，由 WAN 流程建立首次信任并缓存公钥。可选“6 位指纹人工确认”后续再做。
+- **不暴露敏感信息**：发现应答不含账号、token、密码、设备名、壁纸；`lan.query` 也不带控制端账号/设备名。
+- **限流与防 DoS**：`lan.query` 不建状态；`lan.connect` 才建 provisional；provisional 并发 3、每分钟 10 次；失败退避；被控端可随时关闭 LAN 发现。
+- **公钥不匹配**：视为安全事件，终止本次连接并提示；不得自动回退到 WAN 继续发送凭据。
+- **协调服务不可用**：LAN 直连仍可工作，但同账号准入需登录服务复核（待核对）；跨账号依赖本地密码哈希。若登录服务也不可达，仅跨账号+本地密码可尝试，否则报错。
 
 ---
 
@@ -431,6 +537,14 @@ Message {
 |---|---|---|
 | 设备 ID 长度 | 9 位数字 | 已确认 |
 | token 有效期 | 30 天 | 已确认 |
+| LAN 发现/数据端口 | `47820/UDP`（可配置；与数据共用） | 提案 |
+| LAN 查询发送 | t=0、250ms、500ms，共 3 次；发现窗口 800ms | 提案 |
+| LAN 直连探测 | 1200ms；重试间隔 200ms | 提案 |
+| LAN 准入等待 | 最长 5s（不计入路径超时） | 提案 |
+| LAN 端点缓存 TTL | 10 分钟；网络变化立即失效 | 提案 |
+| LAN provisional 超时 | 3s | 提案 |
+| LAN 应答限流 | 每来源 IP 20 次/秒；每设备 5 次/秒 | 提案 |
+| Public 网络 LAN 策略 | 默认 Off（不监听、不应答） | 提案 |
 | 协调心跳间隔 | 10 秒 | 已确认 |
 | 协调离线判定 | 连续 3 次无响应（约 30 秒） | 提案；服务端判定待核对 |
 | 登录 TCP 连接超时 | 5 秒 | 提案 |
@@ -458,9 +572,19 @@ Message {
 | 账号或密码错误 | `E_AUTH_INVALID` | 停止重试，清空密码框 | 明确错误 | 否，用户修改后重试 |
 | token 过期/无效 | `E_TOKEN_EXPIRED` | 有 refresh 则刷新；否则重新登录/重新申领 | “登录已过期” | 一次刷新后重试 |
 | 协调心跳无响应 | 30s 无 ack | 标记离线，重新 `host.online`；token 被拒则重登 | 托盘/设备卡片离线 | 是，带抖动 |
-| 目标设备离线 | `E_DEVICE_OFFLINE` | 结束请求 | “对方不在线” | 否（可手动重试） |
+| 目标设备离线（WAN 阶段） | `E_DEVICE_OFFLINE` | 结束请求（LAN 已先尝试） | “对方不在线” | 否（可手动重试） |
 | 目标拒绝/忙 | `E_SESSION_DENIED` / `E_SESSION_BUSY` | 结束请求 | 原因提示 | 否 |
 | 临时准入超时/过多 | 服务端/本地计数 | 拒绝新请求 | 主机提示 | 稍后 |
+| LAN 发现无应答 | 800ms 内无合法 `lan.reply` | 结束发现，进入 WAN `session.request` | “正在连接” | 是，转 WAN |
+| LAN 端口 47820 绑定失败 | `bind` 失败 | 数据 socket 用临时端口；被控端禁用 LAN 应答；WAN 不受影响 | 无（或设置页提示端口占用） | 否；转 WAN |
+| LAN 应答身份未验证 | 无服务端公钥且无 TOFU 缓存 | **不发送 `peer.auth`**，回退 WAN | “正在连接” | 是，转 WAN |
+| LAN 设备公钥不匹配 | 与服务端/TOFU 公钥不一致 | 终止并告警，不发送凭据 | “设备身份校验失败” | 否 |
+| LAN 直连超时 | `lan.connect`/`peer.hello.ack` 1200ms 无进展 | 作废缓存端点，回退 WAN | “正在连接” | 是，转 WAN |
+| 被控端禁用 LAN | `E_LAN_DISABLED` | 回退 WAN | 无 | 是，转 WAN |
+| LAN 准入被拒/忙 | `E_PASSWORD_INVALID` / `E_SESSION_DENIED` / `E_SESSION_BUSY` | 停止并提示；不转 WAN | 明确错误 | 否（密码错误退避后可手动重试） |
+| LAN provisional 超时 | 被控端 3s 未认证/未收到 `session.stop` | 释放 provisional 会话与资源 | 无 | 否 |
+| Public 网络 | 网络类别为 Public | 不监听、不应答 LAN 查询；WAN 可用 | 设置页提示 LAN 不可用 | 否；转 WAN |
+| LAN 会话路径中断 | 3s 无控制/数据确认 | 进入 Degraded；按重连策略重新选路（LAN→WAN→中继） | “连接中断，正在重连” | 是，宽限 30s |
 | 打洞超时/失败 | 截止时间到/协调下发 | 自动绑定协调下发的中继 | “正在通过中继连接” | 服务端驱动；客户端不重复打洞 |
 | 中继绑定失败 | 超时/`E_RELAY_UNAVAILABLE` | 重试 2 次后结束 | “中继不可用” | 有限 |
 | 中继空闲被清理 | 无确认/保活失败 | 视为路径失效；重连或新会话 | “连接中断，正在重连” | 是，宽限 30s |
@@ -495,6 +619,11 @@ Message {
 | `E_RATE_LIMITED` | 请求过频 | 是（退避） | 延迟重试 |
 | `E_PUNCH_FAILED` | 打洞失败 | 转中继 | 自动中继 |
 | `E_RELAY_UNAVAILABLE` | 中继不可用/绑定失败 | 有限 | 重试后报错 |
+| `E_LAN_DISABLED` | 被控端策略关闭 LAN 发现/直连 | 回退 WAN | 自动回退，不打扰用户 |
+| `E_LAN_UNREACHABLE` | LAN 发现/直连超时或网络不可达 | 回退 WAN | 自动回退 |
+| `E_LAN_IDENTITY_UNVERIFIED` | 无服务端公钥且无 TOFU 缓存，无法验证主机 | 回退 WAN | 不发送凭据；自动回退 |
+| `E_LAN_IDENTITY_MISMATCH` | LAN 应答公钥与已知公钥不一致 | 否 | 终止并告警“设备身份校验失败” |
+| `E_LAN_PORT_UNAVAILABLE` | 本地 47820 绑定失败，回退临时端口/禁用 LAN 应答 | 否 | 记录；WAN 可用 |
 | `E_VERSION_UNSUPPORTED` | 协议/客户端版本不兼容 | 否 | 提示升级 |
 | `E_NO_ACTIVE_DESKTOP` | 无活动交互桌面/仅安全桌面 | 否 | 提示首版不支持锁屏/UAC |
 | `E_FEATURE_UNAVAILABLE` | 虚拟屏/文件/终端等未启用 | 否 | 禁用对应入口 |
@@ -508,7 +637,7 @@ Message {
 
 ## 8. 兼容性与变更策略
 
-1. **不改已确认流程**：登录、设备申领、上线、心跳、发起、打洞、自动中继的现有行为保持兼容；客户端按服务端实际字段适配。
+1. **不改已确认流程**：登录、设备申领、上线、心跳、发起、打洞、自动中继的现有行为保持兼容；客户端按服务端实际字段适配。LAN 发现与 LAN 直连是客户端新增能力，不要求协调/中继新增消息；LAN 失败回退时原样复用 WAN 流程。
 2. **只做加法**：新增字段/消息必须可选，客户端忽略未知字段；未知可选事件忽略并记录，必需响应中的未知类型视为 `E_PROTOCOL`。服务端应对客户端未知字段宽容（需与服务端确认）。
 3. **版本门控**：客户端在登录/上线/会话请求中携带 `clientVersion` 与能力；新功能通过能力位协商，不以客户端版本号猜测服务端行为。服务端拒绝时返回 `E_VERSION_UNSUPPORTED`。
 4. **需要服务端新增/确认的能力**（首版按降级处理）：
@@ -517,13 +646,14 @@ Message {
 |---|---|---|
 | 设备列表/在线状态 | 卡片显示实时在线 | 显示本地缓存/“状态未知” |
 | 同账号准入票据/复核 | 免密自动接受 | 无法安全免密；需服务端补齐（阻塞项） |
-| 设备公钥注册 | 防 MITM | TOFU + 指纹缓存，安全评审确认 |
+| 设备公钥注册 | 防 MITM；LAN 首次直连可验证主机 | TOFU + 指纹缓存；首次 LAN-only 回退 WAN，安全评审确认 |
+| 同账号 LAN 准入复核 | 协调不可用时 LAN 仍可免密 | 仅 WAN 或跨账号本地密码可用 |
 | token 刷新/设备凭据 | 服务长期在线 | 30 天到期前提示重新登录/申领 |
 | 会话中申请中继 | 路径失效无感重连 | 新会话重连 |
 | 设备密码服务端存储 | 服务端校验 | 本地哈希 + E2E 内校验（本文默认） |
 | 壁纸缩略图服务端存储 | 离线可见 | 仅在线拉取 + 本地缓存（本文默认） |
 
-5. **契约测试**：每个服务端消息至少覆盖成功、业务错误、超时、未知字段四类用例；抓包样本放 `scenarios/wire-samples/`，脱敏后入库。
+5. **契约测试**：每个服务端消息至少覆盖成功、业务错误、超时、未知字段四类用例；抓包样本放 `scenarios/wire-samples/`，脱敏后入库。LAN 发现额外覆盖：签名正确/错误、nonce 回显、超时、限流、Public 网络不回复、公钥未验证/不匹配、端口冲突回退、LAN 失败转 WAN。
 
 ---
 
@@ -544,6 +674,7 @@ MuxFrame {
 ```
 
 - `MuxFrame` 在 ARQ 载荷内；E2E AEAD 加密在发送前完成，接收端先解密再解析。具体加密位置（整包/每帧）由 `p2pr-core` 统一，不能双重加密。
+- LAN 发现帧（§9.6）不是 `MuxFrame`：它在同一 UDP socket 上以 `P2PL` 魔数明文传输，不经过 ARQ/Mux/加密；收到后先分流到发现模块，绝不进入会话解码器。
 - 信道 0 的 `payload` 为 UTF-8 JSON（长度由 `payloadLen` 给出）；信道 1/2/3/4 为二进制结构。
 - 未知 `channelId` 或 `version` 直接丢弃并记录；不得崩溃。
 - 单帧上限：控制 1 MiB；视频分片 ≤1200 字节（含帧头，待按实际 MTU/加密开销校准）；文件块 64 KiB；终端块 16 KiB。
@@ -634,6 +765,58 @@ TerminalFrame {
 - 可靠有序；输出窗口流控（默认未确认字节上限 1 MiB），超限暂停 ConPTY 读取。
 - `Close` 必须终止对应进程树；`Exit` 带退出码。
 
+### 9.6 局域网发现报文（UDP 47820，明文）
+
+```text
+LanPacket {
+  // Header：35 字节，大端
+  magic:          u8[4]   // "P2PL"
+  version:        u8      // 1
+  type:           u8      // 1=Query, 2=Reply
+  flags:          u16     // bit0=replyRequested，其余保留
+  nonce:          u64     // Query 随机；Reply 回显
+  deviceId:       u8[9]   // ASCII 数字；Query=目标设备，Reply=主机设备
+  timestampMs:    i64     // UTC 毫秒
+  dataPort:       u16     // 发送方数据 socket 端口；首版要求等于 UDP 源端口
+
+  // 仅 Reply（108 字节）
+  hostNonce:      u64
+  capabilities:   u32     // bit0=lanDirect, bit1=accountAuth, bit2=deviceCodeAuth
+  identityPubKey: u8[32]  // 主机 Ed25519 公钥
+  signature:      u8[64]  // Ed25519，覆盖整个报文（signature 字段置零）
+}
+```
+
+- 查询 35 字节；应答 143 字节。`magic` 不是 `P2PL` 的 UDP 包不得进入发现解析。
+- `lan.query`：`type=1`，`flags` 置 `replyRequested`，`deviceId` 为目标设备；只发往广播/组播地址，不带签名、不带任何账号/密码/设备名。
+- `lan.reply`：`type=2`，`deviceId` 为被控端自己的设备 ID，`nonce` 回显查询值，`hostNonce` 随机，`timestampMs` 为当前时间；签名覆盖 Header + `hostNonce` + `capabilities` + `identityPubKey`（`signature` 置零）。
+- 控制端校验：`deviceId` 匹配目标、`nonce` 为未过期查询值、时间戳在 ±30s 内、`dataPort == UDP 源端口`、签名有效；随后按 §4.4 校验公钥归属。任一失败丢弃，不回复、不建会话。
+- 被控端：仅 Private/Domain 接口、策略允许、目标匹配时回复；查询时间戳超过 ±30s 丢弃；每来源 IP 20 次/秒、每设备 5 次/秒；不匹配静默丢弃；查询不创建任何状态。
+- 首版不允许 `dataPort != 源端口`（即不允许发现与数据分离端口）；未来若支持，必须升 `version` 并同步更新架构文档 §4.7.3。
+
+### 9.7 LAN 连接首包 `lan.connect`（UDP 47820，签名明文）
+
+```text
+LanConnect {
+  version:            u8      // 1
+  flags:              u8      // bit0=lanDirect，其余保留
+  reserved:           u16
+  sessionId:          u8[16]  // 控制端随机生成 128-bit
+  controllerDeviceId: u8[9]   // ASCII 数字
+  authMode:           u8      // 1=account, 2=deviceCode；仅声明，不含凭据
+  nonce:              u64
+  timestampMs:        i64
+  ephemeralPub:       u8[32]  // X25519 临时公钥
+  identityPubKey:     u8[32]  // 控制端 Ed25519 公钥
+  signature:          u8[64]  // Ed25519，覆盖前面所有字段
+}
+```
+
+- 共 174 字节；`lan.connect` 只发往 `lan.reply` 的源 IP + `dataPort`（或缓存的可信 LAN 端点），不携带 token/密码。
+- 被控端校验签名、时间戳（±30s）、限流；通过后回 `peer.hello.ack`（字段：`sessionId, deviceId(host), ephemeralPub(host), nonce(host), accepted, code?, identityPubKey, identitySig`）。同一 `sessionId`/`nonce` 的重复 `lan.connect` 在重试窗口内必须幂等返回同一 ack，不得新建 provisional 会话；同一 `sessionId` 配不同 `nonce` 或过期重放则丢弃并限流。
+- `peer.hello.ack` 后双方用 X25519 + HKDF 派生会话密钥；`peer.auth`、`session.capabilities`、`session.profile`、`session.start` 及信道 0~4 与 WAN 完全一致，且全部在 AEAD 内。
+- 被控端允许在未收到 `lan.query` 时接受缓存端点的 `lan.connect`，但必须执行同样的策略、身份校验、限流与准入；不能因为“未查询”而放行。
+
 ---
 
 ## 10. 服务端源码入库后的核对清单
@@ -687,6 +870,19 @@ TerminalFrame {
 3. 中继绑定/配对/转发头格式与保活字段。
 4. 同账号免密与跨账号设备密码的校验位置。
 5. 服务端是否要求协调信令与数据面使用同一个 UDP 源端口。
+6. 服务端是否保存/返回设备 Ed25519 公钥；同账号 LAN 直连如何复核控制端 token。
+7. 安装器是否允许为专用网络添加 UDP 47820 入站规则（LAN 发现必需）。
+
+### 10.6 局域网发现与 LAN 直连（新增）
+
+- [ ] 服务端是否随 `device.claim` 保存设备公钥，并在 `device.list`/`punch.start` 返回；字段名待核对。
+- [ ] 同账号 LAN 直连的 token/票据校验：协调服务是否可下发票据？登录服务是否有复核接口？协调不可用时能否只走登录服务？
+- [ ] 设备密码哈希保存位置；LAN 跨账号是否沿用本地校验。
+- [ ] 服务端是否允许 LAN 直连会话不经过协调 `session.request`；是否有在线状态/审计要求（建议不强制，LAN 可脱离协调工作）。
+- [ ] 协调/中继是否感知 LAN 路径（建议不感知；`SessionProfile.path=lan` 仅客户端 UI 展示）。
+- [ ] 安装器/防火墙是否允许按网络类别（Private/Domain）放行 UDP 47820 入站；Public 默认禁止。
+- [ ] 是否有端口 47820 冲突的现网服务；是否需要改为可配置端口并同步防火墙规则。
+- [ ] 设备身份公钥不匹配/未验证时的产品交互：自动回退 WAN 还是提示用户确认指纹。
 
 ---
 
@@ -699,7 +895,9 @@ TerminalFrame {
 - 同账号准入票据/复核接口、跨账号设备密码保存位置。
 - 打洞指令的超时与多候选、失败判定与 `punch.result` 是否需要、会话中申请中继。
 - 中继绑定鉴权、转发头、MTU、保活、限速。
-- 设备公钥注册与 E2E 身份信任链。
+- 设备公钥注册与 E2E 身份信任链（同时决定 LAN 首次直连能否免 WAN）。
 - 协调信令与数据面是否必须共用 UDP 源端口。
+- LAN 直连的同账号准入复核接口、设备密码保存位置、服务端是否感知 LAN 路径。
+- LAN 发现端口/防火墙策略与现网端口占用（客户端自定义部分已明确为提案，不需要服务端消息）。
 
 > 以上全部为「**待服务端源码入库后核对**」。客户端先按本文语义接口实现，wire 适配层保持可替换；拿到源码或抓包样本后先补契约测试，再接通线上。
