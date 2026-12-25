@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>P2PRemote.Session</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
+    <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
+  </ItemGroup>
+</Project>

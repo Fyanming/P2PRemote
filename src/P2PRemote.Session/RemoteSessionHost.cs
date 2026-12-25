@@ -1,0 +1,211 @@
+using System.Diagnostics;
+using P2PRemote.Transport;
+using P2PRemote.Video;
+
+namespace P2PRemote.Session;
+
+/// <summary>
+/// 被控端会话：等待控制端 start_video 后，循环执行
+/// 采集 → 编码（硬编优先/软编回退）→ mux 信道 1 发送，并处理关键帧请求。
+/// </summary>
+public sealed class RemoteSessionHost : IAsyncDisposable
+{
+    private readonly ArqConnection _connection;
+    private readonly IVideoCapture _capture;
+    private readonly IVideoEncoder _encoder;
+    private readonly VideoFrameChannel _video;
+    private readonly ControlChannel _control;
+    private readonly Action<string>? _log;
+
+    public RemoteSessionHost(
+        ArqConnection connection,
+        IVideoCapture capture,
+        IVideoEncoder encoder,
+        Action<string>? log = null)
+    {
+        _connection = connection;
+        _capture = capture;
+        _encoder = encoder;
+        _video = new VideoFrameChannel(connection);
+        _control = new ControlChannel(connection);
+        _log = log;
+    }
+
+    public async Task<HostSessionStats> RunAsync(CancellationToken ct)
+    {
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task controlTask = Task.Run(() => ControlLoopAsync(startedTcs, runCts), CancellationToken.None);
+        var sw = Stopwatch.StartNew();
+
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.Hello,
+                ProtocolVersion = ControlChannel.ProtocolVersion,
+                Role = "host",
+                Width = _capture.Format.Width,
+                Height = _capture.Format.Height,
+                Fps = _capture.Format.FrameRate,
+                Codec = _encoder.Codec.ToString(),
+                Hardware = _encoder.IsHardware,
+                Encoder = _encoder.Name,
+                Reason = _encoder.FallbackReason,
+            }, runCts.Token).ConfigureAwait(false);
+
+            using (var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
+            {
+                startTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    await startedTcs.Task.WaitAsync(startTimeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!runCts.IsCancellationRequested)
+                {
+                    throw new TimeoutException("等待控制端 start_video 超时");
+                }
+            }
+
+            int captured = 0, encoded = 0, keyFrames = 0;
+            long encodedBytes = 0;
+
+            while (!runCts.IsCancellationRequested)
+            {
+                RawVideoFrame? raw;
+                try
+                {
+                    raw = await _capture.CaptureAsync(runCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                if (raw is null)
+                {
+                    continue;
+                }
+                captured++;
+
+                IReadOnlyList<EncodedVideoFrame> frames;
+                try
+                {
+                    frames = await _encoder.EncodeAsync(raw, runCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                foreach (var frame in frames)
+                {
+                    try
+                    {
+                        await _video.SendAsync(frame, runCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        goto Done;
+                    }
+                    catch (ConnectionClosedException)
+                    {
+                        goto Done;
+                    }
+                    encoded++;
+                    if (frame.IsKeyFrame)
+                    {
+                        keyFrames++;
+                    }
+                    encodedBytes += frame.WireSize;
+                }
+            }
+        Done:
+            runCts.Cancel();
+            try
+            {
+                await controlTask.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
+            if (encoded == 0 && controlTask.IsFaulted)
+            {
+                throw new TransportException("控制信道异常结束", controlTask.Exception!);
+            }
+            return new HostSessionStats
+            {
+                FramesCaptured = captured,
+                FramesEncoded = encoded,
+                KeyFrames = keyFrames,
+                EncodedBytes = encodedBytes,
+                ElapsedSeconds = elapsed,
+                Fps = encoded / elapsed,
+                BitrateMbps = encodedBytes * 8.0 / elapsed / 1_000_000.0,
+                Encoder = _encoder.Name,
+                HardwareEncoder = _encoder.IsHardware,
+                FallbackReason = _encoder.FallbackReason,
+            };
+        }
+        catch
+        {
+            runCts.Cancel();
+            try
+            {
+                await controlTask.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            throw;
+        }
+    }
+
+    private async Task ControlLoopAsync(TaskCompletionSource startedTcs, CancellationTokenSource runCts)
+    {
+        try
+        {
+            while (!runCts.IsCancellationRequested)
+            {
+                ControlMessage? msg;
+                try
+                {
+                    msg = await _control.ReceiveAsync(runCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                if (msg is null)
+                {
+                    startedTcs.TrySetException(new ConnectionClosedException());
+                    runCts.Cancel();
+                    return;
+                }
+
+                switch (msg.Type)
+                {
+                    case ControlMessageTypes.StartVideo:
+                        startedTcs.TrySetResult();
+                        break;
+                    case ControlMessageTypes.RequestKeyFrame:
+                        _log?.Invoke("[host] 控制端请求关键帧");
+                        _encoder.RequestKeyFrame();
+                        break;
+                    case ControlMessageTypes.Bye:
+                        _log?.Invoke("[host] 控制端结束会话");
+                        runCts.Cancel();
+                        return;
+                }
+            }
+        }
+        catch (ConnectionClosedException)
+        {
+            startedTcs.TrySetException(new ConnectionClosedException());
+            runCts.Cancel();
+        }
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
