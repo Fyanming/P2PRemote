@@ -1,6 +1,6 @@
 # P2PRemote 客户端架构设计
 
-> 状态：设计草案 v0.2（2026-12-25，新增局域网发现与 LAN 直连）
+> 状态：设计草案 v0.3（2026-12-25，新增剪贴板同步与端口映射）
 > 适用范围：Windows 客户端（控制端与被控端），.NET 10 自包含部署
 > 配套文档：[协议对接契约草案](./protocol-contract.md)
 
@@ -12,7 +12,7 @@
 - 服务端三块已完成但源码未入库：登录/注册 `8.163.29.60:10163/TCP`、打洞协调 `47.114.87.165:3478/UDP`、中继兜底 `8.163.29.60:63187/UDP`；纯 Node.js 标准库、零依赖。
 - 已确认的认证与在线参数：scrypt 加盐密码哈希、设备 ID 为 9 位数字、token 有效期 30 天、打洞心跳 10 秒、中继空闲 2 分钟清理、打洞失败由协调服务自动下发中继地址。
 - 客户端原 M1（ARQ 可靠 UDP）与 M2（DXGI Desktop Duplication → GPU BGRA 转 NV12 → Media Foundation H.264 硬编优先/软编回退 → 解码渲染）代码已于 2026-12-25 丢失，改为在仓库从零重新实现；技术约束不变。原实现仅作设计参考（2560×1600 30.2fps、Annex-B 验证通过），不代表新实现已达标，更不代表 4K60 达标。
-- 产品范围：免密同账号设备远程、设备码 + 密码跨账号远程、4K60、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、远程控制/观看、远程命令行、文件传输；**同一局域网内发现设备后优先 LAN 直连，直连不通再回退打洞或中继**；UI 仿 uu 远程，设备卡片背景取被控端桌面壁纸。
+- 产品范围：免密同账号设备远程、设备码 + 密码跨账号远程、4K60、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、远程控制/观看、远程命令行、文件传输、**剪贴板双向同步（文本/图片，可开关、受权限控制）**、**端口映射（被控端端口映射到控制端本地监听转发）**；**同一局域网内发现设备后优先 LAN 直连，直连不通再回退打洞或中继**；UI 仿 uu 远程，设备卡片背景取被控端桌面壁纸。
 
 ### 0.2 标记约定
 
@@ -33,12 +33,14 @@
 1. **双角色单客户端**：同一套二进制既可作控制端，也可作被控端；控制端可便携运行，被控端通过 Windows 服务常驻。
 2. **LAN 优先、直连其次、中继兜底**：同一局域网先通过 UDP 47820 发现并尝试 LAN 直连；失败回退协调打洞（WAN 直连）；再失败由协调服务下发中继地址，自动切换，不要求用户手动选择。
 3. **低延迟视频**：DXGI 抓屏、GPU 色彩转换、硬件编码优先、软件回退；控制端硬件解码 + D3D11 渲染；目标 4K60 仅在硬编可用时承诺。
-4. **完整远控能力**：远程控制、远程观看、文件传输、远程命令行、虚拟屏、关闭被控显示器、分辨率/缩放设置。
+4. **完整远控能力**：远程控制、远程观看、文件传输、远程命令行、虚拟屏、关闭被控显示器、分辨率/缩放设置、剪贴板双向同步、端口映射。
 5. **可交付的 Windows 部署**：.NET 10 自包含发布，不依赖目标机器预装运行时；服务开机自启；驱动独立安装与签名。
 
 ### 1.2 首版明确不做（边界）
 
-- 音频传输、剪贴板同步、多控制端协同、移动端、macOS/Linux 被控端、HDR、自动更新。
+- 音频传输、多控制端协同、移动端、macOS/Linux 被控端、HDR、自动更新。
+- 剪贴板同步首版只支持 UTF-8 文本与静态 PNG 图片；不支持文件、HTML/RTF、动图、云剪贴板历史。
+- 端口映射首版只支持 TCP；UDP 映射、反向映射（控制端→被控端）、SOCKS/HTTP 代理不在首版；被控端目标默认仅 `127.0.0.1`，非回环目标需主机显式允许。
 - **UAC 安全桌面、锁屏/登录界面、Ctrl+Alt+Del**：DXGI Desktop Duplication 在安全桌面上的捕获与注入需要额外的 Winlogon 桌面 Agent 和 `SendSAS` 权限链路。首版不承诺，遇到时返回 `E_NO_ACTIVE_DESKTOP`；进程结构为后续扩展预留。
 - 多显示器同时推流：首版一次只采集一个显示输出；支持在会话中切换显示器，切换时重建管线并请求 IDR。
 - 多用户/RDP 会话、远程登录与用户切换：首版只附加活动控制台会话，不处理多会话桌面隔离。
@@ -67,13 +69,15 @@
 | D3 | 高性能数据面从零重建于 `native/p2pr-core`（Rust，基于 RustDesk 改造）；M1/M2 按本文接口重新实现，不再存在待适配的本地旧代码 | 原实现已丢失；从开始就统一 socket、ARQ、加密与 LAN 发现，避免二次改造 | 重建周期与回归风险；原实现经验（MFT/ARQ 踩坑）作为设计约束保留 |
 | D4 | 每个运行时只使用**一个本地 UDP socket**，同时承载 LAN 发现（UDP 47820）、协调信令、打洞探测、LAN/WAN 直连与中继数据；首选绑定 `0.0.0.0:47820`，失败回退临时端口 | 协调服务观察到的公网映射必须与对端探测/数据一致；LAN 发现与数据同端口，发现后可直接发 `lan.connect` | 端口冲突/防火墙/Public 网络暴露；回退临时端口时被控端 LAN 发现应答不可用，但 WAN 不受影响 |
 | D5 | 直连与中继共用同一套 ARQ/多路复用/加密层；中继只是无状态转发器 | 路径切换不改会话层；中继零知识 | 中继带宽成为 4K60 的容量风险 |
-| D6 | 信道 0/1/2/3/4 固定语义；控制、输入、文件、终端可靠有序；**视频目标为部分可靠**，M2c 先用可靠 ARQ 验证 | 可靠有序视频在丢包时会产生队头阻塞和延迟尖峰；但先跑通再优化 | 需要视频分片、丢弃过期帧、IDR 恢复机制 |
+| D6 | 信道 0/1/2/3/4/5/6 固定语义：0 控制、1 视频、2 输入、3 文件、4 终端、5 剪贴板、6 端口映射；控制/输入/文件/终端/剪贴板/端口映射可靠有序；**视频目标为部分可靠**，M2c 先用可靠 ARQ 验证 | 复用同一 Mux/ARQ/加密框架，不新增 socket；大载荷与流式数据独立信道，避免阻塞控制与视频 | 需要视频分片、丢弃过期帧、IDR 恢复机制；信道 5/6 需各自流控与限流 |
 | D7 | 对端端到端加密与身份认证独立于服务端；中继只看到密文 | 服务端可能无 TLS/DTLS，且中继不应可信 | 设备公钥分发依赖服务端字段或 TOFU，待核对 |
 | D8 | 服务端 wire 格式不进入业务层；`Signaling/Wire/V1` 做防腐适配 | 服务端源码未入库，字段未知；核对后只改适配层 | 需要为每台服务器维护契约测试 |
 | D9 | 设备卡片壁纸由被控端经已认证会话按需提供，控制端本地缓存；不要求服务端存储 | 不改服务端即可实现；离线时用上次缓存 | 首次连接前/离线时无壁纸；跨账号不得提前暴露 |
 | D10 | 视频默认 H.264（无 B 帧、Annex-B），HEVC 作为双方硬解均支持时的可选协商；硬件不可用自动软编并降级 | 兼容性优先；4K60 必须硬编 | 软编 4K60 不现实，需要明确降级阶梯和 UI 提示 |
 | D11 | 被控端关闭显示器时采集**虚拟显示输出**，物理显示器仅做镜像/关闭；不依赖“关掉物理屏后还能抓物理输出” | DXGI 按输出采集，物理屏关闭/移除会导致输出消失或拓扑变化 | 需要签名 IddCx 驱动；镜像时刷新率受物理屏能力限制 |
 | D12 | **LAN 直连优先于 WAN 打洞与中继**：UDP 47820 定向发现 + 签名应答 + 设备身份校验后，发 `lan.connect` 建链；LAN 不降低认证/加密标准 | 同网段免打洞、低延迟、可脱离协调服务；必须防止 LAN 上冒充被控端骗取 token/密码 | 发现报文为明文元数据；设备公钥分发/TOFU 依赖服务端或首次 WAN 连接；Public 网络/端口冲突需降级 |
+| D13 | **剪贴板走信道 5**：文本统一 UTF-8、图片统一 PNG；`clipboardId + SHA-256 + 来源设备` 去重，本地监听抑制回环；受主机策略/方向/内容类型控制，敏感内容默认不自动发送 | 大载荷不阻塞控制信道；标准化格式避免两端 DIB 差异；哈希与抑制机制防回声风暴；权限与敏感内容默认保守 | 8 MiB 图片会占用带宽；并发复制最后到达者覆盖；密码/密钥误判与漏判需用户可感知 |
+| D14 | **端口映射走信道 6 + 流复用**：控制端本地监听（默认 `127.0.0.1`），被控端 Agent 以交互用户连接目标（默认 `127.0.0.1:remotePort`）；主机默认 `Ask` 审批，支持多映射、启停、限额与访问控制 | 复用 Mux/ARQ/E2E，不新增传输；默认回环 + 主机审批避免成为开放代理；Agent 用户权限避免 SYSTEM 越权 | 共享信道存在跨流队头阻塞；本地监听配置不当会暴露服务；目标连接失败需明确提示 |
 
 ---
 
@@ -84,7 +88,7 @@
 ```mermaid
 flowchart TB
     subgraph L1[UI 层]
-        APP[P2PRemote.App<br/>WPF 设备卡片/远控窗口/文件/终端/设置]
+        APP[P2PRemote.App<br/>WPF 设备卡片/远控窗口/文件/终端/剪贴板/端口映射/设置]
         TRAY[Host 托盘与授权提示<br/>由 Agent 或 App 承载]
     end
 
@@ -99,6 +103,8 @@ flowchart TB
         RD[RemoteDesktop<br/>视频/输入/显示控制]
         FT[FileTransfer]
         TM[Terminal]
+        CB[ClipboardSync<br/>文本/图片/权限/敏感检测]
+        PM[PortMapping<br/>映射表/本地监听/流复用]
         WP[WallpaperProvider]
     end
 
@@ -124,6 +130,8 @@ flowchart TB
     RD --> SYS
     TM --> SYS
     FT --> SYS
+    CB --> SYS
+    PM --> SYS
 ```
 
 依赖规则：
@@ -149,7 +157,7 @@ flowchart LR
         DRV[P2PRemote IddCx 虚拟显示驱动]
         SVC -->|命名管道 + 帧协议| AGENT
         SVC --> DRV
-        AGENT --> DESK[DXGI 抓屏 / MFT 编码 / SendInput / ConPTY / 文件]
+        AGENT --> DESK[DXGI 抓屏 / MFT 编码 / SendInput / ConPTY / 文件 / 剪贴板 / 目标端口连接]
     end
 
     AUTH[(登录服务<br/>8.163.29.60:10163/TCP)]
@@ -168,9 +176,9 @@ flowchart LR
 
 | 进程 | 权限 | 负责 | 不负责 |
 |---|---|---|---|
-| `P2PRemote.App` | 当前用户 | 控制端登录、设备列表、发起会话、LAN 发现查询、解码渲染、输入采集、文件/终端 UI、设置、壁纸缓存 | 被控端网络监听、SYSTEM 权限操作、虚拟屏驱动 |
-| `P2PRemote.Host --service` | LocalSystem | 设备身份与凭据、登录/协调注册与 10s 心跳、UDP 47820 LAN 发现应答、LAN 直连准入、WAN 打洞/ARQ/多路复用、会话准入、虚拟屏驱动生命周期、拉起/重启 Agent | DXGI 抓屏、用户文件访问、用户级终端 |
-| `P2PRemote.Host --agent` | 交互用户 | DXGI 抓屏、GPU 转换、硬件/软件编码、输入注入、文件读写、ConPTY、壁纸读取、显示模式应用 | 直接对外监听、持有账号 token、网络打洞 |
+| `P2PRemote.App` | 当前用户 | 控制端登录、设备列表、发起会话、LAN 发现查询、解码渲染、输入采集、文件/终端/剪贴板 UI、端口映射本地监听与映射表、设置、壁纸缓存 | 被控端网络监听、SYSTEM 权限操作、虚拟屏驱动 |
+| `P2PRemote.Host --service` | LocalSystem | 设备身份与凭据、登录/协调注册与 10s 心跳、UDP 47820 LAN 发现应答、LAN 直连准入、WAN 打洞/ARQ/多路复用、会话准入、剪贴板/端口映射权限策略、虚拟屏驱动生命周期、拉起/重启 Agent | DXGI 抓屏、用户文件访问、用户级终端、用户剪贴板读写、目标端口连接 |
+| `P2PRemote.Host --agent` | 交互用户 | DXGI 抓屏、GPU 转换、硬件/软件编码、输入注入、文件读写、ConPTY、壁纸读取、显示模式应用、剪贴板读写、端口映射目标连接 | 直接对外监听、持有账号 token、网络打洞、端口映射本地监听 |
 | `P2PRemote.Host --host-dev` | 当前用户（仅开发/M2c） | 单进程内同时运行 HostRuntime 与 DesktopRuntime，绕过本地 IPC | 不用于正式安装包 |
 
 设计说明：
@@ -180,6 +188,7 @@ flowchart LR
 3. **无交互会话时**：服务仍保持设备在线；收到远控请求时返回 `E_NO_ACTIVE_DESKTOP`，不把会话 0 当作桌面采集源。
 4. **M2c 先单进程**：`--host-dev` 下 `IDesktopAgent` 使用进程内实现，先验证“M2 编码帧 → 信道 1 → ARQ → 解码渲染”，避免同时引入服务安装、命名管道、驱动签名三个变量；通过后再切到服务/Agent 拆分，接口不变。
 5. **LAN 发现由服务/控制端各自处理**：被控端 HostService 监听并应答 UDP 47820，Agent 不监听端口、不接触 LAN 发现报文；LAN 直连的准入仍在 HostService 完成，认证通过后才通知 Agent 启动采集。Public 网络默认不应答。
+6. **剪贴板与端口映射都在用户上下文执行**：被控端剪贴板读写、端口映射目标 TCP 连接由 Agent 以交互用户身份执行，HostService 只做策略/权限与信道转发；控制端剪贴板与本地监听在 App 用户进程内完成。Agent 不对外监听，端口映射的监听只在控制端本地。
 
 ### 3.3 本地 IPC（服务 ↔ Agent）
 
@@ -187,7 +196,7 @@ flowchart LR
 |---|---|
 | 通道 | 命名管道 `\\.\pipe\P2PRemote.Host.<sessionId>`，双向字节流；ACL 仅服务与目标用户 |
 | 帧格式 | `4 字节长度 + 1 字节类型 + 1 字节版本 + payload`；单帧上限 32 MiB，超限按媒体管线错误处理并触发降档/IDR |
-| 类型 | `Hello/Ready`、`VideoAccessUnit`、`InputEvent`、`DisplayCommand`、`FileChunk`、`TerminalBytes`、`WallpaperRequest/Response`、`Stats`、`Error` |
+| 类型 | `Hello/Ready`、`VideoAccessUnit`、`InputEvent`、`DisplayCommand`、`FileChunk`、`TerminalBytes`、`ClipboardFrame`、`PortMapFrame`、`WallpaperRequest/Response`、`Stats`、`Error` |
 | 背压 | 每类通道有界队列；视频队列深度 1~2，满时丢弃过期帧并通知服务；文件/终端按窗口流控 |
 | 安全 | Agent 启动时带服务生成的随机 nonce；管道连接后先校验 nonce 与进程会话 ID；不传递 token |
 | 生命周期 | 服务用 `WTSQueryUserToken` + `CreateProcessAsUser` 在活动会话启动 Agent；Agent 退出后服务按退避重启；服务停止时先发 `Shutdown` |
@@ -202,14 +211,17 @@ flowchart LR
 
 | 信道 | 语义 | 可靠性 | 说明 |
 |---|---|---|---|
-| 0 | 控制 | 可靠有序 | 会话握手、能力协商、准入、显示/编码控制、光标形状、壁纸、心跳、统计、IDR 请求 |
+| 0 | 控制 | 可靠有序 | 会话握手、能力协商、准入、显示/编码控制、光标形状、壁纸、心跳、统计、IDR 请求、剪贴板/端口映射控制消息 |
 | 1 | 视频 | M2c：可靠有序；目标：部分可靠 | **已确认 M2c 使用信道 1**；帧分片、帧丢弃、IDR 恢复见 §8.2~§8.3 |
 | 2 | 输入 | 可靠有序 | 鼠标/键盘/滚轮；仅 `Control` 模式建立；带序号防重放/乱序 |
 | 3 | 文件 | 可靠有序 | 分块、确认、校验、断点续传；与视频隔离，避免相互队头阻塞 |
 | 4 | 终端 | 可靠有序 | ConPTY 原始字节流；窗口流控 |
+| 5 | 剪贴板 | 可靠有序 | 文本/PNG 图片分片、去重哈希、敏感标记；受权限控制；与视频/控制隔离，见 §4.8 |
+| 6 | 端口映射 | 可靠有序 | 多流复用（`mappingId + streamId`）、Open/Data/Fin/Rst/WindowUpdate；窗口流控，见 §4.9 |
 
-> 信道 0/2/3/4 的编号与语义是客户端提案；信道 1 为已确认的 M2c 接入点。预留 5~255，未协商不得发送。
-> LAN 发现报文不是 mux 信道：它在同一 UDP socket 上以明文发现帧传输（UDP 47820，见 §4.7 与协议文档 §9.6），认证后的会话数据仍走信道 0~4。
+> 信道 0/2/3/4/5/6 的编号与语义是客户端提案；信道 1 为已确认的 M2c 接入点。预留 7~255，未协商不得发送。
+> 信道 5/6 复用现有 Mux/ARQ/E2E 框架，不新增 socket 或传输；大载荷与流式数据独立于控制/视频信道，避免相互阻塞。
+> LAN 发现报文不是 mux 信道：它在同一 UDP socket 上以明文发现帧传输（UDP 47820，见 §4.7 与协议文档 §9.6），认证后的会话数据仍走信道 0~6。
 
 ### 4.2 视频主链路（M2c 目标）
 
@@ -266,6 +278,7 @@ flowchart LR
 | `View` | 是 | 否 | 否 | 远程观看；主机 UI 显示观看提示 |
 
 - 首版被控端同时只接受 1 个活动会话；第二个请求返回 `E_SESSION_BUSY`。
+- `View` 模式不建立信道 2/3/4/5/6；剪贴板与端口映射仅 `Control` 模式且双方策略允许时可用。
 - 控制端 App 可同时打开多个会话窗口，但每个会话独立 `PeerSession` 与解码器；资源上限建议 2 个，超出提示关闭。
 - 被控端本地用户可随时“断开远控/禁止输入”，由服务经控制信道通知控制端并停止采集。
 
@@ -391,7 +404,7 @@ LAN Direct（同网段 UDP 直连） > WAN Direct（协调打洞直连） > Rela
 | 复用 | `peer.auth` / `peer.auth.result` | 双向 | 同账号 token/票据或设备码+密码；只在 E2E 加密后 |
 | 复用 | `session.capabilities` / `session.profile` / `session.start` | 双向 | 能力协商与启动；`SessionProfile` 可带 `path=lan` |
 | 复用 | `session.stop` | 双向 | 放弃 LAN 尝试/正常结束，释放被控端 provisional 会话 |
-| 复用 | 信道 0~4 | LAN/WAN 相同 | **不新增媒体信道**；LAN 与 WAN 共用同一套 Mux/ARQ/加密/信道语义 |
+| 复用 | 信道 0~6 | LAN/WAN 相同 | **不新增媒体信道**；LAN 与 WAN 共用同一套 Mux/ARQ/加密/信道语义 |
 | 复用 | WAN 消息 | 回退时 | `session.request → punch.start → relay.fallback` 原样复用，服务端无需感知 LAN 发现 |
 
 新增语义错误码：`E_LAN_DISABLED`、`E_LAN_UNREACHABLE`、`E_LAN_IDENTITY_UNVERIFIED`、`E_LAN_IDENTITY_MISMATCH`、`E_LAN_PORT_UNAVAILABLE`。其中 `E_LAN_DISABLED` / `E_LAN_UNREACHABLE` / `E_LAN_IDENTITY_UNVERIFIED` 触发 WAN 回退；`E_LAN_IDENTITY_MISMATCH` 终止并告警；`E_LAN_PORT_UNAVAILABLE` 仅记录并走 WAN。
@@ -411,6 +424,178 @@ LAN Direct（同网段 UDP 直连） > WAN Direct（协调打洞直连） > Rela
 | WAN 打洞失败/超时 | 继续既有流程：协调下发中继地址，自动转中继 |
 | LAN 建链成功后路径中断 | 按 §4.6 进入 Degraded；首版不热切 WAN，按重连策略重新选路（可先 LAN 再 WAN） |
 
+### 4.8 剪贴板同步（新增）
+
+#### 4.8.1 目标与权限模型
+
+- 双向同步：控制端本地复制 → 被控端剪贴板；被控端本地复制 → 控制端剪贴板。
+- 支持内容：UTF-8 文本、静态 PNG 图片；不支持文件列表、HTML/RTF、动图、云剪贴板历史。
+- 复用现有 Mux/ARQ/E2E：**数据走信道 5**，控制/权限消息走信道 0；不新增 socket 或传输。
+- 主机策略 `ClipboardPolicy`：`Off` / `Ask` / `Allow`，按方向（`hostToController`、`controllerToHost`）与内容类型（文本/图片）控制；`sensitiveAllowed` 默认 `false`。
+  - 同账号默认 `Allow`（文本+图片，敏感内容仍默认拦截）；跨账号默认 `Ask`（首次同步/首次请求时主机弹窗，允许一次/本次会话/拒绝）。
+  - 主机本地用户可随时在托盘/会话窗口撤销；撤销后发送 `clipboard.state`，控制端立即停止发送并忽略在途数据。
+- 控制端本地开关：关闭后不再发送本地复制、不再应用远端内容，并向主机发 `clipboard.set{enabled=false}`；控制端不能覆盖主机策略。
+- 能力协商：双方 `session.capabilities` 必须包含 `clipboard` 与格式/上限，`session.profile` 确认最终启用方向与上限；任一方不支持或策略为 `Off` 则不建立剪贴板同步。
+
+#### 4.8.2 数据格式与上限
+
+信道 5 使用二进制 `ClipboardFrame`（详见协议文档 §9.8）：
+
+| 字段 | 说明 |
+|---|---|
+| `version/type/flags/contentType` | 版本；类型 `1=Text, 2=Image, 3=Clear`；`flags.bit0=SENSITIVE`；`contentType` `1=UTF-8 text, 2=PNG` |
+| `clipboardId` | 16 字节 UUID，每次本地复制变化生成；用于去重/重组 |
+| `sourceDeviceId` | 9 字节 ASCII 设备码，标识来源，防止回送来源 |
+| `chunkIndex/chunkCount` | 分片序号/总数，从 0 开始 |
+| `totalLength` | 完整内容字节数（文本 UTF-8 字节 / PNG 字节） |
+| `width/height` | 图片像素尺寸；文本为 0 |
+| `contentHash` | 完整内容的 SHA-256（32 字节），用于去重与完整性校验 |
+| `payload` | 分片数据，单帧 ≤ 64 KiB；帧头 73 字节 |
+
+上限与策略：
+
+| 项 | 默认值 | 超限处理 |
+|---|---|---|
+| 文本大小 | 1 MiB（UTF-8 字节） | 不发送/不应用，本地提示“剪贴板文本过大，未同步” |
+| 图片大小 | 8 MiB（PNG 字节） | 不发送/不应用，提示“剪贴板图片过大，未同步” |
+| 图片像素 | ≤ 16,000,000 像素，单边 ≤ 8192 | 不发送，提示超限；不静默缩放 |
+| 单帧载荷 | ≤ 64 KiB | 发送端按 64 KiB 分片；接收端拒绝超限帧 |
+| 同时传输 | 最多 2 个 `clipboardId` | 超出丢弃最旧未完成项并记录 |
+| 重组超时 | 10 秒 | 丢弃未完成项，不写入剪贴板 |
+
+- 同一时刻只同步一个逻辑内容：剪贴板同时有图片和文本时**优先图片**，否则发送文本，避免一次复制触发两条同步。
+- 图片在发送端统一编码为 PNG（保留透明通道；剥离 EXIF 等元数据）；接收端写入 `CF_DIBV5` 与注册的 `PNG` 格式，保证应用兼容。文本以 UTF-8 传输，接收端写 `CF_UNICODETEXT`。
+- 接收端按 `clipboardId` 重组，校验 `chunkCount/totalLength/contentHash`；任一不符丢弃并回报 `E_CLIPBOARD_HASH_MISMATCH`（不写剪贴板）。
+
+#### 4.8.3 去重与循环抑制
+
+双向同步必须防止 A→B→A 回声环：
+
+1. **身份与哈希**：每次本地变化生成新 `clipboardId`，计算 `contentHash`，携带 `sourceDeviceId`。
+2. **发送端抑制**：本地剪贴板监听（`WM_CLIPBOARDUPDATE` / `GetClipboardSequenceNumber`）去抖 150ms；若内容哈希等于 `lastSentHash` 或 `lastAppliedRemoteHash`，忽略；**远端应用触发的变化绝不再次发送**。
+3. **接收端去重**：维护 LRU（256 条 / 10 分钟）记录 `clipboardId` 与 `contentHash`；命中则忽略。应用远端内容前记录 `lastAppliedRemoteHash` 与当前剪贴板序列号；监听器看到该序列号/哈希时抑制一次。
+4. **不回送来源**：`sourceDeviceId == 本机 deviceId` 的帧直接丢弃；收到远端内容后只应用，不转发。
+5. **并发复制**：两端几乎同时复制时，各自发送；以到达顺序为准，后到者覆盖先到者；不保证因果一致，但不会形成循环。UI 可提示“剪贴板已更新”。
+6. **清空**：`Clear` 帧清除远端剪贴板（需策略允许）；会话结束清空内存中的重组/去重缓存，不持久化内容。
+
+#### 4.8.4 敏感内容处理
+
+- **尊重系统排除标记**：检测到 `ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`，或 `CanIncludeInClipboardHistory=0` 时，视为“禁止自动同步”，不读取、不发送、不提示具体内容。
+- **本地敏感分类器**：对文本做保守规则/熵检测（私钥块、`Authorization: Bearer`、`password=`/`secret=`、常见 API Key 形态、银行卡号等）；对图片不做 OCR，仅按大小/来源策略处理。分类器命中时设置 `SENSITIVE`，默认**不自动发送**，仅本地提示“可能包含敏感信息，未同步”。
+- **显式发送**：用户可在本地明确选择“仍要发送”；仅在主机 `sensitiveAllowed=true` 且当前方向允许时发送，帧带 `flags.bit0=SENSITIVE`；接收端仍受主机策略约束，可拒绝并提示。
+- **最小化留存**：剪贴板内容与哈希不写日志、不落盘；日志只记录类型、字节数、结果码；重组缓冲用完清零；会话结束丢弃缓存。可选设置“会话结束时清空本机剪贴板”，默认关闭以免影响本地用户。
+- **权限优先**：主机 `Off`/`Ask` 拒绝或用户撤销后，任何敏感/非敏感内容都不得发送；`clipboardId`/哈希不得用于跨会话追踪。
+
+#### 4.8.5 消息与失败
+
+- 控制信道 0：`clipboard.state`（主机策略/方向/上限/敏感开关）、`clipboard.set` / `clipboard.set.result`（控制端开关请求与主机结果）、`clipboard.error`（写入失败/被拒/超限/敏感拦截）。
+- 数据信道 5：`ClipboardFrame`（Text/Image/Clear）。
+- 失败处理：
+
+| 情况 | 处理 |
+|---|---|
+| 主机策略 `Off` 或控制端关闭 | 不建立/停止同步；忽略在途帧；不提示对方内容 |
+| 主机 `Ask` 被拒绝 | 停止本次会话该方向同步；控制端显示“对方未允许剪贴板同步” |
+| 内容超限/格式不支持 | 本地提示，不发送、不截断；不写入剪贴板 |
+| 敏感内容被拦截 | 本地提示“可能包含敏感信息，未同步”；不自动重试 |
+| 远端写入剪贴板失败（被占用） | 重试 3 次（50ms 间隔）；仍失败发 `clipboard.error{E_CLIPBOARD_BUSY}`，不破坏原剪贴板 |
+| 哈希/分片校验失败 | 丢弃该 `clipboardId`；不写入；记录脱敏错误 |
+| 会话断开/切换 | 停止同步，清空重组与去重缓存；不自动重放 |
+
+### 4.9 端口映射（新增）
+
+#### 4.9.1 目标与边界
+
+- 控制端在本地监听 TCP 端口；本地客户端连接经 E2E 隧道转发到被控端，由被控端连接目标 `remoteHost:remotePort`。
+- 首版仅 **TCP**；UDP、反向映射、SOCKS/HTTP 代理不做。支持多条映射、启用/停用、删除、访问控制、状态与失败提示。
+- 复用现有 Mux/ARQ/E2E：**数据走信道 6（多流复用）**，映射控制消息走信道 0；不新增 socket 或传输。
+- 默认安全姿态：控制端只监听 `127.0.0.1`；被控端只连接 `127.0.0.1:<remotePort>`；非回环监听/目标必须显式开启并配置允许列表。被控端目标连接在 Agent 交互用户上下文执行，**不以 SYSTEM 身份连接**。
+
+#### 4.9.2 映射表
+
+控制端持久化配置表（`P2PRemote.PortMapping`，默认存本地设置，不存凭据）：
+
+| 字段 | 说明 |
+|---|---|
+| `configId` | UUID，持久化配置标识 |
+| `name` | 用户可读名称（可选） |
+| `localBind` | 默认 `127.0.0.1`；非回环需显式开启 |
+| `localPort` | 1~65535；`0` 表示由系统分配并在 UI 显示实际端口 |
+| `remoteHost` | 默认 `127.0.0.1`；非回环需主机允许 |
+| `remotePort` | 1~65535，被控端目标端口 |
+| `protocol` | 首版固定 `tcp` |
+| `allowedClients` | 默认 `127.0.0.1/32`；非回环监听时必须显式配置 CIDR 白名单 |
+| `enabled` | 会话内是否启用；应用重启/新会话默认不自动启用（`autoStart=false`） |
+
+被控端会话内映射表（由 HostService 策略控制，Agent 执行连接）：
+
+| 字段 | 说明 |
+|---|---|
+| `mappingId` | 会话内 `u16`（1~65535），由被控端在 `portmap.add.result` 分配；信道 6 与控制消息使用 |
+| `configId` | 控制端配置 UUID，仅用于幂等/对账 |
+| `remoteHost/remotePort` | 经主机审批的目标 |
+| `state` | `enabled` / `disabled` / `error` |
+| `activeStreams` / `bytesIn` / `bytesOut` / `lastError` | 运行状态 |
+
+并发与资源上限（提案）：
+
+| 项 | 默认上限 |
+|---|---|
+| 活动映射数/会话 | 16 |
+| 每映射并发连接（stream） | 16 |
+| 总会话并发 stream | 64 |
+| 本地监听 backlog | 64 |
+| 单帧数据载荷 | 16 KiB |
+| 每 stream 窗口 | 256 KiB（`WindowUpdate` 补充） |
+| 目标连接超时 | 5 秒 |
+| 本地端口绑定 | 仅绑定成功后才向主机请求启用；失败立即提示 |
+
+#### 4.9.3 建立、启用、停用与删除流程
+
+1. **新增/启用**：
+   - 控制端先尝试绑定 `localBind:localPort`（`0` 由系统分配）；失败则立即提示 `E_PORTMAP_LOCAL_BIND_FAILED`（含地址/端口），不向被控端发请求。
+   - 绑定成功后发 `portmap.add{configId, name?, remoteHost, remotePort, protocol, maxStreams?}`（或对已有映射发 `portmap.enable`）。
+   - 被控端按 `PortMappingPolicy` 审批（`Ask` 时本地弹窗显示目标 `127.0.0.1:3306`、请求方设备、用途）；拒绝返回 `E_PORTMAP_DENIED`；通过则分配 `mappingId` 并返回 `portmap.add.result{ok, mappingId}`。
+   - 控制端收到成功后开始 `Accept`；若失败/拒绝，关闭监听并保留映射为禁用状态，显示原因。
+2. **本地连接**：
+   - 控制端 `Accept` 本地 TCP 连接（校验来源是否在 `allowedClients` 内），分配 `streamId`，发 `PortMapFrame{type=Open, mappingId, streamId, seq=0}`。
+   - 被控端 Agent 校验映射已启用且目标在允许范围，连接 `remoteHost:remotePort`（5s 超时）；成功回 `OpenOk{window=262144}`，失败回 `OpenErr{code}`；控制端关闭本地连接并显示具体原因。
+   - 建链后双向 `Data`（≤16 KiB/帧）、`WindowUpdate`、`Fin`（半关闭）、`Rst`；共享信道 6 按 stream 轮询/公平调度，避免单流占满。
+3. **停用**：控制端停止 `Accept`、关闭监听、向被控端发 `portmap.disable`，并对所有活动 stream 发 `Rst`；被控端关闭对应目标连接、保留映射为 disabled。重新启用需重新审批（若策略 `Ask`）。
+4. **删除**：先停用，再发 `portmap.remove`；被控端删除映射并返回结果；控制端删除本地配置（可保留审计记录，不含数据）。
+5. **会话结束/断线**：所有映射停止，监听关闭；被控端清空会话映射表；控制端保留配置但 `enabled=false`。重连后不自动恢复，用户可手动启用。
+6. **重连/应用重启**：不自动续传已有 TCP 连接；本地客户端连接会失败/重置；需用户重新启用映射。
+
+#### 4.9.4 访问控制与安全
+
+- **主机策略 `PortMappingPolicy`**：`Off` / `Ask` / `AllowList`；默认 `Ask`；`AllowList` 仅允许预先配置的 `(remoteHost, remotePort)`；`Ask` 每次新增/启用时由本地用户确认，可记住本次会话。
+- **目标限制**：`remoteHost` 默认 `127.0.0.1`；非回环（含局域网/公网/元数据地址）默认拒绝，必须由主机显式加入允许列表并提示风险。禁止把任意 `remoteHost` 透传为开放代理。
+- **控制端本地监听**：默认 `127.0.0.1`；用户选择非回环时需二次确认、配置 `allowedClients` CIDR，并显示“局域网/其他主机可访问”警示；不默认监听 `0.0.0.0`。Windows 防火墙不为端口映射自动放行入站，需用户显式操作。
+- **身份与传输**：映射控制与数据均在已认证 E2E 会话内；无会话不监听；不提供匿名映射。
+- **权限边界**：被控端目标连接由 Agent 交互用户发起，不能访问 SYSTEM 专属资源；HostService 只做策略与转发；主机本地用户可随时“一键关闭全部映射”。
+- **资源限制**：达到映射/stream 上限返回 `E_PORTMAP_LIMIT`；每 stream 窗口流控，信道 6 公平调度；目标连接失败/超时及时 RST，避免半开连接堆积。
+- **UI 提示**：映射表显示本地地址、被控端目标、状态、活动连接数、流量与最近错误；本地监听非回环或目标非回环时显示醒目标识。
+
+#### 4.9.5 信道与消息
+
+- 控制信道 0：`portmap.policy`（主机策略/上限）、`portmap.add` / `portmap.add.result`、`portmap.enable` / `portmap.disable` / `portmap.remove` 及结果、`portmap.state`、`portmap.error`。
+- 数据信道 6：`PortMapFrame`（`Open/OpenOk/OpenErr/Data/Fin/Rst/WindowUpdate`），帧头 24 字节；字段 `mappingId u16`、`streamId u32`、`seq u32`、`window u32`、`length u32`；详见协议文档 §9.9。
+- 复用说明：信道 6 是现有 Mux 的逻辑信道，不新增 socket；控制消息复用信道 0 的 JSON 控制帧；不改变既有信道 0~4 语义，新增 5/6 各自独立。
+
+#### 4.9.6 失败提示
+
+| 情况 | 错误码 | 用户可见/动作 |
+|---|---|---|
+| 本地端口被占用/无权限绑定 | `E_PORTMAP_LOCAL_BIND_FAILED` | 对话框显示 `localBind:localPort` 与原因；不向主机发请求 |
+| 主机策略关闭/拒绝审批 | `E_PORTMAP_DENIED` | 映射保持禁用；显示“对方未允许映射到 127.0.0.1:3306” |
+| 目标端口拒绝连接 | `E_PORTMAP_TARGET_REFUSED` | 关闭本次本地连接；映射保留启用，状态显示最近错误；可重试 |
+| 目标连接超时 | `E_PORTMAP_TARGET_TIMEOUT` | 同上，提示“被控端连接目标超时（5s）” |
+| 目标不在允许列表/非回环未授权 | `E_PORTMAP_TARGET_NOT_ALLOWED` | 关闭本地连接；提示主机策略限制 |
+| 映射/连接数超限 | `E_PORTMAP_LIMIT` | 拒绝新连接/新映射；提示上限 |
+| 主机停用/删除映射 | `E_PORTMAP_DISABLED` | 控制端停止监听、关闭活动连接；更新映射状态 |
+| 会话中断/隧道断开 | `E_PORTMAP_STREAM_RESET` / 会话状态 | 所有映射停止；提示“连接中断，端口映射已停止”；重连后手动启用 |
+| 本地来源不在 `allowedClients` | 本地拒绝（非协议错误） | 关闭连接并记录脱敏日志；UI 可提示拦截计数 |
+
 ---
 
 ## 5. 模块划分与接口契约
@@ -419,9 +604,9 @@ LAN Direct（同网段 UDP 直连） > WAN Direct（协调打洞直连） > Rela
 
 | 工程 | 目标框架 | 职责 | 关键依赖 |
 |---|---|---|---|
-| `P2PRemote.App` | `net10.0-windows`（WPF，WinExe） | 设备卡片、登录、远控窗口、文件/终端面板、设置、托盘 | Client、Protocol、Media facade |
+| `P2PRemote.App` | `net10.0-windows`（WPF，WinExe） | 设备卡片、登录、远控窗口、文件/终端/剪贴板/端口映射面板、设置、托盘 | Client、Protocol、Media facade、Clipboard、PortMapping |
 | `P2PRemote.Client` | `net10.0` | SessionManager、DeviceCatalog、AdmissionPolicy、Settings、重连与 LAN/WAN 选路编排 | Protocol、Signaling、Discovery、Transport、能力域接口 |
-| `P2PRemote.Protocol` | `net10.0` | 语义消息 DTO、序列化接口、版本/能力、错误码、通道帧定义、LAN 发现帧定义 | 无网络/UI 依赖 |
+| `P2PRemote.Protocol` | `net10.0` | 语义消息 DTO、序列化接口、版本/能力、错误码、通道帧定义、LAN 发现帧定义、剪贴板/端口映射帧定义 | 无网络/UI 依赖 |
 | `P2PRemote.Signaling` | `net10.0` | Auth TCP、Rendezvous UDP、Relay 控制、心跳、wire 适配、重连 | Protocol、Transport 的 UDP 端点 |
 | `P2PRemote.Discovery` | `net10.0` | LAN 查询/应答、签名与身份校验、端点缓存、LAN 策略、广播/组播发送 | Protocol、Transport 的共享 UDP 端点、网络环境抽象（Platform 实现） |
 | `P2PRemote.Transport` | `net10.0` | `IPeerSession`、Mux、信道 QoS、LAN/WAN 路径选择、加密适配、Native FFI 封装 | Protocol、`p2pr_core` |
@@ -429,9 +614,11 @@ LAN Direct（同网段 UDP 直连） > WAN Direct（协调打洞直连） > Rela
 | `P2PRemote.Input` | `net10.0-windows` | 输入采集（控制端）、注入（被控端）、坐标映射 | Protocol、Platform |
 | `P2PRemote.FileTransfer` | `net10.0` | 文件协议、分块、校验、续传、冲突策略 | Protocol、Transport 信道 3 |
 | `P2PRemote.Terminal` | `net10.0-windows` | ConPTY 会话、窗口流控、终端控制消息 | Protocol、Transport 信道 4 |
+| `P2PRemote.Clipboard` | `net10.0-windows` | 剪贴板读写、格式转换（文本/PNG）、去抖、去重/抑制、敏感分类、权限状态机 | Protocol、Transport 信道 5、Platform |
+| `P2PRemote.PortMapping` | `net10.0` | 映射表、本地 TCP 监听、流复用/窗口流控、目标连接、访问控制与状态 | Protocol、Transport 信道 6、网络抽象 |
 | `P2PRemote.Platform` | `net10.0-windows` | Win32/COM 封装、DPAPI、路径、日志、服务/会话、驱动控制 | Windows API |
-| `P2PRemote.Host` | `net10.0-windows`（WinExe/Console） | `--service` / `--agent` / `--host-dev` 组合根；LAN 应答与准入 | Client、Signaling、Discovery、Transport、Media、Input、FileTransfer、Terminal、Platform |
-| `P2PRemote.Testing` | `net10.0` | 假服务器、故障注入、协议契约测试、内存传输、LAN 假应答器 | Protocol、Signaling、Discovery、Transport |
+| `P2PRemote.Host` | `net10.0-windows`（WinExe/Console） | `--service` / `--agent` / `--host-dev` 组合根；LAN 应答与准入；剪贴板/端口映射策略 | Client、Signaling、Discovery、Transport、Media、Input、FileTransfer、Terminal、Clipboard、PortMapping、Platform |
+| `P2PRemote.Testing` | `net10.0` | 假服务器、故障注入、协议契约测试、内存传输、LAN 假应答器、剪贴板/端口映射假端点（基于 Protocol 帧） | Protocol、Signaling、Discovery、Transport |
 
 ### 5.2 核心接口（草案）
 
@@ -464,6 +651,8 @@ public interface IPeerSession : IAsyncDisposable
     IChannel? Input { get; }             // channel 2，View 模式为 null
     IChannel? File { get; }              // channel 3，View 模式为 null
     IChannel? Terminal { get; }          // channel 4，View 模式为 null
+    IChannel? Clipboard { get; }         // channel 5，策略关闭/View 模式为 null
+    IChannel? PortMapping { get; }       // channel 6，策略关闭/View 模式为 null
     // 仅用于路径失效后的重连；首版不做会话中直连↔中继热切换
     Task<PathKind> SwitchToRelayAsync(RelayEndpoint relay, CancellationToken ct);
     event Action<PeerState, PeerState> StateChanged;
@@ -496,6 +685,40 @@ public interface INetworkEnvironment
     // 仅返回 Private/Domain 的 IPv4 接口；Public/VPN/Loopback 不返回
     IReadOnlyList<LanInterface> GetLanInterfaces();
     event Action NetworkChanged;
+}
+
+// 剪贴板：控制端 App / 被控端 Agent 的用户上下文实现
+public interface IClipboardHost
+{
+    Task<ClipboardContent?> ReadAsync(CancellationToken ct);       // 已过滤排除格式/超限内容
+    Task WriteAsync(ClipboardContent content, CancellationToken ct); // 写入前由调用方完成权限/去重校验
+    event Action<ClipboardContent> LocalChanged;                   // 本地用户复制触发，已去抖/排除
+}
+
+public interface IClipboardSync
+{
+    Task ApplyPolicyAsync(ClipboardPolicy policy, CancellationToken ct);
+    Task SetEnabledAsync(bool enabled, CancellationToken ct);
+    Task OnRemoteFrameAsync(ClipboardFrame frame, CancellationToken ct);
+    event Action<ClipboardState> StateChanged;
+}
+
+// 端口映射：控制端负责本地监听；被控端 Agent 负责连接目标
+public interface IPortMappingController
+{
+    Task<PortMappingStatus> AddAsync(PortMappingConfig config, CancellationToken ct);
+    Task EnableAsync(MappingId mappingId, CancellationToken ct);
+    Task DisableAsync(MappingId mappingId, CancellationToken ct);
+    Task RemoveAsync(MappingId mappingId, CancellationToken ct);
+    IReadOnlyList<PortMappingStatus> Mappings { get; }
+    event Action<PortMappingStatus> StatusChanged;
+}
+
+public interface IPortMappingHost
+{
+    Task<PortMapOpenResult> OpenAsync(MappingId mappingId, StreamId streamId, CancellationToken ct);
+    ValueTask OnFrameAsync(PortMapFrame frame, CancellationToken ct);
+    Task CloseAllAsync(CancellationToken ct);
 }
 
 // 应用编排
@@ -541,6 +764,8 @@ public interface IDesktopAgent
     Task<WallpaperThumbnail?> GetWallpaperAsync(CancellationToken ct);
     IFileTransferServer Files { get; }
     ITerminalServer Terminal { get; }
+    IClipboardHost Clipboard { get; }
+    IPortMappingHost PortMapping { get; }
 }
 
 public interface IWallpaperProvider
@@ -566,6 +791,8 @@ public interface ISecretStore
 | 同账号免密（LAN） | 账号 token / 准入票据 | 先校验设备公钥（服务端/TOFU），再在 E2E 内校验账号归属；策略 `SameAccountOnly` 或 `SameAccountAndDeviceCode` | 否 | 新增提案；公钥来源待核对 |
 | 跨账号设备码 + 密码（LAN） | 9 位设备码 + 设备密码 | 先校验设备公钥，再在 E2E 内校验本地 scrypt 哈希；策略 `SameAccountAndDeviceCode` | 首版不弹窗；失败退避 | 新增提案；公钥来源待核对 |
 | 远程观看 | 同账号或设备码 + 密码 | 同上；会话模式降级为 `View` | 主机 UI 显示观看提示 | 客户端提案 |
+| 剪贴板同步 | 会话内开关 `clipboard.set`；不能覆盖主机策略 | 主机 `ClipboardPolicy`（Off/Ask/Allow）+ 方向/类型；`Ask` 时本地确认；敏感内容默认拦截 | 同账号默认 Allow；跨账号默认 Ask；主机可随时撤销 | 新增提案 |
+| 端口映射 | 映射配置 + 会话内启用请求 | 主机 `PortMappingPolicy`（Off/Ask/AllowList）；默认 Ask；非回环目标需显式允许；Agent 用户上下文连接 | 默认每次新增/启用时主机弹窗显示目标；可记住本次会话 | 新增提案 |
 
 安全要求：
 
@@ -573,6 +800,8 @@ public interface ISecretStore
 - 同账号免密必须由可信服务端断言或由被控端向登录服务二次校验；不得仅凭控制端自报 `accountId` 放行。具体校验接口待服务端源码入库后核对。
 - LAN 直连前必须先校验 `lan.reply` 签名与设备公钥：无服务端公钥且无 TOFU 缓存时回退 WAN，不得把 token/密码发给未验证的 LAN 对端；公钥不匹配时终止告警。
 - 发现报文只含设备码/在线状态/公钥等元数据，不含账号、token、密码、壁纸或会话内容；Public 网络默认关闭应答。
+- 剪贴板内容与哈希不写日志、不落盘；敏感内容默认不自动发送；主机策略撤销后立即停止；会话结束清空缓存。
+- 端口映射默认仅回环监听/回环目标；非回环必须显式授权并配置白名单；主机目标连接以 Agent 用户权限执行，禁止 SYSTEM 越权；不提供匿名或持久自动映射。
 - 失败限流：同一设备码/来源 IP 连续失败按 1s、2s、4s… 退避，上限 60s；日志只记录脱敏标识。
 
 ---
@@ -633,9 +862,9 @@ public interface ISecretStore
 - **UI 结构**（仿 uu 远程的布局与交互节奏，不使用其商标与素材）：
   - 设备卡片：壁纸背景、设备名、在线状态、9 位设备码、最近连接；悬停/按下动效 60fps，列表虚拟化。
   - 连接入口：设备码 + 密码输入、同账号设备一键连接、连接中/打洞中/中继中/认证中状态反馈。
-  - 远控窗口：顶部悬浮工具栏（模式、显示器、画质、文件、终端、断开）、底部状态（局域网直连/WAN 直连/中继、分辨率、帧率、延迟）。
-  - 文件/终端面板：非模态侧栏或独立窗口，不阻塞视频渲染。
-  - 设置：分辨率/缩放、编码偏好、虚拟屏、关闭物理屏、文件保存目录、安全策略、LAN 发现模式（关闭/仅同账号/同账号+设备码）与“LAN 优先”开关。
+  - 远控窗口：顶部悬浮工具栏（模式、显示器、画质、文件、终端、剪贴板开关、端口映射、断开）、底部状态（局域网直连/WAN 直连/中继、分辨率、帧率、延迟、剪贴板状态）。
+  - 文件/终端/剪贴板/端口映射面板：非模态侧栏或独立窗口，不阻塞视频渲染；端口映射面板显示本地地址、被控端目标、状态、连接数、流量与最近错误。
+  - 设置：分辨率/缩放、编码偏好、虚拟屏、关闭物理屏、文件保存目录、安全策略、LAN 发现模式（关闭/仅同账号/同账号+设备码）与“LAN 优先”开关、剪贴板策略/敏感内容、端口映射策略/允许列表。
 - **服务端依赖**：设备列表/在线状态来自登录或协调服务（待核对）；壁纸不要求服务端存储。若未来要离线展示壁纸缩略图，需要服务端新增存储接口，首版不做。
 
 ### 6.5 文件传输
@@ -688,6 +917,8 @@ P2PRemote/
 │  ├─ P2PRemote.Input/               # 输入采集/注入/坐标映射
 │  ├─ P2PRemote.FileTransfer/
 │  ├─ P2PRemote.Terminal/
+│  ├─ P2PRemote.Clipboard/           # 文本/PNG 读写、去重抑制、敏感分类
+│  ├─ P2PRemote.PortMapping/         # 映射表、本地监听、流复用、访问控制
 │  ├─ P2PRemote.Platform/            # Win32/DPAPI/服务/驱动/日志
 │  ├─ P2PRemote.Host/                # --service / --agent / --host-dev
 │  └─ P2PRemote.Testing/             # 假服务器/故障注入/内存传输
@@ -701,6 +932,8 @@ P2PRemote/
 ├─ tests/
 │  ├─ P2PRemote.Protocol.Tests/
 │  ├─ P2PRemote.Discovery.Tests/
+│  ├─ P2PRemote.Clipboard.Tests/
+│  ├─ P2PRemote.PortMapping.Tests/
 │  ├─ P2PRemote.Transport.Tests/
 │  ├─ P2PRemote.Signaling.Tests/
 │  └─ P2PRemote.Integration.Tests/
@@ -718,10 +951,10 @@ App ──> Client ──> Protocol
  │        ├──────> Signaling ──> Protocol, Transport（UDP 端点抽象）
  │        ├──────> Discovery ──> Protocol, Transport（UDP 端点抽象）
  │        ├──────> Transport ──> Protocol, native/p2pr-core (FFI)
- │        └──────> Media/Input/FileTransfer/Terminal (接口)
- └─────> Media (渲染实现), Platform
+ │        └──────> Media/Input/FileTransfer/Terminal/Clipboard/PortMapping (接口)
+ └─────> Media (渲染实现), Clipboard, PortMapping, Platform
 
-Host ──> Client, Signaling, Discovery, Transport, Media, Input, FileTransfer, Terminal, Platform
+Host ──> Client, Signaling, Discovery, Transport, Media, Input, FileTransfer, Terminal, Clipboard, PortMapping, Platform
 Testing ──> Protocol, Signaling, Discovery, Transport (无真实网络)
 ```
 
@@ -730,6 +963,7 @@ Testing ──> Protocol, Signaling, Discovery, Transport (无真实网络)
 - `Protocol`、`FileTransfer` 不引用 Windows 专属包，便于单元测试和后续跨平台。
 - `Transport` 通过 `IUdpDatagramEndpoint` 抽象 socket，测试用内存端点替换；生产实现由 `p2pr-core` 提供。
 - `Discovery` 不直接引用 Windows API；Private/Domain 网络判定、接口枚举、网络类别变化通过 `INetworkEnvironment` 注入（Platform 提供实现），测试可伪造。
+- `PortMapping` 不直接引用 Windows API；本地 TCP 监听/连接通过 `ITcpConnector` 抽象，测试可注入内存流；`Clipboard` 为 `net10.0-windows`，通过 `IClipboardHost` 隔离 Win32 剪贴板细节。
 - `Media` 对上层暴露 `IVideoSource/IVideoEncoder/IVideoDecoder/IVideoRenderer`；重建的 M2 实现放在内部，不在接口上暴露 MFT/DXGI 类型。
 - `Host` 是唯一包含 `--service/--agent` 组合根与 IPC 序列化的工程。
 
@@ -811,6 +1045,7 @@ sc.exe failure P2PRemoteHost reset= 86400 actions= restart/5000/restart/15000/re
 - 安装器负责：复制文件、注册服务、配置恢复策略、安装/启用驱动、创建开始菜单快捷方式、配置防火墙。
 - 防火墙规则：WAN 模式只需出站 UDP/TCP；LAN 发现需要**仅在“专用网络”放行入站 UDP 47820**（可配置 `LanPort`），公共网络默认禁止。被控端不开放其他入站端口；关闭 LAN 发现时移除/禁用该规则。
 - LAN 发现默认只在 Private/Domain 网络启用；安装/首次启动时检测网络类别，Public 网络不监听、不应答。同机测试用 `--lan-port` 或关闭一侧发现，避免 47820 冲突。
+- 端口映射不自动添加防火墙入站规则；控制端默认只监听 `127.0.0.1`，非回环监听需用户显式确认并自行配置防火墙。
 - 卸载时先停止服务与 Agent、卸载驱动、保留或清理用户配置需明确选择。
 - 自包含部署不依赖机器预装 .NET；但仍依赖 Windows 10 1809+（DXGI/ConPTY）与对应 GPU 驱动。
 
@@ -877,6 +1112,27 @@ sc.exe failure P2PRemoteHost reset= 86400 actions= restart/5000/restart/15000/re
 - 同一 NAT 内两台设备可通过 LAN 发现直连；仍需跨网络验证真实打洞效果；LAN 不可用时由中继兜底。
 - 局域网发现端口 47820 与打洞端口 3478 不同；同机多进程/旧服务占用端口时优先检查 47820。
 
+### 8.6 剪贴板与端口映射验收场景
+
+| 功能 | 场景 | 通过标准 |
+|---|---|---|
+| 剪贴板文本 | 控制端/被控端分别复制文本 | 对端 1 秒内可粘贴；UTF-8 中文/emoji 正确；不产生回送循环 |
+| 剪贴板图片 | 复制 PNG/截图（含透明通道） | 对端可粘贴图片；尺寸/颜色正确；PNG 元数据已剥离 |
+| 循环抑制 | 连续双向复制 20 次；同时复制 | 无回声风暴；每次变化最多到达对端一次；并发覆盖可解释 |
+| 去重/重复 | 重复发送相同 `clipboardId`/内容 | 不重复写剪贴板；不重复触发通知 |
+| 大小限制 | 文本 >1 MiB、图片 >8 MiB 或 >16MP | 本地提示超限；不发送、不截断；会话不中断 |
+| 敏感内容 | 复制私钥/`Bearer` token；使用排除格式 | 默认不自动发送；排除格式完全忽略；显式发送需策略允许 |
+| 权限开关 | 主机 Ask 拒绝/允许；控制端关闭；主机撤销 | 立即停止对应方向；控制端显示原因；无在途数据写入 |
+| 剪贴板失败 | 剪贴板被占用/写入失败 | 重试 3 次后提示；不破坏原剪贴板；不崩溃 |
+| 端口映射基础 | 映射被控端 127.0.0.1:8080 到控制端 127.0.0.1:18080 | 本地访问 18080 得到被控端服务响应；断开后监听关闭 |
+| 多映射/启停 | 同时启用 3 条映射；禁用其中 1 条 | 3 条互不干扰；禁用后新连接拒绝、旧连接关闭；重新启用可恢复 |
+| 目标失败 | 映射未监听端口/不可达端口 | 本地连接被关闭；UI 显示“连接被拒绝/超时（5s）”；映射可重试 |
+| 本地端口占用 | 控制端 localPort 已被占用 | 立即提示 `E_PORTMAP_LOCAL_BIND_FAILED`；不向主机发请求 |
+| 主机拒绝 | 主机策略 Ask 拒绝/AllowList 不含目标 | 映射保持禁用；显示拒绝原因；不建立监听 |
+| 访问控制 | 非回环监听 + `allowedClients`；主机非回环目标未授权 | 非白名单本地来源被拒；非回环目标被主机拒绝；UI 有警示 |
+| 并发/限额 | 超过 16 映射或 64 流 | 返回 `E_PORTMAP_LIMIT`；已有连接不受影响；无崩溃 |
+| 会话中断 | 远控断开/切换网络 | 所有映射停止、监听关闭、目标连接清理；重连后需手动启用 |
+
 ---
 
 ## 9. 风险清单
@@ -909,6 +1165,12 @@ sc.exe failure P2PRemoteHost reset= 86400 actions= restart/5000/restart/15000/re
 | R24 | Public 网络/不可信局域网暴露监听与应答 | 高 | 中 | 按网络类别策略：Public 默认 Off；仅 Private/Domain 应答；用户可完全关闭；防火墙规则不覆盖 Public |
 | R25 | 同机 App/Host 同时绑定 47820 冲突，影响 M2c 同机测试 | 中 | 中 | 支持 `--lan-port` 与关闭 LAN 发现；测试用不同端口或双机/虚拟机；不默认启用 SO_REUSEADDR |
 | R26 | 服务端不存设备公钥，首次 LAN-only 无法验证主机身份 | 高 | 待核对 | 优先补 `device.claim`/`device.list` 公钥字段；无公钥时首次走 WAN 并缓存 TOFU；后续可加指纹确认；禁止未验证发送凭据 |
+| R27 | 剪贴板泄露密码/密钥等敏感内容，或双向同步形成回声循环 | 高 | 中 | 尊重系统排除格式；敏感分类默认拦截、需显式发送；`clipboardId+哈希+来源` 去重；本地监听抑制远端应用；不记录内容/哈希；主机可撤销 |
+| R28 | 大图片同步占用带宽、阻塞或拖慢视频/控制 | 中 | 中 | 独立信道 5；文本 1 MiB、PNG 8 MiB/16MP；64 KiB 分片；最多 2 个并发；超限不发送并提示；中继模式可限制图片同步 |
+| R29 | 剪贴板被其他进程占用、格式兼容性差或并发复制覆盖 | 中 | 中 | 写入重试 3 次；接收端同时写 CF_DIBV5+PNG；并发复制以到达顺序为准并提示；失败发 `E_CLIPBOARD_BUSY` 不破坏原内容 |
+| R30 | 端口映射成为开放代理/SSRF，或非回环监听暴露本地服务 | 高 | 中 | 控制端默认 `127.0.0.1`；被控端默认 `127.0.0.1` 目标；主机 `Ask/AllowList`；非回环需显式授权 + CIDR 白名单；Agent 用户上下文连接，禁止 SYSTEM |
+| R31 | 端口映射资源耗尽或共享信道 6 跨流队头阻塞 | 中 | 中 | 上限 16 映射/16 流每映射/64 总流；256 KiB 窗口；16 KiB 分片；公平调度；失败/超时 RST；不自动恢复旧连接 |
+| R32 | 控制端本地监听被局域网/其他用户访问，或用户误以为仅本机 | 高 | 中 | 默认仅回环；非回环二次确认并显示警示；`allowedClients` CIDR；不自动添加防火墙规则；映射表醒目标识监听范围 |
 
 ---
 
@@ -932,7 +1194,10 @@ sc.exe failure P2PRemoteHost reset= 86400 actions= restart/5000/restart/15000/re
 3. **LAN 发现与直连**：`lan.query/reply/connect`、签名与身份校验、LAN 优先与 WAN 回退、47820 端口/防火墙/网络类别策略；同网段实测。
 4. **WAN 打洞/中继接入**：协调注册、10s 心跳、打洞、自动中继；跨网络验证直连成功率与中继保活。
 5. **服务/Agent 拆分**：服务安装、命名管道、Agent 拉起与崩溃恢复；控制端 WPF 远控窗口。
-6. **输入/文件/终端**：信道 2/3/4 与对应 UI；权限与路径安全测试。
-7. **虚拟屏/关闭显示器/分辨率缩放**：驱动签名、拓扑切换、4K60 验证；明确硬件边界。
-8. **同账号/跨账号准入与设备卡片**：设备列表、壁纸缓存、授权策略、限流与安全审计。
-9. **性能与稳定性**：LAN 发现/回退、丢包/弱网、长稳、GPU 兼容矩阵、4K60 验收。
+6. **输入/文件/终端/剪贴板**：信道 2/3/4/5 与对应 UI；剪贴板格式/去重/敏感内容/权限测试。
+7. **端口映射**：信道 6 流复用、映射表、本地监听、主机审批/允许列表、失败提示与并发限额。
+8. **虚拟屏/关闭显示器/分辨率缩放**：驱动签名、拓扑切换、4K60 验证；明确硬件边界。
+9. **同账号/跨账号准入与设备卡片**：设备列表、壁纸缓存、授权策略、限流与安全审计。
+10. **性能与稳定性**：LAN 发现/回退、剪贴板/端口映射并发、丢包/弱网、长稳、GPU 兼容矩阵、4K60 验收。
+
+> 剪贴板与端口映射均为会话内能力，复用 Mux/ARQ/E2E 与信道 0，不要求服务端新增消息；服务端只需继续提供既有的登录/在线/打洞/中继与准入能力。
