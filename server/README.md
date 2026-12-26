@@ -465,6 +465,19 @@ curl -sS -X POST http://8.163.29.60:10163/api/ticket/verify \
 
 客户端接入配置（公开信息，非密钥）：Auth 固定指纹 `08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c`；Punch `sig_key_id=k1` 对应公钥 `X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ`；`e2e_min_client_version=0.3.0`。
 
+### 8.2 缺陷修复部署验证（2026-12-26，DEF-11/DEF-22/DEF-23）
+
+| 项目 | 端点/方式 | 结果 |
+|---|---|---|
+| 本地自动化测试 | `node --test server/tests/e2e.test.js` | 18/18 通过（新增 6 项缺陷回归：身份轮换即时生效、Auth 读超时/连接上限、register 限速与缓存 TTL/容量、Auth 回调并发上限、来源绑定默认关闭与启用行为、RELAY_HOST 非 IP 告警） |
+| 备份 | Auth `backup\auth-server.js.20261226-173013.bak`；Punch `backup\punch-server.js.20261226-173106.bak` | 已备份 |
+| Auth 部署 | 仅重启 `P2P-AuthServer`；公网 HTTPS/HTTP `/api/meta` 200、旧 `/api/verify` 401；空闲 TCP 3009ms 关闭；`frp-watchdog -CheckOnly` `authHttps=True publicHttps=True` | 通过 |
+| Punch 部署 | 仅重启 `P2P-PunchServer`；`start-punch.bat` 未加 `P2P_PUNCH_BIND_SOURCE`（默认关闭）；真实 UDP 注册/新↔新签名验签/新↔旧 `e2e:false` | 通过 |
+| DEF-11 线上验证 | 测试设备 `243609515` 轮换公钥后立即 connect（不重注册/不心跳）offer 使用新公钥且验签通过；心跳后仍为新公钥 | 通过 |
+| 巡检 | `punch-watchdog -CheckOnly` `udp3478=True nodeProcs=1 task=Running`；`frpmgr` PID 7832/9480 未变；Relay 未重启 | 通过 |
+
+> 来源绑定（`P2P_PUNCH_BIND_SOURCE=1`）已完成实现与测试但**未在线上启用**，默认保持旧客户端兼容；启用前需评估并通知客户端。
+
 ## 9. 安全约定
 
 - 仓库与脚本中不出现 SSH 密码、账号密码、frp 用户令牌、隧道名称或私钥；`conf1.example.toml` 仅保留占位符。

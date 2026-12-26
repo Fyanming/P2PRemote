@@ -113,3 +113,63 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$root\watchdog\frp-watchdog
 - `data.json` 新增 `identity_pub`/`identity_updated`，旧 Auth 忽略未知字段，回滚无需改数据；重新升级后客户端幂等重登记即可。
 - 证书/签名密钥：保留旧证书与私钥备份；证书轮换由客户端双指纹平滑过渡；私钥泄露需立即轮换并更新客户端指纹/公钥表。
 - `certs/`、`keys/`、`backup/` 保持 ACL 仅 SYSTEM/Administrators；不要通过重启 `frpmgr` 或改云安全组处理业务回滚。
+
+## 5. 缺陷修复轮次（DEF-11 / DEF-22 / DEF-23，2026-12-26）
+
+- 分支：`feat/e2e-server`
+- 提交：`665f5aa fix(server): address DEF-11/DEF-22/DEF-23 availability and identity cache issues`
+- 本地测试：`node --test server/tests/e2e.test.js` → **18/18 通过**（原 12 项 + 新增 6 项缺陷回归；新增测试在修复前可复现 6 项失败）
+
+### 5.1 逐项状态
+
+| 缺陷 | 归属/项 | 状态 | 说明 |
+|---|---|---|---|
+| DEF-11 | Punch 身份公钥缓存陈旧 | **已修复并上线** | 候选 E2E 连接每次 `connect` 都并行调用 Auth `GET /api/device/identity` 取双方最新公钥（不信任 `verifyCache` 旧公钥），轮换后立即生效；connect 日志记录 `idfp` 指纹；测试覆盖“轮换后不重注册/不心跳立即 connect”与“重注册后仍取新公钥” |
+| DEF-22 | Auth slowloris/连接耗尽 | **已修复并上线** | 首字节超时 3s、请求头超时 10s、请求体/请求超时 15s、最大并发连接 1024（均可配）；手工双栈分流下用独立扫描定时器执行 HTTP/HTTPS 读超时；测试覆盖空闲/半截请求头/半截请求体/HTTPS 半截请求头/连接上限；线上实测空闲连接 3009ms 关闭 |
+| DEF-22 | Punch register 无速率限制 | **已修复并上线** | 按来源 IP（默认 120/分）与设备（默认 30/分）限速，超限返回 `请求过于频繁，请稍后再试` 且不回调 Auth；测试覆盖 IP/设备两种限速 |
+| DEF-22 | Punch verifyCache 无清理 | **已修复并上线** | TTL 默认 300s、容量默认 4096，命中检查 TTL，写入淘汰最旧项，每 10s 清理；测试用 mock Auth 校验调用次数验证 TTL 与容量淘汰 |
+| DEF-22 | Auth 回调无并发上限 | **已修复并上线** | 全局并发上限默认 64，超限 fail-closed 返回不可用；测试用延迟 mock Auth 验证第 2 个并发请求失败、首个完成后槽位释放 |
+| DEF-22 | heartbeat/connect 凭证校验与来源覆盖 | **已实现并测试，默认关闭，未启用上线（待批准）** | 新增 `P2P_PUNCH_BIND_SOURCE=1`：异源 `heartbeat` 不更新端点并返回 `need_register:true`（现有客户端会自动带 `device_secret` 重注册）；异源 `connect` 返回 `code:"SOURCE_MISMATCH"` + 既有错误文本；`heartbeat/connect` 可选 `device_secret`，校验通过后允许异源更新端点。默认 `0` 保持既有行为；测试覆盖默认兼容旧客户端与开启后拒绝来源覆盖。影响：开启后旧客户端在 NAT 端口变化窗口内可能一次 connect 失败，需等待自动重注册/重试；启用前需评估并通知客户端 |
+| DEF-23 | 服务端部分 | **已修复/已说明** | ① `P2P_RELAY_PUBLIC_HOST` 非 IP 启动打印告警（测试覆盖）；② 文档明确版本门控（版本头/426）仅为兼容性门控、非安全边界，`P2P_AUTH_ALLOW_HTTP=1` 仅兼容期保留及关闭条件；③ offer `expires` 由服务端固定 `now+120000`（已有测试校验 110~130s 窗口），重放/未来过期上限校验属客户端；其余 DEF-23 项（X25519、PPE1、调试明文链路、allowedDeviceIds、AdminMode、协议校验、状态语义）均为客户端项，服务端无需改动 |
+
+### 5.2 本轮部署与验证（2026-12-26）
+
+| 项 | 内容 | 结果 |
+|---|---|---|
+| 备份 | Auth `backup\auth-server.js.20261226-173013.bak`；Punch `backup\punch-server.js.20261226-173106.bak` | 已备份 |
+| Auth 部署 | 上传 `auth-server.js.new`、语法检查、切换、仅重启 `P2P-AuthServer`（PID 4240） | 成功 |
+| Punch 部署 | 上传 `punch-server.js.new`、语法检查、切换、仅重启 `P2P-PunchServer`（PID 6600）；`start-punch.bat` 未改动（仅含证书指纹，无 `P2P_PUNCH_BIND_SOURCE`，来源绑定保持关闭） | 成功 |
+| 公网回归 | `https://8.163.29.60:10163/api/meta`（`-k` 核对 `cert_sha256`）与 HTTP `/api/meta` 均 200；旧 HTTP/HTTPS `/api/verify` 均 401 | 通过 |
+| Auth 抗 slowloris | 线上本机空闲 TCP 连接 3009ms 自动关闭；`frp-watchdog -CheckOnly`：`auth8080=True authHttps=True publicHttps=True` | 通过 |
+| Punch 真实 E2E | 线上真实 UDP 3478：legacy register、new register、新↔新签名验签、新↔旧 `e2e:false` | 通过 |
+| DEF-11 线上验证 | 对测试设备 `243609515` 轮换身份公钥后不重注册/不心跳立即 connect，`peer_identity` 立即为新公钥且签名验签通过；心跳后仍为新公钥 | 通过 |
+| 巡检/进程 | `punch-watchdog -CheckOnly`：`udp3478=True nodeProcs=1 task=Running`；`frpmgr` PID 7832/9480 未变；Relay PID 16420 未重启；三个 Node 任务均 Running | 通过 |
+
+### 5.3 本轮回滚步骤
+
+```powershell
+# 1) 先回滚 PunchServer（47.114.87.165）
+$root = 'C:\p2p-punch'
+Copy-Item "$root\backup\punch-server.js.20261226-173106.bak" "$root\punch-server.js" -Force
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like '*punch-server.js*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Seconds 2
+Start-ScheduledTask -TaskName 'P2P-PunchServer'
+Start-Sleep -Seconds 3
+powershell -NoProfile -ExecutionPolicy Bypass -File "$root\watchdog\punch-watchdog.ps1" -CheckOnly
+
+# 2) 再回滚 AuthServer（8.163.29.60）
+$root = 'C:\p2p-relay'
+Copy-Item "$root\backup\auth-server.js.20261226-173013.bak" "$root\auth-server.js" -Force
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like '*auth-server.js*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Seconds 2
+Start-ScheduledTask -TaskName 'P2P-AuthServer'
+Start-Sleep -Seconds 3
+powershell -NoProfile -ExecutionPolicy Bypass -File "$root\watchdog\frp-watchdog.ps1" -CheckOnly
+```
+
+- 本轮无 `data.json` 结构变更；仅测试设备 `243609515` 的 `identity_pub` 被轮换（测试账号，无需回滚）。
+- 来源绑定代码默认关闭，线上未设置 `P2P_PUNCH_BIND_SOURCE`；回滚后行为与修复前一致（DEF-11/部分 DEF-22 防护随旧代码回退）。
