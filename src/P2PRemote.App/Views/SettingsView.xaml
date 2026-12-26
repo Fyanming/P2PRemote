@@ -2,6 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure"
+             xmlns:views="clr-namespace:P2PRemote.App.Views"
              FontFamily="{StaticResource Font.Sans}"
              Background="{StaticResource Brush.BgPanel}"
              TextOptions.TextFormattingMode="Display">
@@ -601,7 +602,12 @@
                         </StackPanel>
                     </TabItem>
 
-                    <!-- ================= Tab 3：快捷键 ================= -->
+                    <!-- ================= Tab 3：Agent 接入 ================= -->
+                    <TabItem Style="{StaticResource DesignTabItem}" Header="Agent 接入">
+                        <views:AgentSettingsView DataContext="{Binding AgentSettings}"/>
+                    </TabItem>
+
+                    <!-- ================= Tab 4：快捷键 ================= -->
                     <TabItem Style="{StaticResource DesignTabItem}" Header="快捷键">
                         <Border Style="{StaticResource Card}" Padding="16,14" MaxWidth="900" HorizontalAlignment="Left">
                             <StackPanel>
@@ -646,7 +652,7 @@
                         </Border>
                     </TabItem>
 
-                    <!-- ================= Tab 4：关于 ================= -->
+                    <!-- ================= Tab 5：关于 ================= -->
                     <TabItem Style="{StaticResource DesignTabItem}" Header="关于">
                         <Border Style="{StaticResource Card}" Padding="24,22" MaxWidth="720" HorizontalAlignment="Left">
                             <StackPanel>

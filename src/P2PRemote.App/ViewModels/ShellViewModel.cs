@@ -6,10 +6,12 @@ using P2PRemote.Session.Auth;
 
 namespace P2PRemote.App.ViewModels;
 
-public sealed class ShellViewModel : ObservableObject
+public sealed class ShellViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly AuthService _auth;
     private readonly Action _onLogout;
+    private readonly AgentControlService _agentService;
+    private readonly bool _ownsAgentService;
     private object _currentPage;
     private bool _isAccountMenuOpen;
     private string _syncText;
@@ -23,21 +25,32 @@ public sealed class ShellViewModel : ObservableObject
         IReadOnlyList<DeviceInfo>? initialDevices,
         Action onLogout,
         Action<RemoteRequest> onOpenRemote,
-        Action<int>? onOpenSettingsTab)
+        Action<int>? onOpenSettingsTab,
+        AgentControlService? agentService = null)
     {
         _auth = auth;
         _onLogout = onLogout;
         Session = session;
         Toast = toast;
+        _ownsAgentService = agentService is null;
+        _agentService = agentService ?? new AgentControlService(auth, toast, session);
 
         DevicesPage = new DevicesViewModel(auth, settings, toast, session, initialDevices, onOpenRemote);
-        SettingsPage = new SettingsViewModel(auth, settings, toast);
+        SettingsPage = new SettingsViewModel(auth, settings, toast, _agentService);
+        AgentSettingsPage = SettingsPage.AgentSettings;
+        AgentSessionsPage = new AgentSessionsViewModel(_agentService, toast);
+        AgentAuditPage = new AgentAuditViewModel(_agentService, toast);
+        AgentSettingsPage.OpenAuditRequested += ShowAgentAudit;
+        AgentSessionsPage.OpenAuditRequested += ShowAgentAudit;
+        AgentSessionsPage.OpenSettingsRequested += () => ShowSettings(2);
         _currentPage = DevicesPage;
         _syncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
         DevicesPage.SyncCompleted += (_, _) => SyncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
 
         ShowDevicesCommand = new RelayCommand(ShowDevices);
         ShowSettingsCommand = new RelayCommand(() => ShowSettings(0));
+        ShowAgentSessionsCommand = new RelayCommand(ShowAgentSessions);
+        ShowAgentAuditCommand = new RelayCommand(ShowAgentAudit);
         StartAssistCommand = new RelayCommand(() =>
         {
             ShowDevices();
@@ -93,11 +106,17 @@ public sealed class ShellViewModel : ObservableObject
     public ToastService Toast { get; }
     public DevicesViewModel DevicesPage { get; }
     public SettingsViewModel SettingsPage { get; }
+    public AgentSettingsViewModel AgentSettingsPage { get; }
+    public AgentSessionsViewModel AgentSessionsPage { get; }
+    public AgentAuditViewModel AgentAuditPage { get; }
+    public ObservableCollection<string> EmptyAgentList { get; } = new();
 
     public ObservableCollection<DeviceModel> SidebarDevices => DevicesPage.AllDevices;
 
     public RelayCommand ShowDevicesCommand { get; }
     public RelayCommand ShowSettingsCommand { get; }
+    public RelayCommand ShowAgentSessionsCommand { get; }
+    public RelayCommand ShowAgentAuditCommand { get; }
     public RelayCommand StartAssistCommand { get; }
     public RelayCommand FavoritesCommand { get; }
     public RelayCommand HistoryCommand { get; }
@@ -136,6 +155,8 @@ public sealed class ShellViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(IsSettingsPage));
                 OnPropertyChanged(nameof(IsDevicesPage));
+                OnPropertyChanged(nameof(IsAgentSessionsPage));
+                OnPropertyChanged(nameof(IsAgentAuditPage));
                 OnPropertyChanged(nameof(BreadcrumbRoot));
                 OnPropertyChanged(nameof(BreadcrumbLeaf));
             }
@@ -144,8 +165,10 @@ public sealed class ShellViewModel : ObservableObject
 
     public bool IsSettingsPage => CurrentPage is SettingsViewModel;
     public bool IsDevicesPage => CurrentPage is DevicesViewModel;
-    public string BreadcrumbRoot => IsSettingsPage ? "偏好" : "设备";
-    public string BreadcrumbLeaf => IsSettingsPage ? "设置" : "我的设备";
+    public bool IsAgentSessionsPage => CurrentPage is AgentSessionsViewModel;
+    public bool IsAgentAuditPage => CurrentPage is AgentAuditViewModel;
+    public string BreadcrumbRoot => IsAgentSessionsPage || IsAgentAuditPage ? "Agent 操作" : (IsSettingsPage ? "偏好" : "设备");
+    public string BreadcrumbLeaf => IsAgentSessionsPage ? "Agent 会话" : (IsAgentAuditPage ? "审计记录" : (IsSettingsPage ? "设置" : "我的设备"));
 
     public bool IsAccountMenuOpen
     {
@@ -201,6 +224,39 @@ public sealed class ShellViewModel : ObservableObject
         {
             CurrentPage = SettingsPage;
             IsAccountMenuOpen = false;
+        }
+    }
+
+    public void ShowAgentSessions()
+    {
+        IsAccountMenuOpen = false;
+        AgentSessionsPage.RefreshNow();
+        CurrentPage = AgentSessionsPage;
+    }
+
+    public void ShowAgentAudit()
+    {
+        IsAccountMenuOpen = false;
+        CurrentPage = AgentAuditPage;
+        AgentAuditPage.Refresh();
+    }
+
+    public async Task InitializeAgentAsync()
+    {
+        await _agentService.InitializeIfEnabledAsync().ConfigureAwait(true);
+        AgentSettingsPage.RefreshFromState();
+        AgentSessionsPage.RefreshNow();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        AgentSettingsPage.OpenAuditRequested -= ShowAgentAudit;
+        AgentSessionsPage.OpenAuditRequested -= ShowAgentAudit;
+        AgentSessionsPage.Dispose();
+        AgentAuditPage.Dispose();
+        if (_ownsAgentService)
+        {
+            await _agentService.DisposeAsync().ConfigureAwait(false);
         }
     }
 

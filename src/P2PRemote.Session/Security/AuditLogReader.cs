@@ -24,6 +24,29 @@ public sealed class AuditLogRow
     public string Associations => string.Join(" · ",
         new[] { SessionId, JobId, HostAuditId, ConfirmId }
             .Where(v => !string.IsNullOrEmpty(v)));
+
+    public string Tone
+    {
+        get
+        {
+            string e = Event.ToLowerInvariant();
+            if (e is "error" || e.Contains("denied") || e.Contains("reject") || e.Contains("unauthorized") || e.Contains("401"))
+            {
+                return "Danger";
+            }
+            if (e.Contains("finish") || e.Contains("approve") || e == "session_open")
+            {
+                return "Ok";
+            }
+            if (e.Contains("cancel") || e.Contains("timeout") || e.Contains("reconnect") || e.Contains("required") || e.Contains("unknown"))
+            {
+                return "Warn";
+            }
+            return "Info";
+        }
+    }
+
+    public string TimeText => DateTimeOffset.TryParse(Timestamp, out DateTimeOffset t) ? t.ToLocalTime().ToString("HH:mm:ss") : Timestamp;
 }
 
 /// <summary>审计文件读取/过滤工具（查看器与导出共用，只读；不修改文件）。</summary>

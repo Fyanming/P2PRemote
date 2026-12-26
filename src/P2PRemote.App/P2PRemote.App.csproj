@@ -23,6 +23,8 @@
     <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
     <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
     <ProjectReference Include="..\P2PRemote.Media.Windows\P2PRemote.Media.Windows.csproj" />
+    <ProjectReference Include="..\P2PRemote.Agent\P2PRemote.Agent.csproj" />
+    <ProjectReference Include="..\P2PRemote.Crypto\P2PRemote.Crypto.csproj" />
   </ItemGroup>
 
   <ItemGroup>

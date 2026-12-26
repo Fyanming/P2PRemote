@@ -13,6 +13,7 @@ namespace P2PRemote.App;
 public partial class App : Application
 {
     private AuthService? _auth;
+    private MainViewModel? _main;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -38,6 +39,7 @@ public partial class App : Application
         var toast = new ToastService();
 
         var mainViewModel = new MainViewModel(_auth, settingsService, toast);
+        _main = mainViewModel;
         var window = new MainWindow { DataContext = mainViewModel };
         MainWindow = window;
         window.Show();
@@ -99,12 +101,38 @@ public partial class App : Application
             Measure(shellView, 1280, 860);
             Step("ShellView/DevicesView OK");
 
-            for (int tab = 0; tab < 4; tab++)
+            foreach (int tab in new[] { 0, 1, 3, 4 })
             {
                 shellVm.ShowSettings(tab);
                 shellView.UpdateLayout();
                 Step($"SettingsView tab {tab} OK");
             }
+            shellVm.ShowSettings(1);
+            var agentSettingsView = new AgentSettingsView { DataContext = shellVm.AgentSettingsPage };
+            Measure(agentSettingsView, 1000, 720);
+            Step("AgentSettingsView OK");
+            shellVm.ShowAgentSessions();
+            var agentSessionsView = new AgentSessionsView { DataContext = shellVm.AgentSessionsPage };
+            Measure(agentSessionsView, 1000, 720);
+            Step("AgentSessionsView OK");
+            shellVm.ShowAgentAudit();
+            var agentAuditView = new AgentAuditView { DataContext = shellVm.AgentAuditPage };
+            Measure(agentAuditView, 1000, 720);
+            Step("AgentAuditView OK");
+            var gateReq = new P2PRemote.Agent.HarnessApprovalRequest("fp", "0123456789abcdef",
+                new P2PRemote.Agent.HarnessProcessInfo("claude-code.exe", @"C:\Users\lin\claude.exe", 18244, DateTimeOffset.UtcNow, true), DateTimeOffset.UtcNow);
+            var approvalWindow = new HarnessApprovalWindow(gateReq, infos, "123456789", new[] { "987654321" });
+            if (approvalWindow.Content is FrameworkElement approvalContent)
+            {
+                Measure(approvalContent, 590, 620);
+            }
+            Step("HarnessApprovalWindow OK");
+            var confirmWindow = new ConfirmDialogWindow("测试确认", "确认执行该操作？", "确认", "• 项目一\n• 项目二");
+            if (confirmWindow.Content is FrameworkElement confirmContent)
+            {
+                Measure(confirmContent, 440, 260);
+            }
+            Step("ConfirmDialogWindow OK");
             shellVm.ShowDevices();
             shellView.UpdateLayout();
             shellVm.OpenConnectDialog();
@@ -199,6 +227,7 @@ public partial class App : Application
             }
             Step("FirstFrameWaitOverlay OK");
 
+            await shellVm.DisposeAsync().ConfigureAwait(true);
             await auth.DisposeAsync().ConfigureAwait(true);
             Step("SMOKE PASS");
             Shutdown(0);
@@ -220,6 +249,16 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        if (_main is not null)
+        {
+            try
+            {
+                _main.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            catch
+            {
+            }
+        }
         if (_auth is not null)
         {
             try

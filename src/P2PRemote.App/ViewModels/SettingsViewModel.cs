@@ -20,6 +20,7 @@ public sealed class SettingsViewModel : ObservableObject
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
+    private readonly AgentControlService? _agent;
     private int _selectedTabIndex;
     private int _resolutionIndex;
     private int _scaleIndex;
@@ -40,11 +41,13 @@ public sealed class SettingsViewModel : ObservableObject
     private static readonly double[] ScaleFactors = { 1.0, 1.0, 1.22, 1.44, 1.66 };
     private static readonly string[] QualityNames = { "自动", "流畅", "高清", "真彩" };
 
-    public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast)
+    public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast, AgentControlService? agent = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
+        _agent = agent;
+        AgentSettings = new AgentSettingsViewModel(agent, toast);
 
         var s = settings.Current;
         _resolutionIndex = Math.Clamp(s.ResolutionIndex, 0, 3);
@@ -98,10 +101,21 @@ public sealed class SettingsViewModel : ObservableObject
     public RelayCommand HelpCommand { get; }
     public ObservableCollection<ShortcutItem> Shortcuts { get; }
 
+    public AgentSettingsViewModel AgentSettings { get; }
+
     public int SelectedTabIndex
     {
         get => _selectedTabIndex;
-        set => SetProperty(ref _selectedTabIndex, value);
+        set
+        {
+            if (SetProperty(ref _selectedTabIndex, value))
+            {
+                if (value == 2 && _agent is not null)
+                {
+                    AgentSettings.SelectTab();
+                }
+            }
+        }
     }
 
     // ===== 显示与画质 =====
@@ -454,7 +468,7 @@ public sealed class SettingsViewModel : ObservableObject
 
     public void SelectTab(int index)
     {
-        SelectedTabIndex = Math.Clamp(index, 0, 3);
+        SelectedTabIndex = Math.Clamp(index, 0, 4);
         OnPropertyChanged(nameof(AccountText));
         OnPropertyChanged(nameof(LocalDeviceCodeText));
         OnPropertyChanged(nameof(LocalPasswordIsSet));

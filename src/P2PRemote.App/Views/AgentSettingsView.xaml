@@ -1,0 +1,276 @@
+<UserControl x:Class="P2PRemote.App.Views.AgentSettingsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource Font.Sans}"
+             TextOptions.TextFormattingMode="Display">
+    <UserControl.Resources>
+        <Style x:Key="CardTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Foreground" Value="{StaticResource Brush.Ink900}"/>
+        </Style>
+        <Style x:Key="RowDesc" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/><Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="LineHeight" Value="18"/>
+        </Style>
+        <Style x:Key="Chip" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource Brush.BgSubtle}"/><Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="7,3"/><Setter Property="Margin" Value="0,0,6,6"/>
+            <Setter Property="BorderBrush" Value="{StaticResource Brush.Line}"/><Setter Property="BorderThickness" Value="1"/>
+        </Style>
+        <Style x:Key="ToneBadge" TargetType="Border">
+            <Setter Property="CornerRadius" Value="6"/><Setter Property="Padding" Value="6,2"/><Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Background" Value="{StaticResource Brush.Brand50}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Tone}" Value="Ok"><Setter Property="Background" Value="{StaticResource Brush.OnlineSoft}"/></DataTrigger>
+                <DataTrigger Binding="{Binding Tone}" Value="Warn"><Setter Property="Background" Value="{StaticResource Brush.WarnSoft}"/></DataTrigger>
+                <DataTrigger Binding="{Binding Tone}" Value="Danger"><Setter Property="Background" Value="{StaticResource Brush.DangerSoft}"/></DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="1.58*"/>
+            <ColumnDefinition Width="14"/>
+            <ColumnDefinition Width="0.92*" MinWidth="292"/>
+        </Grid.ColumnDefinitions>
+        <StackPanel Grid.Column="0">
+            <!-- 横幅 -->
+            <Border x:Name="BannerBorder" CornerRadius="11" Padding="12,9" Margin="0,0,0,12" BorderThickness="1" Visibility="{Binding BannerText, Converter={StaticResource NotNullToVis}}">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Background" Value="{StaticResource Brush.Brand50}"/>
+                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand200}"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding BannerTone}" Value="Ok"><Setter Property="Background" Value="{StaticResource Brush.OnlineSoft}"/><Setter Property="BorderBrush" Value="#B6E7BD"/></DataTrigger>
+                            <DataTrigger Binding="{Binding BannerTone}" Value="Warn"><Setter Property="Background" Value="{StaticResource Brush.WarnSoft}"/><Setter Property="BorderBrush" Value="#FFE2A3"/></DataTrigger>
+                            <DataTrigger Binding="{Binding BannerTone}" Value="Danger"><Setter Property="Background" Value="{StaticResource Brush.DangerSoft}"/><Setter Property="BorderBrush" Value="#F6C4C6"/></DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <TextBlock Text="{Binding BannerText}" FontSize="12" Foreground="{StaticResource Brush.Ink700}" TextWrapping="Wrap"/>
+            </Border>
+            <Border CornerRadius="11" Padding="12,9" Margin="0,0,0,12" Background="{StaticResource Brush.DangerSoft}" BorderBrush="#F6C4C6" BorderThickness="1"
+                    Visibility="{Binding IsVersionGateActive, Converter={StaticResource BoolToVis}}">
+                <StackPanel>
+                    <TextBlock Text="{Binding VersionGateTitle}" FontSize="12.5" FontWeight="Bold" Foreground="{StaticResource Brush.Danger600}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding VersionGateMessage}" FontSize="11.5" Foreground="{StaticResource Brush.Ink700}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                    <Button Content="检查更新" Style="{StaticResource BtnSecondary}" Height="30" Padding="12,0" HorizontalAlignment="Left" Margin="0,8,0,0" Command="{Binding CheckUpdateCommand}"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 1. 接入开关 -->
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <Grid>
+                        <StackPanel Margin="0,0,54,0">
+                            <TextBlock Text="启用 Agent 接入（本机 HTTP + WebSocket API）" Style="{StaticResource CardTitle}" TextWrapping="Wrap"/>
+                            <TextBlock Text="仅监听本机回环地址 127.0.0.1:47821，拒绝非回环来源并校验 Host 头；不返回 CORS 通配头。启用时自动生成 Token。" Style="{StaticResource RowDesc}" Margin="0,4,0,0"/>
+                        </StackPanel>
+                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                      IsChecked="{Binding ApiSwitchChecked, Mode=TwoWay}"
+                                      IsEnabled="{Binding IsVersionGateActive, Converter={StaticResource InverseBool}}"/>
+                    </Grid>
+                    <WrapPanel Margin="0,10,0,-6">
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="监听 127.0.0.1:47821" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="仅本机回环" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="协议版本 1" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="限流 120 req/min" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="{Binding HarnessCountText}" FontSize="10.5" Foreground="{StaticResource Brush.Brand700}"/></Border>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 2. API Token -->
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <Grid>
+                        <TextBlock Text="API Token" Style="{StaticResource CardTitle}"/>
+                        <TextBlock Text="{Binding TokenMetaText}" FontSize="11" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                    <Border Background="#F4F8FB" BorderBrush="{StaticResource Brush.Line2}" BorderThickness="1" CornerRadius="11" Height="46" Margin="0,10,0,0" Padding="12,0">
+                        <Grid>
+                            <TextBlock Text="{Binding TokenDisplayText}" FontFamily="Cascadia Mono, Consolas" FontSize="12.5" FontWeight="SemiBold"
+                                       Foreground="{StaticResource Brush.Ink900}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,64,0"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Button Style="{StaticResource IconButtonSmall}" Command="{Binding ToggleRevealTokenCommand}" ToolTip="{Binding TokenButtonText}">
+                                    <Path Data="{StaticResource Icon.Eye}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Text2}"/>
+                                </Button>
+                                <Button Style="{StaticResource IconButtonSmall}" Command="{Binding CopyTokenCommand}" ToolTip="复制 Token">
+                                    <Path Data="{StaticResource Icon.Copy}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Text2}"/>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                        <Button Content="复制 Token" Style="{StaticResource BtnSecondary}" Height="32" Padding="12,0" Command="{Binding CopyTokenCommand}"/>
+                        <Button Content="轮换 Token" Style="{StaticResource BtnGhost}" Height="32" Padding="12,0" Margin="8,0,0,0" Command="{Binding RotateTokenCommand}"/>
+                        <TextBlock Text="轮换后旧 Token 立即失效" FontSize="11" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                    </StackPanel>
+                    <TextBlock Text="Token 等同本机接入凭据：不要发到聊天、截图或提交到仓库；只通过请求头 Authorization: Bearer 传递，不放在 URL query。" Style="{StaticResource RowDesc}" Margin="0,10,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 3. 允许设备 -->
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <Grid>
+                        <TextBlock Text="允许操作的设备" Style="{StaticResource CardTitle}"/>
+                        <TextBlock Text="仅同账号 · 跨账号不开放" FontSize="11" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                    </Grid>
+                    <ItemsControl ItemsSource="{Binding Devices}" Margin="0,8,0,0">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Height="42" BorderBrush="{StaticResource Brush.Line}" BorderThickness="0,1,0,0" Padding="2,0">
+                                    <CheckBox Style="{StaticResource CheckBoxDesign}" IsChecked="{Binding IsSelected, Mode=TwoWay}" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding DisplayName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                            <TextBlock Text="{Binding DeviceCodeText}" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                            <Border Background="{StaticResource Brush.Brand50}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" Visibility="{Binding IsCurrent, Converter={StaticResource BoolToVis}}">
+                                                <TextBlock Text="本机" FontSize="9.5" Foreground="{StaticResource Brush.Brand600}"/>
+                                            </Border>
+                                        </StackPanel>
+                                    </CheckBox>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock Text="暂无同账号设备（登录后可刷新）" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,8,0,0">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers><DataTrigger Binding="{Binding Devices.Count}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <Grid Margin="0,8,0,0">
+                        <TextBlock Text="仅同账号设备可被操作；未勾选的设备返回 403 DEVICE_NOT_ALLOWED。" FontSize="11" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap" Margin="0,0,90,0"/>
+                        <TextBlock Text="{Binding DeviceCountText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink700}" HorizontalAlignment="Right" VerticalAlignment="Top"/>
+                    </Grid>
+                    <TextBlock Text="{Binding EmptyDeviceWarningText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}" TextWrapping="Wrap" Margin="0,6,0,0"
+                               Visibility="{Binding ShowEmptyDeviceWarning, Converter={StaticResource BoolToVis}}"/>
+                    <TextBlock Text="跨账号「设备码 + 密码」连接不开放给 Agent 操作。" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0"/>
+                    <Button Content="刷新设备列表" Style="{StaticResource BtnGhost}" Height="28" Padding="10,0" HorizontalAlignment="Left" Margin="0,8,0,0" Command="{Binding RefreshDevicesCommand}"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 4. Harness 授权 -->
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="Harness 授权" Style="{StaticResource CardTitle}"/>
+                    <ItemsControl ItemsSource="{Binding HarnessItems}" Margin="0,8,0,0">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderBrush="{StaticResource Brush.Line}" BorderThickness="0,1,0,0" Padding="0,8">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="34"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                        <Border Width="30" Height="30" CornerRadius="9" Background="{StaticResource Brush.Brand50}">
+                                            <Path Data="{StaticResource Icon.Link}" Width="15" Height="15" Stretch="Uniform" Stroke="{StaticResource Brush.Brand600}" StrokeThickness="1.7" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" Margin="8,0,8,0">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding ProcessName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                                <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="已授权" FontSize="9.5" Foreground="{StaticResource Brush.Online600}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding DetailText}" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="2" Content="撤销" Style="{StaticResource BtnGhost}" Height="26" Padding="8,0" FontSize="11.5"
+                                                Command="{Binding DataContext.RevokeHarnessCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock Text="尚未授权任何 Harness" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,8,0,0">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers><DataTrigger Binding="{Binding HasHarnessItems}" Value="False"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <TextBlock Text="{Binding HarnessHint}" Style="{StaticResource RowDesc}" Margin="0,8,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 5. 高级约束 -->
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,4">
+                <StackPanel>
+                    <TextBlock Text="高级约束" Style="{StaticResource CardTitle}"/>
+                    <Grid Margin="0,10,0,0">
+                        <StackPanel Margin="0,0,56,0">
+                            <TextBlock Text="允许管理员请求" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                            <TextBlock Text="{Binding AdminSwitchDescription}" Style="{StaticResource RowDesc}" Margin="0,3,0,0"/>
+                        </StackPanel>
+                        <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                      IsChecked="{Binding AllowAdminRequest, Mode=TwoWay}"
+                                      IsEnabled="{Binding IsApiEnabled}"/>
+                    </Grid>
+                    <WrapPanel Margin="0,10,0,-6">
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="并发会话上限 4" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="默认超时 60s" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="输出上限 1 MiB" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="请求体 ≤ 64 KiB" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                        <Border Style="{StaticResource Chip}"><TextBlock Text="限流 120 req/min" FontSize="10.5" Foreground="{StaticResource Brush.Text2}"/></Border>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+
+        <!-- 右列 -->
+        <StackPanel Grid.Column="2">
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="接入信息" Style="{StaticResource CardTitle}"/>
+                    <Border Background="{StaticResource Brush.BgSubtle}" CornerRadius="9" Padding="10,8" Margin="0,10,0,0">
+                        <TextBlock Text="{Binding ApiEndpointText}" FontFamily="Cascadia Mono, Consolas" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                    </Border>
+                    <Grid Margin="0,10,0,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Text="鉴权" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,0,0,5"/>
+                            <TextBlock Text="事件流" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,0,0,5"/>
+                            <TextBlock Text="协议版本" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,0,0,5"/>
+                            <TextBlock Text="健康检查" FontSize="11.5" Foreground="{StaticResource Brush.Text3}"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1">
+                            <TextBlock Text="Authorization: Bearer" FontSize="11.5" FontFamily="Cascadia Mono, Consolas" Foreground="{StaticResource Brush.Ink700}" HorizontalAlignment="Right" Margin="0,0,0,5"/>
+                            <TextBlock Text="WS /v1/events" FontSize="11.5" FontFamily="Cascadia Mono, Consolas" Foreground="{StaticResource Brush.Ink700}" HorizontalAlignment="Right" Margin="0,0,0,5"/>
+                            <TextBlock Text="v1" FontSize="11.5" Foreground="{StaticResource Brush.Ink700}" HorizontalAlignment="Right" Margin="0,0,0,5"/>
+                            <TextBlock Text="GET /v1/health" FontSize="11.5" FontFamily="Cascadia Mono, Consolas" Foreground="{StaticResource Brush.Ink700}" HorizontalAlignment="Right"/>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <Grid>
+                        <TextBlock Text="最近接入事件" Style="{StaticResource CardTitle}"/>
+                        <Button Content="审计记录 →" Style="{StaticResource LinkButton}" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="11.5" Command="{Binding OpenAuditCommand}"/>
+                    </Grid>
+                    <ItemsControl ItemsSource="{Binding RecentEvents}" Margin="0,8,0,0">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Margin="0,4,0,4">
+                                    <TextBlock Text="{Binding TimeText}" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Width="56"/>
+                                    <Ellipse Width="6" Height="6" Fill="{StaticResource Brush.Brand500}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="{Binding Event}" FontSize="11" FontFamily="Cascadia Mono, Consolas" Foreground="{StaticResource Brush.Ink700}" Margin="0,0,6,0"/>
+                                    <TextBlock Text="{Binding Summary}" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" TextTrimming="CharacterEllipsis" MaxWidth="170"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock Text="暂无接入事件" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,8,0,0">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers><DataTrigger Binding="{Binding RecentEvents.Count}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </StackPanel>
+            </Border>
+            <Border Style="{StaticResource Card}" Padding="15,14" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="安全边界" Style="{StaticResource CardTitle}"/>
+                    <TextBlock Style="{StaticResource RowDesc}" Margin="0,8,0,0" Text="• 控制端只观测与取消，不能代为确认命令；唯一授权点在被控端本机「允许一次」。&#10;• 新 Harness 首次接入需本机确认进程来源与设备范围（403 HARNESS_APPROVAL_REQUIRED）。&#10;• Token 轮换后旧 Token 立即失效、既有 WS 断开、Harness 授权清空，允许设备范围保留。&#10;• 无内置模型、无对话框输入、无跨账号 Agent。"/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </Grid>
+</UserControl>

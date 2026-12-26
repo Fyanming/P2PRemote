@@ -5,13 +5,14 @@ using P2PRemote.App.Views;
 
 namespace P2PRemote.App.ViewModels;
 
-public sealed class MainViewModel : ObservableObject
+public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
     private object? _currentView;
     private bool _openAssistAfterLogin;
+    private ShellViewModel? _shell;
 
     public MainViewModel(AuthService auth, SettingsService settings, ToastService toast)
     {
@@ -87,16 +88,40 @@ public sealed class MainViewModel : ObservableObject
             onLogout: () =>
             {
                 _auth.Logout();
+                _ = DisposeShellAsync();
                 ShowLogin();
             },
             onOpenRemote: OpenRemoteWindow,
             onOpenSettingsTab: null);
+        _shell = shell;
         CurrentView = shell;
+        _ = shell.InitializeAgentAsync();
         if (_openAssistAfterLogin)
         {
             _openAssistAfterLogin = false;
             shell.OpenConnectDialog();
         }
+    }
+
+    private async Task DisposeShellAsync()
+    {
+        ShellViewModel? old = _shell;
+        _shell = null;
+        if (old is not null)
+        {
+            try
+            {
+                await old.DisposeAsync().ConfigureAwait(true);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await DisposeShellAsync().ConfigureAwait(false);
     }
 
     private void OpenRemoteWindow(RemoteRequest request)
