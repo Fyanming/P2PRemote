@@ -29,6 +29,7 @@ internal static class Program
                 "host" => await RunHostAsync(opts).ConfigureAwait(false),
                 "controller" => await RunControllerAsync(opts).ConfigureAwait(false),
                 "run" => await RunHarnessAsync(opts).ConfigureAwait(false),
+                "verify-audit" => VerifyAudit(opts),
                 _ => Unknown(command),
             };
         }
@@ -89,6 +90,10 @@ internal static class Program
               P2PRemote.AgentCli run --url http://127.0.0.1:47821 --token <token> --device <目标设备码> --command "<命令>"
                   [--shell powershell|cmd] [--cwd <dir>] [--timeout-ms <n>] [--wait-timeout-ms <n>]
                   模拟 Harness：仅通过本机 HTTP API 驱动控制端（Bearer token），等待被控端本机确认并打印输出/结果。
+
+              P2PRemote.AgentCli verify-audit --dir <auditDir> [--type host|controller|auto]
+                  校验 Host/Controller JSONL 审计 HMAC-SHA256 哈希链与链头检查点（篡改/删除/截断检测），
+                  通过输出 AUDIT_VERIFY PASS，失败输出 AUDIT_VERIFY FAIL 与原因并返回非 0。
 
             真实环境两实例示例（Windows，产物由 Linux 构建后拷贝，不在服务器上编译）：
               # 被控端（设备 B）
@@ -298,6 +303,71 @@ internal static class Program
         {
         }
         return 0;
+    }
+
+
+    private static int VerifyAudit(CliOptions opts)
+    {
+        string dir = opts.Require("dir");
+        string type = opts.Get("type", "auto").ToLowerInvariant();
+        if (type == "auto")
+        {
+            bool hasHost = Directory.Exists(dir) && Directory.EnumerateFiles(dir, "agent-host-*.jsonl").Any();
+            bool hasCtrl = Directory.Exists(dir) && Directory.EnumerateFiles(dir, "agent-controller-*.jsonl").Any();
+            if (hasHost && !hasCtrl)
+            {
+                type = "host";
+            }
+            else if (hasCtrl && !hasHost)
+            {
+                type = "controller";
+            }
+            else if (hasHost && hasCtrl)
+            {
+                int hostRc = VerifyAuditType(dir, "host");
+                int ctrlRc = VerifyAuditType(dir, "controller");
+                return hostRc == 0 && ctrlRc == 0 ? 0 : 1;
+            }
+            else
+            {
+                Console.Error.WriteLine("AUDIT_VERIFY FAIL 未找到 agent-host-*.jsonl 或 agent-controller-*.jsonl");
+                return 1;
+            }
+        }
+        return VerifyAuditType(dir, type);
+    }
+
+    private static int VerifyAuditType(string dir, string type)
+    {
+        string ns;
+        string pattern;
+        if (type == "host")
+        {
+            ns = "host";
+            pattern = "agent-host-*.jsonl";
+        }
+        else if (type == "controller" || type == "ctrl")
+        {
+            ns = "controller";
+            pattern = "agent-controller-*.jsonl";
+        }
+        else
+        {
+            Console.Error.WriteLine($"AUDIT_VERIFY FAIL 未知类型 {type}（应为 host/controller/auto）");
+            return 1;
+        }
+        P2PRemote.Session.Security.AuditVerificationResult result = P2PRemote.Session.Security.AuditChain.VerifyDirectory(dir, pattern, ns);
+        if (result.Ok)
+        {
+            Console.WriteLine($"AUDIT_VERIFY PASS type={ns} entries={result.EntriesChecked} files={result.FilesChecked} firstSeq={result.FirstSeq} lastSeq={result.LastSeq} head={result.LastHash}");
+            return 0;
+        }
+        Console.Error.WriteLine($"AUDIT_VERIFY FAIL type={ns} entries={result.EntriesChecked} files={result.FilesChecked} error={result.Error}");
+        foreach (string err in result.Errors)
+        {
+            Console.Error.WriteLine("  - " + err);
+        }
+        return 1;
     }
 
     private static async Task<int> RunHarnessAsync(CliOptions opts)

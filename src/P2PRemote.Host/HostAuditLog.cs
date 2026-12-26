@@ -41,6 +41,10 @@ public sealed class HostAuditEntry
     [JsonPropertyName("hostVersion")] public string? HostVersion { get; set; }
     [JsonPropertyName("policyVersion")] public int? PolicyVersion { get; set; }
     [JsonPropertyName("detail")] public object? Detail { get; set; }
+    [JsonPropertyName("seq")] public long Seq { get; set; }
+    [JsonPropertyName("prevHash")] public string? PrevHash { get; set; }
+    [JsonPropertyName("alg")] public string? Alg { get; set; }
+    [JsonPropertyName("hash")] public string? Hash { get; set; }
 }
 
 /// <summary>
@@ -68,6 +72,7 @@ public sealed class HostAuditLog
     private DateTime _lastPruneDate = DateTime.MinValue;
     private long _writeFailures;
     private long _rollSequence;
+    private byte[]? _chainKey;
 
     public HostAuditLog(
         string directory,
@@ -119,7 +124,6 @@ public sealed class HostAuditLog
             {
                 entry.Detail = SensitiveDataRedactor.RedactObject(entry.Detail);
             }
-            string line = JsonSerializer.Serialize(entry, JsonOptions);
             string path = CurrentFilePath(now);
             object fileGate = FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
             lock (fileGate)
@@ -128,7 +132,18 @@ public sealed class HostAuditLog
                 {
                     MaybeDailyPruneLocked(now);
                 }
+                byte[] key = _chainKey ??= AuditChain.LoadOrCreateKey(_directory, "host", AuditChain.DefaultProtector);
+                AuditChainHead head = AuditChain.ReadHead(_directory, "host", key, "agent-host-*.jsonl");
+                entry.Seq = head.Seq + 1;
+                entry.PrevHash = head.Hash;
+                entry.Alg = AuditChain.Algorithm;
+                entry.Hash = null;
+                string unsignedJson = JsonSerializer.Serialize(entry, JsonOptions);
+                string hash = AuditChain.ComputeHash(key, entry.PrevHash, unsignedJson);
+                entry.Hash = hash;
+                string line = JsonSerializer.Serialize(entry, JsonOptions);
                 AppendLineWithRetry(path, line, now);
+                AuditChain.SaveCheckpoint(_directory, "host", key, entry.Seq, hash);
             }
         }
         catch (Exception ex)

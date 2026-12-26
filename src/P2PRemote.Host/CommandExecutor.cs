@@ -708,7 +708,7 @@ internal static class WindowsNativeLauncher
         {
             return state == 1;
         }
-        IntPtr probe = CreateRestrictedTokenFresh(false);
+        IntPtr probe = CreateRestrictedTokenFresh(true);
         bool ok = probe != IntPtr.Zero;
         if (ok)
         {
@@ -814,58 +814,48 @@ internal static class WindowsNativeLauncher
             return await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, IntPtr.Zero).ConfigureAwait(false);
         }
         IntPtr full = CreateRestrictedTokenFresh(true);
-        if (full != IntPtr.Zero)
-        {
-            ExecProcessResult fullResult;
-            try
-            {
-                fullResult = await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, full).ConfigureAwait(false);
-            }
-            finally
-            {
-                CloseHandle(full);
-            }
-            // 完整过滤令牌在服务会话（Session 0 / 受限窗口站 ACL）可能 0xC0000142 初始化失败；此时降级为仅禁用特权令牌重试一次
-            bool initFailed = fullResult.StartError is null && fullResult.StopKind == ExecStopKind.None &&
-                              fullResult.OutputBytesPumped == 0 &&
-                              (fullResult.ExitCode == unchecked((int)0xC0000142) || fullResult.ExitCode == unchecked((int)0xC0000022));
-            if (!initFailed)
-            {
-                return fullResult;
-            }
-            IntPtr weak = CreateRestrictedTokenFresh(false);
-            if (weak != IntPtr.Zero)
-            {
-                executor._log?.Invoke("[executor] 完整受限令牌启动失败（会话 ACL 限制），已降级为仅移除特权的受限令牌重试");
-                try
-                {
-                    return await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, weak).ConfigureAwait(false);
-                }
-                finally
-                {
-                    CloseHandle(weak);
-                }
-            }
-            return fullResult;
-        }
-        IntPtr weakOnly = CreateRestrictedTokenFresh(false);
-        if (weakOnly == IntPtr.Zero)
+        if (full == IntPtr.Zero)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
             return new ExecProcessResult
             {
                 StartedAt = now,
                 FinishedAt = now,
-                StartError = "Host 以管理员权限运行且无法创建受限令牌降权，已拒绝普通命令（请以标准用户运行 Host 或显式开启管理员模式）",
+                StartError = "Host 以管理员权限运行且无法创建完整 UAC 过滤受限令牌（Administrators 拒绝组），已拒绝普通命令（fail-closed；请以标准用户运行 Host）",
             };
         }
+        ExecProcessResult firstResult;
         try
         {
-            return await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, weakOnly).ConfigureAwait(false);
+            firstResult = await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, full).ConfigureAwait(false);
         }
         finally
         {
-            CloseHandle(weakOnly);
+            CloseHandle(full);
+        }
+        // 完整过滤令牌在 Session 0/服务窗口站下使用 CREATE_NO_WINDOW 可能 0xC0000142（conhost 初始化失败）；
+        // 不再降级为保留 Administrators 组的弱令牌（那会错误授权），改为不创建新控制台（继承父进程会话/无控制台）重试同一完整过滤令牌。
+        bool initFailed = firstResult.StartError is not null ||
+                          (firstResult.StartError is null && firstResult.StopKind == ExecStopKind.None &&
+                           firstResult.OutputBytesPumped == 0 &&
+                           (firstResult.ExitCode == unchecked((int)0xC0000142) || firstResult.ExitCode == unchecked((int)0xC0000022)));
+        if (!initFailed)
+        {
+            return firstResult;
+        }
+        executor._log?.Invoke("[executor] 完整受限令牌 + CREATE_NO_WINDOW 控制台初始化失败，改用继承父会话无新控制台方式重试（仍为完整过滤令牌，Administrators 仅拒绝组）");
+        IntPtr retry = CreateRestrictedTokenFresh(true);
+        if (retry == IntPtr.Zero)
+        {
+            return firstResult;
+        }
+        try
+        {
+            return await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, retry, inheritParentConsole: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            CloseHandle(retry);
         }
     }
 
@@ -877,7 +867,8 @@ internal static class WindowsNativeLauncher
         Func<ExecOutputChunk, Task> onOutput,
         Action<IProcessControl> onStarted,
         CancellationToken sessionCt,
-        IntPtr restrictedToken)
+        IntPtr restrictedToken,
+        bool inheritParentConsole = false)
     {
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         bool useRestricted = restrictedToken != IntPtr.Zero;
@@ -930,7 +921,9 @@ internal static class WindowsNativeLauncher
                 hStdError = errWrite,
             };
             var sb = new StringBuilder(commandLine, 32768);
-            uint flags = CreateNoWindow | CreateNewProcessGroup | CreateUnicodeEnvironment;
+            uint flags = inheritParentConsole
+                ? CreateNewProcessGroup | CreateUnicodeEnvironment
+                : CreateNoWindow | CreateNewProcessGroup | CreateUnicodeEnvironment;
             bool created;
             if (restrictedToken != IntPtr.Zero)
             {

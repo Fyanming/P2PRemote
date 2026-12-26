@@ -19,6 +19,9 @@ public sealed class HostSettings
     /// <summary>允许管理员权限请求（默认关，仅本机设置页可开；开启后仍需每次会话本机确认）。</summary>
     public bool AdminAllowed { get; set; }
 
+    /// <summary>仅测试/诊断：覆盖 Host 提权判定（生产为 null，始终读取进程令牌 TokenElevation；标准用户/降权令牌不可授予管理员能力）。</summary>
+    public bool? ElevatedOverride { get; set; }
+
     /// <summary>无人值守恒为 false（MVP 禁止）。</summary>
     public bool UnattendedAllowed => false;
 

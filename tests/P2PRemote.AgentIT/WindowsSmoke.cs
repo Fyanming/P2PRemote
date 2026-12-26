@@ -149,10 +149,11 @@ internal static class WindowsSmoke
                 bool role2Admin = decodedPriv2.Stdout.Contains("ROLE=True", StringComparison.OrdinalIgnoreCase);
                 bool privilegesStripped = !decodedPriv2.Stdout.Contains("SeDebugPrivilege", StringComparison.Ordinal) &&
                                           !decodedPriv2.Stdout.Contains("SeTakeOwnershipPrivilege", StringComparison.Ordinal);
-                // 说明：SSH Session 0 服务窗口站 ACL 下完整过滤令牌初始化失败（0xC0000142）回退为仅移除特权的受限令牌；
-                // 此时 Administrators 组仍可见（roleAdmin=true）但特权已剥离，已在报告中明确降级；交互桌面/标准用户 Host 可走完整令牌或无需降权。
+                // DEF-05：完整 UAC 过滤令牌（Administrators 仅拒绝组）在 Session 0 通过私有窗口站/桌面运行；普通命令不得为管理员角色。
                 checks.Add("windows-privilege-downgrade-normal-command",
-                    capElevated == hostElevated && (!hostElevated || (capRestricted && role1Present && role2Present && privilegesStripped)),
+                    capElevated == hostElevated && (hostElevated
+                        ? capRestricted && role1Present && role2Present && privilegesStripped && !role1Admin && !role2Admin
+                        : role1Present && role2Present && !role1Admin && !role2Admin),
                     $"hostElevated={hostElevated} capElevated={capElevated} restricted={capRestricted} privilegesStripped={privilegesStripped} roleAdminFirst={role1Admin} roleAdminFallback={role2Admin} (Session={Process.GetCurrentProcess().SessionId})");
             }
 
@@ -248,7 +249,7 @@ internal static class WindowsSmoke
             }
             {
                 var (_, respBin) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
-                    new { command = "$b=[byte[]](0x41,0xFF,0xFE,0x42,0x00,0x43); $s=[Console]::OpenStandardOutput(); $s.Write($b,0,$b.Length); $s.Flush()", shell = "powershell", timeoutMs = 10000 });
+                    new { command = "$s=[Console]::OpenStandardOutput(); $s.WriteByte(0x41); $s.WriteByte(0xFF); $s.WriteByte(0xFE); $s.WriteByte(0x42); $s.WriteByte(0x00); $s.WriteByte(0x43); $s.Flush()", shell = "powershell", timeoutMs = 10000 });
                 string jobId = respBin.TryGetProperty("jobId", out var jid) ? jid.GetString() ?? "" : "";
                 await WaitJobFinishedAsync(ws, jobId, 10000).ConfigureAwait(false);
                 var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");

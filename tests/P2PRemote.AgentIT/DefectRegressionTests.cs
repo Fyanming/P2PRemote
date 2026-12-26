@@ -30,6 +30,7 @@ internal static class DefectRegressionTests
         await TestAuditRobustnessAsync(check).ConfigureAwait(false);
         await TestTokenStoreCorruptAsync(check).ConfigureAwait(false);
         await TestNewFixesAsync(check).ConfigureAwait(false);
+        await TestStandardUserAdminDeniedAsync(check).ConfigureAwait(false);
     }
 
     private static bool IsEvent(JsonElement e, string? eventName = null, string? jobId = null)
@@ -918,5 +919,45 @@ internal static class DefectRegressionTests
             Check("def20-host-logical-session-open-close", status == 202 && logicalOpen && logicalClose,
                 $"status={status} open={logicalOpen} close={logicalClose}");
         }
+    }
+
+    // ---------- DEF-05：标准用户/非提权 Host 不得授予管理员能力（即使 AdminAllowed 且控制端允许） ----------
+    private static async Task TestStandardUserAdminDeniedAsync(Action<string, bool, string?> check)
+    {
+        await using TestEnv env = await TestEnv.StartAsync(new TestEnvOptions
+        {
+            AdminAllowed = true,
+            AllowAdminRequest = true,
+            ElevatedOverride = false,
+        });
+        env.ConfirmPrompt.OnAdmin = (_, _) => Task.FromResult(HostConfirmDecision.Allowed);
+        var (openStatus, open) = await env.RequestAsync(HttpMethod.Post, "/v1/sessions", new { deviceId = "222222222", waitMs = 10000 }).ConfigureAwait(false);
+        string sid = Str(open, "sessionId");
+        await using var ws = await TestWsClient.ConnectAsync(env.Server.Port, env.Token);
+        var (adminStatus, adminBody) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sid}/admin-request", new { reason = "standard-user-admin-probe" }).ConfigureAwait(false);
+        await Task.Delay(400).ConfigureAwait(false);
+        string hostAudit = ReadAuditFiles(env.HostAudit.DirectoryPath);
+        bool deniedAudit = hostAudit.Contains("\"event\":\"admin_mode_result\"") &&
+                           hostAudit.Contains("\"state\":\"denied\"") &&
+                           hostAudit.Contains("\"reason\":\"host_not_elevated\"");
+        var (execStatus, execBody) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sid}/exec",
+            new { command = "Set-Service -Name x -StartupType Disabled", shell = "powershell", timeoutMs = 5000 }).ConfigureAwait(false);
+        string jobId = Str(execBody, "jobId");
+        bool codeAdminRequired = false;
+        for (int i = 0; i < 40; i++)
+        {
+            var (_, jobBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}").ConfigureAwait(false);
+            if (jobBody.TryGetProperty("job", out var jobEl) && jobEl.ValueKind == JsonValueKind.Object &&
+                jobEl.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.Object &&
+                errEl.TryGetProperty("code", out var codeEl) && codeEl.GetString() == "ADMIN_REQUIRED")
+            {
+                codeAdminRequired = true;
+                break;
+            }
+            await Task.Delay(100).ConfigureAwait(false);
+        }
+        check("def05-standard-user-admin-not-granted", openStatus is 200 or 201 && adminStatus == 202 &&
+            Str(adminBody, "state") == "pending_confirm" && deniedAudit && execStatus == 202 && codeAdminRequired,
+            $"open={openStatus} admin={adminStatus}/{Str(adminBody, "state")} deniedAudit={deniedAudit} exec={execStatus} codeAdminRequired={codeAdminRequired}");
     }
 }

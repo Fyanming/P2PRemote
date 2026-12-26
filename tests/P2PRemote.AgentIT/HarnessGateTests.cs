@@ -59,9 +59,27 @@ internal static class HarnessGateTests
                 break;
             }
             sb.Append(buffer, 0, n);
-            if (sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+            string current = sb.ToString();
+            if (current.Contains("\r\n\r\n", StringComparison.Ordinal))
             {
-                break;
+                if (current.StartsWith("HTTP/1.1 101", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                if (current.Contains("\"Content-Length\"", StringComparison.Ordinal) || current.Contains("Content-Length:", StringComparison.Ordinal))
+                {
+                    // 读取完整响应体（403 JSON 含 HARNESS_APPROVAL_REQUIRED）
+                    string[] parts = current.Split("\r\n\r\n", 2);
+                    int idx = current.IndexOf("Content-Length:", StringComparison.OrdinalIgnoreCase);
+                    if (idx >= 0)
+                    {
+                        string line = current.Substring(idx).Split('\r')[0].Split(':')[1].Trim();
+                        if (int.TryParse(line, out int contentLength) && parts.Length > 1 && Encoding.UTF8.GetByteCount(parts[1]) >= contentLength)
+                        {
+                            break;
+                        }
+                    }
+                }
             }
         }
         return sb.ToString();

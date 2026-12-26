@@ -194,6 +194,9 @@ public sealed class Channel4Server : IAsyncDisposable
 
     public bool AdminModeEnabled => _adminModeEnabled;
 
+    /// <summary>Host 是否具备管理员能力：仅由进程令牌 TokenElevation 决定（非仅 Administrators 组可见），测试可覆盖。</summary>
+    private bool HostElevated => _settings.ElevatedOverride ?? HostPrivilege.IsElevated();
+
     private static string EffectiveSessionId(string connectionSessionId, string? requestSessionId) =>
         string.IsNullOrEmpty(requestSessionId) ? connectionSessionId : requestSessionId!;
 
@@ -233,7 +236,7 @@ public sealed class Channel4Server : IAsyncDisposable
                 ["e2e"] = _peerE2e,
                 ["accepted"] = sessionAllowed,
                 ["rejectCode"] = _sessionRejectCode,
-                ["hostElevated"] = HostPrivilege.IsElevated(),
+                ["hostElevated"] = HostElevated,
                 ["scope"] = "connection",
             };
         });
@@ -251,7 +254,7 @@ public sealed class Channel4Server : IAsyncDisposable
             }
             else
             {
-                bool elevated = HostPrivilege.IsElevated();
+                bool elevated = HostElevated;
                 await SendAsync(new AgentHello
                 {
                     ProtocolVersion = Channel4Protocol.ProtocolVersion,
@@ -902,7 +905,7 @@ public sealed class Channel4Server : IAsyncDisposable
                     ["outputSha256"] = null,
                     ["cleanupFailed"] = result.KillFailed,
                     ["usedRestrictedToken"] = result.UsedRestrictedToken,
-                    ["hostElevated"] = HostPrivilege.IsElevated(),
+                    ["hostElevated"] = HostElevated,
                 };
             });
             await SendSafeAsync(exit, _sessionCts.Token).ConfigureAwait(false);
@@ -1131,12 +1134,21 @@ public sealed class Channel4Server : IAsyncDisposable
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.HostVersion = _settings.HostVersion;
                 e.PolicyVersion = _settings.PolicyVersion;
-                e.Detail = new Dictionary<string, object?> { ["reason"] = request.Reason };
+                e.Detail = new Dictionary<string, object?>
+                {
+                    ["reason"] = request.Reason,
+                    ["hostElevated"] = HostElevated,
+                    ["adminAllowedSetting"] = _settings.AdminAllowed,
+                    ["sameOwner"] = _peerSameOwner,
+                    ["e2e"] = _peerE2e,
+                };
             });
-            if (_sessionRejectCode is not null || !_settings.AgentEnabled || !_settings.AdminAllowed)
+            if (_sessionRejectCode is not null || !_settings.AgentEnabled || !_settings.AdminAllowed || !HostElevated)
             {
                 _adminModeEnabled = false;
-                string denyReason = _sessionRejectCode is not null ? "session_rejected" : (!_settings.AgentEnabled ? "agent_disabled" : "admin_disabled");
+                string denyReason = _sessionRejectCode is not null
+                    ? "session_rejected"
+                    : (!_settings.AgentEnabled ? "agent_disabled" : (!_settings.AdminAllowed ? "admin_disabled" : "host_not_elevated"));
                 await SendSafeAsync(new AdminModeResult { State = "denied" }, _sessionCts.Token).ConfigureAwait(false);
                 _audit.Write("admin_mode_result", e =>
                 {
@@ -1146,7 +1158,7 @@ public sealed class Channel4Server : IAsyncDisposable
                     e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                     e.PolicyVersion = _settings.PolicyVersion;
                     e.HostVersion = _settings.HostVersion;
-                    e.Detail = new Dictionary<string, object?> { ["state"] = "denied", ["reason"] = denyReason };
+                    e.Detail = new Dictionary<string, object?> { ["state"] = "denied", ["reason"] = denyReason, ["hostElevated"] = HostElevated };
                 });
                 return;
             }
@@ -1179,7 +1191,7 @@ public sealed class Channel4Server : IAsyncDisposable
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.PolicyVersion = _settings.PolicyVersion;
                 e.HostVersion = _settings.HostVersion;
-                e.Detail = new Dictionary<string, object?> { ["state"] = state };
+                e.Detail = new Dictionary<string, object?> { ["state"] = state, ["hostElevated"] = HostElevated };
             });
         }
         finally

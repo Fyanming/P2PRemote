@@ -16,6 +16,10 @@ public sealed class ControllerAuditEntry
     [JsonPropertyName("deviceId")] public string? DeviceId { get; set; }
     [JsonPropertyName("hostAuditId")] public string? HostAuditId { get; set; }
     [JsonPropertyName("detail")] public Dictionary<string, object?>? Detail { get; set; }
+    [JsonPropertyName("seq")] public long Seq { get; set; }
+    [JsonPropertyName("prevHash")] public string? PrevHash { get; set; }
+    [JsonPropertyName("alg")] public string? Alg { get; set; }
+    [JsonPropertyName("hash")] public string? Hash { get; set; }
 }
 
 public sealed class AuditQuery
@@ -64,6 +68,7 @@ public sealed class ControllerAuditSink
     private readonly TimeProvider _time;
     private DateTime _lastPruneDate = DateTime.MinValue;
     private long _writeFailures;
+    private byte[]? _chainKey;
 
     public ControllerAuditSink(string directory, int retentionDays = 90, TimeProvider? time = null)
     {
@@ -98,7 +103,6 @@ public sealed class ControllerAuditSink
                 HostAuditId = hostAuditId,
                 Detail = detail is null ? null : (Dictionary<string, object?>)SensitiveDataRedactor.RedactObject(detail)!,
             };
-            string line = JsonSerializer.Serialize(entry, JsonOptions);
             string path = Path.Combine(_directory, $"agent-controller-{now:yyyyMM}.jsonl");
             object fileGate = FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
             lock (fileGate)
@@ -107,7 +111,18 @@ public sealed class ControllerAuditSink
                 {
                     MaybeDailyPruneLocked(now);
                 }
+                byte[] key = _chainKey ??= AuditChain.LoadOrCreateKey(_directory, "controller", AuditChain.DefaultProtector);
+                AuditChainHead head = AuditChain.ReadHead(_directory, "controller", key, "agent-controller-*.jsonl");
+                entry.Seq = head.Seq + 1;
+                entry.PrevHash = head.Hash;
+                entry.Alg = AuditChain.Algorithm;
+                entry.Hash = null;
+                string unsignedJson = JsonSerializer.Serialize(entry, JsonOptions);
+                string hash = AuditChain.ComputeHash(key, entry.PrevHash, unsignedJson);
+                entry.Hash = hash;
+                string line = JsonSerializer.Serialize(entry, JsonOptions);
                 AppendLineWithRetry(path, line + "\n");
+                AuditChain.SaveCheckpoint(_directory, "controller", key, entry.Seq, hash);
             }
         }
         catch (Exception ex)

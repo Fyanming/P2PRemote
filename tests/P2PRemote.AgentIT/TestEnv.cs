@@ -238,6 +238,7 @@ internal sealed class TestEnvOptions
 {
     public bool AgentEnabled { get; set; } = true;
     public bool AdminAllowed { get; set; }
+    public bool? ElevatedOverride { get; set; }
     public bool AllowAdminRequest { get; set; }
     public int ConfirmTimeoutMs { get; set; } = 5000;
     public int HostMaxOutputBytes { get; set; } = 1024 * 1024;
@@ -289,6 +290,7 @@ internal sealed class TestEnv : IAsyncDisposable
             HostId = "222222222",
             AgentEnabled = options.AgentEnabled,
             AdminAllowed = options.AdminAllowed,
+            ElevatedOverride = options.ElevatedOverride ?? (!OperatingSystem.IsWindows() ? true : (bool?)null),
             ConfirmTimeoutMs = options.ConfirmTimeoutMs,
             MaxOutputBytes = options.HostMaxOutputBytes,
             MaxTimeoutMs = options.HostMaxTimeoutMs,
