@@ -61,7 +61,7 @@ public static class Ppe1Frame
         {
             return false;
         }
-        if (datagram[4] != Version)
+        if (datagram[4] != Version || datagram[6] != 0)
         {
             return false;
         }
@@ -91,7 +91,7 @@ public sealed class Ppe1Parameters
 }
 
 /// <summary>握手完成后的会话密钥材料（仅存在于内存，连接关闭即弃用）。</summary>
-public sealed class Ppe1Session
+public sealed class Ppe1Session : IDisposable
 {
     public Ppe1Session(bool isInitiator, byte[] c2sKey, byte[] s2cKey, byte[] transcriptHash, string peerIdentityBase64Url)
     {
@@ -112,6 +112,18 @@ public sealed class Ppe1Session
 
     internal byte[] SendKey => IsInitiator ? C2SKey : S2CKey;
     internal byte[] ReceiveKey => IsInitiator ? S2CKey : C2SKey;
+
+    private int _disposed;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        CryptographicOperations.ZeroMemory(C2SKey);
+        CryptographicOperations.ZeroMemory(S2CKey);
+    }
     internal byte SendDirection => IsInitiator ? (byte)0 : (byte)1;
     internal byte ReceiveDirection => IsInitiator ? (byte)1 : (byte)0;
 }
@@ -268,6 +280,10 @@ public static class Ppe1Handshake
             }
 
             byte[] shared = X25519.SharedSecret(ephPriv, ephS);
+            if (shared.All(b => b == 0))
+            {
+                throw new PeerAuthenticationException("PPE1 X25519 共享密钥为全零（低阶点攻击），已拒绝");
+            }
             var (c2s, s2c) = DeriveKeys(p.Session, shared, transcriptHash);
             CryptographicOperations.ZeroMemory(ephPriv);
             CryptographicOperations.ZeroMemory(shared);
@@ -278,11 +294,26 @@ public static class Ppe1Handshake
                 Sig = p.Identity.SignBase64Url(transcriptHash),
             };
             byte[] authFrame = Ppe1Frame.BuildFrame(Ppe1Frame.TypeClientAuth, JsonSerializer.SerializeToUtf8Bytes(clientAuth));
-            // ClientAuth 无单独确认帧；重复发送数次降低丢包导致 responder 未收到概率（重传由上层 ARQ 兜底）。
+            // ClientAuth 无单独确认帧：先连发 3 次，再在后台每 200ms 重发最多 8 次（约 1.6s），降低弱网丢包导致 responder 未收到概率。
             for (int i = 0; i < 3; i++)
             {
                 await link.SendAsync(authFrame, ct).ConfigureAwait(false);
             }
+            _ = Task.Run(async () =>
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    try
+                    {
+                        await Task.Delay(200).ConfigureAwait(false);
+                        await link.SendAsync(authFrame, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            });
             return new Ppe1Session(true, c2s, s2c, transcriptHash, p.ExpectedPeerIdentityBase64Url);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -357,8 +388,15 @@ public static class Ppe1Handshake
                     {
                         throw new PeerAuthenticationException("PPE1 对端不支持 AES-256-GCM");
                     }
-                    if (serverHelloFrame is null || !string.Equals(ephC, hello.EphPub, StringComparison.Ordinal) ||
-                        !string.Equals(nonceC, hello.Nonce, StringComparison.Ordinal))
+                    if (serverHelloFrame is not null &&
+                        (!string.Equals(ephC, hello.EphPub, StringComparison.Ordinal) ||
+                         !string.Equals(nonceC, hello.Nonce, StringComparison.Ordinal)))
+                    {
+                        // 已协商首帧后拒绝更换 eph/nonce（防 DoS/重置 transcript），仅幂等重发缓存 ServerHello
+                        await link.SendAsync(serverHelloFrame, timeoutCts.Token).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (serverHelloFrame is null)
                     {
                         ephC = hello.EphPub;
                         nonceC = hello.Nonce;
@@ -384,6 +422,10 @@ public static class Ppe1Handshake
                         };
                         serverHelloFrame = Ppe1Frame.BuildFrame(Ppe1Frame.TypeServerHello, JsonSerializer.SerializeToUtf8Bytes(serverHello));
                         byte[] shared = X25519.SharedSecret(ephPriv, ephCBytes);
+                        if (shared.All(b => b == 0))
+                        {
+                            throw new PeerAuthenticationException("PPE1 X25519 共享密钥为全零（低阶点攻击），已拒绝");
+                        }
                         (c2s, s2c) = DeriveKeys(p.Session, shared, transcriptHash);
                         CryptographicOperations.ZeroMemory(shared);
                     }
@@ -522,6 +564,7 @@ public sealed class ReplayWindow
 public sealed class EncryptedDatagramLink : IDatagramLink
 {
     private const int MaxDecryptFailures = 8;
+    private const int MaxReplayDrops = 4096;
 
     private readonly IDatagramLink _inner;
     private readonly Ppe1Session _session;
@@ -535,7 +578,11 @@ public sealed class EncryptedDatagramLink : IDatagramLink
     private readonly ReplayWindow _replay = new();
     private long _sendCounter;
     private int _decryptFailures;
+    private int _consecutiveFailures;
+    private int _replayDrops;
     private int _disposed;
+
+    public bool Faulted { get; private set; }
 
     public EncryptedDatagramLink(IDatagramLink inner, Ppe1Session session, bool ownsInner = true)
     {
@@ -616,13 +663,23 @@ public sealed class EncryptedDatagramLink : IDatagramLink
                 }
                 if (payload.Length < Ppe1Frame.DataCounterSize + Ppe1Frame.TagSize)
                 {
-                    RecordDecryptFailure();
+                    if (RecordDecryptFailure())
+                    {
+                        break;
+                    }
                     continue;
                 }
                 ulong counter = BinaryPrimitives.ReadUInt64BigEndian(payload.AsSpan(0, 8));
                 if (!_replay.IsAcceptable(counter))
                 {
-                    continue; // 重放/过旧：丢弃，不计入解密失败阈值
+                    // 重放/过旧：丢弃并计数（防止无限重放刷 CPU，达到上限断开）
+                    Interlocked.Increment(ref _replayDrops);
+                    if (Volatile.Read(ref _replayDrops) >= MaxReplayDrops)
+                    {
+                        Faulted = true;
+                        break;
+                    }
+                    continue;
                 }
                 int cipherLen = payload.Length - Ppe1Frame.DataCounterSize - Ppe1Frame.TagSize;
                 byte[] plaintext = new byte[cipherLen];
@@ -645,15 +702,16 @@ public sealed class EncryptedDatagramLink : IDatagramLink
                 }
                 if (!ok)
                 {
-                    RecordDecryptFailure();
+                    if (RecordDecryptFailure())
+                    {
+                        break;
+                    }
                     continue;
                 }
+                Volatile.Write(ref _consecutiveFailures, 0);
+                Interlocked.Exchange(ref _replayDrops, 0);
                 _replay.Mark(counter);
                 _incoming.Writer.TryWrite(new ReceivedDatagram(plaintext, dg.Source));
-                if (Volatile.Read(ref _decryptFailures) > MaxDecryptFailures)
-                {
-                    break;
-                }
             }
         }
         catch (OperationCanceledException)
@@ -668,9 +726,16 @@ public sealed class EncryptedDatagramLink : IDatagramLink
         }
     }
 
-    private void RecordDecryptFailure()
+    private bool RecordDecryptFailure()
     {
         Interlocked.Increment(ref _decryptFailures);
+        int consecutive = Interlocked.Increment(ref _consecutiveFailures);
+        if (consecutive >= MaxDecryptFailures)
+        {
+            Faulted = true;
+            return true;
+        }
+        return false;
     }
 
     public async ValueTask DisposeAsync()
@@ -694,6 +759,7 @@ public sealed class EncryptedDatagramLink : IDatagramLink
         _incoming.Writer.TryComplete();
         _sendCipher.Dispose();
         _receiveCipher.Dispose();
+        _session.Dispose();
         _cts.Dispose();
     }
 }

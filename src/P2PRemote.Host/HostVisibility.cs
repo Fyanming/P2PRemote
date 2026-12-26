@@ -1,3 +1,5 @@
+using P2PRemote.Session.Security;
+
 namespace P2PRemote.Host;
 
 /// <summary>
@@ -162,7 +164,7 @@ public sealed class ConsoleHostVisibility : HostVisibilityTracker
     {
         try
         {
-            _writer.WriteLine($"[P2PRemote Host 可见指示] {DateTimeOffset.Now:HH:mm:ss} {message}");
+            _writer.WriteLine($"[P2PRemote Host 可见指示] {DateTimeOffset.Now:HH:mm:ss} {TerminalSanitizer.SanitizeForDisplay(message)}");
             _writer.Flush();
         }
         catch

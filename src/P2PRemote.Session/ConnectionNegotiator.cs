@@ -265,6 +265,15 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     /// <summary>作为被控设备等待远端发起（设备码+密码/同账号场景）。</summary>
     public async Task<ArqConnection> AcceptAsync(string deviceId, string deviceSecret, CancellationToken ct = default)
     {
+        var accepted = await AcceptWithOfferAsync(deviceId, deviceSecret, ct).ConfigureAwait(false);
+        return accepted.Connection;
+    }
+
+    /// <summary>
+    /// 被控端等待连接并返回已验证的 PunchOffer（含 same_owner/e2e/peer 身份），供 Host 在打开信道 4 前强制校验（DEF-01）。
+    /// </summary>
+    public async Task<NegotiatedConnection> AcceptWithOfferAsync(string deviceId, string deviceSecret, CancellationToken ct = default)
+    {
         var link = new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0), options: _transportOptions);
         await using var punch = new PunchClient(link, _endpoints, deviceId, deviceSecret, _identity?.PublicKeyBase64Url);
         try
@@ -272,7 +281,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
             _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
             var offer = await punch.WaitPunchAsync(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
-            return await EstablishAsync(link, punch, offer, initiator: false, deviceId, ct).ConfigureAwait(false);
+            var connection = await EstablishAsync(link, punch, offer, initiator: false, deviceId, ct).ConfigureAwait(false);
+            return new NegotiatedConnection(connection, offer);
         }
         catch
         {
@@ -305,7 +315,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                     if (offer.E2e)
                     {
                         var session = await RunPpe1Async(link, offer, initiator, deviceId, ct).ConfigureAwait(false);
-                        encrypted = new EncryptedDatagramLink(link, session, ownsInner: false);
+                        encrypted = new EncryptedDatagramLink(link, session, ownsInner: true);
                         effective = encrypted;
                         _log?.Invoke($"[negotiate] PPE1 握手成功（直连），对端身份指纹={session.PeerIdentityFingerprint[..16]}…");
                     }

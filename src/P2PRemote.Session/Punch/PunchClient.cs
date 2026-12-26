@@ -67,6 +67,9 @@ public sealed class PunchClient : IAsyncDisposable
     private readonly Task _heartbeatTask;
     private readonly TaskCompletionSource<bool> _probeSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private byte[]? _probeTag;
+    private readonly object _seenGate = new();
+    private readonly HashSet<string> _seenSessions = new(StringComparer.Ordinal);
+    private readonly Queue<string> _seenOrder = new();
     private IPEndPoint? _serverRelayEndPoint;
     private volatile bool _heartbeatEnabled = true;
     private int _onlineDevices = -1;
@@ -240,6 +243,7 @@ public sealed class PunchClient : IAsyncDisposable
         IPEndPoint relay = _endpoints.RelayEndPoint;
         string? relayHost = GetString(root, "relay_host");
         int? relayPort = GetInt(root, "relay_port");
+        bool relayHostValidIp = relayHost is not null && IPAddress.TryParse(relayHost, out _);
         if (relayHost is not null && relayPort is int rp && IPAddress.TryParse(relayHost, out var relayIp))
         {
             relay = new IPEndPoint(relayIp, rp);
@@ -312,6 +316,24 @@ public sealed class PunchClient : IAsyncDisposable
         {
             throw new PunchOfferAuthenticationException("Punch 下发的身份绑定已过期");
         }
+        long maxExpires = nowMs + (_endpoints.PunchOfferMaxTtlSeconds + _endpoints.PunchOfferClockSkewSeconds) * 1000L;
+        if (expires.Value > maxExpires)
+        {
+            throw new PunchOfferAuthenticationException("Punch 下发的身份绑定有效期异常（超出允许上限）");
+        }
+        lock (_seenGate)
+        {
+            if (!_seenSessions.Add(session))
+            {
+                throw new PunchOfferAuthenticationException("Punch session 重复（疑似重放）");
+            }
+            _seenOrder.Enqueue(session);
+            while (_seenOrder.Count > 1024)
+            {
+                string old = _seenOrder.Dequeue();
+                _seenSessions.Remove(old);
+            }
+        }
         if (!root.TryGetProperty("same_owner", out var sameEl) || (sameEl.ValueKind != JsonValueKind.True && sameEl.ValueKind != JsonValueKind.False))
         {
             throw new PunchOfferAuthenticationException("Punch 响应缺少 same_owner");
@@ -328,6 +350,10 @@ public sealed class PunchClient : IAsyncDisposable
         if (relayHost is null || relayPort is null)
         {
             throw new PunchOfferAuthenticationException("Punch 响应缺少 relay_host/relay_port");
+        }
+        if (!relayHostValidIp)
+        {
+            throw new PunchOfferAuthenticationException("Punch 下发的 relay_host 不是合法 IP 地址");
         }
 
         string initiatorDeviceId = isInitiator ? _deviceId : peerDeviceId;

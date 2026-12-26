@@ -47,6 +47,8 @@ public static class Channel4ErrorCodes
     public const string Busy = "BUSY";
     public const string InvalidRequest = "INVALID_REQUEST";
     public const string InternalError = "INTERNAL_ERROR";
+    public const string CrossAccountNotAllowed = "CROSS_ACCOUNT_NOT_ALLOWED";
+    public const string PeerE2eUnavailable = "PEER_E2E_UNAVAILABLE";
 }
 
 public static class Channel4JobStates
@@ -105,6 +107,10 @@ public sealed class AgentCapabilities
     [JsonPropertyName("maxConcurrentJobs")] public int MaxConcurrentJobs { get; set; } = 1;
     [JsonPropertyName("maxOutputBytes")] public int MaxOutputBytes { get; set; } = 1024 * 1024;
     [JsonPropertyName("maxTimeoutMs")] public int MaxTimeoutMs { get; set; } = 300_000;
+    /// <summary>Host 进程令牌是否已提权（Windows TokenElevation / 管理员），供控制端与审计核对执行权限。</summary>
+    [JsonPropertyName("elevated")] public bool Elevated { get; set; }
+    /// <summary>Host 是否处于降权执行模式（普通命令以受限令牌运行）。</summary>
+    [JsonPropertyName("restrictedToken")] public bool RestrictedToken { get; set; }
 }
 
 public sealed class AgentPolicyInfo
@@ -124,6 +130,8 @@ public sealed class ExecRequest : Channel4Message
     public override string Type => Channel4Protocol.TypeExecRequest;
 
     [JsonPropertyName("jobId")] public string JobId { get; set; } = string.Empty;
+    /// <summary>控制端逻辑会话 ID（用于跨端审计关联与 Host 幂等作用域，避免 Host 连接级 session 不同导致无法对账）。</summary>
+    [JsonPropertyName("sessionId")] public string? SessionId { get; set; }
     [JsonPropertyName("idempotencyKey")] public string? IdempotencyKey { get; set; }
     [JsonPropertyName("shell")] public string Shell { get; set; } = Channel4Protocol.ShellPowerShell;
     [JsonPropertyName("command")] public string Command { get; set; } = string.Empty;
@@ -208,6 +216,7 @@ public sealed class JobStatusQuery : Channel4Message
 
     [JsonPropertyName("jobId")] public string? JobId { get; set; }
     [JsonPropertyName("idempotencyKey")] public string? IdempotencyKey { get; set; }
+    [JsonPropertyName("sessionId")] public string? SessionId { get; set; }
 }
 
 public sealed class JobStatus : Channel4Message
@@ -303,8 +312,8 @@ public static class Channel4Codec
                 return false;
             }
             string type = typeEl.GetString() ?? string.Empty;
-            if (root.TryGetProperty("protocolVersion", out var pvEl) &&
-                (!pvEl.TryGetInt32(out int pv) || pv != Channel4Protocol.ProtocolVersion))
+            if (!root.TryGetProperty("protocolVersion", out var pvEl) ||
+                !pvEl.TryGetInt32(out int pv) || pv != Channel4Protocol.ProtocolVersion)
             {
                 error = "UNSUPPORTED_PROTOCOL_VERSION";
                 return false;

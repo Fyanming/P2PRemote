@@ -66,6 +66,9 @@ public sealed class UdpDatagramLink : IDatagramLink
 
     public ChannelReader<ReceivedDatagram> Incoming => _incoming.Reader;
 
+    /// <summary>是否丢弃来源地址与已配置 RemoteEndPoint 不一致的数据报（默认 true，降低直连/中继 UDP 注入面；调试可关闭）。</summary>
+    public bool FilterByRemoteEndPoint { get; set; } = true;
+
     public ValueTask SendAsync(ReadOnlyMemory<byte> datagram, CancellationToken ct = default)
     {
         var remote = Volatile.Read(ref _remoteEndPoint);
@@ -103,6 +106,12 @@ public sealed class UdpDatagramLink : IDatagramLink
                 int length = result.ReceivedBytes;
                 if (length > 0)
                 {
+                    if (FilterByRemoteEndPoint && Volatile.Read(ref _remoteEndPoint) is IPEndPoint expected &&
+                        result.RemoteEndPoint is IPEndPoint actual &&
+                        (!expected.Address.Equals(actual.Address) || expected.Port != actual.Port))
+                    {
+                        continue;
+                    }
                     var data = new byte[length];
                     Buffer.BlockCopy(buffer, 0, data, 0, length);
                     _incoming.Writer.TryWrite(new ReceivedDatagram(data, result.RemoteEndPoint));

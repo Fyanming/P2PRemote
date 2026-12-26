@@ -61,6 +61,7 @@ internal static class Program
         await RunTest("断线重连对账（终态补回执 / unknown 不重跑 / at-most-once）", TestReconnectAsync);
         await RunTest("信道 4 直连协议（幂等去重/job_status/版本与错误）", TestChannel4DirectAsync);
         await RunTest("模拟 Harness CLI 端到端", TestHarnessCliAsync);
+        await RunTest("缺陷报告回归（DEF-01~DEF-23 客户端归属项）", () => DefectRegressionTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
 
         Console.WriteLine();
         int failed = Checks.Count(c => !c.Ok);
@@ -951,7 +952,7 @@ internal static class Program
             var regEndpoints = new P2PRemote.Session.ServerEndpoints { AuthHost = "127.0.0.1", AuthPort = 1 };
             var registrar = new P2PRemote.Session.Auth.DeviceIdentityRegistrar(
                 new P2PRemote.Session.Auth.AuthClient(regEndpoints), "111111111", "secret", identity);
-            await using var realTransport = new NegotiatorAgentTransport(regEndpoints, "111111111", "secret", identity, null, registrar);
+            await using var realTransport = new NegotiatorAgentTransport(regEndpoints, "111111111", "secret", identity, registrar);
             string registrarDetail = "no-exception";
             bool registrarBlocked = false;
             try
@@ -987,9 +988,9 @@ internal static class Program
             string sideFile = Path.Combine(env.TempDir, "reconnect-side.txt");
             int wsStart = ws.EventCount;
             var (_, resp) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sid}/exec",
-                new { command = $"echo run >> '{sideFile}'; sleep 5", timeoutMs = 15000 });
+                new { command = $"echo run >> '{sideFile}'; echo STARTED; sleep 5", timeoutMs = 15000 });
             string jobId = Str(resp, "jobId")!;
-            await ws.WaitForAsync(e => IsEvent(e, "job.state", jobId) && Str(e.GetProperty("data"), "state") == "running", 5000, wsStart);
+            await ws.WaitForAsync(e => IsEvent(e, "job.output", jobId) && (Str(e.GetProperty("data"), "data") ?? "").Contains("STARTED"), 6000, wsStart);
             await env.Transport.DropLatestAsync();
             JsonElement finished = await ws.WaitForAsync(e => IsEvent(e, "job.finished", jobId), 10_000, wsStart);
             await Task.Delay(150);
@@ -1024,9 +1025,9 @@ internal static class Program
             string sideFile = Path.Combine(env.TempDir, "reconnect-unknown.txt");
             int wsStart = ws.EventCount;
             var (_, resp) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sid}/exec",
-                new { command = $"echo run >> '{sideFile}'; sleep 5", timeoutMs = 15000 });
+                new { command = $"echo run >> '{sideFile}'; echo STARTED; sleep 5", timeoutMs = 15000 });
             string jobId = Str(resp, "jobId")!;
-            await ws.WaitForAsync(e => IsEvent(e, "job.state", jobId) && Str(e.GetProperty("data"), "state") == "running", 5000, wsStart);
+            await ws.WaitForAsync(e => IsEvent(e, "job.output", jobId) && (Str(e.GetProperty("data"), "data") ?? "").Contains("STARTED"), 6000, wsStart);
             await env.Transport.DropLatestAsync();
             JsonElement stateEvent = await ws.WaitForAsync(e => IsEvent(e, "job.state", jobId) &&
                 Str(e.GetProperty("data"), "state") == "unknown", 10_000, wsStart);

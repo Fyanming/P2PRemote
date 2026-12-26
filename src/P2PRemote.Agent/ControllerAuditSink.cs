@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using P2PRemote.Session.Security;
 
 namespace P2PRemote.Agent;
 
@@ -36,8 +38,9 @@ public sealed class AuditQueryResult
 
 /// <summary>
 /// 控制端本机审计：%LocalAppData%\P2PRemote\audit\agent-controller-YYYYMM.jsonl（append-only，保留 90 天）。
-/// 记录 api_request/session_open/session_close/exec_requested/job_state/confirm_result/exec_finished/
-/// exec_denied/exec_cancelled/reconnect/error；脱敏，不记录 token 与设备密钥。
+/// - 统一使用 <see cref="SensitiveDataRedactor"/> 脱敏（不误掩码 idempotencyKey）；
+/// - 多实例并发安全（文件级静态互斥 + 重试；写失败不中断业务）；
+/// - 写入时按日自动清理 90 天前日志；查询按文件/行流式过滤，内存占用受 limit 限制。
 /// </summary>
 public sealed class ControllerAuditSink
 {
@@ -53,83 +56,101 @@ public sealed class ControllerAuditSink
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    private static readonly ConcurrentDictionary<string, object> FileGates = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly object _gate = new();
     private readonly string _directory;
     private readonly int _retentionDays;
+    private readonly TimeProvider _time;
+    private DateTime _lastPruneDate = DateTime.MinValue;
+    private long _writeFailures;
 
-    public ControllerAuditSink(string directory, int retentionDays = 90)
+    public ControllerAuditSink(string directory, int retentionDays = 90, TimeProvider? time = null)
     {
         _directory = directory;
         _retentionDays = retentionDays;
+        _time = time ?? TimeProvider.System;
         Directory.CreateDirectory(_directory);
-        PruneOldLogs(DateTimeOffset.UtcNow);
+        lock (_gate)
+        {
+            PruneOldLogsLocked(_time.GetUtcNow());
+            _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+        }
     }
 
     public string DirectoryPath => _directory;
+    public long WriteFailures => Interlocked.Read(ref _writeFailures);
+    public bool Degraded => Interlocked.Read(ref _writeFailures) > 0;
 
     public void Write(string eventName, string? sessionId = null, string? jobId = null, string? deviceId = null,
         string? hostAuditId = null, Dictionary<string, object?>? detail = null)
     {
-        var entry = new ControllerAuditEntry
+        try
         {
-            Ts = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-            Event = eventName,
-            SessionId = sessionId,
-            JobId = jobId,
-            DeviceId = deviceId,
-            HostAuditId = hostAuditId,
-            Detail = detail is null ? null : (Dictionary<string, object?>)Redact(detail)!,
-        };
-        string line = JsonSerializer.Serialize(entry, JsonOptions);
-        lock (_gate)
+            DateTimeOffset now = _time.GetUtcNow();
+            var entry = new ControllerAuditEntry
+            {
+                Ts = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                Event = eventName,
+                SessionId = sessionId,
+                JobId = jobId,
+                DeviceId = deviceId,
+                HostAuditId = hostAuditId,
+                Detail = detail is null ? null : (Dictionary<string, object?>)SensitiveDataRedactor.RedactObject(detail)!,
+            };
+            string line = JsonSerializer.Serialize(entry, JsonOptions);
+            string path = Path.Combine(_directory, $"agent-controller-{now:yyyyMM}.jsonl");
+            object fileGate = FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
+            lock (fileGate)
+            {
+                lock (_gate)
+                {
+                    MaybeDailyPruneLocked(now);
+                }
+                AppendLineWithRetry(path, line + "\n");
+            }
+        }
+        catch (Exception ex)
         {
-            string path = Path.Combine(_directory, $"agent-controller-{DateTimeOffset.UtcNow:yyyyMM}.jsonl");
-            using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-            using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-            writer.Write(line);
-            writer.Write('\n');
-            writer.Flush();
+            Interlocked.Increment(ref _writeFailures);
+            try
+            {
+                Console.Error.WriteLine($"[controller-audit] 写审计失败 event={eventName}: {ex.Message}");
+            }
+            catch
+            {
+            }
         }
     }
 
-    private static object? Redact(object? value)
+    private void AppendLineWithRetry(string path, string line)
     {
-        switch (value)
+        Directory.CreateDirectory(_directory);
+        byte[] bytes = Encoding.UTF8.GetBytes(line);
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            case null:
-                return null;
-            case string s:
-                return RedactString(s);
-            case IDictionary<string, object?> dict:
-                var result = new Dictionary<string, object?>();
-                foreach (var kv in dict)
-                {
-                    string k = kv.Key.ToLowerInvariant();
-                    bool sensitive = k.Contains("token") || k.Contains("password") || k.Contains("secret") ||
-                                     k.Contains("authorization") || k.Contains("ticket") || k.Contains("key");
-                    result[kv.Key] = sensitive ? "***" : Redact(kv.Value);
-                }
-                return result;
-            case System.Collections.IEnumerable list:
-                var outList = new List<object?>();
-                foreach (var item in list)
-                {
-                    outList.Add(Redact(item));
-                }
-                return outList;
-            default:
-                return value;
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, FileOptions.WriteThrough);
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush();
+                return;
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
         }
     }
 
-    private static string RedactString(string value)
+    private void MaybeDailyPruneLocked(DateTimeOffset now)
     {
-        // 仅对常见敏感模式做保守掩码；审计 detail 本身不含 token
-        if (value.Length > 512)
+        DateTime today = now.UtcDateTime.Date;
+        if (today > _lastPruneDate)
         {
-            return value[..512] + "…";
+            PruneOldLogsLocked(now);
+            _lastPruneDate = today;
         }
-        return value;
     }
 
     public AuditQueryResult Query(AuditQuery query)
@@ -150,77 +171,122 @@ public sealed class ControllerAuditSink
             {
             }
         }
-        var all = new List<ControllerAuditEntry>();
+        DateTimeOffset? from = query.From;
+        DateTimeOffset? to = query.To;
+        var items = new List<ControllerAuditEntry>(limit);
+        int matched = 0;
+        bool hasMore = false;
+        List<string> files;
         lock (_gate)
         {
             if (!Directory.Exists(_directory))
             {
                 return new AuditQueryResult();
             }
-            foreach (string file in Directory.EnumerateFiles(_directory, "agent-controller-*.jsonl").OrderBy(f => f, StringComparer.Ordinal))
+            MaybeDailyPruneLocked(_time.GetUtcNow());
+            files = Directory.EnumerateFiles(_directory, "agent-controller-*.jsonl").OrderBy(f => f, StringComparer.Ordinal).ToList();
+        }
+        foreach (string file in files)
+        {
+            foreach (ControllerAuditEntry entry in EnumerateFile(file))
             {
-                TryReadFile(file, all);
+                if (from is { } f && TryParseTs(entry.Ts) < f)
+                {
+                    continue;
+                }
+                if (to is { } t && TryParseTs(entry.Ts) > t)
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(query.DeviceId) && !string.Equals(entry.DeviceId, query.DeviceId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(query.SessionId) && !string.Equals(entry.SessionId, query.SessionId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(query.JobId) && !string.Equals(entry.JobId, query.JobId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (!string.IsNullOrEmpty(query.Event) && !string.Equals(entry.Event, query.Event, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (matched < offset)
+                {
+                    matched++;
+                    continue;
+                }
+                if (items.Count < limit)
+                {
+                    items.Add(entry);
+                    matched++;
+                }
+                else
+                {
+                    hasMore = true;
+                    break;
+                }
+            }
+            if (hasMore)
+            {
+                break;
             }
         }
-        all.Sort((a, b) => string.CompareOrdinal(a.Ts, b.Ts));
-        IEnumerable<ControllerAuditEntry> filtered = all;
-        if (query.From is { } from)
-        {
-            filtered = filtered.Where(e => TryParseTs(e.Ts) >= from);
-        }
-        if (query.To is { } to)
-        {
-            filtered = filtered.Where(e => TryParseTs(e.Ts) <= to);
-        }
-        if (!string.IsNullOrEmpty(query.DeviceId))
-        {
-            filtered = filtered.Where(e => string.Equals(e.DeviceId, query.DeviceId, StringComparison.Ordinal));
-        }
-        if (!string.IsNullOrEmpty(query.SessionId))
-        {
-            filtered = filtered.Where(e => string.Equals(e.SessionId, query.SessionId, StringComparison.Ordinal));
-        }
-        if (!string.IsNullOrEmpty(query.JobId))
-        {
-            filtered = filtered.Where(e => string.Equals(e.JobId, query.JobId, StringComparison.Ordinal));
-        }
-        if (!string.IsNullOrEmpty(query.Event))
-        {
-            filtered = filtered.Where(e => string.Equals(e.Event, query.Event, StringComparison.Ordinal));
-        }
-        List<ControllerAuditEntry> list = filtered.ToList();
-        var items = list.Skip(offset).Take(limit).ToList();
-        string? nextCursor = offset + limit < list.Count
-            ? Convert.ToBase64String(Encoding.UTF8.GetBytes((offset + limit).ToString(System.Globalization.CultureInfo.InvariantCulture)))
+        string? nextCursor = hasMore
+            ? Convert.ToBase64String(Encoding.UTF8.GetBytes((offset + items.Count).ToString(System.Globalization.CultureInfo.InvariantCulture)))
             : null;
         return new AuditQueryResult { Items = items, NextCursor = nextCursor };
     }
 
-    private static void TryReadFile(string file, List<ControllerAuditEntry> output)
+    private static IEnumerable<ControllerAuditEntry> EnumerateFile(string file)
     {
+        IEnumerator<string>? enumerator = null;
         try
         {
-            foreach (string line in File.ReadLines(file, Encoding.UTF8))
+            enumerator = File.ReadLines(file, Encoding.UTF8).GetEnumerator();
+        }
+        catch (IOException)
+        {
+            yield break;
+        }
+        using (enumerator)
+        {
+            while (true)
             {
+                string line;
+                try
+                {
+                    if (!enumerator.MoveNext())
+                    {
+                        break;
+                    }
+                    line = enumerator.Current;
+                }
+                catch (IOException)
+                {
+                    break;
+                }
                 if (string.IsNullOrWhiteSpace(line))
                 {
                     continue;
                 }
+                ControllerAuditEntry? entry;
                 try
                 {
-                    ControllerAuditEntry? entry = JsonSerializer.Deserialize<ControllerAuditEntry>(line, JsonOptions);
-                    if (entry is not null)
-                    {
-                        output.Add(entry);
-                    }
+                    entry = JsonSerializer.Deserialize<ControllerAuditEntry>(line, JsonOptions);
                 }
                 catch (JsonException)
                 {
+                    continue;
+                }
+                if (entry is not null)
+                {
+                    yield return entry;
                 }
             }
-        }
-        catch (IOException)
-        {
         }
     }
 
@@ -230,6 +296,14 @@ public sealed class ControllerAuditSink
             : DateTimeOffset.MinValue;
 
     public int PruneOldLogs(DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            return PruneOldLogsLocked(now);
+        }
+    }
+
+    private int PruneOldLogsLocked(DateTimeOffset now)
     {
         if (_retentionDays <= 0 || !Directory.Exists(_directory))
         {

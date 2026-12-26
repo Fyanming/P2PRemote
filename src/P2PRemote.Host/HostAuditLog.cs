@@ -1,75 +1,17 @@
-using System.Security.Cryptography;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
+using P2PRemote.Session.Security;
 
 namespace P2PRemote.Host;
 
-/// <summary>审计脱敏（§7.4）：命令中的口令/token 等敏感值掩码，同时保留命令 SHA-256 以便比对；输出默认不记录明文。</summary>
+/// <summary>兼容壳：审计脱敏统一委托给 <see cref="SensitiveDataRedactor"/>（Host 与 Controller 共用规则）。</summary>
 public static class AuditRedactor
 {
-    private static readonly Regex KeyValuePattern = new(
-        @"(?<key>\b(?:password|passwd|pwd|token|secret|apikey|api_key|authorization)\b\s*[=:]\s*)(?<value>""[^""]*""|'[^']*'|\S+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex FlagPattern = new(
-        @"(?<flag>(?:-Password|--password|-pwd|--token|--secret|--api-key)\s+)(?<value>""[^""]*""|'[^']*'|\S+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex BearerPattern = new(
-        @"(?<prefix>\bBearer\s+)(?<value>[A-Za-z0-9._\-]{8,})",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    public static string RedactCommand(string command)
-    {
-        if (string.IsNullOrEmpty(command))
-        {
-            return command;
-        }
-        string result = KeyValuePattern.Replace(command, m => m.Groups["key"].Value + "***");
-        result = FlagPattern.Replace(result, m => m.Groups["flag"].Value + "***");
-        result = BearerPattern.Replace(result, m => m.Groups["prefix"].Value + "***");
-        return result;
-    }
-
-    public static string Sha256Hex(string text) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
-
-    /// <summary>对任意结构化详情做递归脱敏（敏感键名值替换为 ***）。</summary>
-    public static object? RedactObject(object? value)
-    {
-        switch (value)
-        {
-            case null:
-                return null;
-            case string s:
-                return RedactCommand(s);
-            case IDictionary<string, object?> dict:
-                var result = new Dictionary<string, object?>();
-                foreach (var kv in dict)
-                {
-                    result[kv.Key] = IsSensitiveKey(kv.Key) ? "***" : RedactObject(kv.Value);
-                }
-                return result;
-            case System.Collections.IEnumerable list when value is not string:
-                var outList = new List<object?>();
-                foreach (var item in list)
-                {
-                    outList.Add(RedactObject(item));
-                }
-                return outList;
-            default:
-                return value;
-        }
-    }
-
-    private static bool IsSensitiveKey(string key)
-    {
-        string k = key.ToLowerInvariant();
-        return k.Contains("password") || k.Contains("secret") || k.Contains("token") || k.Contains("authorization") ||
-               k.Contains("privatekey") || k.Contains("private_key") || k.Contains("ticket");
-    }
+    public static string RedactCommand(string command) => SensitiveDataRedactor.Redact(command);
+    public static string Sha256Hex(string text) => SensitiveDataRedactor.Sha256Hex(text);
+    public static object? RedactObject(object? value) => SensitiveDataRedactor.RedactObject(value);
 }
 
 /// <summary>被控端本机 JSONL 审计记录（§5.4 / §7.4）。</summary>
@@ -102,7 +44,9 @@ public sealed class HostAuditEntry
 
 /// <summary>
 /// 被控端权威审计：%ProgramData%\P2PRemote\audit\agent-host-YYYYMM.jsonl，append-only，默认保留 90 天。
-/// 不记录输出全文、连接密码、device_secret、账号 token、票据、E2E 私钥/会话密钥。
+/// - 进程内多实例并发安全（按文件全路径静态互斥 + 追加写入重试；Write 不向业务抛异常，失败计数/告警）；
+/// - 写入时按 UTC 日期自动执行 90 天清理（无需重启）；单文件超过 <see cref="MaxFileBytes"/> 自动轮转；
+/// - 不记录输出全文、连接密码、device_secret、账号 token、票据、E2E 私钥/会话密钥。
 /// </summary>
 public sealed class HostAuditLog
 {
@@ -112,55 +56,156 @@ public sealed class HostAuditLog
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    private static readonly ConcurrentDictionary<string, object> FileGates = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly object _gate = new();
     private readonly string _directory;
     private readonly int _retentionDays;
+    private readonly TimeProvider _time;
+    private readonly long _maxFileBytes;
+    private readonly Action<string>? _onWriteError;
+    private DateTime _lastPruneDate = DateTime.MinValue;
+    private long _writeFailures;
+    private long _rollSequence;
 
-    public HostAuditLog(string directory, int retentionDays = 90)
+    public HostAuditLog(
+        string directory,
+        int retentionDays = 90,
+        TimeProvider? time = null,
+        long maxFileBytes = 64L * 1024 * 1024,
+        Action<string>? onWriteError = null)
     {
         _directory = directory;
         _retentionDays = retentionDays;
-        Directory.CreateDirectory(_directory);
-        PruneOldLogs(DateTimeOffset.UtcNow);
+        _time = time ?? TimeProvider.System;
+        _maxFileBytes = Math.Max(256, maxFileBytes);
+        _onWriteError = onWriteError ?? (msg => Console.Error.WriteLine($"[host-audit] {msg}"));
+        TouchDirectory();
+        lock (_gate)
+        {
+            PruneOldLogsLocked(_time.GetUtcNow());
+            _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+        }
     }
 
     public string DirectoryPath => _directory;
 
-    public static string NewAuditId() => "ha_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+    public long WriteFailures => Interlocked.Read(ref _writeFailures);
+
+    public bool Degraded => Interlocked.Read(ref _writeFailures) > 0;
+
+    public static string NewAuditId() => "ha_" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
 
     public string CurrentFilePath(DateTimeOffset? now = null) =>
-        Path.Combine(_directory, $"agent-host-{(now ?? DateTimeOffset.UtcNow):yyyyMM}.jsonl");
+        Path.Combine(_directory, $"agent-host-{(now ?? _time.GetUtcNow()):yyyyMM}.jsonl");
 
     public void Write(string eventName, Action<HostAuditEntry> fill)
     {
-        var entry = new HostAuditEntry
+        try
         {
-            Ts = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-            Event = eventName,
-        };
-        fill(entry);
-        if (entry.Requester is not null)
-        {
-            entry.Requester = AuditRedactor.RedactObject(entry.Requester);
+            DateTimeOffset now = _time.GetUtcNow();
+            var entry = new HostAuditEntry
+            {
+                Ts = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                Event = eventName,
+            };
+            fill(entry);
+            if (entry.Requester is not null)
+            {
+                entry.Requester = SensitiveDataRedactor.RedactObject(entry.Requester);
+            }
+            if (entry.Detail is not null)
+            {
+                entry.Detail = SensitiveDataRedactor.RedactObject(entry.Detail);
+            }
+            string line = JsonSerializer.Serialize(entry, JsonOptions);
+            string path = CurrentFilePath(now);
+            object fileGate = FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
+            lock (fileGate)
+            {
+                lock (_gate)
+                {
+                    MaybeDailyPruneLocked(now);
+                }
+                AppendLineWithRetry(path, line, now);
+            }
         }
-        if (entry.Detail is not null)
+        catch (Exception ex)
         {
-            entry.Detail = AuditRedactor.RedactObject(entry.Detail);
+            Interlocked.Increment(ref _writeFailures);
+            try
+            {
+                _onWriteError?.Invoke($"写审计失败 event={eventName}: {ex.Message}");
+            }
+            catch
+            {
+            }
         }
-        string line = JsonSerializer.Serialize(entry, JsonOptions);
-        lock (_gate)
+    }
+
+    private void AppendLineWithRetry(string path, string line, DateTimeOffset now)
+    {
+        Directory.CreateDirectory(_directory);
+        byte[] bytes = Encoding.UTF8.GetBytes(line + "\n");
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            string path = CurrentFilePath();
-            using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-            using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-            writer.Write(line);
-            writer.Write('\n');
-            writer.Flush();
+            try
+            {
+                RollIfNeeded(path, now);
+                using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, FileOptions.WriteThrough);
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush();
+                return;
+            }
+            catch (IOException) when (attempt < 4)
+            {
+                Thread.Sleep(15 * (attempt + 1));
+            }
+        }
+    }
+
+    private void RollIfNeeded(string path, DateTimeOffset now)
+    {
+        if (!File.Exists(path))
+        {
+            return;
+        }
+        var info = new FileInfo(path);
+        if (info.Length < _maxFileBytes)
+        {
+            return;
+        }
+        long seq = Interlocked.Increment(ref _rollSequence);
+        string rolled = Path.Combine(_directory, $"agent-host-{now:yyyyMM}.{now:yyyyMMddHHmmssfff}.{seq}.jsonl");
+        try
+        {
+            File.Move(path, rolled, overwrite: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    private void MaybeDailyPruneLocked(DateTimeOffset now)
+    {
+        DateTime today = now.UtcDateTime.Date;
+        if (today > _lastPruneDate)
+        {
+            PruneOldLogsLocked(now);
+            _lastPruneDate = today;
         }
     }
 
     /// <summary>清理超过保留期（默认 90 天）的月度审计文件（按文件最后写入时间；只删本模块命名文件）。</summary>
     public int PruneOldLogs(DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            return PruneOldLogsLocked(now);
+        }
+    }
+
+    private int PruneOldLogsLocked(DateTimeOffset now)
     {
         if (_retentionDays <= 0 || !Directory.Exists(_directory))
         {
@@ -186,5 +231,35 @@ public sealed class HostAuditLog
             }
         }
         return deleted;
+    }
+
+    private void TouchDirectory()
+    {
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                                                      UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref _writeFailures);
+            try
+            {
+                _onWriteError?.Invoke($"创建审计目录失败 {_directory}: {ex.Message}");
+            }
+            catch
+            {
+            }
+        }
     }
 }

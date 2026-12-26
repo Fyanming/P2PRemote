@@ -138,7 +138,18 @@ internal static class HarnessCli
                     break;
                 case "job.output":
                     string stream = data.GetProperty("stream").GetString() ?? "stdout";
+                    string encoding = data.TryGetProperty("encoding", out var encEl) ? encEl.GetString() ?? "utf-8" : "utf-8";
                     string text = data.GetProperty("data").GetString() ?? string.Empty;
+                    if (encoding == "base64")
+                    {
+                        try
+                        {
+                            text = Encoding.UTF8.GetString(Convert.FromBase64String(text));
+                        }
+                        catch (FormatException)
+                        {
+                        }
+                    }
                     if (stream == "stderr")
                     {
                         stderr.Append(text);

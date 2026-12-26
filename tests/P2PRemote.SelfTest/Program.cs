@@ -43,6 +43,10 @@ internal static class Program
         await Run("Ed25519 / X25519 已知向量", CryptoPpe1Tests.TestEd25519Vectors);
         await Run("设备身份密钥存取与签验", CryptoPpe1Tests.TestDeviceIdentityStore);
         await Run("PPE1 握手 + 加密链路（防篡改/防重放/冒充拒绝）", CryptoPpe1Tests.TestPpe1HandshakeAndEncryptedLink);
+        await Run("统一脱敏规则（Authorization/cmdkey/开关/环境变量/空格形式）", DefectTests.TestRedactionUnified);
+        await Run("确认展示净化与 args 转义（PowerShell/cmd）", DefectTests.TestTerminalSanitizerAndCommandBuilder);
+        await Run("PPE1 flags/连续失败阈值/链路所有权释放", DefectTests.TestPpe1FaultThresholdFlagsAndOwnership);
+        await Run("UDP 数据报来源过滤", DefectTests.TestUdpSourceFilter);
 
         Console.WriteLine();
         if (_failed == 0)

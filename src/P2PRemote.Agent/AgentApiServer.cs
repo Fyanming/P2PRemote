@@ -56,6 +56,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     private Task? _acceptTask;
     private int _port;
     private long _eventSeq;
+    private int _wsConnections;
     private int _disposed;
 
     public AgentApiServer(
@@ -109,6 +110,12 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     {
         string token = _tokens.Rotate();
         _settings.TokenConfigured = true;
+        _audit.Write("api_request", detail: new Dictionary<string, object?>
+        {
+            ["action"] = "token_rotated",
+            ["method"] = "LOCAL",
+            ["path"] = "/settings/token",
+        });
         return token;
     }
 
@@ -147,6 +154,12 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         await StopAsync().ConfigureAwait(false);
         _tokens.Clear();
         _settings.TokenConfigured = false;
+        _audit.Write("api_request", detail: new Dictionary<string, object?>
+        {
+            ["action"] = "token_cleared",
+            ["method"] = "LOCAL",
+            ["path"] = "/settings/api",
+        });
     }
 
     private async Task AcceptLoopAsync()
@@ -187,7 +200,9 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                     return;
                 }
                 NetworkStream stream = client.GetStream();
-                HttpRequest? request = await ReadRequestAsync(stream, remote.Address.ToString(), _cts.Token).ConfigureAwait(false);
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                readCts.CancelAfter(TimeSpan.FromSeconds(15));
+                HttpRequest? request = await ReadRequestAsync(stream, remote.Address.ToString(), readCts.Token).ConfigureAwait(false);
                 if (request is null)
                 {
                     return;
@@ -195,6 +210,16 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                 if (!IsValidHostHeader(request))
                 {
                     await WriteJsonAsync(stream, 400, ErrorBody("VALIDATION_ERROR", "Host 头非法（仅允许 127.0.0.1/localhost）"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (request.Headers.ContainsKey("Origin"))
+                {
+                    await WriteJsonAsync(stream, 403, ErrorBody("VALIDATION_ERROR", "不接受带 Origin 的请求（仅本机原生客户端可访问）"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (request.Headers.TryGetValue("Transfer-Encoding", out string? te) && te.Length > 0)
+                {
+                    await WriteJsonAsync(stream, 400, ErrorBody("VALIDATION_ERROR", "不支持 Transfer-Encoding，请使用 Content-Length"), _cts.Token).ConfigureAwait(false);
                     return;
                 }
                 if (request.Query.ContainsKey("token"))
@@ -319,6 +344,18 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         string key = token.Length > 12 ? token[..12] + ip : token + ip;
         lock (_rateGate)
         {
+            // DEF-19：限流字典有界，定期淘汰窗口外过期桶
+            if (_rateBuckets.Count > 512)
+            {
+                var stale = _rateBuckets
+                    .Where(kv => kv.Value.Count == 0 || now - kv.Value[^1] >= windowMs)
+                    .Select(kv => kv.Key)
+                    .ToList();
+                foreach (string staleKey in stale)
+                {
+                    _rateBuckets.Remove(staleKey);
+                }
+            }
             if (!_rateBuckets.TryGetValue(key, out List<long>? bucket))
             {
                 bucket = new List<long>();
@@ -478,6 +515,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                       "Content-Type: application/json; charset=utf-8\r\n" +
                       $"Content-Length: {payload.Length}\r\n" +
                       "Cache-Control: no-store\r\n" +
+                      "X-Content-Type-Options: nosniff\r\n" +
+                      "Referrer-Policy: no-referrer\r\n" +
                       "Connection: close\r\n\r\n";
         byte[] headBytes = Encoding.ASCII.GetBytes(head);
         await stream.WriteAsync(headBytes, ct).ConfigureAwait(false);
@@ -497,6 +536,14 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             int.TryParse(clText, out int cl) && cl > _settings.MaxBodyBytes)
         {
             throw new AgentApiException(400, "VALIDATION_ERROR", "请求体超过 64 KiB 限制");
+        }
+        if (request.Body.Length > 0 && request.Method is "POST" or "PATCH" || request.Method is "POST" or "PATCH" && request.Body.Length == 0 && request.Headers.ContainsKey("Content-Length"))
+        {
+            if (!request.Headers.TryGetValue("Content-Type", out string? contentType) ||
+                !contentType.Contains("application/json", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "Content-Type 必须为 application/json");
+            }
         }
 
         switch (seg[1])
@@ -519,7 +566,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             case "audit" when seg.Length == 2 && request.Method == "GET":
                 return HandleAudit(request);
             case "settings" when seg.Length == 2:
-                return HandleSettings(request);
+                return await HandleSettingsAsync(request).ConfigureAwait(false);
             case "events":
                 throw new AgentApiException(400, "VALIDATION_ERROR", "需要 WebSocket Upgrade 连接 /v1/events");
             default:
@@ -562,9 +609,9 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
             string deviceId = RequireString(obj, "deviceId");
             int? waitMs = OptionalInt(obj, "waitMs");
-            if (waitMs is < 0)
+            if (waitMs is < 0 or > 60000)
             {
-                throw new AgentApiException(400, "VALIDATION_ERROR", "waitMs 不能为负数");
+                throw new AgentApiException(400, "VALIDATION_ERROR", "waitMs 取值范围 0..60000");
             }
             var (snapshot, reused) = await _pool.OpenSessionAsync(deviceId, waitMs, ct).ConfigureAwait(false);
             var body = SessionToDict(snapshot);
@@ -771,7 +818,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         });
     }
 
-    private ApiResult HandleSettings(HttpRequest request)
+    private async Task<ApiResult> HandleSettingsAsync(HttpRequest request)
     {
         if (request.Method == "GET")
         {
@@ -837,6 +884,20 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                 {
                     _settings.AllowedDeviceIds.Clear();
                     _settings.AllowedDeviceIds.AddRange(allowed);
+                }
+                // DEF-23：移除允许设备后关闭其现有会话
+                foreach (SessionSnapshot snap in _pool.ListSessions())
+                {
+                    if (snap.State is not ("closed" or "failed") && !allowed.Contains(snap.DeviceId, StringComparer.Ordinal))
+                    {
+                        try
+                        {
+                            await _pool.CloseSessionAsync(snap.SessionId).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+                    }
                 }
             }
             if (maxSessions is not null)
@@ -1099,14 +1160,28 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             }
             headerAuthenticated = true;
         }
+        if (Interlocked.Increment(ref _wsConnections) > Math.Max(1, _settings.MaxWsConnections))
+        {
+            Interlocked.Decrement(ref _wsConnections);
+            await WriteJsonAsync(stream, 429, ErrorBody("RATE_LIMITED", "WebSocket 连接数已达上限", retryAfterMs: 1000), _cts.Token).ConfigureAwait(false);
+            return;
+        }
         string accept = WebSocketProtocol.ComputeAcceptKey(key.Trim());
         string handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
                            "Upgrade: websocket\r\n" +
                            "Connection: Upgrade\r\n" +
                            $"Sec-WebSocket-Accept: {accept}\r\n\r\n";
         byte[] handshakeBytes = Encoding.ASCII.GetBytes(handshake);
-        await stream.WriteAsync(handshakeBytes, _cts.Token).ConfigureAwait(false);
-        await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
+        try
+        {
+            await stream.WriteAsync(handshakeBytes, _cts.Token).ConfigureAwait(false);
+            await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _wsConnections);
+            throw;
+        }
 
         var ws = new WsClient(client, stream, _settings.WsMaxBufferedBytes)
         {
@@ -1147,7 +1222,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             byte[]? continuation = null;
             while (!wsCts.IsCancellationRequested)
             {
-                (bool ok, int opcode, bool fin, byte[] payload) = await WebSocketProtocol.ReadFrameAsync(stream, 128 * 1024, wsCts.Token).ConfigureAwait(false);
+                (bool ok, int opcode, bool fin, byte[] payload) = await WebSocketProtocol.ReadFrameAsync(stream, 64 * 1024, wsCts.Token).ConfigureAwait(false);
                 if (!ok)
                 {
                     break;
@@ -1186,6 +1261,11 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                     }
                     if (!fin)
                     {
+                        if (data.Length > 64 * 1024)
+                        {
+                            ws.BeginClose(1009, "message too big");
+                            break;
+                        }
                         continuation = data;
                         continue;
                     }
@@ -1226,6 +1306,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         finally
         {
             UnregisterWsClient(ws);
+            Interlocked.Decrement(ref _wsConnections);
             ws.BeginClose(1000, null);
             try
             {

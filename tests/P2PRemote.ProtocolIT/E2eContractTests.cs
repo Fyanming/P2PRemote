@@ -106,6 +106,7 @@ internal static class E2eContractTests
                          {
                              MockPunchOfferMode.TamperPeerIdentity, MockPunchOfferMode.Expired,
                              MockPunchOfferMode.UnknownKeyId, MockPunchOfferMode.BadSignature,
+                             MockPunchOfferMode.BadRelayHost, MockPunchOfferMode.FarFutureExpiry,
                          })
                 {
                     punchServer.OfferMode = mode;
@@ -180,6 +181,36 @@ internal static class E2eContractTests
                 }
                 Add("punch-error-client-version-too-old", versionRejected, versionDetail);
                 punchServer.OfferMode = MockPunchOfferMode.Normal;
+
+                // Punch session 重放（同一 client 已用 session 再次下发 → 拒绝）
+                punchServer.FixedSession = "0123456789abcdef0123456789abcdef";
+                bool replayFirstOk;
+                try
+                {
+                    await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), cts.Token);
+                    replayFirstOk = true;
+                }
+                catch
+                {
+                    replayFirstOk = false;
+                }
+                bool replayRejected = false;
+                string replayDetail = "no-exception";
+                try
+                {
+                    await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), cts.Token);
+                }
+                catch (PunchOfferAuthenticationException ex)
+                {
+                    replayRejected = ex.Message.Contains("重复");
+                    replayDetail = ex.Message;
+                }
+                catch (Exception ex)
+                {
+                    replayDetail = $"{ex.GetType().Name}: {ex.Message}";
+                }
+                punchServer.FixedSession = null;
+                Add("punch-reject-session-replay", replayFirstOk && replayRejected, replayDetail);
 
                 // legacy 仅当显式关闭 RequireE2E（本地调试）时允许
                 var legacyEndpoints = new ServerEndpoints
@@ -311,6 +342,31 @@ internal static class E2eContractTests
                 gateDetail = $"http={ex.HttpStatus} code={ex.Code} min={ex.MinVersion}";
             }
             Add("identity-registrar-426-stops-retry", gateStopped, gateDetail);
+
+            // /api/meta features.e2e=false → registrar fail-closed（不登记、不静默继续）
+            var stateNoE2e = new MockAuthState();
+            await using var noE2eServer = new MockAuthServer(stateNoE2e, new MockAuthOptions { UseTls = false, FeatureE2e = false });
+            await using var noE2eClient = new AuthClient(new ServerEndpoints { AuthHost = "127.0.0.1", AuthPort = noE2eServer.Port, AuthUseTls = false });
+            var nr = await noE2eClient.RegisterAsync("noe2e_user", "test123456", cts.Token);
+            var nl = await noE2eClient.LoginAsync("noe2e_user", "test123456", cts.Token);
+            var nd = await noE2eClient.CreateDeviceAsync(nl.Token!, cts.Token);
+            var noE2eRegistrar = new DeviceIdentityRegistrar(noE2eClient, nd.DeviceId!, nd.DeviceSecret!, DeviceIdentity.Create());
+            bool noE2eRejected = false;
+            string noE2eDetail = "no-exception";
+            try
+            {
+                await noE2eRegistrar.RegisterWithBackoffAsync(cts.Token, _ => TimeSpan.FromMilliseconds(10));
+            }
+            catch (PeerE2eUnavailableException ex)
+            {
+                noE2eRejected = ex.Message.Contains("features.e2e=false");
+                noE2eDetail = ex.Message;
+            }
+            catch (Exception ex)
+            {
+                noE2eDetail = $"{ex.GetType().Name}: {ex.Message}";
+            }
+            Add("identity-registrar-meta-e2e-false-fail-closed", nr.Ok && nl.Ok && nd.Ok && !noE2eRegistrar.Registered && noE2eRejected, noE2eDetail);
 
             var state3 = new MockAuthState();
             await using var hardGateServer = new MockAuthServer(state3, new MockAuthOptions { UseTls = false, MinClientVersion = "9.0.0" });

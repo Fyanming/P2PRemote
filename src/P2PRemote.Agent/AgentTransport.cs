@@ -106,7 +106,7 @@ public sealed class NegotiatorAgentTransport : IAgentTransport
     private readonly string _deviceId;
     private readonly string _deviceSecret;
     private readonly DeviceIdentity _identity;
-    private readonly DeviceIdentityRegistrar? _registrar;
+    private readonly DeviceIdentityRegistrar _registrar;
     private readonly Action<string>? _log;
 
     public NegotiatorAgentTransport(
@@ -114,8 +114,8 @@ public sealed class NegotiatorAgentTransport : IAgentTransport
         string deviceId,
         string deviceSecret,
         DeviceIdentity identity,
-        Action<string>? log = null,
-        DeviceIdentityRegistrar? registrar = null)
+        DeviceIdentityRegistrar registrar,
+        Action<string>? log = null)
     {
         _endpoints = endpoints;
         _deviceId = deviceId;
@@ -132,8 +132,8 @@ public sealed class NegotiatorAgentTransport : IAgentTransport
         {
             throw new AgentTransportException("PEER_E2E_UNAVAILABLE", "Agent 操作强制要求端到端认证，但当前配置未启用 E2E");
         }
-        // 被控端登记成功前拒绝 Agent 会话（fail-closed）
-        if (_registrar is not null && !_registrar.Registered)
+        // 被控端登记成功前拒绝 Agent 会话（fail-closed；registrar 为必填依赖，避免调用方遗忘登记检查）
+        if (!_registrar.Registered)
         {
             throw new AgentTransportException("PEER_AUTH_FAILED", "本机设备身份尚未登记到认证服务（/api/device/identity），拒绝建立 Agent 会话");
         }
@@ -197,7 +197,13 @@ public sealed class NegotiatorAgentTransport : IAgentTransport
                 {
                     throw new AgentTransportException("CONNECT_FAILED", "连接已关闭（未收到 agent_hello）");
                 }
-                if (!Channel4Codec.TryDeserialize(raw, out Channel4Message? message, out string? error) || message is not AgentHello hello)
+                if (Channel4Codec.TryDeserialize(raw, out Channel4Message? firstMessage, out string? error) &&
+                    firstMessage is AgentError firstError &&
+                    (firstError.Code == Channel4ErrorCodes.CrossAccountNotAllowed || firstError.Code == Channel4ErrorCodes.PeerE2eUnavailable))
+                {
+                    throw new AgentTransportException(firstError.Code, firstError.Message);
+                }
+                if (firstMessage is not AgentHello hello)
                 {
                     throw new AgentTransportException("CONNECT_FAILED", $"信道 4 握手无效: {error ?? "首帧不是 agent_hello"}");
                 }

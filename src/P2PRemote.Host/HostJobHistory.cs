@@ -19,12 +19,19 @@ public sealed class HostJobRecord
     public long UpdatedAtMs { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 }
 
-/// <summary>Host 级作业历史（有限容量，优先淘汰最旧的终态记录）。</summary>
+/// <summary>
+/// Host 进程级作业历史（有限容量，优先淘汰最旧的终态记录）。
+/// 幂等键按 (控制器逻辑 sessionId, idempotencyKey) 作用域隔离，避免跨会话复用幂等键错误重放旧 jobId（DEF-08）；
+/// 生产 Host 应使用 <see cref="Shared"/> 或显式进程级单例注入所有连接（DEF-09）。
+/// </summary>
 public sealed class HostJobHistory
 {
+    /// <summary>Host 进程级默认共享历史（生产 runner 应使用同一实例贯穿所有连接）。</summary>
+    public static HostJobHistory Shared { get; } = new();
+
     private readonly object _gate = new();
     private readonly Dictionary<string, HostJobRecord> _byJobId = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _byIdempotencyKey = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _bySessionKey = new(StringComparer.Ordinal);
     private readonly List<string> _insertionOrder = new();
     private readonly int _capacity;
 
@@ -33,17 +40,24 @@ public sealed class HostJobHistory
         _capacity = Math.Max(16, capacity);
     }
 
-    public bool TryGet(string? jobId, string? idempotencyKey, out HostJobRecord? record)
+    private static string ScopeKey(string? sessionId, string idempotencyKey) =>
+        (sessionId ?? string.Empty) + "\u0000" + idempotencyKey;
+
+    public bool TryGet(string? jobId, string? idempotencyKey, string? sessionId, out HostJobRecord? record)
     {
         lock (_gate)
         {
             record = null;
             if (!string.IsNullOrEmpty(jobId) && _byJobId.TryGetValue(jobId, out record))
             {
-                return true;
+                if (string.IsNullOrEmpty(sessionId) || string.Equals(record.SessionId, sessionId, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                record = null;
             }
             if (!string.IsNullOrEmpty(idempotencyKey) &&
-                _byIdempotencyKey.TryGetValue(idempotencyKey, out string? mappedJobId) &&
+                _bySessionKey.TryGetValue(ScopeKey(sessionId, idempotencyKey), out string? mappedJobId) &&
                 _byJobId.TryGetValue(mappedJobId, out record))
             {
                 return true;
@@ -59,10 +73,10 @@ public sealed class HostJobHistory
             _byJobId[record.JobId] = record;
             if (!string.IsNullOrEmpty(record.IdempotencyKey))
             {
-                _byIdempotencyKey[record.IdempotencyKey] = record.JobId;
+                _bySessionKey[ScopeKey(record.SessionId, record.IdempotencyKey)] = record.JobId;
             }
             _insertionOrder.Add(record.JobId);
-            PruneLocked();
+            PruneLocked(record.SessionId, record.IdempotencyKey);
         }
     }
 
@@ -78,11 +92,15 @@ public sealed class HostJobHistory
         }
     }
 
-    public HostJobRecord? Snapshot(string? jobId)
+    public HostJobRecord? Snapshot(string? jobId, string? sessionId = null)
     {
         lock (_gate)
         {
             if (string.IsNullOrEmpty(jobId) || !_byJobId.TryGetValue(jobId, out HostJobRecord? record))
+            {
+                return null;
+            }
+            if (!string.IsNullOrEmpty(sessionId) && !string.Equals(record.SessionId, sessionId, StringComparison.Ordinal))
             {
                 return null;
             }
@@ -104,11 +122,10 @@ public sealed class HostJobHistory
         }
     }
 
-    private void PruneLocked()
+    private void PruneLocked(string currentSessionId, string? currentIdempotencyKey)
     {
         while (_insertionOrder.Count > _capacity)
         {
-            // 优先淘汰最早的终态记录；若都未终态则淘汰最早
             int index = _insertionOrder.FindIndex(id =>
                 _byJobId.TryGetValue(id, out HostJobRecord? r) && Channel4JobStates.IsTerminal(r.State));
             if (index < 0)
@@ -116,10 +133,18 @@ public sealed class HostJobHistory
                 index = 0;
             }
             string evictId = _insertionOrder[index];
+            if (string.Equals(evictId, _insertionOrder[^1], StringComparison.Ordinal) &&
+                _byJobId.TryGetValue(evictId, out HostJobRecord? justAdded) &&
+                justAdded.SessionId == currentSessionId && justAdded.IdempotencyKey == currentIdempotencyKey)
+            {
+                // 避免刚注册的记录恰好在满容量时被淘汰
+                index = 0;
+                evictId = _insertionOrder[0];
+            }
             _insertionOrder.RemoveAt(index);
             if (_byJobId.Remove(evictId, out HostJobRecord? evicted) && !string.IsNullOrEmpty(evicted.IdempotencyKey))
             {
-                _byIdempotencyKey.Remove(evicted.IdempotencyKey);
+                _bySessionKey.Remove(ScopeKey(evicted.SessionId, evicted.IdempotencyKey));
             }
         }
     }

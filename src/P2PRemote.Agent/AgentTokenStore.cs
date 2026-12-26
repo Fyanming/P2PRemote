@@ -77,10 +77,10 @@ public sealed class AgentTokenStore
                 _token = token;
                 return token is not null;
             }
-            catch
+            catch (Exception ex)
             {
                 _token = null;
-                return false;
+                throw new InvalidDataException($"API token 文件损坏或无法解密（{_path}），已拒绝静默重建；请由用户显式轮换 token: {ex.Message}", ex);
             }
         }
     }

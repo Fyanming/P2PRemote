@@ -57,6 +57,9 @@ public sealed class ServerEndpoints
     /// <summary>Punch 下发身份/端点信息的时钟偏差容限（秒），默认 5 分钟。</summary>
     public int PunchOfferClockSkewSeconds { get; init; } = 300;
 
+    /// <summary>Punch offer 允许的最大未来有效期（秒，默认 120s，服务端 now+120s）；用于拒绝异常/长期伪造 offer。</summary>
+    public int PunchOfferMaxTtlSeconds { get; init; } = 120;
+
     /// <summary>直连路径总握手预算（PPE1 + ARQ），默认 5000ms。</summary>
     public int DirectHandshakeTimeoutMs { get; init; } = 5000;
 

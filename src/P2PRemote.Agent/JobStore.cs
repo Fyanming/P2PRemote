@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json.Serialization;
 using P2PRemote.Session.Channel4;
+using P2PRemote.Session.Security;
 
 namespace P2PRemote.Agent;
 
@@ -97,10 +98,12 @@ public sealed class JobStore
     private readonly Dictionary<string, JobRecord> _jobs = new(StringComparer.Ordinal);
     private readonly List<string> _order = new();
     private readonly long _maxTotalBufferBytes;
+    private readonly int _maxJobs;
 
-    public JobStore(long maxTotalBufferBytes = 8 * 1024 * 1024)
+    public JobStore(long maxTotalBufferBytes = 8 * 1024 * 1024, int maxJobs = 2048)
     {
         _maxTotalBufferBytes = Math.Max(1024, maxTotalBufferBytes);
+        _maxJobs = Math.Max(64, maxJobs);
     }
 
     public static string NewJobId() => "job_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
@@ -127,6 +130,17 @@ public sealed class JobStore
         {
             _jobs[record.JobId] = record;
             _order.Add(record.JobId);
+            while (_jobs.Count > _maxJobs)
+            {
+                int idx = _order.FindIndex(id => _jobs.TryGetValue(id, out JobRecord? j) && Channel4JobStates.IsTerminal(j.State));
+                if (idx < 0)
+                {
+                    break;
+                }
+                string evict = _order[idx];
+                _order.RemoveAt(idx);
+                _jobs.Remove(evict);
+            }
         }
         return record;
     }
@@ -216,13 +230,35 @@ public sealed class JobStore
                 job.Truncated = true;
                 return (true, null, true);
             }
+            string encoding = string.IsNullOrEmpty(output.Encoding) ? Channel4Protocol.EncodingUtf8 : output.Encoding;
             string data = output.Data ?? string.Empty;
-            byte[] raw = System.Text.Encoding.UTF8.GetBytes(data);
+            byte[] raw;
+            if (encoding == Channel4Protocol.EncodingBase64)
+            {
+                try
+                {
+                    raw = Convert.FromBase64String(data);
+                }
+                catch (FormatException)
+                {
+                    return (true, null, false);
+                }
+            }
+            else
+            {
+                encoding = Channel4Protocol.EncodingUtf8;
+                raw = System.Text.Encoding.UTF8.GetBytes(data);
+            }
             bool truncatedNow = false;
             if (raw.Length > remaining)
             {
-                raw = raw.AsSpan(0, (int)remaining).ToArray();
-                data = System.Text.Encoding.UTF8.GetString(raw);
+                int cut = encoding == Channel4Protocol.EncodingBase64
+                    ? (int)remaining
+                    : Utf8TextUtil.CutAtCharBoundary(raw, (int)remaining);
+                raw = raw.AsSpan(0, cut).ToArray();
+                data = encoding == Channel4Protocol.EncodingBase64
+                    ? Convert.ToBase64String(raw)
+                    : System.Text.Encoding.UTF8.GetString(raw);
                 truncatedNow = true;
                 job.Truncated = true;
             }
@@ -234,7 +270,7 @@ public sealed class JobStore
             {
                 Seq = job.NextSeq++,
                 Stream = output.Stream,
-                Encoding = output.Encoding,
+                Encoding = encoding,
                 Offset = job.OutputBytes,
                 Data = data,
             };
@@ -259,8 +295,7 @@ public sealed class JobStore
             {
                 return new OutputPage(true, true, Array.Empty<JobOutputChunk>(), job.NextSeq, true);
             }
-            long firstRetained = job.Chunks.Count > 0 ? job.Chunks[0].Seq : job.NextSeq;
-            if (afterSeq < 0 || (afterSeq < firstRetained && job.Chunks.Count == 0 && job.NextSeq > 0 && job.Evicted))
+            if (afterSeq < 0)
             {
                 return new OutputPage(true, true, Array.Empty<JobOutputChunk>(), job.NextSeq, true);
             }

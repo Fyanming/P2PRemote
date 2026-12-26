@@ -504,6 +504,7 @@ internal sealed class MockAuthState
 internal sealed class MockAuthOptions
 {
     public bool UseTls { get; init; }
+    public bool FeatureE2e { get; init; } = true;
     public string E2eMinClientVersion { get; init; } = "0.3.0";
     public string? MinClientVersion { get; init; }
     public int IdentityRateLimitPerMinute { get; init; } = 60;
@@ -788,7 +789,7 @@ internal sealed class MockAuthServer : IAsyncDisposable
                 ["e2e_min_client_version"] = _options.E2eMinClientVersion,
                 ["features"] = new Dictionary<string, object?>
                 {
-                    ["e2e"] = true,
+                    ["e2e"] = _options.FeatureE2e,
                     ["device_identity"] = true,
                     ["ticket"] = true,
                     ["password"] = true,
@@ -948,6 +949,8 @@ internal enum MockPunchOfferMode
     Expired,
     UnknownKeyId,
     BadSignature,
+    BadRelayHost,
+    FarFutureExpiry,
     SigningUnavailable,
     VersionTooOld,
 }
@@ -1002,6 +1005,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
     /// <summary>测试注入：切换下一次 connect 下发的 offer 行为（正常/篡改/过期/未知 key/签名不可用/e2e:false 等）。</summary>
     public MockPunchOfferMode OfferMode { get; set; } = MockPunchOfferMode.Normal;
     public bool RejectRegisterVersion { get; set; }
+    public string? FixedSession { get; set; }
 
     private async Task LoopAsync()
     {
@@ -1181,7 +1185,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
                         return;
                     }
                 }
-                string session = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+                string session = FixedSession ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
                 IPEndPoint initiatorPeer = _directFail || _asymmetricProbe ? new IPEndPoint(IPAddress.Loopback, 1) : dst.EndPoint;
                 IPEndPoint receiverPeer = _directFail ? new IPEndPoint(IPAddress.Loopback, 1) : source;
 
@@ -1215,6 +1219,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
                            src.Caps.Contains("e2e", StringComparer.Ordinal) && dst.Caps.Contains("e2e", StringComparer.Ordinal) &&
                            CompareVersion(src.ClientVersion, "0.3.0") >= 0 && CompareVersion(dst.ClientVersion, "0.3.0") >= 0;
 
+                string relayHostSent = mode == MockPunchOfferMode.BadRelayHost ? "evil-relay.example" : RelayEndPoint.Address.ToString();
                 Dictionary<string, object?> punch = new()
                 {
                     ["type"] = "punch",
@@ -1222,7 +1227,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     ["same_owner"] = sameOwner,
                     ["peer_ip"] = initiatorPeer.Address.ToString(),
                     ["peer_port"] = initiatorPeer.Port,
-                    ["relay_host"] = RelayEndPoint.Address.ToString(),
+                    ["relay_host"] = relayHostSent,
                     ["relay_port"] = RelayEndPoint.Port,
                     ["initiator"] = true,
                 };
@@ -1233,7 +1238,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     ["same_owner"] = sameOwner,
                     ["peer_ip"] = receiverPeer.Address.ToString(),
                     ["peer_port"] = receiverPeer.Port,
-                    ["relay_host"] = RelayEndPoint.Address.ToString(),
+                    ["relay_host"] = relayHostSent,
                     ["relay_port"] = RelayEndPoint.Port,
                     ["initiator"] = false,
                 };
@@ -1249,9 +1254,13 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     {
                         expires = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 10 * 60 * 1000;
                     }
+                    else if (mode == MockPunchOfferMode.FarFutureExpiry)
+                    {
+                        expires = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3600_000;
+                    }
                     string sigKeyId = mode == MockPunchOfferMode.UnknownKeyId ? "unknown-k9" : _signingKeyId;
-                    SignAndAppendOffer(punch, "punch", session, srcId, dstId, srcIdentity!, dstIdentity!, sameOwner, dstId, dstIdentity!, initiatorPeer, expires, sigKeyId, mode);
-                    SignAndAppendOffer(incoming, "incoming", session, srcId, dstId, srcIdentity!, dstIdentity!, sameOwner, srcId, srcIdentity!, receiverPeer, expires, sigKeyId, mode);
+                    SignAndAppendOffer(punch, "punch", session, srcId, dstId, srcIdentity!, dstIdentity!, sameOwner, dstId, dstIdentity!, initiatorPeer, expires, sigKeyId, mode, relayHostSent);
+                    SignAndAppendOffer(incoming, "incoming", session, srcId, dstId, srcIdentity!, dstIdentity!, sameOwner, srcId, srcIdentity!, receiverPeer, expires, sigKeyId, mode, relayHostSent);
                 }
                 SendJson(punch, source);
                 SendJson(incoming, dst.EndPoint);
@@ -1274,7 +1283,8 @@ internal sealed class MockPunchServer : IAsyncDisposable
         IPEndPoint peer,
         long expires,
         string sigKeyId,
-        MockPunchOfferMode mode)
+        MockPunchOfferMode mode,
+        string relayHostSent)
     {
         string peerIp = peer.Address.ToString();
         int peerPort = peer.Port;
@@ -1290,7 +1300,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
             peerIdentity,
             peerIp,
             peerPort,
-            RelayEndPoint.Address.ToString(),
+            relayHostSent,
             RelayEndPoint.Port,
             messageType == "punch",
             E2e: true,

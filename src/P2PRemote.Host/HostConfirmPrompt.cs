@@ -1,4 +1,5 @@
 using P2PRemote.Session.Channel4;
+using P2PRemote.Session.Security;
 
 namespace P2PRemote.Host;
 
@@ -58,55 +59,90 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
 
     public async Task<HostConfirmDecision> RequestConfirmationAsync(HostConfirmRequest request, CancellationToken ct)
     {
+        // 确认提示展示完整命令/参数（不脱敏），但所有不可信文本经控制字符转义，防终端伪造/ANSI 注入（DEF-14）
         _output.WriteLine("================ P2PRemote 被控端命令确认 ================");
-        _output.WriteLine($"来源设备: {request.PeerDeviceId}");
-        _output.WriteLine($"Shell: {request.Shell}  Cwd: {request.Cwd ?? "(默认)"}  风险: {request.RiskLevel}");
-        _output.WriteLine($"命令: {AuditRedactor.RedactCommand(request.Command)}");
+        _output.WriteLine($"来源设备: {TerminalSanitizer.SanitizeForDisplay(request.PeerDeviceId)}");
+        _output.WriteLine($"Shell: {TerminalSanitizer.SanitizeForDisplay(request.Shell)}  " +
+                          $"Cwd: {TerminalSanitizer.SanitizeForDisplay(request.Cwd ?? "(默认)")}  风险: {TerminalSanitizer.SanitizeForDisplay(request.RiskLevel)}");
+        _output.WriteLine($"命令: {TerminalSanitizer.SanitizeForDisplay(request.Command)}");
         if (request.Args is { Length: > 0 })
         {
-            _output.WriteLine($"参数: {string.Join(' ', request.Args.Select(AuditRedactor.RedactCommand))}");
+            _output.WriteLine($"参数: {string.Join(' ', request.Args.Select(TerminalSanitizer.SanitizeForDisplay))}");
         }
         if (!string.IsNullOrEmpty(request.Reason))
         {
-            _output.WriteLine($"原因(自报): {request.Reason}");
+            _output.WriteLine($"原因(自报): {TerminalSanitizer.SanitizeForDisplay(request.Reason)}");
+        }
+        if (!string.IsNullOrEmpty(request.Requester?.AgentName) || !string.IsNullOrEmpty(request.Requester?.AgentId))
+        {
+            _output.WriteLine($"调用方(自报): agentId={TerminalSanitizer.SanitizeForDisplay(request.Requester?.AgentId)} " +
+                              $"agentName={TerminalSanitizer.SanitizeForDisplay(request.Requester?.AgentName)}");
         }
         _output.WriteLine($"确认倒计时至: {request.ExpiresAt:HH:mm:ss}（默认拒绝；超时拒绝）");
         _output.Write("允许执行？输入 y 确认，其他任意输入/回车拒绝: ");
         _output.Flush();
-        try
-        {
-            string? line = await _input.ReadLineAsync(ct).ConfigureAwait(false);
-            return string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase)
-                ? HostConfirmDecision.Allowed
-                : HostConfirmDecision.Rejected;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        string? line = await ReadLineCancellableAsync(_input, ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested)
         {
             return HostConfirmDecision.TimedOut;
         }
+        return string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase)
+            ? HostConfirmDecision.Allowed
+            : HostConfirmDecision.Rejected;
     }
 
     public async Task<HostConfirmDecision> RequestAdminModeConfirmationAsync(HostAdminConfirmRequest request, CancellationToken ct)
     {
         _output.WriteLine("================ P2PRemote 被控端管理员模式请求 ================");
-        _output.WriteLine($"来源设备: {request.PeerDeviceId}");
-        _output.WriteLine($"原因(自报): {request.Reason}");
+        _output.WriteLine($"来源设备: {TerminalSanitizer.SanitizeForDisplay(request.PeerDeviceId)}");
+        _output.WriteLine($"原因(自报): {TerminalSanitizer.SanitizeForDisplay(request.Reason)}");
         _output.WriteLine("管理员模式仅当前会话有效，每条管理员命令仍需逐条确认；默认拒绝。");
         _output.Write("允许开启管理员模式？输入 y 确认，其他任意输入/回车拒绝: ");
         _output.Flush();
-        try
-        {
-            string? line = await _input.ReadLineAsync(ct).ConfigureAwait(false);
-            return string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase)
-                ? HostConfirmDecision.Allowed
-                : HostConfirmDecision.Rejected;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        string? line = await ReadLineCancellableAsync(_input, ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested)
         {
             return HostConfirmDecision.TimedOut;
         }
+        return string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase)
+            ? HostConfirmDecision.Allowed
+            : HostConfirmDecision.Rejected;
+    }
+
+    private static async Task<string?> ReadLineCancellableAsync(TextReader input, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        Task<string?> readTask = Task.Run(() =>
+        {
+            try
+            {
+                return input.ReadLine();
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+        });
+        Task cancelTask = Task.Delay(Timeout.Infinite, ct);
+        Task winner = await Task.WhenAny(readTask, cancelTask).ConfigureAwait(false);
+        if (winner == readTask)
+        {
+            try
+            {
+                return await readTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
+        // 已取消/超时：不等待阻塞中的 stdin 读取，立即返回（调用方按取消处理）
+        return null;
     }
 }
 

@@ -84,6 +84,10 @@ internal sealed class LoopbackHostTransport : IAgentTransport
 
     public int ConnectCount => Volatile.Read(ref _attempts);
     public Exception? NextConnectError { get; set; }
+    public bool PeerSameOwner { get; set; } = true;
+    public bool PeerE2e { get; set; } = true;
+    public int ConnectDelayMs { get; set; }
+    public Func<ExecProcessSpec, ProcessStartInfo>? StartInfoFactory { get; set; }
 
     public static ProcessStartInfo CreateTestStartInfo(ExecProcessSpec spec)
     {
@@ -111,6 +115,10 @@ internal sealed class LoopbackHostTransport : IAgentTransport
             NextConnectError = null;
             throw ex;
         }
+        if (ConnectDelayMs > 0)
+        {
+            await Task.Delay(ConnectDelayMs, ct).ConfigureAwait(false);
+        }
         var options = new TransportOptions { ConnectTimeoutMs = 5000 };
         var hostLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), options: options);
         int port = ((IPEndPoint)hostLink.LocalEndPoint!).Port;
@@ -122,7 +130,21 @@ internal sealed class LoopbackHostTransport : IAgentTransport
         {
             _guestConnections.Add(guestConn);
         }
-        var executor = new SystemProcessExecutor(CreateTestStartInfo, _log, _settings.CancelGraceMs);
+        Func<ExecProcessSpec, ProcessStartInfo>? factoryOverride = StartInfoFactory;
+        Func<ExecProcessSpec, ProcessStartInfo>? executorFactory;
+        if (factoryOverride is not null)
+        {
+            executorFactory = factoryOverride;
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            executorFactory = null;
+        }
+        else
+        {
+            executorFactory = CreateTestStartInfo;
+        }
+        var executor = new SystemProcessExecutor(executorFactory, _log, _settings.CancelGraceMs);
         var hostServer = new Channel4Server(
             hostConn.GetChannel(MuxChannelIds.Terminal),
             _settings,
@@ -134,7 +156,9 @@ internal sealed class LoopbackHostTransport : IAgentTransport
             _audit,
             _visibility,
             _historyProvider(attempt),
-            log: _log);
+            log: _log,
+            sameOwner: PeerSameOwner,
+            e2e: PeerE2e);
         Task hostRun = Task.Run(() => hostServer.RunAsync(CancellationToken.None));
         lock (_hostRuns)
         {
@@ -151,7 +175,13 @@ internal sealed class LoopbackHostTransport : IAgentTransport
             {
                 throw new AgentTransportException("CONNECT_FAILED", "未收到 agent_hello（连接已关闭）");
             }
-            if (!Channel4Codec.TryDeserialize(raw, out Channel4Message? message, out string? error) || message is not AgentHello hello)
+            if (Channel4Codec.TryDeserialize(raw, out Channel4Message? message, out string? error) &&
+                message is AgentError firstError &&
+                (firstError.Code == Channel4ErrorCodes.CrossAccountNotAllowed || firstError.Code == Channel4ErrorCodes.PeerE2eUnavailable))
+            {
+                throw new AgentTransportException(firstError.Code, firstError.Message);
+            }
+            if (message is not AgentHello hello)
             {
                 throw new AgentTransportException("CONNECT_FAILED", $"信道 4 首帧不是 agent_hello: {error}");
             }
@@ -219,6 +249,13 @@ internal sealed class TestEnvOptions
     public int[] ReconnectBackoffMs { get; set; } = [80, 120];
     public int ReconnectMaxAttempts { get; set; } = 2;
     public bool FreshHistoryOnReconnect { get; set; }
+    public int MaxWsConnections { get; set; } = 32;
+    public int ConnectDelayMs { get; set; }
+    public Func<ExecProcessSpec, ProcessStartInfo>? StartInfoFactory { get; set; }
+    public bool PeerSameOwner { get; set; } = true;
+    public bool PeerE2e { get; set; } = true;
+    public int MaxJobs { get; set; } = 2048;
+    public Action<string>? Trace { get; set; }
 }
 
 internal sealed class TestEnv : IAsyncDisposable
@@ -264,7 +301,13 @@ internal sealed class TestEnv : IAsyncDisposable
         var sharedHistory = new HostJobHistory();
         Func<int, HostJobHistory> historyProvider = attempt =>
             options.FreshHistoryOnReconnect && attempt > 1 ? new HostJobHistory() : sharedHistory;
-        var transport = new LoopbackHostTransport(hostSettings, prompt, hostAudit, visibility, historyProvider);
+        var transport = new LoopbackHostTransport(hostSettings, prompt, hostAudit, visibility, historyProvider, options.Trace)
+        {
+            ConnectDelayMs = options.ConnectDelayMs,
+            StartInfoFactory = options.StartInfoFactory,
+            PeerSameOwner = options.PeerSameOwner,
+            PeerE2e = options.PeerE2e,
+        };
         var settings = new AgentSettings
         {
             ListenHost = "127.0.0.1",
@@ -277,6 +320,7 @@ internal sealed class TestEnv : IAsyncDisposable
             AllowAdminRequest = options.AllowAdminRequest,
             RateLimitPerRequestMinute = options.RateLimitPerRequestMinute,
             WsMaxBufferedBytes = options.WsMaxBufferedBytes,
+            MaxWsConnections = options.MaxWsConnections,
             MaxTotalOutputBufferBytes = options.MaxTotalOutputBufferBytes,
             AuditDirectory = Path.Combine(tempDir, "controller-audit"),
             ReconnectBackoffMs = options.ReconnectBackoffMs,
@@ -285,7 +329,7 @@ internal sealed class TestEnv : IAsyncDisposable
         var tokenStore = new AgentTokenStore(Path.Combine(tempDir, "agent", "api-token.dat"), new PassThroughProtector());
         var auditSink = new ControllerAuditSink(settings.AuditDirectory);
         var directory = new StubDirectory();
-        var jobs = new JobStore(settings.MaxTotalOutputBufferBytes);
+        var jobs = new JobStore(settings.MaxTotalOutputBufferBytes, options.MaxJobs);
         // events sink 在 AgentApiServer 构造后可用；SessionPool 需要 sink，先构造 server? 需要 pool。用延迟代理。
         var eventSink = new DeferredEventSink();
         var pool = new AgentSessionPool(settings, transport, directory, jobs, auditSink, eventSink);

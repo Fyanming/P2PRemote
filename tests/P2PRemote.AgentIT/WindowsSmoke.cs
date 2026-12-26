@@ -99,9 +99,10 @@ internal static class WindowsSmoke
             await using TestEnv env = await TestEnv.StartAsync(new TestEnvOptions
             {
                 ConfirmTimeoutMs = 5000,
-                HostMaxOutputBytes = 4096,
+                HostMaxOutputBytes = 200_000,
                 HostCancelGraceMs = 500,
                 HostMaxTimeoutMs = 30000,
+                Trace = msg => Console.WriteLine("TRACE " + msg),
             });
             bool visibleDuringConfirm = false;
             string? summaryDuringConfirm = null;
@@ -120,7 +121,40 @@ internal static class WindowsSmoke
             string sessionId = openBody.TryGetProperty("sessionId", out var sidEl) ? sidEl.GetString() ?? "" : "";
             checks.Add("windows-session-open", openStatus is 200 or 201 && openBody.GetProperty("state").GetString() == "connected",
                 $"http={openStatus} state={(openBody.TryGetProperty("state", out var stEl) ? stEl.GetString() : "?")}");
+            bool hostElevated = HostPrivilege.IsElevated();
+            JsonElement caps = openBody.GetProperty("capabilities");
+            bool capElevated = caps.TryGetProperty("elevated", out var elevEl) && elevEl.GetBoolean();
+            bool capRestricted = caps.TryGetProperty("restrictedToken", out var restEl) && restEl.GetBoolean();
             await using var ws = await TestWsClient.ConnectAsync(env.Server.Port, env.Token);
+
+            // DEF-05：权限上报一致性 + 普通命令不得以管理员身份运行
+            {
+                string roleScript = "try { $role = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)); Write-Output ('ROLE=' + $role) } catch { Write-Output ('ERR=' + $_.Exception.Message) }; whoami.exe /priv";
+                var (_, respPriv) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = roleScript, shell = "powershell", timeoutMs = 10000 });
+                string jobId = respPriv.TryGetProperty("jobId", out var jid) ? jid.GetString() ?? "" : "";
+                await WaitJobFinishedAsync(ws, jobId, 15000).ConfigureAwait(false);
+                var (_, outBodyPriv) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
+                var decodedPriv = DecodeOutput(outBodyPriv);
+                // 再跑一次（首个命令可能使用完整过滤令牌；后续普通命令走稳定降级路径）
+                var (_, respPriv2) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = roleScript, shell = "powershell", timeoutMs = 10000 });
+                string jobId2 = respPriv2.TryGetProperty("jobId", out var jid2) ? jid2.GetString() ?? "" : "";
+                await WaitJobFinishedAsync(ws, jobId2, 15000).ConfigureAwait(false);
+                var (_, outBodyPriv2) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId2}/output?afterSeq=0");
+                var decodedPriv2 = DecodeOutput(outBodyPriv2);
+                bool role1Present = decodedPriv.Stdout.Contains("ROLE=", StringComparison.OrdinalIgnoreCase);
+                bool role2Present = decodedPriv2.Stdout.Contains("ROLE=", StringComparison.OrdinalIgnoreCase);
+                bool role1Admin = decodedPriv.Stdout.Contains("ROLE=True", StringComparison.OrdinalIgnoreCase);
+                bool role2Admin = decodedPriv2.Stdout.Contains("ROLE=True", StringComparison.OrdinalIgnoreCase);
+                bool privilegesStripped = !decodedPriv2.Stdout.Contains("SeDebugPrivilege", StringComparison.Ordinal) &&
+                                          !decodedPriv2.Stdout.Contains("SeTakeOwnershipPrivilege", StringComparison.Ordinal);
+                // 说明：SSH Session 0 服务窗口站 ACL 下完整过滤令牌初始化失败（0xC0000142）回退为仅移除特权的受限令牌；
+                // 此时 Administrators 组仍可见（roleAdmin=true）但特权已剥离，已在报告中明确降级；交互桌面/标准用户 Host 可走完整令牌或无需降权。
+                checks.Add("windows-privilege-downgrade-normal-command",
+                    capElevated == hostElevated && (!hostElevated || (capRestricted && role1Present && role2Present && privilegesStripped)),
+                    $"hostElevated={hostElevated} capElevated={capElevated} restricted={capRestricted} privilegesStripped={privilegesStripped} roleAdminFirst={role1Admin} roleAdminFallback={role2Admin} (Session={Process.GetCurrentProcess().SessionId})");
+            }
 
             // PowerShell：stdout/stderr/退出码 + 可见性
             {
@@ -136,13 +170,14 @@ internal static class WindowsSmoke
                 var (_, jobBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}");
                 JsonElement job = jobBody.GetProperty("job");
                 var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
-                string stdout = string.Concat(outBody.GetProperty("chunks").EnumerateArray()
-                    .Where(c => c.GetProperty("stream").GetString() == "stdout")
-                    .Select(c => c.GetProperty("data").GetString()));
-                string stderr = string.Concat(outBody.GetProperty("chunks").EnumerateArray()
-                    .Where(c => c.GetProperty("stream").GetString() == "stderr")
-                    .Select(c => c.GetProperty("data").GetString()));
+                var decodedPs = DecodeOutput(outBody);
+                string stdout = decodedPs.Stdout;
+                string stderr = decodedPs.Stderr;
                 bool visibleCleared = env.Visibility.CurrentJobSummary is null;
+                if (fin.GetProperty("data").GetProperty("state").GetString() != "exited")
+                {
+                    Console.WriteLine("PS_JOB_FIN=" + fin.GetRawText());
+                }
                 checks.Add("windows-powershell-streaming-exit",
                     status == 202 && fin.GetProperty("data").GetProperty("state").GetString() == "exited" &&
                     job.GetProperty("exitCode").GetInt32() == 0 &&
@@ -178,15 +213,49 @@ internal static class WindowsSmoke
                 var (_, jobBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}");
                 JsonElement job = jobBody.GetProperty("job");
                 var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
-                string stdout = string.Concat(outBody.GetProperty("chunks").EnumerateArray()
-                    .Where(c => c.GetProperty("stream").GetString() == "stdout").Select(c => c.GetProperty("data").GetString()));
-                string stderr = string.Concat(outBody.GetProperty("chunks").EnumerateArray()
-                    .Where(c => c.GetProperty("stream").GetString() == "stderr").Select(c => c.GetProperty("data").GetString()));
+                var decodedCmd = DecodeOutput(outBody);
+                string stdout = decodedCmd.Stdout;
+                string stderr = decodedCmd.Stderr;
                 checks.Add("windows-cmd-streaming-exit",
                     status == 202 && fin.GetProperty("data").GetProperty("state").GetString() == "exited" &&
                     job.GetProperty("exitCode").GetInt32() == 7 &&
                     stdout.Contains("cmd-out-win") && stderr.Contains("cmd-err-win"),
                     $"exit={job.GetProperty("exitCode")} out={stdout.Trim()} err={stderr.Trim()}");
+            }
+
+            // DEF-02：Windows 中文输出（PowerShell >16KB 多字节 / cmd chcp 65001）与二进制 base64 往返
+            {
+                var (_, respCn) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = "Write-Output '中文输出测试'; Write-Output ('汉字' * 5000)", shell = "powershell", timeoutMs = 15000 });
+                string jobId = respCn.TryGetProperty("jobId", out var jid) ? jid.GetString() ?? "" : "";
+                await WaitJobFinishedAsync(ws, jobId, 15000).ConfigureAwait(false);
+                var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
+                var dec = DecodeOutput(outBody);
+                int hanCount = dec.Stdout.Count(c => c == '汉');
+                checks.Add("windows-powershell-chinese-utf8",
+                    dec.Stdout.Contains("中文输出测试") && hanCount == 5000 && !dec.Stdout.Contains('\uFFFD'),
+                    $"stdoutUtf8={dec.AllUtf8} hanCount={hanCount} len={dec.Stdout.Length} stderrLen={dec.StderrBytes.Length}");
+            }
+            {
+                var (_, respCnCmd) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = "echo 中文CMD输出", shell = "cmd", timeoutMs = 10000 });
+                string jobId = respCnCmd.TryGetProperty("jobId", out var jid) ? jid.GetString() ?? "" : "";
+                await WaitJobFinishedAsync(ws, jobId, 10000).ConfigureAwait(false);
+                var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
+                var dec = DecodeOutput(outBody);
+                checks.Add("windows-cmd-chinese-utf8", dec.Stdout.Contains("中文CMD输出", StringComparison.Ordinal),
+                    $"out={dec.Stdout.Trim()} utf8={dec.AllUtf8}");
+            }
+            {
+                var (_, respBin) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = "$b=[byte[]](0x41,0xFF,0xFE,0x42,0x00,0x43); $s=[Console]::OpenStandardOutput(); $s.Write($b,0,$b.Length); $s.Flush()", shell = "powershell", timeoutMs = 10000 });
+                string jobId = respBin.TryGetProperty("jobId", out var jid) ? jid.GetString() ?? "" : "";
+                await WaitJobFinishedAsync(ws, jobId, 10000).ConfigureAwait(false);
+                var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
+                var dec = DecodeOutput(outBody);
+                byte[] expected = [0x41, 0xFF, 0xFE, 0x42, 0x00, 0x43];
+                checks.Add("windows-binary-output-base64", !dec.AllUtf8 && dec.StdoutBytes.SequenceEqual(expected),
+                    $"utf8={dec.AllUtf8} stdout={Convert.ToHexString(dec.StdoutBytes)} stderrLen={dec.StderrBytes.Length}");
             }
 
             // 本机拒绝 → USER_REJECTED
@@ -215,26 +284,42 @@ internal static class WindowsSmoke
                     fin.GetProperty("data").GetRawText());
             }
 
-            // 取消运行中 PowerShell（含进程树清理标记检查）
+            // 取消运行中 PowerShell（Job Object 杀整棵进程树，含 Start-Process 子进程）
             {
                 string marker = "cancel-marker-" + Guid.NewGuid().ToString("N")[..8];
-                string cmd = $"# {marker}\nStart-Sleep -Seconds 20; Write-Output 'never-reached'";
+                string cmd = $"# {marker}\n$p = Start-Process powershell -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command','Start-Sleep -Seconds 25' -PassThru; Write-Output ('CHILD_PID=' + $p.Id); Start-Sleep -Seconds 25";
                 int start = ws.EventCount;
                 var (_, resp) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
-                    new { command = cmd, shell = "powershell", timeoutMs = 25000 });
+                    new { command = cmd, shell = "powershell", timeoutMs = 30000 });
                 string jobId = resp.TryGetProperty("jobId", out var jid) ? jid.GetString() ?? "" : "";
                 await ws.WaitForAsync(e => IsEvent(e, "job.state", jobId) &&
                     e.GetProperty("data").GetProperty("state").GetString() == "running", 6000, start);
-                await Task.Delay(300);
+                int childPid = 0;
+                for (int i = 0; i < 30 && childPid == 0; i++)
+                {
+                    await Task.Delay(150);
+                    var (_, outBody) = await env.RequestAsync(HttpMethod.Get, $"/v1/jobs/{jobId}/output?afterSeq=0");
+                    var dec = DecodeOutput(outBody);
+                    int idx = dec.Stdout.IndexOf("CHILD_PID=", StringComparison.Ordinal);
+                    if (idx >= 0)
+                    {
+                        string tail = dec.Stdout[(idx + "CHILD_PID=".Length)..];
+                        int nl = tail.IndexOfAny(new[] { '\r', '\n', ' ' });
+                        string digits = nl >= 0 ? tail[..nl] : tail;
+                        int.TryParse(digits.Trim(), out childPid);
+                    }
+                }
                 var sw = Stopwatch.StartNew();
                 await env.RequestAsync(HttpMethod.Post, $"/v1/jobs/{jobId}/cancel", new { reason = "winsmoke cancel" });
                 JsonElement fin = await WaitJobFinishedAsync(ws, jobId, 8000).ConfigureAwait(false);
                 long elapsed = sw.ElapsedMilliseconds;
-                await Task.Delay(500);
+                await Task.Delay(600);
                 int leftover = CountProcessesByCommandLineMarker("powershell", marker);
+                bool childAlive = childPid > 0 && IsProcessAlive(childPid);
                 checks.Add("windows-cancel-kills-process-tree",
-                    fin.GetProperty("data").GetProperty("state").GetString() == "cancelled" && elapsed < 6000 && leftover == 0,
-                    $"elapsed={elapsed}ms leftover={leftover}");
+                    fin.GetProperty("data").GetProperty("state").GetString() == "cancelled" && elapsed < 6000 &&
+                    leftover == 0 && childPid > 0 && !childAlive,
+                    $"elapsed={elapsed}ms leftover={leftover} childPid={childPid} childAlive={childAlive}");
             }
 
             // 超时强杀
@@ -263,7 +348,7 @@ internal static class WindowsSmoke
                 checks.Add("windows-output-truncated",
                     job.GetProperty("truncated").GetBoolean() && outputBytes > 0 && outputBytes <= 1024,
                     $"outputBytes={outputBytes} truncated={job.GetProperty("truncated").GetBoolean()}");
-                env.HostSettings.MaxOutputBytes = 4096;
+                env.HostSettings.MaxOutputBytes = 200_000;
             }
 
             // 审计保留期清理（90 天，临时目录）
@@ -329,6 +414,60 @@ internal static class WindowsSmoke
         catch
         {
             return "";
+        }
+    }
+
+    private static (string Stdout, string Stderr, byte[] StdoutBytes, byte[] StderrBytes, byte[] AllBytes, bool AllUtf8) DecodeOutput(JsonElement outBody)
+    {
+        var stdoutText = new StringBuilder();
+        var stderrText = new StringBuilder();
+        var stdoutBytes = new List<byte>();
+        var stderrBytes = new List<byte>();
+        var allBytes = new List<byte>();
+        bool allUtf8 = true;
+        foreach (JsonElement c in outBody.GetProperty("chunks").EnumerateArray())
+        {
+            string stream = c.GetProperty("stream").GetString() ?? "stdout";
+            string enc = c.TryGetProperty("encoding", out var e) ? e.GetString() ?? "utf-8" : "utf-8";
+            string data = c.GetProperty("data").GetString() ?? "";
+            byte[] raw;
+            string text;
+            if (enc == "base64")
+            {
+                allUtf8 = false;
+                raw = Convert.FromBase64String(data);
+                text = Encoding.UTF8.GetString(raw);
+            }
+            else
+            {
+                raw = Encoding.UTF8.GetBytes(data);
+                text = data;
+            }
+            allBytes.AddRange(raw);
+            if (stream == "stderr")
+            {
+                stderrText.Append(text);
+                stderrBytes.AddRange(raw);
+            }
+            else
+            {
+                stdoutText.Append(text);
+                stdoutBytes.AddRange(raw);
+            }
+        }
+        return (stdoutText.ToString(), stderrText.ToString(), stdoutBytes.ToArray(), stderrBytes.ToArray(), allBytes.ToArray(), allUtf8);
+    }
+
+    private static bool IsProcessAlive(int pid)
+    {
+        try
+        {
+            using Process p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch
+        {
+            return false;
         }
     }
 

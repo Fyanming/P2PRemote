@@ -1,6 +1,8 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using P2PRemote.Session.Channel4;
+using P2PRemote.Session.Security;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Host;
@@ -9,15 +11,102 @@ namespace P2PRemote.Host;
 /// 被控端信道 4 服务（Terminal / AgentExec，MVP 仅实现 exec_* 作业消息，pty_* 预留）：
 /// agent_hello → exec_request → 逐条本机确认 → exec_accepted → exec_output → exec_exit/exec_denied；
 /// 支持 exec_cancel、job_status_query、admin_mode_request；断线时终止本会话所有运行作业并杀进程树；写本机审计。
+/// 授权边界（DEF-01）：构造方必须传入 Punch 已验证的 sameOwner/e2e；任一不满足时 Host 直接拒绝会话与所有 exec_request。
+/// 取消语义（DEF-03）：每个作业从注册起拥有 JobCts（链接会话取消），确认/执行 CTS 均链接自它；启动进程前检查取消。
+/// 输出编码（DEF-02）：有状态 UTF-8 编码器跨块拼接；非 UTF-8/二进制输出按 base64 分块回传。
 /// </summary>
 public sealed class Channel4Server : IAsyncDisposable
 {
+    private sealed class EncodedOutput
+    {
+        public required string Encoding { get; init; }
+        public required int RawByteCount { get; init; }
+        public required string Data { get; init; }
+    }
+
+    /// <summary>单流（stdout/stderr 各一个）有状态输出编码器：合法 UTF-8 → utf-8 文本（跨块拼字符）；非法/二进制 → base64。</summary>
+    private sealed class StreamOutputEncoder
+    {
+        private readonly List<byte> _carry = new();
+
+        public EncodedOutput? Encode(ReadOnlySpan<byte> chunk)
+        {
+            if (_carry.Count == 0 && chunk.Length == 0)
+            {
+                return null;
+            }
+            byte[] combined = new byte[_carry.Count + chunk.Length];
+            _carry.CopyTo(combined, 0);
+            chunk.CopyTo(combined.AsSpan(_carry.Count));
+            _carry.Clear();
+            if (combined.Length == 0)
+            {
+                return null;
+            }
+            if (!Utf8TextUtil.TryAnalyze(combined, out int validLen, out int tail))
+            {
+                return new EncodedOutput
+                {
+                    Encoding = Channel4Protocol.EncodingBase64,
+                    RawByteCount = combined.Length,
+                    Data = Convert.ToBase64String(combined),
+                };
+            }
+            if (tail > 0)
+            {
+                _carry.AddRange(combined.AsSpan(validLen, tail));
+            }
+            if (validLen == 0)
+            {
+                return null;
+            }
+            return new EncodedOutput
+            {
+                Encoding = Channel4Protocol.EncodingUtf8,
+                RawByteCount = validLen,
+                Data = Encoding.UTF8.GetString(combined, 0, validLen),
+            };
+        }
+
+        public EncodedOutput? Flush(bool truncated)
+        {
+            if (_carry.Count == 0)
+            {
+                return null;
+            }
+            byte[] bytes = _carry.ToArray();
+            _carry.Clear();
+            if (Utf8TextUtil.IsValidUtf8(bytes))
+            {
+                return new EncodedOutput
+                {
+                    Encoding = Channel4Protocol.EncodingUtf8,
+                    RawByteCount = bytes.Length,
+                    Data = Encoding.UTF8.GetString(bytes),
+                };
+            }
+            if (truncated)
+            {
+                // 截断边界落在多字节字符中间：丢弃不完整尾巴，避免 U+FFFD
+                return null;
+            }
+            return new EncodedOutput
+            {
+                Encoding = Channel4Protocol.EncodingBase64,
+                RawByteCount = bytes.Length,
+                Data = Convert.ToBase64String(bytes),
+            };
+        }
+    }
+
     private sealed class ActiveJob
     {
         public required ExecRequest Request { get; init; }
         public required PolicyEvaluation Evaluation { get; init; }
         public required string AuditId { get; init; }
         public required string ConfirmId { get; init; }
+        public required string SessionId { get; init; }
+        public required CancellationTokenSource JobCts { get; init; }
         public string State { get; set; } = Channel4JobStates.WaitingConfirm;
         public CancellationTokenSource? ConfirmCts { get; set; }
         public CancellationTokenSource? ExecCts { get; set; }
@@ -27,6 +116,9 @@ public sealed class Channel4Server : IAsyncDisposable
         public long NextSeq;
         public DateTimeOffset? StartedAt { get; set; }
         public string? StartedAtIso { get; set; }
+        public StreamOutputEncoder StdoutEncoder { get; } = new();
+        public StreamOutputEncoder StderrEncoder { get; } = new();
+        public int Finalized;
     }
 
     private readonly MuxChannel _channel;
@@ -41,6 +133,10 @@ public sealed class Channel4Server : IAsyncDisposable
     private readonly HostJobHistory _history;
     private readonly TimeProvider _time;
     private readonly Action<string>? _log;
+    private readonly bool _peerSameOwner;
+    private readonly bool _peerE2e;
+    private readonly string? _sessionRejectCode;
+    private readonly string? _sessionRejectMessage;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly object _jobsGate = new();
     private readonly Dictionary<string, ActiveJob> _activeJobs = new(StringComparer.Ordinal);
@@ -61,9 +157,11 @@ public sealed class Channel4Server : IAsyncDisposable
         IHostConfirmPrompt confirmPrompt,
         HostAuditLog audit,
         IHostVisibility visibility,
-        HostJobHistory? history = null,
+        HostJobHistory history,
         TimeProvider? time = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        bool sameOwner = true,
+        bool e2e = true)
     {
         _channel = channel4;
         _settings = settings;
@@ -74,12 +172,27 @@ public sealed class Channel4Server : IAsyncDisposable
         _confirmPrompt = confirmPrompt;
         _audit = audit;
         _visibility = visibility;
-        _history = history ?? new HostJobHistory();
+        _history = history;
         _time = time ?? TimeProvider.System;
         _log = log;
+        _peerSameOwner = sameOwner;
+        _peerE2e = e2e;
+        if (!_peerSameOwner)
+        {
+            _sessionRejectCode = Channel4ErrorCodes.CrossAccountNotAllowed;
+            _sessionRejectMessage = "MVP 仅支持同账号设备的 Agent 操作，被控端已拒绝跨账号会话";
+        }
+        else if (!_peerE2e)
+        {
+            _sessionRejectCode = Channel4ErrorCodes.PeerE2eUnavailable;
+            _sessionRejectMessage = "被控端要求 PPE1 端到端认证，已拒绝未加密/旧客户端会话";
+        }
     }
 
     public bool AdminModeEnabled => _adminModeEnabled;
+
+    private static string EffectiveSessionId(string connectionSessionId, string? requestSessionId) =>
+        string.IsNullOrEmpty(requestSessionId) ? connectionSessionId : requestSessionId!;
 
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -94,8 +207,12 @@ public sealed class Channel4Server : IAsyncDisposable
             {
             }
         });
-        _visibility.ShowSession(_sessionId, _peerDeviceId, _peerIdentityFingerprint);
+        bool sessionAllowed = _sessionRejectCode is null;
         string sessionAuditId = HostAuditLog.NewAuditId();
+        if (sessionAllowed)
+        {
+            _visibility.ShowSession(_sessionId, _peerDeviceId, _peerIdentityFingerprint);
+        }
         _audit.Write("session_open", e =>
         {
             e.HostAuditId = sessionAuditId;
@@ -109,31 +226,51 @@ public sealed class Channel4Server : IAsyncDisposable
                 ["agentEnabled"] = _settings.AgentEnabled,
                 ["adminAllowed"] = _settings.AdminAllowed,
                 ["policyVersion"] = _settings.PolicyVersion,
+                ["sameOwner"] = _peerSameOwner,
+                ["e2e"] = _peerE2e,
+                ["accepted"] = sessionAllowed,
+                ["rejectCode"] = _sessionRejectCode,
+                ["hostElevated"] = HostPrivilege.IsElevated(),
             };
         });
+        string closeReason = "connection_closed";
 
         try
         {
-            await SendAsync(new AgentHello
+            if (!sessionAllowed)
             {
-                ProtocolVersion = Channel4Protocol.ProtocolVersion,
-                HostId = _settings.HostId,
-                Os = "windows",
-                Shells = [Channel4Protocol.ShellPowerShell, Channel4Protocol.ShellCmd],
-                PolicyVersion = _settings.PolicyVersion,
-                Capabilities = new AgentCapabilities
+                await SendSafeAsync(new AgentError
                 {
-                    Exec = true,
-                    Pty = false,
-                    AdminAllowed = _settings.AdminAllowed,
-                    RequirePerCommandConfirm = true,
-                    UnattendedAllowed = false,
-                    MaxConcurrentJobs = _settings.MaxConcurrentJobs,
-                    MaxOutputBytes = _settings.MaxOutputBytes,
-                    MaxTimeoutMs = _settings.MaxTimeoutMs,
-                },
-                Policy = new AgentPolicyInfo { AgentEnabled = _settings.AgentEnabled },
-            }, runCts.Token).ConfigureAwait(false);
+                    Code = _sessionRejectCode!,
+                    Message = _sessionRejectMessage!,
+                }, runCts.Token).ConfigureAwait(false);
+            }
+            else
+            {
+                bool elevated = HostPrivilege.IsElevated();
+                await SendAsync(new AgentHello
+                {
+                    ProtocolVersion = Channel4Protocol.ProtocolVersion,
+                    HostId = _settings.HostId,
+                    Os = "windows",
+                    Shells = [Channel4Protocol.ShellPowerShell, Channel4Protocol.ShellCmd],
+                    PolicyVersion = _settings.PolicyVersion,
+                    Capabilities = new AgentCapabilities
+                    {
+                        Exec = true,
+                        Pty = false,
+                        AdminAllowed = _settings.AdminAllowed,
+                        RequirePerCommandConfirm = true,
+                        UnattendedAllowed = false,
+                        MaxConcurrentJobs = _settings.MaxConcurrentJobs,
+                        MaxOutputBytes = _settings.MaxOutputBytes,
+                        MaxTimeoutMs = _settings.MaxTimeoutMs,
+                        Elevated = elevated,
+                        RestrictedToken = _executor is IRestrictedTokenExecutor rte && rte.RestrictedTokenActive,
+                    },
+                    Policy = new AgentPolicyInfo { AgentEnabled = _settings.AgentEnabled },
+                }, runCts.Token).ConfigureAwait(false);
+            }
 
             while (!runCts.IsCancellationRequested)
             {
@@ -157,6 +294,10 @@ public sealed class Channel4Server : IAsyncDisposable
         }
         finally
         {
+            if (ct.IsCancellationRequested || _visibility.StopToken.IsCancellationRequested)
+            {
+                closeReason = "session_stop";
+            }
             try
             {
                 _sessionCts.Cancel();
@@ -172,14 +313,7 @@ public sealed class Channel4Server : IAsyncDisposable
                     Interlocked.Exchange(ref job.CancelRequested, 1);
                     try
                     {
-                        job.ConfirmCts?.Cancel();
-                    }
-                    catch
-                    {
-                    }
-                    try
-                    {
-                        job.ExecCts?.Cancel();
+                        job.JobCts.Cancel();
                     }
                     catch
                     {
@@ -213,10 +347,13 @@ public sealed class Channel4Server : IAsyncDisposable
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.HostVersion = _settings.HostVersion;
                 e.PolicyVersion = _settings.PolicyVersion;
-                e.Detail = new Dictionary<string, object?> { ["reason"] = _sessionCts.IsCancellationRequested ? "closed" : "eof" };
+                e.Detail = new Dictionary<string, object?> { ["reason"] = closeReason };
             });
-            _visibility.HideSession(_sessionId);
-            _visibility.UpdateJob(null, null);
+            if (sessionAllowed)
+            {
+                _visibility.HideSession(_sessionId);
+                _visibility.UpdateJob(null, null);
+            }
         }
     }
 
@@ -257,34 +394,103 @@ public sealed class Channel4Server : IAsyncDisposable
         }
     }
 
+    private void WriteExecRequestedAudit(
+        string auditId,
+        ExecRequest request,
+        string sessionId,
+        string fullCommand,
+        string riskLevel,
+        string policyDecision,
+        string? confirmId = null,
+        bool duplicate = false,
+        string? duplicateState = null,
+        int? effectiveTimeoutMs = null,
+        int? effectiveMaxOutputBytes = null)
+    {
+        _audit.Write("exec_requested", e =>
+        {
+            e.HostAuditId = auditId;
+            e.JobId = request.JobId;
+            e.SessionId = sessionId;
+            e.PeerDeviceId = _peerDeviceId;
+            e.PeerIdentityFingerprint = _peerIdentityFingerprint;
+            e.Requester = request.Requester is null ? null : new Dictionary<string, object?>
+            {
+                ["agentId"] = request.Requester.AgentId,
+                ["agentName"] = request.Requester.AgentName,
+                ["runId"] = request.Requester.RunId,
+            };
+            e.Command = SensitiveDataRedactor.Redact(fullCommand);
+            e.CommandSha256 = SensitiveDataRedactor.Sha256Hex(fullCommand);
+            e.Cwd = request.Cwd;
+            e.Shell = request.Shell;
+            e.RiskLevel = riskLevel;
+            e.PolicyDecision = policyDecision;
+            e.ConfirmId = confirmId;
+            e.HostVersion = _settings.HostVersion;
+            e.PolicyVersion = _settings.PolicyVersion;
+            var detail = new Dictionary<string, object?>
+            {
+                ["reason"] = request.Reason,
+                ["idempotencyKey"] = request.IdempotencyKey,
+            };
+            if (effectiveTimeoutMs is not null)
+            {
+                detail["timeoutMs"] = effectiveTimeoutMs;
+            }
+            if (effectiveMaxOutputBytes is not null)
+            {
+                detail["maxOutputBytes"] = effectiveMaxOutputBytes;
+            }
+            if (duplicate)
+            {
+                detail["duplicate"] = true;
+                detail["state"] = duplicateState;
+            }
+            e.Detail = detail;
+        });
+    }
+
     private async Task OnExecRequestAsync(ExecRequest request, CancellationToken ct)
     {
-        // 1) 幂等/重连去重：相同 jobId 或 idempotencyKey 不重复执行，重发已有回执/状态。
-        if (_history.TryGet(request.JobId, request.IdempotencyKey, out HostJobRecord? existing) && existing is not null)
+        string fullCommand = ExecPolicyEngine.BuildFullCommandText(request.Shell ?? Channel4Protocol.ShellPowerShell, request.Command ?? string.Empty, request.Args);
+        string logicalSessionId = EffectiveSessionId(_sessionId, request.SessionId);
+
+        // 0) Host 侧同账号/E2E 强制（DEF-01 纵深防御，不信任控制端校验）
+        if (_sessionRejectCode is not null)
+        {
+            string auditId0 = HostAuditLog.NewAuditId();
+            string risk0 = new ExecPolicyEngine(_settings).ClassifyRisk(fullCommand);
+            WriteExecRequestedAudit(auditId0, request, logicalSessionId, fullCommand, risk0, "denied_session_policy(" + _sessionRejectCode + ")");
+            await SendDeniedAsync(request, logicalSessionId, fullCommand, auditId0, _sessionRejectCode!, _sessionRejectMessage!, risk0, "denied_session_policy", ct).ConfigureAwait(false);
+            return;
+        }
+
+        // 1) 幂等/重连去重：按 (sessionId, idempotencyKey) 作用域（DEF-08）；命中时重发既有回执并重写 jobId。
+        if (_history.TryGet(request.JobId, request.IdempotencyKey, logicalSessionId, out HostJobRecord? existing) && existing is not null)
         {
             Channel4Message replay = existing.TerminalMessage
                 ?? existing.AcceptedMessage
                 ?? existing.WaitingMessage
                 ?? BuildJobStatus(existing);
-            _audit.Write("exec_requested", e =>
-            {
-                e.HostAuditId = existing.HostAuditId;
-                e.JobId = existing.JobId;
-                e.SessionId = _sessionId;
-                e.PeerDeviceId = _peerDeviceId;
-                e.PeerIdentityFingerprint = _peerIdentityFingerprint;
-                e.PolicyVersion = _settings.PolicyVersion;
-                e.HostVersion = _settings.HostVersion;
-                e.Detail = new Dictionary<string, object?> { ["duplicate"] = true, ["state"] = existing.State };
-            });
+            replay = RewriteJobId(replay, request.JobId);
+            WriteExecRequestedAudit(existing.HostAuditId, request, logicalSessionId, fullCommand,
+                existing.TerminalMessage is ExecExit e ? (Channel4RiskLevels.Normal) : Channel4RiskLevels.Normal,
+                "duplicate_replay", duplicate: true, duplicateState: existing.State);
             await SendSafeAsync(replay, ct).ConfigureAwait(false);
             return;
         }
 
-        // 2) 被控端总开关（默认关）
+        // 2) 参数与幂等键长度校验（DEF-19/DEF-23）+ 被控端总开关（默认关）
+        if (request.IdempotencyKey is { Length: > 256 })
+        {
+            await DenyWithAuditAsync(request, logicalSessionId, fullCommand, Channel4ErrorCodes.InvalidRequest, "idempotencyKey 过长（最大 256）", Channel4RiskLevels.Normal, "invalid_request", ct).ConfigureAwait(false);
+            return;
+        }
         if (!_settings.AgentEnabled)
         {
-            await SendDeniedAsync(request.JobId, Channel4ErrorCodes.PolicyDenied, "被控端未开启 Agent 操作", Channel4RiskLevels.Normal, "denied_agent_disabled", ct).ConfigureAwait(false);
+            string riskDisabled = new ExecPolicyEngine(_settings).ClassifyRisk(fullCommand);
+            await DenyWithAuditAsync(request, logicalSessionId, fullCommand, Channel4ErrorCodes.PolicyDenied, "被控端未开启 Agent 操作", riskDisabled, "denied_agent_disabled", ct).ConfigureAwait(false);
             return;
         }
 
@@ -297,19 +503,26 @@ public sealed class Channel4Server : IAsyncDisposable
         }
         if (!evaluation.Allow)
         {
-            await SendDeniedAsync(request.JobId, evaluation.DenyCode ?? Channel4ErrorCodes.PolicyDenied, evaluation.DenyMessage ?? "策略拒绝", evaluation.RiskLevel, evaluation.PolicyDecision, ct).ConfigureAwait(false);
+            await DenyWithAuditAsync(request, logicalSessionId, fullCommand,
+                evaluation.DenyCode ?? Channel4ErrorCodes.PolicyDenied,
+                evaluation.DenyMessage ?? "策略拒绝", evaluation.RiskLevel, evaluation.PolicyDecision, ct,
+                evaluation.EffectiveTimeoutMs > 0 ? evaluation.EffectiveTimeoutMs : (int?)null,
+                evaluation.EffectiveMaxOutputBytes > 0 ? evaluation.EffectiveMaxOutputBytes : (int?)null).ConfigureAwait(false);
             return;
         }
 
         string auditId = HostAuditLog.NewAuditId();
-        string confirmId = "cf_" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        string confirmId = "cf_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
         DateTimeOffset now = _time.GetUtcNow();
+        var jobCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
         var activeJob = new ActiveJob
         {
             Request = request,
             Evaluation = evaluation,
             AuditId = auditId,
             ConfirmId = confirmId,
+            SessionId = logicalSessionId,
+            JobCts = jobCts,
             State = Channel4JobStates.WaitingConfirm,
         };
         var waitingMessage = new ExecWaitingConfirm
@@ -328,72 +541,107 @@ public sealed class Channel4Server : IAsyncDisposable
         {
             JobId = request.JobId,
             IdempotencyKey = request.IdempotencyKey,
-            SessionId = _sessionId,
+            SessionId = logicalSessionId,
             State = Channel4JobStates.WaitingConfirm,
             HostAuditId = auditId,
             WaitingMessage = waitingMessage,
         };
         _history.Register(record);
-
-        string fullCommand = ExecPolicyEngine.BuildFullCommandText(request.Command, request.Args ?? Array.Empty<string>());
-        _audit.Write("exec_requested", e =>
-        {
-            e.HostAuditId = auditId;
-            e.JobId = request.JobId;
-            e.SessionId = _sessionId;
-            e.PeerDeviceId = _peerDeviceId;
-            e.PeerIdentityFingerprint = _peerIdentityFingerprint;
-            e.Requester = request.Requester is null ? null : new Dictionary<string, object?>
-            {
-                ["agentId"] = request.Requester.AgentId,
-                ["agentName"] = request.Requester.AgentName,
-                ["runId"] = request.Requester.RunId,
-            };
-            e.Command = AuditRedactor.RedactCommand(fullCommand);
-            e.CommandSha256 = AuditRedactor.Sha256Hex(fullCommand);
-            e.Cwd = request.Cwd;
-            e.Shell = request.Shell;
-            e.RiskLevel = evaluation.RiskLevel;
-            e.PolicyDecision = evaluation.PolicyDecision;
-            e.ConfirmId = confirmId;
-            e.HostVersion = _settings.HostVersion;
-            e.PolicyVersion = _settings.PolicyVersion;
-            e.Detail = new Dictionary<string, object?>
-            {
-                ["reason"] = request.Reason,
-                ["timeoutMs"] = evaluation.EffectiveTimeoutMs,
-                ["maxOutputBytes"] = evaluation.EffectiveMaxOutputBytes,
-            };
-        });
+        WriteExecRequestedAudit(auditId, request, logicalSessionId, fullCommand, evaluation.RiskLevel,
+            evaluation.PolicyDecision, confirmId,
+            effectiveTimeoutMs: evaluation.EffectiveTimeoutMs,
+            effectiveMaxOutputBytes: evaluation.EffectiveMaxOutputBytes);
         _audit.Write("confirm_shown", e =>
         {
             e.HostAuditId = auditId;
             e.JobId = request.JobId;
-            e.SessionId = _sessionId;
+            e.SessionId = logicalSessionId;
             e.PeerDeviceId = _peerDeviceId;
             e.PeerIdentityFingerprint = _peerIdentityFingerprint;
             e.ConfirmId = confirmId;
-            e.Command = AuditRedactor.RedactCommand(fullCommand);
-            e.CommandSha256 = AuditRedactor.Sha256Hex(fullCommand);
+            e.Command = SensitiveDataRedactor.Redact(fullCommand);
+            e.CommandSha256 = SensitiveDataRedactor.Sha256Hex(fullCommand);
             e.RiskLevel = evaluation.RiskLevel;
-            e.Detail = new Dictionary<string, object?> { ["expiresAt"] = waitingMessage.ExpiresAt };
+            e.Detail = new Dictionary<string, object?>
+            {
+                ["expiresAt"] = waitingMessage.ExpiresAt,
+                ["sameOwner"] = _peerSameOwner,
+            };
         });
 
         Track(Task.Run(() => HandleExecAsync(activeJob, waitingMessage, fullCommand), CancellationToken.None));
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
+    private static Channel4Message RewriteJobId(Channel4Message message, string newJobId)
+    {
+        switch (message)
+        {
+            case ExecExit exit:
+                return new ExecExit
+                {
+                    JobId = newJobId,
+                    State = exit.State,
+                    ExitCode = exit.ExitCode,
+                    Signal = exit.Signal,
+                    StartedAt = exit.StartedAt,
+                    FinishedAt = exit.FinishedAt,
+                    DurationMs = exit.DurationMs,
+                    OutputBytes = exit.OutputBytes,
+                    Truncated = exit.Truncated,
+                    HostAuditId = exit.HostAuditId,
+                    PolicyDecision = exit.PolicyDecision,
+                };
+            case ExecDenied denied:
+                return new ExecDenied { JobId = newJobId, Code = denied.Code, Message = denied.Message, HostAuditId = denied.HostAuditId };
+            case ExecAccepted accepted:
+                return new ExecAccepted { JobId = newJobId, State = accepted.State, StartedAt = accepted.StartedAt };
+            case ExecWaitingConfirm waiting:
+                return new ExecWaitingConfirm
+                {
+                    JobId = newJobId,
+                    ConfirmId = waiting.ConfirmId,
+                    RiskLevel = waiting.RiskLevel,
+                    Summary = waiting.Summary,
+                    ExpiresAt = waiting.ExpiresAt,
+                };
+            case JobStatus status:
+                return new JobStatus
+                {
+                    JobId = newJobId,
+                    State = status.State,
+                    StartedAt = status.StartedAt,
+                    ExitCode = status.ExitCode,
+                    LastOutputSeq = status.LastOutputSeq,
+                    HostAuditId = status.HostAuditId,
+                };
+            default:
+                return message;
+        }
+    }
+
+    private static bool IsJobCancelled(ActiveJob job) =>
+        Volatile.Read(ref job.CancelRequested) != 0 || job.JobCts.IsCancellationRequested;
+
     private async Task HandleExecAsync(ActiveJob job, ExecWaitingConfirm waitingMessage, string fullCommand)
     {
         ExecRequest request = job.Request;
         try
         {
-            await SendSafeAsync(waitingMessage, _sessionCts.Token).ConfigureAwait(false);
-            _visibility.UpdateJob(job.Evaluation.Summary, job.Evaluation.RiskLevel);
-
-            using var confirmCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
+            // DEF-03：确认 CTS 从作业注册起即链接 JobCts，等待确认期间取消可立即中断提示
+            using var confirmCts = CancellationTokenSource.CreateLinkedTokenSource(job.JobCts.Token);
             confirmCts.CancelAfter(Math.Max(100, _settings.ConfirmTimeoutMs));
             job.ConfirmCts = confirmCts;
+
+            if (IsJobCancelled(job) || _sessionCts.IsCancellationRequested)
+            {
+                WriteConfirmResult(job, fullCommand, "cancelled");
+                await FinalizeCancelledAsync(job, fullCommand, _sessionCts.IsCancellationRequested ? "session_closed" : "cancelled_before_confirm").ConfigureAwait(false);
+                return;
+            }
+
+            await SendSafeAsync(waitingMessage, _sessionCts.Token).ConfigureAwait(false);
+            _visibility.UpdateJob(job.Evaluation.Summary, job.Evaluation.RiskLevel);
 
             HostConfirmDecision decision;
             try
@@ -401,7 +649,7 @@ public sealed class Channel4Server : IAsyncDisposable
                 decision = await _confirmPrompt.RequestConfirmationAsync(new HostConfirmRequest(
                     job.ConfirmId,
                     request.JobId,
-                    _sessionId,
+                    job.SessionId,
                     request.Shell,
                     request.Command,
                     request.Args,
@@ -423,7 +671,7 @@ public sealed class Channel4Server : IAsyncDisposable
                 decision = HostConfirmDecision.Rejected;
             }
 
-            if (Volatile.Read(ref job.CancelRequested) != 0)
+            if (IsJobCancelled(job))
             {
                 WriteConfirmResult(job, fullCommand, "cancelled");
                 await FinalizeCancelledAsync(job, fullCommand, "cancelled_by_controller").ConfigureAwait(false);
@@ -449,7 +697,15 @@ public sealed class Channel4Server : IAsyncDisposable
             }
 
             WriteConfirmResult(job, fullCommand, "allowed");
+            if (IsJobCancelled(job))
+            {
+                await FinalizeCancelledAsync(job, fullCommand, "cancelled_after_confirm").ConfigureAwait(false);
+                return;
+            }
 
+            // 执行 CTS 在发送 accepted 之前创建并赋值，取消窗口由 Executor 启动前检查兜底（DEF-03）
+            using var execCts = CancellationTokenSource.CreateLinkedTokenSource(job.JobCts.Token);
+            job.ExecCts = execCts;
             DateTimeOffset startedAt = _time.GetUtcNow();
             string startedIso = startedAt.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
             job.StartedAt = startedAt;
@@ -472,7 +728,7 @@ public sealed class Channel4Server : IAsyncDisposable
             {
                 e.HostAuditId = job.AuditId;
                 e.JobId = request.JobId;
-                e.SessionId = _sessionId;
+                e.SessionId = job.SessionId;
                 e.PeerDeviceId = _peerDeviceId;
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.RiskLevel = job.Evaluation.RiskLevel;
@@ -484,8 +740,6 @@ public sealed class Channel4Server : IAsyncDisposable
             });
             _visibility.UpdateJob(job.Evaluation.Summary + "（执行中）", job.Evaluation.RiskLevel);
 
-            using var execCts = CancellationTokenSource.CreateLinkedTokenSource(_sessionCts.Token);
-            job.ExecCts = execCts;
             var spec = new ExecProcessSpec
             {
                 JobId = request.JobId,
@@ -494,6 +748,7 @@ public sealed class Channel4Server : IAsyncDisposable
                 Args = request.Args,
                 Cwd = request.Cwd,
                 FullCommandText = fullCommand,
+                AdminModeEnabled = _adminModeEnabled,
             };
             ExecProcessResult result = await _executor.ExecuteAsync(
                 spec,
@@ -503,8 +758,10 @@ public sealed class Channel4Server : IAsyncDisposable
                 control => job.Process = control,
                 execCts.Token).ConfigureAwait(false);
 
+            await FlushOutputEncodersAsync(job, result.Truncated).ConfigureAwait(false);
+
             string finalState;
-            if (Volatile.Read(ref job.CancelRequested) != 0)
+            if (Volatile.Read(ref job.CancelRequested) != 0 || _sessionCts.IsCancellationRequested)
             {
                 finalState = Channel4JobStates.Cancelled;
             }
@@ -528,17 +785,17 @@ public sealed class Channel4Server : IAsyncDisposable
             DateTimeOffset finishedAt = _time.GetUtcNow();
             long durationMs = Math.Max(0, (long)(finishedAt - startedAt).TotalMilliseconds);
             long outputBytes;
-            bool truncated;
             lock (_jobsGate)
             {
                 outputBytes = job.OutputBytes;
-                truncated = result.Truncated;
             }
+            bool truncated = result.Truncated;
             var exit = new ExecExit
             {
                 JobId = request.JobId,
                 State = finalState,
-                ExitCode = result.ExitCode,
+                // cancelled/timeout 不返回被杀退出码（DEF-23）
+                ExitCode = finalState == Channel4JobStates.Exited ? result.ExitCode : null,
                 Signal = null,
                 StartedAt = startedIso,
                 FinishedAt = finishedAt.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
@@ -559,7 +816,7 @@ public sealed class Channel4Server : IAsyncDisposable
             {
                 e.HostAuditId = job.AuditId;
                 e.JobId = request.JobId;
-                e.SessionId = _sessionId;
+                e.SessionId = job.SessionId;
                 e.PeerDeviceId = _peerDeviceId;
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.RiskLevel = job.Evaluation.RiskLevel;
@@ -577,17 +834,21 @@ public sealed class Channel4Server : IAsyncDisposable
                     ["state"] = finalState,
                     ["startError"] = result.StartError,
                     ["outputSha256"] = null,
+                    ["cleanupFailed"] = result.KillFailed,
+                    ["usedRestrictedToken"] = result.UsedRestrictedToken,
+                    ["hostElevated"] = HostPrivilege.IsElevated(),
                 };
             });
             await SendSafeAsync(exit, _sessionCts.Token).ConfigureAwait(false);
             _visibility.UpdateJob(null, null);
-            lock (_jobsGate)
-            {
-                _activeJobs.Remove(request.JobId);
-            }
+            RemoveActiveJob(job);
         }
         catch (Exception ex)
         {
+            if (Interlocked.Exchange(ref job.Finalized, 1) != 0)
+            {
+                return;
+            }
             _log?.Invoke($"[host-ch4] 处理作业 {request.JobId} 异常: {ex}");
             var exit = new ExecExit
             {
@@ -611,7 +872,7 @@ public sealed class Channel4Server : IAsyncDisposable
             {
                 e.HostAuditId = job.AuditId;
                 e.JobId = request.JobId;
-                e.SessionId = _sessionId;
+                e.SessionId = job.SessionId;
                 e.PeerDeviceId = _peerDeviceId;
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.PolicyVersion = _settings.PolicyVersion;
@@ -620,51 +881,98 @@ public sealed class Channel4Server : IAsyncDisposable
             });
             await SendSafeAsync(exit, _sessionCts.Token).ConfigureAwait(false);
             _visibility.UpdateJob(null, null);
-            lock (_jobsGate)
-            {
-                _activeJobs.Remove(request.JobId);
-            }
+            RemoveActiveJob(job);
         }
     }
 
-    private async Task OnOutputAsync(ActiveJob job, ExecOutputChunk chunk)
+    private void RemoveActiveJob(ActiveJob job)
+    {
+        lock (_jobsGate)
+        {
+            if (_activeJobs.TryGetValue(job.Request.JobId, out ActiveJob? existing) && ReferenceEquals(existing, job))
+            {
+                _activeJobs.Remove(job.Request.JobId);
+            }
+        }
+        try
+        {
+            job.JobCts.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task EmitOutputAsync(ActiveJob job, ExecOutputStream stream, EncodedOutput encoded)
     {
         ExecOutput message;
         lock (_jobsGate)
         {
             long offset = job.OutputBytes;
-            // 执行器已按 maxOutputBytes 截断；这里再保证协议单块上限与累计一致
-            byte[] data = chunk.Data.ToArray();
-            if (data.Length > Channel4Protocol.MaxOutputChunkBytes)
-            {
-                data = data.AsSpan(0, Channel4Protocol.MaxOutputChunkBytes).ToArray();
-            }
             long seq = job.NextSeq++;
-            job.OutputBytes += data.Length;
+            job.OutputBytes += encoded.RawByteCount;
             message = new ExecOutput
             {
                 JobId = job.Request.JobId,
                 Seq = seq,
-                Stream = chunk.Stream == ExecOutputStream.Stderr ? "stderr" : "stdout",
-                Encoding = Channel4Protocol.EncodingUtf8,
+                Stream = stream == ExecOutputStream.Stderr ? "stderr" : "stdout",
+                Encoding = encoded.Encoding,
                 Offset = offset,
-                Data = Encoding.UTF8.GetString(data),
+                Data = encoded.Data,
             };
             _history.Update(job.Request.JobId, r => r.LastOutputSeq = seq);
         }
-        // OutputPump 串行化回调，且发送在锁外等待完成，保证 seq 顺序。
         await SendSafeAsync(message, _sessionCts.Token).ConfigureAwait(false);
+    }
+
+    private async Task OnOutputAsync(ActiveJob job, ExecOutputChunk chunk)
+    {
+        EncodedOutput? encoded;
+        lock (_jobsGate)
+        {
+            StreamOutputEncoder encoder = chunk.Stream == ExecOutputStream.Stderr ? job.StderrEncoder : job.StdoutEncoder;
+            encoded = encoder.Encode(chunk.Data.Span);
+        }
+        if (encoded is null)
+        {
+            return;
+        }
+        await EmitOutputAsync(job, chunk.Stream, encoded).ConfigureAwait(false);
+    }
+
+    private async Task FlushOutputEncodersAsync(ActiveJob job, bool truncated)
+    {
+        List<(ExecOutputStream Stream, EncodedOutput Encoded)> pending = new();
+        lock (_jobsGate)
+        {
+            EncodedOutput? outFlush = job.StdoutEncoder.Flush(truncated);
+            EncodedOutput? errFlush = job.StderrEncoder.Flush(truncated);
+            if (outFlush is not null)
+            {
+                pending.Add((ExecOutputStream.Stdout, outFlush));
+            }
+            if (errFlush is not null)
+            {
+                pending.Add((ExecOutputStream.Stderr, errFlush));
+            }
+        }
+        foreach (var item in pending)
+        {
+            await EmitOutputAsync(job, item.Stream, item.Encoded).ConfigureAwait(false);
+        }
     }
 
     private async Task OnExecCancelAsync(ExecCancel cancel)
     {
         ActiveJob? active;
+        string logicalSession = _sessionId;
         lock (_jobsGate)
         {
             _activeJobs.TryGetValue(cancel.JobId, out active);
             if (active is not null)
             {
                 Interlocked.Exchange(ref active.CancelRequested, 1);
+                logicalSession = active.SessionId;
             }
         }
         if (active is not null)
@@ -672,14 +980,14 @@ public sealed class Channel4Server : IAsyncDisposable
             _log?.Invoke($"[host-ch4] 收到取消请求 job={cancel.JobId} reason={cancel.Reason}");
             try
             {
-                active.ConfirmCts?.Cancel();
+                active.JobCts.Cancel();
             }
             catch
             {
             }
             try
             {
-                active.ExecCts?.Cancel();
+                active.Process?.RequestGracefulStop();
             }
             catch
             {
@@ -687,9 +995,14 @@ public sealed class Channel4Server : IAsyncDisposable
             return;
         }
         // 已完成作业：幂等重发终态回执（若存在）
-        if (_history.TryGet(cancel.JobId, null, out HostJobRecord? record) && record?.TerminalMessage is { } terminal)
+        bool found = _history.TryGet(cancel.JobId, null, logicalSession, out HostJobRecord? record);
+        if (!found)
         {
-            await SendSafeAsync(terminal, _sessionCts.Token).ConfigureAwait(false);
+            found = _history.TryGet(cancel.JobId, null, null, out record);
+        }
+        if (found && record?.TerminalMessage is { } terminal)
+        {
+            await SendSafeAsync(RewriteJobId(terminal, cancel.JobId), _sessionCts.Token).ConfigureAwait(false);
         }
         else
         {
@@ -699,15 +1012,21 @@ public sealed class Channel4Server : IAsyncDisposable
 
     private async Task OnJobStatusQueryAsync(JobStatusQuery query, CancellationToken ct)
     {
-        _history.TryGet(query.JobId, query.IdempotencyKey, out HostJobRecord? record);
-        JobStatus status = record is not null
+        string logicalSession = EffectiveSessionId(_sessionId, query.SessionId);
+        bool found = _history.TryGet(query.JobId, query.IdempotencyKey, logicalSession, out HostJobRecord? record);
+        if (!found && !string.IsNullOrEmpty(query.SessionId))
+        {
+            // 兼容未携带 sessionId 的旧控制端查询
+            found = _history.TryGet(query.JobId, query.IdempotencyKey, null, out record);
+        }
+        JobStatus status = found && record is not null
             ? BuildJobStatus(record)
             : new JobStatus { JobId = query.JobId ?? string.Empty, State = Channel4JobStates.Unknown };
         _audit.Write("job_status_query", e =>
         {
             e.HostAuditId = record?.HostAuditId ?? HostAuditLog.NewAuditId();
             e.JobId = query.JobId ?? record?.JobId;
-            e.SessionId = _sessionId;
+            e.SessionId = logicalSession;
             e.PeerDeviceId = _peerDeviceId;
             e.PeerIdentityFingerprint = _peerIdentityFingerprint;
             e.HostVersion = _settings.HostVersion;
@@ -716,6 +1035,7 @@ public sealed class Channel4Server : IAsyncDisposable
             {
                 ["idempotencyKey"] = query.IdempotencyKey,
                 ["state"] = status.State,
+                ["reconnectQuery"] = true,
             };
         });
         await SendSafeAsync(status, ct).ConfigureAwait(false);
@@ -747,9 +1067,10 @@ public sealed class Channel4Server : IAsyncDisposable
                 e.PolicyVersion = _settings.PolicyVersion;
                 e.Detail = new Dictionary<string, object?> { ["reason"] = request.Reason };
             });
-            if (!_settings.AdminAllowed)
+            if (_sessionRejectCode is not null || !_settings.AgentEnabled || !_settings.AdminAllowed)
             {
                 _adminModeEnabled = false;
+                string denyReason = _sessionRejectCode is not null ? "session_rejected" : (!_settings.AgentEnabled ? "agent_disabled" : "admin_disabled");
                 await SendSafeAsync(new AdminModeResult { State = "denied" }, _sessionCts.Token).ConfigureAwait(false);
                 _audit.Write("admin_mode_result", e =>
                 {
@@ -759,7 +1080,7 @@ public sealed class Channel4Server : IAsyncDisposable
                     e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                     e.PolicyVersion = _settings.PolicyVersion;
                     e.HostVersion = _settings.HostVersion;
-                    e.Detail = new Dictionary<string, object?> { ["state"] = "denied", ["reason"] = "admin_disabled" };
+                    e.Detail = new Dictionary<string, object?> { ["state"] = "denied", ["reason"] = denyReason };
                 });
                 return;
             }
@@ -807,14 +1128,14 @@ public sealed class Channel4Server : IAsyncDisposable
         {
             e.HostAuditId = job.AuditId;
             e.JobId = job.Request.JobId;
-            e.SessionId = _sessionId;
+            e.SessionId = job.SessionId;
             e.PeerDeviceId = _peerDeviceId;
             e.PeerIdentityFingerprint = _peerIdentityFingerprint;
             e.ConfirmId = job.ConfirmId;
             e.ConfirmResult = result;
             e.RiskLevel = job.Evaluation.RiskLevel;
-            e.Command = AuditRedactor.RedactCommand(fullCommand);
-            e.CommandSha256 = AuditRedactor.Sha256Hex(fullCommand);
+            e.Command = SensitiveDataRedactor.Redact(fullCommand);
+            e.CommandSha256 = SensitiveDataRedactor.Sha256Hex(fullCommand);
             e.HostVersion = _settings.HostVersion;
             e.PolicyVersion = _settings.PolicyVersion;
         });
@@ -822,6 +1143,10 @@ public sealed class Channel4Server : IAsyncDisposable
 
     private async Task DenyAndFinishAsync(ActiveJob job, string fullCommand, string code, string message, string policyDecision)
     {
+        if (Interlocked.Exchange(ref job.Finalized, 1) != 0)
+        {
+            return;
+        }
         var denied = new ExecDenied
         {
             JobId = job.Request.JobId,
@@ -838,11 +1163,13 @@ public sealed class Channel4Server : IAsyncDisposable
         {
             e.HostAuditId = job.AuditId;
             e.JobId = job.Request.JobId;
-            e.SessionId = _sessionId;
+            e.SessionId = job.SessionId;
             e.PeerDeviceId = _peerDeviceId;
             e.PeerIdentityFingerprint = _peerIdentityFingerprint;
-            e.Command = AuditRedactor.RedactCommand(fullCommand);
-            e.CommandSha256 = AuditRedactor.Sha256Hex(fullCommand);
+            e.Command = SensitiveDataRedactor.Redact(fullCommand);
+            e.CommandSha256 = SensitiveDataRedactor.Sha256Hex(fullCommand);
+            e.Cwd = job.Request.Cwd;
+            e.Shell = job.Request.Shell;
             e.RiskLevel = job.Evaluation.RiskLevel;
             e.PolicyDecision = policyDecision;
             e.ConfirmId = job.ConfirmId;
@@ -852,23 +1179,56 @@ public sealed class Channel4Server : IAsyncDisposable
         });
         await SendSafeAsync(denied, _sessionCts.Token).ConfigureAwait(false);
         _visibility.UpdateJob(null, null);
-        lock (_jobsGate)
-        {
-            _activeJobs.Remove(job.Request.JobId);
-        }
+        RemoveActiveJob(job);
     }
 
-    private async Task SendDeniedAsync(string jobId, string code, string message, string riskLevel, string policyDecision, CancellationToken ct)
+    private async Task DenyWithAuditAsync(
+        ExecRequest request,
+        string sessionId,
+        string fullCommand,
+        string code,
+        string message,
+        string riskLevel,
+        string policyDecision,
+        CancellationToken ct,
+        int? effectiveTimeoutMs = null,
+        int? effectiveMaxOutputBytes = null)
     {
         string auditId = HostAuditLog.NewAuditId();
-        var denied = new ExecDenied { JobId = jobId, Code = code, Message = message, HostAuditId = auditId };
+        WriteExecRequestedAudit(auditId, request, sessionId, fullCommand, riskLevel, policyDecision,
+            effectiveTimeoutMs: effectiveTimeoutMs, effectiveMaxOutputBytes: effectiveMaxOutputBytes);
+        await SendDeniedAsync(request, sessionId, fullCommand, auditId, code, message, riskLevel, policyDecision, ct).ConfigureAwait(false);
+    }
+
+    private async Task SendDeniedAsync(
+        ExecRequest request,
+        string sessionId,
+        string fullCommand,
+        string auditId,
+        string code,
+        string message,
+        string riskLevel,
+        string policyDecision,
+        CancellationToken ct)
+    {
+        var denied = new ExecDenied { JobId = request.JobId, Code = code, Message = message, HostAuditId = auditId };
         _audit.Write("exec_denied", e =>
         {
             e.HostAuditId = auditId;
-            e.JobId = jobId;
-            e.SessionId = _sessionId;
+            e.JobId = request.JobId;
+            e.SessionId = sessionId;
             e.PeerDeviceId = _peerDeviceId;
             e.PeerIdentityFingerprint = _peerIdentityFingerprint;
+            e.Requester = request.Requester is null ? null : new Dictionary<string, object?>
+            {
+                ["agentId"] = request.Requester.AgentId,
+                ["agentName"] = request.Requester.AgentName,
+                ["runId"] = request.Requester.RunId,
+            };
+            e.Command = SensitiveDataRedactor.Redact(fullCommand);
+            e.CommandSha256 = SensitiveDataRedactor.Sha256Hex(fullCommand);
+            e.Cwd = request.Cwd;
+            e.Shell = request.Shell;
             e.RiskLevel = riskLevel;
             e.PolicyDecision = policyDecision;
             e.HostVersion = _settings.HostVersion;
@@ -880,6 +1240,10 @@ public sealed class Channel4Server : IAsyncDisposable
 
     private async Task FinalizeCancelledAsync(ActiveJob job, string fullCommand, string reason)
     {
+        if (Interlocked.Exchange(ref job.Finalized, 1) != 0)
+        {
+            return;
+        }
         DateTimeOffset now = _time.GetUtcNow();
         string iso = now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
         var exit = new ExecExit
@@ -904,11 +1268,11 @@ public sealed class Channel4Server : IAsyncDisposable
         {
             e.HostAuditId = job.AuditId;
             e.JobId = job.Request.JobId;
-            e.SessionId = _sessionId;
+            e.SessionId = job.SessionId;
             e.PeerDeviceId = _peerDeviceId;
             e.PeerIdentityFingerprint = _peerIdentityFingerprint;
-            e.Command = AuditRedactor.RedactCommand(fullCommand);
-            e.CommandSha256 = AuditRedactor.Sha256Hex(fullCommand);
+            e.Command = SensitiveDataRedactor.Redact(fullCommand);
+            e.CommandSha256 = SensitiveDataRedactor.Sha256Hex(fullCommand);
             e.RiskLevel = job.Evaluation.RiskLevel;
             e.PolicyDecision = job.Evaluation.PolicyDecision;
             e.ConfirmId = job.ConfirmId;
@@ -918,10 +1282,7 @@ public sealed class Channel4Server : IAsyncDisposable
         });
         await SendSafeAsync(exit, _sessionCts.Token).ConfigureAwait(false);
         _visibility.UpdateJob(null, null);
-        lock (_jobsGate)
-        {
-            _activeJobs.Remove(job.Request.JobId);
-        }
+        RemoveActiveJob(job);
     }
 
     private async Task SendAsync(Channel4Message message, CancellationToken ct)

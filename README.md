@@ -535,7 +535,7 @@ dotnet run --project tests/P2PRemote.AgentIT -c Release -- harness \
   --url http://127.0.0.1:47821 --token <token> --device 222222222 --command "echo hello"
 ```
 
-Linux 实测结果（2026-12-26）：SelfTest 14/14 PASS；ProtocolIT `e2e` 29/29 PASS；`cross-account` 30/30 PASS；`auth` PASS；`AgentIT` 103/103 PASS；Node 契约脚本 PASS；真实环境 `live --auth-only` 16/16 PASS。
+Linux 实测结果（2026-12-26 缺陷修复后）：SelfTest 18/18 PASS；ProtocolIT `e2e` 33/33 PASS（新增 Punch relay_host/有效期上界/session 重放/meta e2e=false 等回归）；`cross-account` 30/30 PASS；`auth` PASS；`AgentIT` 138/138 PASS（含 DEF 回归）；Node 契约脚本 PASS；真实环境 `live --auth-only` 16/16 PASS。Windows GPU 机（SSH Session 0）：`AgentIT winsmoke` 20/20 PASS（补充 DEF-02 中文/二进制、DEF-05 降权、DEF-18 子进程树）。
 
 真实环境与 Windows 实机实测结果（2026-12-26，服务端 `feat/e2e-server` 0df26ea/00e8af3 已部署）：
 
@@ -572,3 +572,35 @@ Linux 实测结果（2026-12-26）：SelfTest 14/14 PASS；ProtocolIT `e2e` 29/2
 - **客户端启动编排/UI 未接线**：`/api/meta` 启动检查与 identity 登记退避循环、设置页 API 开关/token 显示/复制/轮换/允许设备/审计查看、被控端 WPF 确认弹窗与托盘/悬浮条尚未接入（相关 API/类已提供）；不提供 AI 面板/内置模型（D1）。
 - **长时/并发压测**：断线重连仅验证终态/unknown 两种对账与 1~2 次退避；多会话并发上限、长时间运行、大输出与 WS 慢消费仅在单测级验证；PPE1 在真实弱网丢包/限速链路上的握手重传（ClientAuth 仅 3 次连发，无独立确认帧）未验证。
 - **测试数据**：真实联调在线上创建了 `live_host_*` / `live_guest_*` 测试账号与对应设备（无删除接口），需按既有测试数据清理流程处理。
+
+
+---
+
+## 7. 缺陷报告修复状态（AGENT_OPERATION_DEFECT_REPORT）
+
+按报告客户端归属修复并补回归测试（服务端归属 DEF-11、DEF-22、DEF-23 服务端部分未改）：
+
+| ID | 状态 | 修复要点 / 降级说明 |
+|---|---|---|
+| DEF-01 | ✅ 已修复 | `Channel4Server` 构造显式传入 Punch 校验后的 `sameOwner/e2e`；跨账号或非 E2E 会话直接拒绝（`AgentError`+所有 `exec_request`→`ExecDenied(CROSS_ACCOUNT_NOT_ALLOWED/PEER_E2E_UNAVAILABLE)`）并写 `session_open(accepted=false)`/`exec_denied` 审计；`ConnectionNegotiator.AcceptWithOfferAsync` 返回已验证 offer；API 403/502 |
+| DEF-02 | ✅ 已修复 | Host 有状态 UTF-8 流式编码（跨块拼多字节字符、截断不产生 U+FFFD），非 UTF-8/二进制分块 `base64`；PowerShell 使用 `-EncodedCommand`+UTF-8 前缀、cmd 使用 `chcp 65001` UTF-8 批处理文件；Controller `JobStore` 按 encoding 计长/截断；Harness 解码 base64；Linux 二进制/30KB 中文/截断边界 + Windows 中文/二进制回归通过 |
+| DEF-03 | ✅ 已修复 | 作业注册即创建 `JobCts`（链接会话取消），确认/执行 CTS 均链接它；等待确认取消 3ms 中断；accepted 后取消/进程启动前再次检查取消（工厂前后+原生启动前）不启动进程；Linux/Windows 取消回归通过 |
+| DEF-04 | ✅ 已修复 | 新增 `SensitiveDataRedactor` 统一脱敏（Authorization/Bearer/Basic、key=value、开关、环境变量、ConvertTo-SecureString、空格形式；`idempotencyKey` 不误掩码），Host/Controller 共用；回归覆盖 12 类样本 |
+| DEF-05 | ⚠️ 部分修复（明确降级） | 检测 Host 令牌提权并在 `agent_hello.capabilities.elevated/restrictedToken` 与审计上报；原生 Windows 启动器普通命令先尝试完整 UAC 过滤受限令牌（Administrators deny-only + 特权移除），在 SSH Session 0 服务窗口站 ACL 下该令牌出现 `0xC0000142` 初始化失败时自动回退到"仅移除特权"受限令牌（`SeDebugPrivilege`/`SeTakeOwnershipPrivilege` 等已剥离；但 Administrators 组仍可见 `roleAdmin=True`）；已开启会话管理员模式才使用 Host 自身令牌；建议生产以标准用户运行 Host；交互桌面（LaoFei Session 8）完整过滤令牌行为未验证 |
+| DEF-06 | ✅ 已修复 | 规则扩展覆盖 Remove-Item/ri/rm/del/rd/rmdir 同义与 `-r -fo` 变体、format/diskpart/vssadmin、IEX/iwr/下载执行、字符串拼接、`.ps1`/`-File`、Stop-Process/taskkill、注册表 HKLM/HKCR/HKU、服务/账户/ACL/计划任务/提权、编码命令解码（UTF-16LE/UTF-8）参与判定；回归 22 条命令 |
+| DEF-07 | ✅ 已修复 | 直连 `EncryptedDatagramLink(ownsInner:true)`；Dispose 释放底层 UDP 并清零会话密钥；所有权释放回归通过 |
+| DEF-08 | ✅ 已修复 | 信道 4 `exec_request/job_status_query` 携带控制器逻辑 `sessionId`；`HostJobHistory` 幂等键按 `(sessionId,idempotencyKey)` 作用域，跨会话同键独立执行，同会话重放重写 `jobId`；Controller 忽略未知 jobId 消息并审计 |
+| DEF-09 | ✅ 已修复 | `Channel4Server` 必需 `HostJobHistory` 注入（无默认 new），提供 `HostJobHistory.Shared` 进程级单例；共享历史重连对账回归通过 |
+| DEF-10 | ✅ 已修复 | 帧 `flags!=0` 拒绝、X25519 全零共享密钥拒绝、Responder 首帧后拒绝更换 eph/nonce（幂等重发缓存 ServerHello）、连续 8 次解密失败关闭链路、重放丢弃上限、ClientAuth 后台补发、UDP 来源地址过滤（`FilterByRemoteEndPoint`）；SelfTest 回归通过 |
+| DEF-12 | ✅ 已修复 | Host 对 Agent 关闭/策略/管理员/跨账号拒绝均写 `exec_requested`（脱敏命令+`commandSha256`）与 `exec_denied`；回归校验 |
+| DEF-13 | ✅ 已修复 | Host/Controller 审计按文件静态互斥 + 写入重试 + WriteThrough，失败计数/告警不抛业务；20×20 并发写入 400 行全部合法 JSON 回归通过 |
+| DEF-14 | ✅ 已修复 | 确认提示展示完整命令/args/cwd/reason（仅控制字符转义，不脱敏）；可见性与 `exec_waiting_confirm.summary` 同样转义；回归通过 |
+| DEF-15 | ✅ 已修复 | 共用 `CommandTextBuilder`：PowerShell 单引号转义（`'`→`''`）且命令经 `-EncodedCommand`；cmd 参数 `"`→`""`、`%`→`%%` 且脚本经 UTF-8 `.cmd` 批处理执行；回归通过 |
+| DEF-16 | ✅ 已修复 | 连接建立先创建并赋值 `ExecClient` 再置 `connected`，`Close` 与 `Connect` 竞态保持 `closed`；`DispatchNext` 在 `ExecClient` 为空时不出队丢作业；关闭中连接回归通过 |
+| DEF-17 | ✅ 已修复 | 拒绝带 `Origin` 请求（403）、`Transfer-Encoding`（400）、非 JSON `Content-Type`、请求体 >64KiB；15s 读取超时；WS 连接上限（默认 32，超限 429）、单帧/续帧 64KiB、慢消费断开；安全响应头；token 轮换/清除审计（不记值）；回归通过 |
+| DEF-18 | ✅ 已修复 | Windows 原生启动器 + Job Object（KILL_ON_JOB_CLOSE）终止整棵进程树（含 Start-Process 子进程）+ `CREATE_NEW_PROCESS_GROUP` + 检查 `GenerateConsoleCtrlEvent` 返回值；Linux 优雅取消失败后按 `/proc` 后代 PID 清理；`cleanupFailed` 写审计；Linux/Windows 子进程树回归通过 |
+| DEF-19 | ✅ 已修复 | `waitMs` 上限 60s、`idempotencyKey` ≤256、args 数与长度、主题/路径上限、历史容量 512、JobStore 最多 2048 作业、已关闭会话 prune、限流桶过期清理；回归通过 |
+| DEF-20 | ⚠️ 已修复（两处降级） | Controller 审计补 `commandSha256/args/confirmId` 且 `idempotencyKey` 不误脱敏；Host 作业级事件使用控制器 `sessionId`（与 API 一致）；重连/对账/token 轮换审计补齐；**降级**：Host `session_open/close` 仍为连接级 session id（首条 exec 前无法获知控制器 sessionId）；**未做** Windows 审计目录 ACL 设置（受权限包/部署约束） |
+| DEF-21 | ✅ 已修复 | 审计启动时及每日写入自动清理 90 天前文件（可注入 TimeProvider）；单文件超 64MiB（可配）按唯一文件名轮转；回归通过 |
+| UI `HARNESS_APPROVAL_REQUIRED` | ⚠️ 未实现（明确降级） | 当前输入与工作区未找到 UI 方案中关于 `HARNESS_APPROVAL_REQUIRED` 首次接入门控（403 或挂起首个请求 ≤20s）及进程指纹来源（PID/可执行路径哈希/签名主体等）的规格文档，未自行发明语义；维持 Bearer token 门控，待 UI 方案明确后再接入 |
+| DEF-11/22、DEF-23 服务端部分 | ⏭ 未改（按分工） | 服务端归属，已另派服务器构建师 |

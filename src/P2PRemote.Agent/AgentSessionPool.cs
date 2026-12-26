@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Serialization;
 using P2PRemote.Crypto;
 using P2PRemote.Session.Channel4;
+using P2PRemote.Session.Security;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Agent;
@@ -130,6 +131,10 @@ public sealed class AgentSessionPool : IAsyncDisposable
         {
             throw new AgentApiException(400, "VALIDATION_ERROR", "deviceId 必须为 9 位数字");
         }
+        if (!string.IsNullOrEmpty(_settings.CurrentDeviceId) && string.Equals(deviceId, _settings.CurrentDeviceId, StringComparison.Ordinal))
+        {
+            throw new AgentApiException(403, "DEVICE_NOT_ALLOWED", "不能选择本机设备作为 Agent 操作目标");
+        }
         if (!_settings.IsDeviceAllowed(deviceId))
         {
             throw new AgentApiException(403, "DEVICE_NOT_ALLOWED", "设备不在本地允许列表 allowedDeviceIds 中");
@@ -222,34 +227,47 @@ public sealed class AgentSessionPool : IAsyncDisposable
                 {
                     throw new AgentTransportException("CONNECT_FAILED", "被控端不支持 exec");
                 }
-                lock (session.Gate)
-                {
-                    session.Transport = transportSession;
-                    session.Capabilities = hello.Capabilities;
-                    session.Policy = new SessionPolicySnapshot { AgentEnabled = hello.Policy.AgentEnabled, PolicyVersion = hello.PolicyVersion };
-                    session.AdminMode = "disabled";
-                    session.State = "connected";
-                    session.LastActivityAt = NowIso();
-                    session.ErrorCode = null;
-                    session.ErrorMessage = null;
-                    session.Reused = false;
-                }
-                lock (_gate)
-                {
-                    _policyCache[session.DeviceId] = (hello.Capabilities, session.Policy!);
-                }
+                // DEF-16：先构造 ExecClient 并赋值，再置 connected，避免并发提交看到 connected 但 ExecClient 为空
                 var client = new AgentExecClient(
                     transportSession.Channel,
                     message => OnHostMessage(session, message),
                     error => OnChannelClosed(session, error));
+                bool aborted;
+                SessionPolicySnapshot policySnapshot = new() { AgentEnabled = hello.Policy.AgentEnabled, PolicyVersion = hello.PolicyVersion };
                 lock (session.Gate)
                 {
-                    session.ExecClient = client;
+                    aborted = session.Closing || session.Cts.IsCancellationRequested || session.State is "closing" or "closed";
+                    if (!aborted)
+                    {
+                        session.Transport = transportSession;
+                        session.ExecClient = client;
+                        session.Capabilities = hello.Capabilities;
+                        session.Policy = policySnapshot;
+                        session.AdminMode = "disabled";
+                        session.State = "connected";
+                        session.LastActivityAt = NowIso();
+                        session.ErrorCode = null;
+                        session.ErrorMessage = null;
+                        session.Reused = false;
+                    }
+                }
+                if (aborted)
+                {
+                    await client.DisposeAsync().ConfigureAwait(false);
+                    await transportSession.DisposeAsync().ConfigureAwait(false);
+                    return;
+                }
+                lock (_gate)
+                {
+                    _policyCache[session.DeviceId] = (hello.Capabilities, policySnapshot);
+                    PrunePolicyCacheLocked();
                 }
                 _audit.Write("session_open", session.SessionId, null, session.DeviceId, detail: new Dictionary<string, object?>
                 {
                     ["hostId"] = hello.HostId,
                     ["policyVersion"] = hello.PolicyVersion,
+                    ["hostElevated"] = hello.Capabilities.Elevated,
+                    ["restrictedToken"] = hello.Capabilities.RestrictedToken,
                 });
                 PublishSessionState(session, "connected");
                 PublishSessionPolicy(session);
@@ -268,12 +286,21 @@ public sealed class AgentSessionPool : IAsyncDisposable
         catch (Exception ex)
         {
             AgentApiException mapped = MapConnectException(ex);
+            bool closedAlready;
             lock (session.Gate)
             {
-                session.State = "failed";
-                session.ConnectFailure = mapped;
-                session.ErrorCode = mapped.Code;
-                session.ErrorMessage = mapped.Message;
+                closedAlready = session.Closing || session.State is "closing" or "closed";
+                if (!closedAlready)
+                {
+                    session.State = "failed";
+                    session.ConnectFailure = mapped;
+                    session.ErrorCode = mapped.Code;
+                    session.ErrorMessage = mapped.Message;
+                }
+            }
+            if (closedAlready)
+            {
+                return;
             }
             _audit.Write("error", session.SessionId, null, session.DeviceId, detail: new Dictionary<string, object?>
             {
@@ -282,6 +309,20 @@ public sealed class AgentSessionPool : IAsyncDisposable
                 ["message"] = mapped.Message,
             });
             PublishSessionState(session, "failed");
+        }
+    }
+
+    private void PrunePolicyCacheLocked()
+    {
+        if (_policyCache.Count <= 256)
+        {
+            return;
+        }
+        // 移除当前无活跃会话的设备缓存（简单有界）
+        var activeDevices = new HashSet<string>(_sessionOrder.Where(s => s.State is not ("closed" or "failed")).Select(s => s.DeviceId), StringComparer.Ordinal);
+        foreach (string key in _policyCache.Keys.Where(k => !activeDevices.Contains(k)).Take(_policyCache.Count - 200).ToList())
+        {
+            _policyCache.Remove(key);
         }
     }
 
@@ -475,12 +516,29 @@ public sealed class AgentSessionPool : IAsyncDisposable
         }
         _audit.Write("session_close", session.SessionId, null, session.DeviceId, detail: new Dictionary<string, object?> { ["reason"] = "client_closed" });
         PublishSessionState(session, "closed");
+        lock (_gate)
+        {
+            // DEF-19：已关闭会话保留最近 64 个，避免 _sessionOrder 无限增长
+            var closed = _sessionOrder.Where(s => s.State == "closed" && !ReferenceEquals(s, session)).ToList();
+            if (closed.Count > 64)
+            {
+                foreach (AgentSession old in closed.Take(closed.Count - 64))
+                {
+                    _sessionOrder.Remove(old);
+                    _sessions.Remove(old.SessionId);
+                }
+            }
+        }
         return Snapshot(session, session.Reused);
     }
 
     public async Task<JobSnapshot> SubmitExecAsync(string sessionId, JobSubmission submission, CancellationToken ct)
     {
         AgentSession session = RequireSession(sessionId);
+        if (!_settings.IsDeviceAllowed(session.DeviceId))
+        {
+            throw new AgentApiException(403, "DEVICE_NOT_ALLOWED", "设备已不在本地允许列表 allowedDeviceIds 中");
+        }
         AgentExecClient? client;
         JobRecord job;
         lock (session.Gate)
@@ -504,10 +562,13 @@ public sealed class AgentSessionPool : IAsyncDisposable
             session.Queue.Enqueue(job);
             client = session.ExecClient;
         }
+        string fullCommand = CommandTextBuilder.Build(submission.Shell, submission.Command, submission.Args);
         _audit.Write("exec_requested", sessionId, job.JobId, session.DeviceId, detail: new Dictionary<string, object?>
         {
             ["shell"] = submission.Shell,
-            ["command"] = Redact(submission.Command),
+            ["command"] = SensitiveDataRedactor.Redact(fullCommand),
+            ["commandSha256"] = SensitiveDataRedactor.Sha256Hex(fullCommand),
+            ["args"] = submission.Args,
             ["argsCount"] = submission.Args?.Length ?? 0,
             ["cwd"] = submission.Cwd,
             ["timeoutMs"] = submission.TimeoutMs,
@@ -528,9 +589,14 @@ public sealed class AgentSessionPool : IAsyncDisposable
             {
                 return;
             }
+            client = session.ExecClient;
+            if (client is null)
+            {
+                // DEF-16：ExecClient 未就绪时不从队列取出作业，等待连接就绪后再次派发
+                return;
+            }
             toSend = session.Queue.Dequeue();
             session.CurrentJob = toSend;
-            client = session.ExecClient;
         }
         if (toSend is null || client is null)
         {
@@ -546,6 +612,7 @@ public sealed class AgentSessionPool : IAsyncDisposable
             var request = new ExecRequest
             {
                 JobId = job.JobId,
+                SessionId = session.SessionId,
                 IdempotencyKey = job.IdempotencyKey,
                 Shell = job.Shell,
                 Command = job.Command,
@@ -659,10 +726,16 @@ public sealed class AgentSessionPool : IAsyncDisposable
         });
         if (!updated)
         {
+            _audit.Write("error", session.SessionId, accepted.JobId, session.DeviceId, detail: new Dictionary<string, object?>
+            {
+                ["code"] = "UNKNOWN_JOB_MESSAGE",
+                ["message"] = "收到未知作业的 exec_accepted，已忽略",
+            });
             return;
         }
+        string? confirmId = _jobs.Find(accepted.JobId)?.Confirm?.ConfirmId;
         _audit.Write("confirm_result", session.SessionId, accepted.JobId, session.DeviceId,
-            detail: new Dictionary<string, object?> { ["result"] = "allowed" });
+            detail: new Dictionary<string, object?> { ["result"] = "allowed", ["confirmId"] = confirmId });
         _audit.Write("job_state", session.SessionId, accepted.JobId, session.DeviceId,
             detail: new Dictionary<string, object?> { ["state"] = accepted.State });
         var data = new Dictionary<string, object?> { ["state"] = accepted.State };
@@ -701,6 +774,15 @@ public sealed class AgentSessionPool : IAsyncDisposable
 
     private void HandleExit(AgentSession session, ExecExit exit)
     {
+        if (_jobs.Find(exit.JobId) is null)
+        {
+            _audit.Write("error", session.SessionId, exit.JobId, session.DeviceId, detail: new Dictionary<string, object?>
+            {
+                ["code"] = "UNKNOWN_JOB_MESSAGE",
+                ["message"] = "收到未知作业的 exec_exit，已忽略",
+            });
+            return;
+        }
         string state = exit.State;
         _jobs.Update(exit.JobId, job =>
         {
@@ -757,6 +839,15 @@ public sealed class AgentSessionPool : IAsyncDisposable
 
     private void HandleDenied(AgentSession session, ExecDenied denied)
     {
+        if (_jobs.Find(denied.JobId) is null)
+        {
+            _audit.Write("error", session.SessionId, denied.JobId, session.DeviceId, detail: new Dictionary<string, object?>
+            {
+                ["code"] = "UNKNOWN_JOB_MESSAGE",
+                ["message"] = "收到未知作业的 exec_denied，已忽略",
+            });
+            return;
+        }
         string? confirmResult = denied.Code switch
         {
             Channel4ErrorCodes.UserRejected => "rejected",
@@ -777,8 +868,9 @@ public sealed class AgentSessionPool : IAsyncDisposable
         });
         if (confirmResult is not null)
         {
+            string? confirmIdDenied = _jobs.Find(denied.JobId)?.Confirm?.ConfirmId;
             _audit.Write("confirm_result", session.SessionId, denied.JobId, session.DeviceId, denied.HostAuditId,
-                new Dictionary<string, object?> { ["result"] = confirmResult });
+                new Dictionary<string, object?> { ["result"] = confirmResult, ["confirmId"] = confirmIdDenied });
         }
         _audit.Write("exec_denied", session.SessionId, denied.JobId, session.DeviceId, denied.HostAuditId,
             new Dictionary<string, object?> { ["code"] = denied.Code, ["message"] = denied.Message });
@@ -799,6 +891,15 @@ public sealed class AgentSessionPool : IAsyncDisposable
     {
         if (string.IsNullOrEmpty(status.JobId))
         {
+            return;
+        }
+        if (_jobs.Find(status.JobId) is null)
+        {
+            _audit.Write("error", session.SessionId, status.JobId, session.DeviceId, detail: new Dictionary<string, object?>
+            {
+                ["code"] = "UNKNOWN_JOB_MESSAGE",
+                ["message"] = "收到未知作业的 job_status，已忽略",
+            });
             return;
         }
         string state = status.State;
@@ -1072,40 +1173,35 @@ public sealed class AgentSessionPool : IAsyncDisposable
                         await transportSession.DisposeAsync().ConfigureAwait(false);
                         throw new AgentTransportException("AGENT_DISABLED", "被控端未开启 Agent 操作");
                     }
-                    JobRecord? current;
+                    var client = new AgentExecClient(
+                        transportSession.Channel,
+                        message => OnHostMessage(session, message),
+                        err => OnChannelClosed(session, err));
+                    JobRecord? current = null;
                     bool abort;
                     lock (session.Gate)
                     {
-                        abort = session.Closing || session.Cts.IsCancellationRequested;
+                        abort = session.Closing || session.Cts.IsCancellationRequested || session.State is "closing" or "closed";
                         if (!abort)
                         {
                             session.Transport = transportSession;
+                            session.ExecClient = client;
                             session.Capabilities = hello.Capabilities;
                             session.Policy = new SessionPolicySnapshot { AgentEnabled = hello.Policy.AgentEnabled, PolicyVersion = hello.PolicyVersion };
                             session.State = "connected";
+                            session.AdminMode = "disabled"; // DEF-23：重连为新 Host 会话，管理员模式需重新本机确认
                             session.ErrorCode = null;
                             session.ErrorMessage = null;
                             session.LastActivityAt = NowIso();
                             current = session.CurrentJob;
                             session.StatusQueryJobId = current?.JobId;
                         }
-                        else
-                        {
-                            current = null;
-                        }
                     }
                     if (abort)
                     {
+                        await client.DisposeAsync().ConfigureAwait(false);
                         await transportSession.DisposeAsync().ConfigureAwait(false);
                         return;
-                    }
-                    var client = new AgentExecClient(
-                        transportSession.Channel,
-                        message => OnHostMessage(session, message),
-                        err => OnChannelClosed(session, err));
-                    lock (session.Gate)
-                    {
-                        session.ExecClient = client;
                     }
                     _audit.Write("reconnect", session.SessionId, current?.JobId, session.DeviceId, detail: new Dictionary<string, object?>
                     {
@@ -1117,7 +1213,7 @@ public sealed class AgentSessionPool : IAsyncDisposable
                     if (current is not null && !Channel4JobStates.IsTerminal(current.State))
                     {
                         // 重连对账：终态补回执；running 仅允许取消；unknown 标记结果未知，不自动重跑
-                        await client.SendJobStatusQueryAsync(current.JobId, current.IdempotencyKey, CancellationToken.None).ConfigureAwait(false);
+                        await client.SendJobStatusQueryAsync(current.JobId, current.IdempotencyKey, session.SessionId, CancellationToken.None).ConfigureAwait(false);
                     }
                     else
                     {
@@ -1230,11 +1326,7 @@ public sealed class AgentSessionPool : IAsyncDisposable
         {
             _sessions.TryGetValue(job.SessionId, out session);
         }
-        string state;
-        lock (job)
-        {
-            state = job.State;
-        }
+        string state = job.State;
         if (Channel4JobStates.IsTerminal(state))
         {
             return (true, state);
@@ -1312,8 +1404,33 @@ public sealed class AgentSessionPool : IAsyncDisposable
                 _log?.Invoke($"[agent-session] 发送取消失败: {ex.Message}");
             }
         }
-        // 会话不可用：本地标记取消
-        FailCurrentJob(session, jobId, "CANCELLED", "已取消（连接不可用）");
+        // 会话不可用：本地标记为 cancelled（DEF-23 状态语义），不伪造成 failed
+        _jobs.Update(jobId, j =>
+        {
+            if (!Channel4JobStates.IsTerminal(j.State))
+            {
+                j.State = Channel4JobStates.Cancelled;
+                j.CancelRequested = true;
+                j.FinishedAt = NowIso();
+            }
+        });
+        if (_jobs.TrySnapshot(jobId, out JobSnapshot? offlineSnap) && offlineSnap is not null)
+        {
+            _events.Publish("job.state", session.SessionId, jobId, new Dictionary<string, object?> { ["state"] = Channel4JobStates.Cancelled });
+            _events.Publish("job.finished", session.SessionId, jobId, new Dictionary<string, object?>
+            {
+                ["state"] = Channel4JobStates.Cancelled,
+                ["exitCode"] = offlineSnap.ExitCode,
+                ["startedAt"] = offlineSnap.StartedAt,
+                ["finishedAt"] = offlineSnap.FinishedAt,
+                ["durationMs"] = offlineSnap.DurationMs ?? 0,
+                ["outputBytes"] = offlineSnap.OutputBytes,
+                ["truncated"] = offlineSnap.Truncated,
+                ["hostAuditId"] = offlineSnap.HostAuditId,
+                ["policyDecision"] = "cancelled_offline",
+            });
+        }
+        CompleteCurrentJob(session, jobId);
         _audit.Write("exec_cancelled", session.SessionId, jobId, session.DeviceId, detail: new Dictionary<string, object?>
         {
             ["reason"] = reason ?? "cancelled_offline",
@@ -1460,18 +1577,7 @@ public sealed class AgentSessionPool : IAsyncDisposable
         });
     }
 
-    private static string Redact(string command)
-    {
-        string result = System.Text.RegularExpressions.Regex.Replace(
-            command,
-            @"(?i)(\b(?:password|passwd|pwd|token|secret|apikey|api_key|authorization)\b\s*[=:]\s*)(""[^""]*""|'[^']*'|\S+)",
-            "$1***");
-        result = System.Text.RegularExpressions.Regex.Replace(
-            result,
-            @"(?i)((?:-Password|--password|-pwd|--token|--secret)\s+)(""[^""]*""|'[^']*'|\S+)",
-            "$1***");
-        return result.Length > 512 ? result[..512] + "…" : result;
-    }
+    private static string Redact(string command) => SensitiveDataRedactor.Redact(command);
 
     public async ValueTask DisposeAsync()
     {

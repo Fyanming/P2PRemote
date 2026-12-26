@@ -93,6 +93,22 @@ public sealed class DeviceIdentityRegistrar
     }
 
     /// <summary>指数退避重试登记，直到成功、遇到 426 或取消（backoff: 1s/2s/4s/8s/16s/32s，上限 60s）。</summary>
+    private static int CompareVersion(string version, string min)
+    {
+        string[] a = version.Split('.');
+        string[] b = min.Split('.');
+        for (int i = 0; i < 3; i++)
+        {
+            int av = i < a.Length && int.TryParse(a[i], out int x) ? x : 0;
+            int bv = i < b.Length && int.TryParse(b[i], out int y) ? y : 0;
+            if (av != bv)
+            {
+                return av < bv ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
     public async Task<bool> RegisterWithBackoffAsync(CancellationToken ct = default, Func<int, TimeSpan>? backoff = null)
     {
         TimeSpan DelayFor(int attempt)
@@ -105,6 +121,40 @@ public sealed class DeviceIdentityRegistrar
             return TimeSpan.FromSeconds(seconds);
         }
 
+        // 启动自检：/api/meta 必须声明支持 E2E 且版本门控可满足，否则 fail-closed
+        try
+        {
+            MetaResult meta = await _auth.GetMetaAsync(ct).ConfigureAwait(false);
+            if (!meta.Ok)
+            {
+                _log?.Invoke($"[identity] /api/meta 不可用: {meta.Error}");
+                return false;
+            }
+            if (!meta.FeatureE2e)
+            {
+                throw new PeerE2eUnavailableException("认证服务未声明支持端到端认证（/api/meta features.e2e=false）");
+            }
+            if (meta.MinClientVersion is not null && CompareVersion(P2PClientInfo.ClientVersion, meta.MinClientVersion) < 0)
+            {
+                throw new ClientVersionGateException(426, "CLIENT_VERSION_TOO_OLD", "客户端版本过低，请升级", meta.MinClientVersion);
+            }
+        }
+        catch (AuthTlsPinMismatchException)
+        {
+            throw;
+        }
+        catch (PeerE2eUnavailableException)
+        {
+            throw;
+        }
+        catch (ClientVersionGateException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log?.Invoke($"[identity] /api/meta 检查失败: {ex.Message}");
+        }
         for (int attempt = 0; !ct.IsCancellationRequested; attempt++)
         {
             DeviceIdentityResult result = await RegisterOnceAsync(ct).ConfigureAwait(false);

@@ -24,6 +24,7 @@ public sealed class AgentSettings
     public int DefaultWaitMs { get; set; } = 20_000;
     public int MaxBodyBytes { get; set; } = 64 * 1024;
     public int WsMaxBufferedBytes { get; set; } = 4 * 1024 * 1024;
+    public int MaxWsConnections { get; set; } = 32;
     public int MaxTotalOutputBufferBytes { get; set; } = 8 * 1024 * 1024;
     public int AuditRetentionDays { get; set; } = 90;
     public string AuditDirectory { get; set; } = Path.Combine(

@@ -179,6 +179,7 @@ public sealed class AuthClient : IAsyncDisposable
 
     private readonly ServerEndpoints _endpoints;
     private readonly HttpClient _http;
+    private readonly SemaphoreSlim _sendGate = new(1, 1);
     private int _pinMismatch;
 
     public AuthClient(ServerEndpoints? endpoints = null, HttpMessageHandler? handler = null)
@@ -307,6 +308,11 @@ public sealed class AuthClient : IAsyncDisposable
             {
                 https = tls.TryGetProperty("https", out var h) && h.ValueKind == JsonValueKind.True;
             }
+            string? metaCertPin = tls.ValueKind == JsonValueKind.Object ? GetString(tls, "cert_sha256") : null;
+            if (UsingTls && ok && !string.IsNullOrEmpty(metaCertPin) && !MatchesAnyConfiguredPin(metaCertPin))
+            {
+                throw new AuthTlsPinMismatchException("AUTH_TLS_PIN_MISMATCH: /api/meta 返回的证书指纹与固定指纹不匹配");
+            }
             return new MetaResult
             {
                 Ok = ok,
@@ -318,7 +324,7 @@ public sealed class AuthClient : IAsyncDisposable
                 FeatureE2e = e2e,
                 FeatureDeviceIdentity = deviceIdentity,
                 AuthHttps = https,
-                CertSha256 = tls.ValueKind == JsonValueKind.Object ? GetString(tls, "cert_sha256") : null,
+                CertSha256 = metaCertPin,
             };
         }
         return new MetaResult
@@ -477,19 +483,22 @@ public sealed class AuthClient : IAsyncDisposable
     private async Task<AuthModels> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         ApplyVersionHeaders(request);
-        Interlocked.Exchange(ref _pinMismatch, 0);
-        HttpResponseMessage response;
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        }
-        catch (HttpRequestException ex) when (Volatile.Read(ref _pinMismatch) != 0)
-        {
-            throw new AuthTlsPinMismatchException(
-                $"AUTH_TLS_PIN_MISMATCH: 认证服务 TLS 证书指纹不匹配 ({ex.Message})");
-        }
-        using (response)
-        {
+            Interlocked.Exchange(ref _pinMismatch, 0);
+            HttpResponseMessage response;
+            try
+            {
+                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (Volatile.Read(ref _pinMismatch) != 0)
+            {
+                throw new AuthTlsPinMismatchException(
+                    $"AUTH_TLS_PIN_MISMATCH: 认证服务 TLS 证书指纹不匹配 ({ex.Message})");
+            }
+            using (response)
+            {
             int status = (int)response.StatusCode;
             int? headerRetryAfter = ParseRetryAfterSeconds(response);
             string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -536,6 +545,11 @@ public sealed class AuthClient : IAsyncDisposable
                 model.Error = $"HTTP {status}";
             }
             return model;
+            }
+        }
+        finally
+        {
+            _sendGate.Release();
         }
     }
 
@@ -544,34 +558,42 @@ public sealed class AuthClient : IAsyncDisposable
     private async Task<RawResponse> SendRawAsync(HttpRequestMessage request, CancellationToken ct)
     {
         ApplyVersionHeaders(request);
-        Interlocked.Exchange(ref _pinMismatch, 0);
-        HttpResponseMessage response;
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        }
-        catch (HttpRequestException ex) when (Volatile.Read(ref _pinMismatch) != 0)
-        {
-            throw new AuthTlsPinMismatchException(
-                $"AUTH_TLS_PIN_MISMATCH: 认证服务 TLS 证书指纹不匹配 ({ex.Message})");
-        }
-        using (response)
-        {
-            int status = (int)response.StatusCode;
-            string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(body))
-            {
-                return new RawResponse(status, null, $"HTTP {status}");
-            }
+            Interlocked.Exchange(ref _pinMismatch, 0);
+            HttpResponseMessage response;
             try
             {
-                using var doc = JsonDocument.Parse(body);
-                return new RawResponse(status, doc.RootElement.Clone(), null);
+                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             }
-            catch (JsonException)
+            catch (HttpRequestException ex) when (Volatile.Read(ref _pinMismatch) != 0)
             {
-                return new RawResponse(status, null, $"响应无法解析 (HTTP {status})");
+                throw new AuthTlsPinMismatchException(
+                    $"AUTH_TLS_PIN_MISMATCH: 认证服务 TLS 证书指纹不匹配 ({ex.Message})");
             }
+            using (response)
+            {
+                int status = (int)response.StatusCode;
+                string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(body))
+                {
+                    return new RawResponse(status, null, $"HTTP {status}");
+                }
+                try
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    return new RawResponse(status, doc.RootElement.Clone(), null);
+                }
+                catch (JsonException)
+                {
+                    return new RawResponse(status, null, $"响应无法解析 (HTTP {status})");
+                }
+            }
+        }
+        finally
+        {
+            _sendGate.Release();
         }
     }
 
@@ -615,9 +637,25 @@ public sealed class AuthClient : IAsyncDisposable
         return null;
     }
 
+    private bool MatchesAnyConfiguredPin(string hex)
+    {
+        string actual = hex.Replace(":", string.Empty).Trim().ToLowerInvariant();
+        foreach (string pin in _endpoints.AuthCertSha256Pins)
+        {
+            string normalized = pin.Replace(":", string.Empty).Trim().ToLowerInvariant();
+            if (normalized.Length == actual.Length && normalized.Length > 0 &&
+                CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(actual), Encoding.ASCII.GetBytes(normalized)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public ValueTask DisposeAsync()
     {
         _http.Dispose();
+        _sendGate.Dispose();
         return ValueTask.CompletedTask;
     }
 }

@@ -79,8 +79,8 @@ public sealed class AgentExecClient : IAsyncDisposable
     public Task SendCancelAsync(string jobId, string? reason, CancellationToken ct = default) =>
         SendAsync(new ExecCancel { JobId = jobId, Reason = reason }, ct);
 
-    public Task SendJobStatusQueryAsync(string? jobId, string? idempotencyKey, CancellationToken ct = default) =>
-        SendAsync(new JobStatusQuery { JobId = jobId, IdempotencyKey = idempotencyKey }, ct);
+    public Task SendJobStatusQueryAsync(string? jobId, string? idempotencyKey, string? sessionId = null, CancellationToken ct = default) =>
+        SendAsync(new JobStatusQuery { JobId = jobId, IdempotencyKey = idempotencyKey, SessionId = sessionId }, ct);
 
     public Task SendAdminModeRequestAsync(string? reason, CancellationToken ct = default) =>
         SendAsync(new AdminModeRequest { Reason = reason }, ct);
