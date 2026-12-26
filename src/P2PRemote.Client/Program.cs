@@ -3,6 +3,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
+using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
 using P2PRemote.Session.Lan;
 using P2PRemote.Transport;
@@ -56,6 +57,10 @@ internal static class Program
                     return await RunInputClientAsync(ParseArgs(args.Skip(1)));
                 case "agent":
                     return await RunAgentAsync(ParseArgs(args.Skip(1)));
+                case "host-setup":
+                    return await RunHostSetupAsync(ParseArgs(args.Skip(1)));
+                case "guest-e2e":
+                    return await RunGuestE2EAsync(ParseArgs(args.Skip(1)));
                 default:
                     Console.Error.WriteLine($"未知命令: {args[0]}");
                     PrintUsage();
@@ -147,6 +152,19 @@ internal static class Program
                         --no-input（禁用输入注入） --no-video（仅输入注入，用于短测）
                         --direct-port 47830 --direct-bind 127.0.0.1（本地直连测试，不经打洞/中继）
                         --once --seconds 0
+              P2PRemote.Client host-setup --config <host.json> --user <账号> --password <账号密码> [--register]
+                                          [--connection-password <连接密码>] [--name <设备名>]
+                                          [--auth host:port] [--punch host:port] [--relay host:port]
+                  绑定被控端设备身份（登录/注册账号 → 复用或创建设备 → 同步连接密码 → 保存 host.json）。
+
+              P2PRemote.Client guest-e2e --config <guest.json> --target <9位设备码> [--password <连接密码>]
+                                         [--seconds 2] [--software-decode] [--echo-port N]
+                                         [--expect-clipboard <文本>] [--no-clipboard] [--no-files]
+                                         [--no-portmap] [--no-input] [--no-display]
+                                         [--lan] [--no-lan] [--lan-bind IP] [--lan-peer ip:port]
+                                         [--auth host:port] [--punch host:port] [--relay host:port]
+                  控制端端到端校验：建立 ARQ 会话 → 视频解码/渲染计数 → 剪贴板 → 文件上传下载 →
+                  端口映射回显（需被控端 --test-echo-port）→ 输入事件（信道 2）→ 显示控制 get_state。
             """);
     }
 
@@ -176,6 +194,233 @@ internal static class Program
 
     private static int GetInt(Dictionary<string, string?> args, string name, int defaultValue) =>
         args.TryGetValue(name, out var v) && int.TryParse(v, out int parsed) ? parsed : defaultValue;
+
+    private static string? GetOpt(Dictionary<string, string?> args, string name) =>
+        args.TryGetValue(name, out string? value) && !string.IsNullOrEmpty(value) ? value : null;
+
+    private static bool TrySplitHostPort(string text, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+        int idx = text.LastIndexOf(':');
+        if (idx <= 0 || idx == text.Length - 1 || !int.TryParse(text[(idx + 1)..], out port))
+        {
+            return false;
+        }
+        host = text[..idx].Trim('[', ']');
+        return !string.IsNullOrEmpty(host) && port is > 0 and <= 65535;
+    }
+
+    private static void ApplyEndpointOverrides(HostConfig config, Dictionary<string, string?> args)
+    {
+        if (GetOpt(args, "--auth") is string auth && TrySplitHostPort(auth, out string ah, out int ap))
+        {
+            config.AuthHost = ah;
+            config.AuthPort = ap;
+        }
+        if (GetOpt(args, "--punch") is string punch && TrySplitHostPort(punch, out string ph, out int pp))
+        {
+            config.PunchHost = ph;
+            config.PunchPort = pp;
+        }
+        if (GetOpt(args, "--relay") is string relay && TrySplitHostPort(relay, out string rh, out int rp))
+        {
+            config.RelayHost = rh;
+            config.RelayPort = rp;
+        }
+    }
+
+    private static async Task<int> RunHostSetupAsync(Dictionary<string, string?> args)
+    {
+        string? configPath = GetOpt(args, "--config");
+        string user = GetOpt(args, "--user") ?? throw new ArgumentException("缺少参数 --user");
+        string password = GetOpt(args, "--password") ?? throw new ArgumentException("缺少参数 --password");
+        string? connectionPassword = GetOpt(args, "--connection-password") ?? GetOpt(args, "--device-password");
+        bool register = HasFlag(args, "--register");
+        var store = new HostConfigStore(configPath);
+        HostConfig config = store.Load();
+        if (GetOpt(args, "--name") is string name)
+        {
+            config.DeviceName = name;
+        }
+        ApplyEndpointOverrides(config, args);
+        Console.WriteLine($"HOST_SETUP_START config={store.FilePath} user={user} register={register}");
+        HostProvisionResult result = await HostProvisioner.ProvisionAsync(
+            config,
+            store,
+            user,
+            password,
+            connectionPassword,
+            register,
+            config.BuildEndpoints(),
+            msg => Console.WriteLine(msg));
+        if (!result.Ok)
+        {
+            Console.WriteLine($"HOST_SETUP FAIL {result.Error}");
+            return 1;
+        }
+        Console.WriteLine($"HOST_SETUP PASS device_id={config.DeviceId} username={config.Username} config={store.FilePath} password_set={!string.IsNullOrEmpty(config.ConnectionPassword)}");
+        return 0;
+    }
+
+    private static LanDirectOptions? BuildGuestLanOptions(HostConfig config, HostConfigStore store, Dictionary<string, string?> args, Action<string> log)
+    {
+        bool enabled = config.LanMode switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => LanNetworkProfile.IsLanEnabledByDefault(LanNetworkProfile.Detect()),
+        };
+        if (HasFlag(args, "--lan"))
+        {
+            enabled = true;
+        }
+        if (HasFlag(args, "--no-lan"))
+        {
+            enabled = false;
+        }
+        if (!enabled)
+        {
+            return null;
+        }
+        string bindText = GetOpt(args, "--lan-bind") ?? "0.0.0.0";
+        if (!IPAddress.TryParse(bindText, out IPAddress? bind))
+        {
+            bind = IPAddress.Any;
+        }
+        int port = GetInt(args, "--lan-port", config.LanPort);
+        var extra = new List<IPEndPoint>();
+        foreach (string item in config.LanExtraDiscovery)
+        {
+            if (IPEndPoint.TryParse(item, out IPEndPoint? ep) && ep is not null)
+            {
+                extra.Add(ep);
+            }
+        }
+        if (GetOpt(args, "--lan-peer") is string peerText && IPEndPoint.TryParse(peerText, out IPEndPoint? peer) && peer is not null)
+        {
+            extra.Add(peer);
+        }
+        LanIdentity identity = LanIdentity.LoadOrCreate(Path.Combine(store.DirectoryPath, "lan_identity.json"), config.DeviceId);
+        log($"[lan] 控制端 LAN 已启用 bind={bind}:{port} policy={config.LanAdmissionPolicy} extra={extra.Count}");
+        return new LanDirectOptions
+        {
+            Enabled = true,
+            BindAddress = bind,
+            Port = port,
+            AdmissionPolicy = LanAdmissionPolicyNames.Parse(config.LanAdmissionPolicy),
+            Identity = identity,
+            TrustStore = new LanTrustStore(Path.Combine(store.DirectoryPath, "lan_trust.json")),
+            Cache = new LanPeerCache(),
+            AccountToken = string.IsNullOrEmpty(config.AccountToken) ? null : config.AccountToken,
+            DeviceName = config.DeviceName,
+            ExtraDiscoveryEndpoints = extra,
+            IncludeLoopbackInterfaces = HasFlag(args, "--lan-loopback") || config.LanIncludeLoopbackInterfaces,
+        };
+    }
+
+    private static async Task<int> RunGuestE2EAsync(Dictionary<string, string?> args)
+    {
+        string? configPath = GetOpt(args, "--config");
+        var store = new HostConfigStore(configPath);
+        HostConfig config = store.Load();
+        if (GetOpt(args, "--device-id") is string did)
+        {
+            config.DeviceId = did;
+        }
+        if (GetOpt(args, "--device-secret") is string dsec)
+        {
+            config.DeviceSecret = dsec;
+        }
+        if (GetOpt(args, "--token") is string token)
+        {
+            config.AccountToken = token;
+        }
+        string target = GetOpt(args, "--target") ?? throw new ArgumentException("缺少参数 --target");
+        string? password = GetOpt(args, "--password");
+        ApplyEndpointOverrides(config, args);
+        if (string.IsNullOrEmpty(config.DeviceId) || string.IsNullOrEmpty(config.DeviceSecret))
+        {
+            Console.Error.WriteLine("GUEST_E2E FAIL 缺少控制端设备凭证（--config 或 --device-id/--device-secret）");
+            return 1;
+        }
+        ServerEndpoints endpoints = config.BuildEndpoints();
+        int seconds = GetInt(args, "--seconds", 2);
+        int echoPort = GetInt(args, "--echo-port", 0);
+        bool softwareDecode = HasFlag(args, "--software-decode");
+        bool checkClipboard = !HasFlag(args, "--no-clipboard");
+        bool checkFiles = !HasFlag(args, "--no-files");
+        bool checkInput = !HasFlag(args, "--no-input");
+        bool checkDisplay = !HasFlag(args, "--no-display");
+        bool checkPortMap = echoPort > 0 && !HasFlag(args, "--no-portmap");
+        string? expectClipboard = GetOpt(args, "--expect-clipboard");
+        int timeoutSeconds = GetInt(args, "--timeout", 90);
+        string path = "unknown";
+        Action<string> log = msg =>
+        {
+            Console.WriteLine("LOG " + msg);
+            Console.Out.Flush();
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        LanDirectOptions? lanOptions = BuildGuestLanOptions(config, store, args, log);
+        await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, lan: lanOptions);
+        ArqConnection? conn = null;
+        try
+        {
+            conn = await negotiator.ConnectAsync(config.DeviceId, config.DeviceSecret, target, password, cts.Token);
+            path = negotiator.LastPath ?? "unknown";
+            Console.WriteLine($"GUEST_CONNECTED path={path} same_owner={negotiator.LastSameOwner?.ToString() ?? "未知"} auth={negotiator.LastAuthMode ?? "未知"}");
+            Console.Out.Flush();
+
+            await using var decoder = new MftH264Decoder(!softwareDecode, log);
+            var renderer = new NullVideoRenderer();
+            var probe = new RemoteSessionProbe(new RemoteSessionProbeOptions
+            {
+                Connection = conn,
+                LocalDeviceId = config.DeviceId,
+                Decoder = decoder,
+                Renderer = renderer,
+                SameAccount = negotiator.LastSameOwner ?? false,
+                CheckClipboard = checkClipboard,
+                CheckFiles = checkFiles,
+                CheckPortMap = checkPortMap,
+                CheckInput = checkInput,
+                CheckDisplay = checkDisplay,
+                EchoPort = echoPort,
+                ExpectedHostClipboardText = expectClipboard,
+                HoldSeconds = seconds,
+                Log = log,
+            });
+            RemoteSessionProbeResult result = await probe.RunAsync(cts.Token);
+            Console.WriteLine($"GUEST_E2E_VIDEO frames_rendered={result.FramesRendered} received={result.Video?.FramesReceived ?? 0} decoded={result.Video?.FramesDecoded ?? 0} errors={result.Video?.DecodeErrors ?? 0} decoder={result.Video?.Decoder} hw={result.Video?.HardwareDecoder} fps={result.Video?.Fps:F1}");
+            Console.WriteLine($"GUEST_E2E_CHECKS clipboard_sent={result.ClipboardSent} clipboard_received={result.ClipboardReceivedExpected} file_list={result.FileListOk} file_roundtrip={result.FileRoundTripOk} file_entries={result.FileEntries} portmap={result.PortMappingOk} input_sent={result.InputEventsSent} display={result.DisplayStateOk}");
+            if (result.DisplaySummary is not null)
+            {
+                Console.WriteLine($"GUEST_E2E_DISPLAY {result.DisplaySummary}");
+            }
+            if (result.Error is not null)
+            {
+                Console.WriteLine($"GUEST_E2E_ERROR {result.Error}");
+            }
+            Console.WriteLine(result.Ok ? $"GUEST_E2E_RESULT PASS path={path}" : $"GUEST_E2E_RESULT FAIL path={path}");
+            Console.Out.Flush();
+            return result.Ok ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"GUEST_E2E_RESULT FAIL path={path} {ex.GetType().Name}: {ex.Message}");
+            Console.Out.Flush();
+            return 1;
+        }
+        finally
+        {
+            if (conn is not null)
+            {
+                await conn.DisposeAsync();
+            }
+        }
+    }
 
     private static async Task<int> RunCaptureTestAsync(Dictionary<string, string?> args)
     {

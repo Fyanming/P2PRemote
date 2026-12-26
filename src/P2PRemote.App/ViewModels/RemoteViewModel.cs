@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -37,11 +38,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private static readonly string[] QualityNames = { "自动", "流畅", "高清", "真彩" };
     private static readonly string[] QualityDetails = { "按带宽调节", "低码率", "高码率", "4:4:4 采样" };
 
+    private static readonly long ClockOrigin = Stopwatch.GetTimestamp();
+
     private readonly RemoteRequest _request;
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
     private readonly DispatcherTimer _hideTimer;
+    private readonly DispatcherTimer _waitTimer;
+    private readonly SemaphoreSlim _cleanupGate = new(1, 1);
 
     private CancellationTokenSource? _cts;
     private ArqConnection? _connection;
@@ -50,6 +55,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private RemoteSessionController? _controller;
     private Task? _runTask;
     private Task? _monitorTask;
+    private FirstFrameWaitStateMachine? _waitMachine;
+    private FirstFrameWaitState? _lastPublishedWaitState;
+    private int _attemptId;
+    private bool _retryInProgress;
     private bool _started;
     private bool _disposed;
 
@@ -147,6 +156,17 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
         _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _hideTimer.Tick += (_, _) => OnHideTimerTick();
+        _waitTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        _waitTimer.Tick += (_, _) => OnWaitTimerTick();
+
+        Wait = new FirstFrameWaitViewModel(
+            DeviceName,
+            DeviceCodeText,
+            DeviceInitial,
+            BackdropWallpaperUri,
+            ContinueWaiting,
+            RetryAsync,
+            CancelWaiting);
 
         ToggleControlCenterCommand = new RelayCommand(ToggleControlCenter);
         OpenSubmenuCommand = new RelayCommand(p =>
@@ -163,7 +183,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         MinimizeCommand = new RelayCommand(() => RequestMinimize?.Invoke());
         CloseCommand = new RelayCommand(() => RequestClose?.Invoke());
         DisconnectCommand = new RelayCommand(() => RequestClose?.Invoke());
-        RetryCommand = new AsyncRelayCommand(RetryAsync, () => !IsConnecting);
+        RetryCommand = new AsyncRelayCommand(RetryAsync, () => !IsConnecting && !_retryInProgress);
         SetControlModeCommand = new RelayCommand(() => SetMode(viewOnly: false));
         SetViewModeCommand = new RelayCommand(() => SetMode(viewOnly: true));
         TogglePauseControlCommand = new RelayCommand(TogglePauseControl);
@@ -211,7 +231,23 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public bool SuppressAutoStart { get; set; }
 
     public ToastService Toast => _toast;
-    public string DeviceName => _request.Device.DisplayName;
+    public FirstFrameWaitViewModel Wait { get; }
+    public string DeviceName => string.IsNullOrWhiteSpace(_request.Device.DisplayName)
+        ? $"设备 {DeviceCodeSuffix}"
+        : _request.Device.DisplayName;
+    public string DeviceInitial => string.IsNullOrEmpty(DeviceName) ? "P" : DeviceName[..1];
+    private string DeviceCodeSuffix
+    {
+        get
+        {
+            string digits = new(_request.Device.DeviceId.Where(char.IsDigit).ToArray());
+            if (digits.Length >= 4)
+            {
+                return digits[^4..];
+            }
+            return string.IsNullOrEmpty(_request.Device.DeviceId) ? "----" : _request.Device.DeviceId;
+        }
+    }
     public string DeviceCodeText => DeviceModel.FormatDeviceCode(_request.Device.DeviceId);
     public string FailureContextText => $"目标设备码：{DeviceCodeText}   ·   本机：{SessionUser}";
     public bool IsAssist => _request.IsAssist;
@@ -224,8 +260,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public string ModeStatusText => IsViewOnly ? "仅观看 · 只读模式" : IsInputPaused ? "鼠标控制 · 已暂停" : "鼠标控制 · 输入已开启";
 
     public bool IsInputPaused => _isInputPaused;
+    public bool IsStreaming => _waitMachine?.State == FirstFrameWaitState.Streaming;
+    public bool IsWaitActive => _waitMachine is { IsOverlayVisible: true };
+    public bool IsTimedOut => _waitMachine?.State == FirstFrameWaitState.TimedOut;
+    public bool IsRetrying => _retryInProgress;
     public bool CanPauseControl => IsConnected && !IsFailed && IsControlMode;
-    public bool CanSendInput => IsConnected && !IsFailed && IsControlMode && !IsInputPaused && _inputController is not null;
+    public bool CanSendInput => IsConnected && !IsFailed && IsControlMode && !IsInputPaused
+        && _inputController is not null && HasVideoFrame && IsStreaming;
     public bool IsInputActive => CanSendInput;
 
     public string PauseControlText => IsInputPaused ? "恢复控制" : "暂停控制";
@@ -356,6 +397,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (SetProperty(ref _hasVideoFrame, value))
             {
                 NotifyConnectionFlags();
+                UpdateInputGate();
             }
         }
     }
@@ -373,9 +415,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     }
 
     public bool ShowBackdrop => !ShowVideoSurface;
-    public bool ShowConnectingOverlay => IsConnecting && !IsFailed;
-    public bool ShowWaitingVideoOverlay => IsConnected && !HasVideoFrame && string.IsNullOrEmpty(RenderErrorText);
-    public bool ShowFailedOverlay => IsFailed;
+    public bool ShowFailedOverlay => IsFailed && string.IsNullOrEmpty(RenderErrorText);
     public bool ShowRenderError => !string.IsNullOrEmpty(RenderErrorText);
 
     public string StatusText
@@ -1113,13 +1153,37 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         await StartCoreAsync().ConfigureAwait(true);
     }
 
-    private async Task StartCoreAsync()
+    private static TimeSpan Now() => Stopwatch.GetElapsedTime(ClockOrigin);
+
+    private int BeginAttempt(string initialDetail)
+    {
+        int attemptId = Interlocked.Increment(ref _attemptId);
+        var machine = new FirstFrameWaitStateMachine();
+        machine.Start(Now(), initialDetail);
+        _waitMachine = machine;
+        _waitTimer.Start();
+        PublishWaitState(attemptId);
+        return attemptId;
+    }
+
+    private bool IsAttemptCurrent(int attemptId) => !_disposed && attemptId == _attemptId;
+
+    private async Task StartCoreAsync(bool reuseAttempt = false)
     {
         if (_disposed)
         {
             return;
         }
-        ResetTransientState();
+        int attemptId;
+        if (!reuseAttempt)
+        {
+            ResetTransientState();
+            attemptId = BeginAttempt("正在准备连接…");
+        }
+        else
+        {
+            attemptId = _attemptId;
+        }
         var cts = new CancellationTokenSource();
         _cts = cts;
         var ct = cts.Token;
@@ -1127,18 +1191,26 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         var session = _auth.Session;
         if (session is null || string.IsNullOrEmpty(session.DeviceId) || string.IsNullOrEmpty(session.DeviceSecret))
         {
-            SetFailed("本机设备未注册", "当前账号缺少本机设备凭证，无法向打洞服务登记。", "请返回设备列表重新登录或刷新设备列表。");
+            const string title = "本机设备未注册";
+            const string message = "当前账号缺少本机设备凭证，无法向打洞服务登记。";
+            const string hint = "请返回设备列表重新登录或刷新设备列表。";
+            FailWaitAttempt(attemptId, title, message, hint);
+            SetFailed(title, message, hint);
             return;
         }
 
         IsConnecting = true;
-        StatusText = "正在建立 P2P 直连…";
+        StatusText = "正在准备连接";
         HandleLog("[ui] 正在向打洞服务登记本机设备…");
 
         try
         {
             LanDirectOptions? lanOptions = BuildLanOptions(session);
-            var negotiator = new ConnectionNegotiator(log: HandleLog, lan: lanOptions);
+            int capturedAttempt = attemptId;
+            var negotiator = new ConnectionNegotiator(
+                log: HandleLog,
+                lan: lanOptions,
+                onProgress: progress => OnUi(() => ApplyConnectionProgress(capturedAttempt, progress)));
             var conn = await negotiator.ConnectAsync(
                 session.DeviceId,
                 session.DeviceSecret,
@@ -1146,7 +1218,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 _request.ConnectionPassword,
                 ct).ConfigureAwait(true);
 
-            if (_disposed || ct.IsCancellationRequested)
+            if (_disposed || ct.IsCancellationRequested || attemptId != _attemptId)
             {
                 await conn.DisposeAsync().ConfigureAwait(false);
                 return;
@@ -1154,13 +1226,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
             _connection = conn;
             _sameAccount = negotiator.LastSameOwner ?? !_request.IsAssist;
+            ConnectionPath path = negotiator.LastPathKind != ConnectionPath.Unknown
+                ? negotiator.LastPathKind
+                : ConnectionPathExtensions.FromLastPath(negotiator.LastPath);
             _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, true);
-            if (ConnectionTypeText == "连接中")
-            {
-                ConnectionTypeText = "已连接";
-            }
+            ConnectionTypeText = path.ToConnectionTypeText();
+            AdvanceWaitState(capturedAttempt, machine =>
+                machine.TransportConnected(path, _sameAccount, negotiator.LastAuthMode, Now()));
             IsConnecting = false;
             IsConnected = true;
+            // 覆盖窗口完全不透明且位于原生子窗口之上：ARQ 建立后即预显示视频子窗口，
+            // 使首帧 Present 面向可见 HWND，避免隐藏 HWND Present 后显示出现黑帧。
+            ShowVideoSurface = true;
             StatusText = "已连接，等待视频流…";
             HandleLog($"[ui] ARQ 会话已建立，会话号 0x{conn.SessionId:X8}，开始协商视频流");
             StartFeatureModules(conn, session.DeviceId, ct);
@@ -1171,20 +1248,32 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             };
             _inputRunTask = Task.Run(() => _inputController.RunAsync(ct), CancellationToken.None);
             UpdateInputGate();
-            HandleLog("[ui] 输入信道就绪：信道 2（控制模式下捕获键鼠并注入被控端）");
+            HandleLog("[ui] 输入信道就绪：信道 2（首帧呈现并淡出完成后启用键鼠注入）");
 
             _decoder = new MftH264Decoder(_settings.Current.HardwareAcceleration, HandleLog);
-            _renderer = new RemoteVideoRenderer(() => VideoHwnd, OnFirstVideoFrame, OnRenderError);
-            _controller = new RemoteSessionController(conn, _decoder, _renderer, HandleLog);
+            var renderer = new RemoteVideoRenderer(
+                () => VideoHwnd,
+                (width, height) => OnFirstFramePresented(capturedAttempt, width, height),
+                (width, height) => OnFrameSizeChanged(capturedAttempt, width, height),
+                message => OnRenderError(capturedAttempt, message));
+            _renderer = renderer;
+            var controller = new RemoteSessionController(
+                conn,
+                _decoder,
+                renderer,
+                HandleLog,
+                helloTimeout: Timeout.InfiniteTimeSpan);
+            _controller = controller;
+            controller.HostHelloReceived += hello => OnUi(() => ApplyHostHello(capturedAttempt, hello));
 
             _runTask = Task.Run(async () =>
             {
                 try
                 {
-                    await _controller.RunAsync(ct).ConfigureAwait(false);
+                    await controller.RunAsync(ct).ConfigureAwait(false);
                     if (!ct.IsCancellationRequested)
                     {
-                        OnUi(() => OnSessionEnded("会话已结束", "被控端已断开连接或视频流已结束。", "可点击「重试」重新连接，或返回设备列表。"));
+                        OnUi(() => OnSessionEnded(capturedAttempt, "会话已结束", "被控端已断开连接或视频流已结束。", "可点击「重试」重新连接，或返回设备列表。"));
                     }
                 }
                 catch (OperationCanceledException)
@@ -1194,12 +1283,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 {
                     if (!ct.IsCancellationRequested)
                     {
-                        OnUi(() => OnSessionEnded("会话异常", ex.Message, "视频流传输中断，可尝试重试。"));
+                        OnUi(() => OnSessionEnded(capturedAttempt, "会话异常", ex.Message, "视频流传输中断，可尝试重试。"));
                     }
                 }
             }, CancellationToken.None);
 
-            _monitorTask = MonitorAsync(ct);
+            _monitorTask = MonitorAsync(capturedAttempt, ct);
             RestartHideTimer();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1207,11 +1296,164 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            if (!ct.IsCancellationRequested)
+            if (!ct.IsCancellationRequested && !_disposed && attemptId == _attemptId)
             {
-                HandleConnectError(ex);
+                HandleConnectError(attemptId, ex);
             }
         }
+    }
+
+    private void ApplyConnectionProgress(int attemptId, ConnectionProgress progress)
+    {
+        if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
+        {
+            return;
+        }
+        _waitMachine.ReportProgress(progress);
+        PublishWaitState(attemptId);
+    }
+
+    private void ApplyHostHello(int attemptId, ControlMessage hello)
+    {
+        if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
+        {
+            return;
+        }
+        if (_waitMachine.State is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut)
+        {
+            _waitMachine.HostHelloReceived(hello.Width, hello.Height, hello.Fps, hello.Encoder, hello.Hardware, hello.Reason);
+            PublishWaitState(attemptId);
+        }
+        if (!string.IsNullOrEmpty(hello.Encoder))
+        {
+            HostEncoderText = $"{hello.Encoder}{(hello.Hardware == true ? " · 硬件" : " · 软件")}";
+            string size = hello.Width is > 0 && hello.Height is > 0 ? $" · {hello.Width}×{hello.Height}" : string.Empty;
+            Wait.SetHostInfo($"编码器：{HostEncoderText}{size}");
+        }
+    }
+
+    private void AdvanceWaitState(int attemptId, Action<FirstFrameWaitStateMachine> action)
+    {
+        if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
+        {
+            return;
+        }
+        action(_waitMachine);
+        PublishWaitState(attemptId);
+    }
+
+    private void PublishWaitState(int attemptId)
+    {
+        if (_waitMachine is null || attemptId != _attemptId)
+        {
+            return;
+        }
+        FirstFrameWaitSnapshot snapshot = _waitMachine.Snapshot;
+        Wait.Apply(attemptId, snapshot);
+        FirstFrameWaitState state = snapshot.State;
+        bool stateChanged = _lastPublishedWaitState != state;
+        _lastPublishedWaitState = state;
+        if (stateChanged)
+        {
+            OnPropertyChanged(nameof(IsStreaming));
+            OnPropertyChanged(nameof(IsWaitActive));
+            OnPropertyChanged(nameof(IsTimedOut));
+            NotifyConnectionFlags();
+        }
+        if (state is FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut)
+        {
+            if (!_waitTimer.IsEnabled)
+            {
+                _waitTimer.Start();
+            }
+        }
+        else
+        {
+            _waitTimer.Stop();
+        }
+        if (stateChanged)
+        {
+            if (state == FirstFrameWaitState.Streaming)
+            {
+                UpdateInputGate();
+                RestartHideTimer();
+            }
+            else if (state is FirstFrameWaitState.Fading or FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled)
+            {
+                UpdateInputGate();
+            }
+        }
+    }
+
+    private void OnWaitTimerTick()
+    {
+        if (_disposed || _waitMachine is null)
+        {
+            _waitTimer.Stop();
+            return;
+        }
+        int attemptId = _attemptId;
+        _waitMachine.Tick(Now());
+        PublishWaitState(attemptId);
+        if (_waitMachine.State is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
+        {
+            _waitTimer.Stop();
+        }
+    }
+
+    private void ContinueWaiting()
+    {
+        if (_disposed || _waitMachine is null || _waitMachine.State != FirstFrameWaitState.TimedOut)
+        {
+            return;
+        }
+        int attemptId = _attemptId;
+        _waitMachine.ContinueWaiting();
+        HandleLog("[ui] 用户选择继续等待首帧（不重连、不重置耗时）");
+        PublishWaitState(attemptId);
+    }
+
+    private void CancelWaiting()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        // Fading（首帧已 Present、240ms 淡出中）不可取消/关窗（M2）：命令 CanExecute 与编排双重门控。
+        if (_waitMachine is not { State: FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
+            or FirstFrameWaitState.TimedOut })
+        {
+            return;
+        }
+        int attemptId = _attemptId;
+        _waitMachine.Cancel();
+        PublishWaitState(attemptId);
+        HandleLog("[ui] 用户取消等待首帧，关闭远控窗口");
+        RequestClose?.Invoke();
+    }
+
+    private void FailWaitAttempt(int attemptId, string title, string message, string hint)
+    {
+        if (_waitMachine is null || attemptId != _attemptId)
+        {
+            return;
+        }
+        _waitMachine.Fail(title, message, hint);
+        PublishWaitState(attemptId);
+    }
+
+    public void CompleteWaitFade(int attemptId)
+    {
+        if (_disposed || attemptId != _attemptId || _waitMachine is null)
+        {
+            return;
+        }
+        if (_waitMachine.State != FirstFrameWaitState.Fading)
+        {
+            return;
+        }
+        _waitMachine.FadeCompleted();
+        PublishWaitState(attemptId);
     }
 
     private LanDirectOptions? BuildLanOptions(AccountSession session)
@@ -1252,20 +1494,42 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     private async Task RetryAsync()
     {
-        if (IsConnecting)
+        if (_disposed || _retryInProgress)
         {
             return;
         }
-        await CleanupSessionAsync().ConfigureAwait(true);
-        if (_disposed)
+        _retryInProgress = true;
+        OnPropertyChanged(nameof(IsRetrying));
+        Wait.SetRetrying(true);
+        RetryCommand.RaiseCanExecuteChanged();
+        try
         {
-            return;
+            HandleLog("[ui] 断开重试：立即显示等待画面，清理旧连接后完整重建");
+            // 点击后立即进入新的等待尝试（新 t0/新 AttemptId），旧回调按 AttemptId 丢弃；随后完整清理旧资源并重新取票/选路。
+            ResetTransientState();
+            int attemptId = BeginAttempt("正在重试连接…");
+            await CleanupSessionAsync().ConfigureAwait(true);
+            if (_disposed || attemptId != _attemptId)
+            {
+                return;
+            }
+            await StartCoreAsync(reuseAttempt: true).ConfigureAwait(true);
         }
-        await StartCoreAsync().ConfigureAwait(true);
+        finally
+        {
+            _retryInProgress = false;
+            OnPropertyChanged(nameof(IsRetrying));
+            Wait.SetRetrying(false);
+            RetryCommand.RaiseCanExecuteChanged();
+        }
     }
 
     private void ResetTransientState()
     {
+        _waitTimer.Stop();
+        _waitMachine = null;
+        _lastPublishedWaitState = null;
+        Wait.SetHostInfo(string.Empty);
         IsFailed = false;
         IsConnecting = false;
         IsConnected = false;
@@ -1309,8 +1573,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(DisplaySummary));
     }
 
-    private void HandleConnectError(Exception ex)
+    private void HandleConnectError(int attemptId, Exception ex)
     {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
         string title;
         string message;
         string hint;
@@ -1384,14 +1652,20 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
 
         HandleLog($"[错误] {ex.GetType().Name}: {ex.Message}");
+        FailWaitAttempt(attemptId, title, message, hint);
         SetFailed(title, message, hint);
     }
 
-    private void OnSessionEnded(string title, string message, string hint)
+    private void OnSessionEnded(int attemptId, string title, string message, string hint)
     {
-        if (_disposed)
+        if (!IsAttemptCurrent(attemptId))
         {
             return;
+        }
+        if (_waitMachine is { IsOverlayVisible: true })
+        {
+            _waitMachine.Fail(title, message, hint);
+            PublishWaitState(attemptId);
         }
         IsConnected = false;
         HasVideoFrame = false;
@@ -1417,13 +1691,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsChromeVisible = true;
         _hideTimer.Stop();
         NotifyConnectionFlags();
+        UpdateInputGate();
     }
 
-    private void OnFirstVideoFrame(int width, int height)
+    private void OnFirstFramePresented(int attemptId, int width, int height)
     {
         OnUi(() =>
         {
-            if (_disposed)
+            if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
+            {
+                return;
+            }
+            if (_waitMachine.State is FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled or FirstFrameWaitState.Streaming)
             {
                 return;
             }
@@ -1436,27 +1715,62 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             NotifyDisplayChanged();
             OnPropertyChanged(nameof(ResolutionHeaderText));
             OnPropertyChanged(nameof(DisplaySummary));
+            _waitMachine.FirstFramePresented(Now());
+            PublishWaitState(attemptId);
         });
     }
 
-    private void OnRenderError(string message)
+    private void OnFrameSizeChanged(int attemptId, int width, int height)
     {
         OnUi(() =>
         {
-            if (_disposed)
+            if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
             {
                 return;
             }
+            if (_waitMachine.State is FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled)
+            {
+                return;
+            }
+            _hostWidth = width;
+            _hostHeight = height;
+            HasVideoFrame = true;
+            ResolutionChipText = $"{width}×{height}";
+            NotifyDisplayChanged();
+            OnPropertyChanged(nameof(ResolutionHeaderText));
+            OnPropertyChanged(nameof(DisplaySummary));
+        });
+    }
+
+    private void OnRenderError(int attemptId, string message)
+    {
+        OnUi(() =>
+        {
+            if (!IsAttemptCurrent(attemptId))
+            {
+                return;
+            }
+            bool preFirstFrame = _waitMachine is { IsOverlayVisible: true };
             RenderErrorText = message;
             HasVideoFrame = false;
             ShowVideoSurface = false;
             StatusText = "视频渲染不可用";
             HandleLog($"[渲染] D3D11 视频表面初始化/渲染失败: {message}");
             _toast.Show($"视频渲染不可用：{message}", ToastKind.Error, 3600);
+            if (preFirstFrame && _waitMachine is not null)
+            {
+                _waitMachine.Fail("视频渲染不可用", message, "请检查显卡驱动与 D3D11 可用性，或点击重试。");
+                PublishWaitState(attemptId);
+            }
+            IsConnecting = false;
+            IsConnected = false;
+            IsFailed = true;
+            NotifyConnectionFlags();
+            UpdateInputGate();
         });
     }
 
-    private async Task MonitorAsync(CancellationToken ct)
+    private async Task MonitorAsync(int attemptId, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -1487,7 +1801,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             var hello = controller?.HostHello;
             OnUi(() =>
             {
-                if (_disposed)
+                if (!IsAttemptCurrent(attemptId))
                 {
                     return;
                 }
@@ -1537,18 +1851,6 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (Logs.Count > 200)
             {
                 Logs.RemoveAt(0);
-            }
-            if (message.Contains("LAN 直连成功", StringComparison.Ordinal))
-            {
-                ConnectionTypeText = "局域网直连";
-            }
-            else if (message.Contains("打洞成功", StringComparison.Ordinal) || message.Contains("建立直连 ARQ", StringComparison.Ordinal))
-            {
-                ConnectionTypeText = "P2P 直连";
-            }
-            else if (message.Contains("回退中继", StringComparison.Ordinal) || message.Contains("使用中继", StringComparison.Ordinal) || message.Contains("中继会话就绪", StringComparison.Ordinal))
-            {
-                ConnectionTypeText = "中继转发";
             }
         });
     }
@@ -1637,7 +1939,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         var controller = _inputController;
         if (controller is not null)
         {
-            controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly);
+            // 首帧门控：只有首帧已 Present、覆盖层淡出完成进入 Streaming 后才启用输入注入。
+            controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly && HasVideoFrame && IsStreaming);
             controller.SetPaused(_isInputPaused);
         }
         NotifyInputState();
@@ -1730,7 +2033,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private void RestartHideTimer()
     {
         _hideTimer.Stop();
-        if (IsConnected && !IsFailed)
+        // 等待首帧/超时/淡出期间不启动工具栏自动隐藏，保证顶栏关闭/控制中心可用；进入 Streaming 后才恢复 2.2s 隐藏。
+        if (IsConnected && !IsFailed && IsStreaming)
         {
             _hideTimer.Start();
         }
@@ -1743,13 +2047,14 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
-        if (IsPinned || IsControlCenterOpen || IsPlaceholderOpen || IsShortcutsOpen || !IsConnected || IsFailed)
+        bool canAutoHideSession = IsConnected && !IsFailed && IsStreaming;
+        if (IsPinned || IsControlCenterOpen || IsPlaceholderOpen || IsShortcutsOpen || !canAutoHideSession)
         {
-            if (IsConnected && !IsFailed && !IsPinned && !IsControlCenterOpen && !IsPlaceholderOpen && !IsShortcutsOpen)
+            if (canAutoHideSession && !IsPinned && !IsControlCenterOpen && !IsPlaceholderOpen && !IsShortcutsOpen)
             {
                 return;
             }
-            if (IsConnected && !IsFailed)
+            if (canAutoHideSession)
             {
                 _hideTimer.Start();
             }
@@ -1762,8 +2067,6 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     private void NotifyConnectionFlags()
     {
-        OnPropertyChanged(nameof(ShowConnectingOverlay));
-        OnPropertyChanged(nameof(ShowWaitingVideoOverlay));
         OnPropertyChanged(nameof(ShowFailedOverlay));
         OnPropertyChanged(nameof(ShowRenderError));
         OnPropertyChanged(nameof(ShowBackdrop));
@@ -1832,6 +2135,20 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     }
 
     private async Task CleanupSessionAsync()
+    {
+        // 清理串行化：DisposeAsync 与 RetryAsync 共享同一门，避免重复 dispose/并发操作连接与任务。
+        await _cleanupGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await CleanupSessionCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _cleanupGate.Release();
+        }
+    }
+
+    private async Task CleanupSessionCoreAsync()
     {
         _hideTimer.Stop();
         var inputController = _inputController;
@@ -2615,6 +2932,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         _disposed = true;
         _hideTimer.Stop();
+        _waitTimer.Stop();
+        try
+        {
+            _waitMachine?.Cancel();
+            if (_waitMachine is not null)
+            {
+                Wait.Apply(_attemptId, _waitMachine.Snapshot);
+            }
+        }
+        catch
+        {
+        }
         await CleanupSessionAsync().ConfigureAwait(false);
     }
 }

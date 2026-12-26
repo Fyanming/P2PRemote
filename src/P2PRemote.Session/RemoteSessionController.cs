@@ -17,6 +17,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly VideoFrameChannel _video;
     private readonly ControlChannel _control;
     private readonly Action<string>? _log;
+    private readonly TimeSpan _helloTimeout;
     private readonly SemaphoreSlim _displayGate = new(1, 1);
     private readonly object _pendingGate = new();
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
@@ -25,11 +26,16 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private long _lastKeyFrameRequestMs;
     private long _requestSeq;
 
+    /// <param name="helloTimeout">
+    /// 等待被控端 hello 的超时；null 保持默认 15 秒（CLI/probe 兼容）。
+    /// 传 <see cref="Timeout.InfiniteTimeSpan"/> 时只受 runCts（取消/连接关闭/error 消息）控制，由上层状态机负责 15 秒 UX 超时。
+    /// </param>
     public RemoteSessionController(
         ArqConnection connection,
         IVideoDecoder decoder,
         IVideoRenderer renderer,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        TimeSpan? helloTimeout = null)
     {
         _connection = connection;
         _decoder = decoder;
@@ -37,7 +43,11 @@ public sealed class RemoteSessionController : IAsyncDisposable
         _video = new VideoFrameChannel(connection);
         _control = new ControlChannel(connection);
         _log = log;
+        _helloTimeout = helloTimeout ?? TimeSpan.FromSeconds(15);
     }
+
+    /// <summary>收到被控端 hello 时在控制器线程触发（不改变会话流程）。</summary>
+    public event Action<ControlMessage>? HostHelloReceived;
 
     /// <summary>最近一次从被控端 hello 收到的能力信息。</summary>
     public ControlMessage? HostHello { get; private set; }
@@ -62,7 +72,10 @@ public sealed class RemoteSessionController : IAsyncDisposable
             ControlMessage? hello = null;
             using (var helloTcs = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
             {
-                helloTcs.CancelAfter(TimeSpan.FromSeconds(15));
+                if (_helloTimeout != Timeout.InfiniteTimeSpan)
+                {
+                    helloTcs.CancelAfter(_helloTimeout);
+                }
                 try
                 {
                     while (true)
@@ -77,6 +90,10 @@ public sealed class RemoteSessionController : IAsyncDisposable
                             hello = msg;
                             break;
                         }
+                        if (msg.Type == ControlMessageTypes.Error)
+                        {
+                            throw new InvalidOperationException(msg.Message ?? "被控端拒绝连接");
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (!runCts.IsCancellationRequested)
@@ -87,6 +104,14 @@ public sealed class RemoteSessionController : IAsyncDisposable
             HostHello = hello;
             HostDisplayState = hello.Display;
             _log?.Invoke($"[controller] 对端编码器={hello.Encoder} 硬件={hello.Hardware} 回退={hello.Reason ?? "无"} 输出={hello.Width}x{hello.Height}@{hello.Fps}");
+            try
+            {
+                HostHelloReceived?.Invoke(hello);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[controller] hello 事件订阅者异常已忽略: {ex.Message}");
+            }
 
             // hello 之后由后台控制循环持续接收 display.result 等消息，避免与帧循环竞争读取控制信道。
             _controlLoopTask = Task.Run(() => ControlLoopAsync(runCts.Token), CancellationToken.None);

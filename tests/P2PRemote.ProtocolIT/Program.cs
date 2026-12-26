@@ -37,6 +37,7 @@ internal static class Program
                 "live" => await LiveE2eTests.RunAsync(options),
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
+                "agent-e2e" => await AgentE2E.RunAsync(),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
             };
         }
@@ -77,6 +78,10 @@ internal static class Program
                   真实环境联调（默认使用内置线上端点/指纹/Punch 公钥）：Auth HTTPS 指纹固定与 HTTP 双栈、/api/meta、
                   设备公钥登记/幂等/轮换/查询、Punch 签名下发校验、新↔旧 fail-closed、跨账号票据回归、
                   同账号/跨账号 PPE1（直连/强制中继）20KB 校验。--auth-only 仅跑 TCP Auth 部分（无 UDP 环境）。
+
+              ProtocolIT agent-e2e
+                  本地协议桩 + HostAgent 全链路联调：同账号免密 / 跨账号设备码+密码票据 /
+                  Ask 接受与拒绝 / Off / LAN 同账号 token，以及视频/剪贴板/文件/端口映射/输入/显示控制。
 
               ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40] [--punch-pubkey KEY] [--punch-key-id ID]
                   被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ PPE1（给定 --punch-pubkey 时强制 E2E）→ ARQ 收发校验。

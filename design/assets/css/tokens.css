@@ -45,6 +45,7 @@
   --online-soft: #e8faeb;
   --warn: #ffb200;
   --warn-600: #d99400;
+  --warn-ink: #b27b00;    /* WarnSoft 底上的警告图标/文字（对 WarnSoft 3.40:1；--warn 仅 1.68:1 不可用） */
   --warn-soft: #fff6de;
   --danger: #e5484d;
   --danger-600: #cc3b40;

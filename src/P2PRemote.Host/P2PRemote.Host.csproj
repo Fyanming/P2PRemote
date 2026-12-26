@@ -1,11 +1,43 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- net10.0：Agent 操作 Host 库（跨平台可测，被 AgentIT/SelfTest/AgentCli 引用）；
+         net10.0-windows：完整被控端 WPF/托盘 Host 应用（video/input + Agent 操作 UI）。 -->
+    <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
     <RootNamespace>P2PRemote.Host</RootNamespace>
-    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <AssemblyName>P2PRemote.Host</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(TargetFramework)'=='net10.0-windows'">
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>0.2.0</Version>
+    <Product>P2PRemote</Product>
+    <Platforms>AnyCPU;x64</Platforms>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <!-- 非 Windows 构建机（Linux 交叉编译验证）显式指定 win-x64，避免 NETSDK1082 -->
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' != 'Windows_NT'">win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <StartupObject>P2PRemote.Host.Program</StartupObject>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)'=='net10.0'">
+    <!-- 库目标不包含 WPF/WinForms/Windows-only Host App 入口文件 -->
+    <Compile Remove="App.xaml.cs;ApprovalWindow.xaml.cs;HostArguments.cs;HostHeadlessRunner.cs;HostInfrastructure.cs;HostLog.cs;HostViewModel.cs;HostWindow.xaml.cs;Program.cs" />
+    <Page Remove="App.xaml;ApprovalWindow.xaml;HostWindow.xaml" />
+    <None Remove="app.manifest" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
     <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)'=='net10.0-windows'">
+    <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
+    <ProjectReference Include="..\P2PRemote.Media.Windows\P2PRemote.Media.Windows.csproj" />
   </ItemGroup>
 </Project>

@@ -26,6 +26,18 @@
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
+        <!-- 与首帧等待覆盖层一致的键盘焦点环（3px Brand500 28% 同心外扩，S11） -->
+        <Style x:Key="WaitFocusRing">
+            <Setter Property="Control.Template">
+                <Setter.Value>
+                    <ControlTemplate>
+                        <Border Margin="-3" BorderBrush="{StaticResource Brush.Brand500}" BorderThickness="3"
+                                CornerRadius="13" Opacity="0.28"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="TopIconButton" TargetType="{x:Type Button}" BasedOn="{StaticResource IconButton}">
             <Setter Property="Width" Value="30"/>
             <Setter Property="Height" Value="30"/>
@@ -173,7 +185,26 @@
 
                 <!-- 左：设备与状态 -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Width="7" Height="7" Fill="{StaticResource Brush.Online}" VerticalAlignment="Center"/>
+                    <!-- 状态点不伪造在线：等待/超时/淡出灰，首帧淡出完成 Streaming 才绿，失败红（M6） -->
+                    <Ellipse Width="7" Height="7" VerticalAlignment="Center">
+                        <Ellipse.Style>
+                            <Style TargetType="Ellipse">
+                                <Setter Property="Fill" Value="{StaticResource Brush.Text4}"/>
+                                <Style.Triggers>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding IsConnected}" Value="True"/>
+                                            <Condition Binding="{Binding IsStreaming}" Value="True"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Fill" Value="{StaticResource Brush.Online}"/>
+                                    </MultiDataTrigger>
+                                    <DataTrigger Binding="{Binding IsFailed}" Value="True">
+                                        <Setter Property="Fill" Value="{StaticResource Brush.Danger}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Ellipse.Style>
+                    </Ellipse>
                     <TextBlock Text="{Binding DeviceName}" Foreground="{StaticResource Brush.Ink800}" FontSize="13" FontWeight="Bold" Margin="7,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="150"/>
                     <Border Width="1" Height="15" Background="{StaticResource Brush.Line2}" Margin="10,0,10,0"/>
                     <TextBlock Text="{Binding ConnectionTypeText}" Foreground="{StaticResource Brush.Text2}" FontSize="12" VerticalAlignment="Center"/>
@@ -288,41 +319,22 @@
                    Visibility="{Binding HasBackdropWallpaper, Converter={StaticResource BoolToVis}}"/>
             <Border Background="#26050C18"/>
 
-            <!-- 正在连接 -->
-            <Border Background="#8C081020" Visibility="{Binding ShowConnectingOverlay, Converter={StaticResource BoolToVis}}">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <Border Width="64" Height="64" CornerRadius="19" Background="#2EFFFFFF" BorderBrush="#4DFFFFFF" BorderThickness="1" HorizontalAlignment="Center">
-                        <Path Data="{StaticResource Icon.Logo}" Fill="White" Width="28" Height="28" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    </Border>
-                    <TextBlock Text="正在建立 P2P 直连…" Foreground="White" FontSize="19" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,18,0,0"/>
-                    <TextBlock Text="{Binding StatusText}" Foreground="#C9DAF2" FontSize="13" HorizontalAlignment="Center" Margin="0,8,0,0"/>
-                    <TextBlock Text="打洞直连优先，失败时自动回退中继" Foreground="#91A6C4" FontSize="12" HorizontalAlignment="Center" Margin="0,4,0,0"/>
-                </StackPanel>
-            </Border>
+            <!-- 等待首帧画面由独立 owned 覆盖窗口 FirstFrameWaitOverlayWindow 承载（规避原生视频子窗口 airspace） -->
 
-            <!-- 已连接等待视频流 -->
-            <Border Background="#8C081020" Visibility="{Binding ShowWaitingVideoOverlay, Converter={StaticResource BoolToVis}}">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <TextBlock Text="已建立连接，等待视频流…" Foreground="White" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                    <TextBlock Text="{Binding HostEncoderText}" Foreground="#B9CBE4" FontSize="12.5" HorizontalAlignment="Center" Margin="0,8,0,0"/>
-                    <TextBlock Text="视频帧将由被控端经 ARQ 信道 1 发送，并由 D3D11 解码渲染" Foreground="#8FA4C2" FontSize="12" HorizontalAlignment="Center" Margin="0,4,0,0"/>
-                </StackPanel>
-            </Border>
-
-            <!-- 渲染错误（已连接但 D3D 表面不可用） -->
+            <!-- 渲染错误（已连接但 D3D 表面不可用）；卡片规格与等待/失败卡片统一为 456 / r20 / p28,26（S10） -->
             <Border Background="#B3081020" Visibility="{Binding ShowRenderError, Converter={StaticResource BoolToVis}}">
-                <Border Width="470" Background="White" CornerRadius="18" Padding="24" HorizontalAlignment="Center" VerticalAlignment="Center" Effect="{StaticResource Shadow.Pop}">
+                <Border Width="456" Background="White" CornerRadius="20" Padding="28,26" HorizontalAlignment="Center" VerticalAlignment="Center" Effect="{StaticResource Shadow.Pop}">
                     <StackPanel>
                         <Border Width="42" Height="42" CornerRadius="12" Background="{StaticResource Brush.WarnSoft}" HorizontalAlignment="Left">
-                            <Path Data="{StaticResource Icon.Warn}" Width="20" Height="20" Stretch="Uniform" Stroke="#B27B00" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <Path Data="{StaticResource Icon.Warn}" Width="20" Height="20" Stretch="Uniform" Stroke="{StaticResource Brush.WarnInk}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                         <TextBlock Text="视频渲染不可用" FontSize="18" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="0,12,0,0"/>
                         <TextBlock Text="{Binding RenderErrorText}" FontSize="12.5" Foreground="{StaticResource Brush.Text2}" Margin="0,6,0,0" TextWrapping="Wrap"/>
-                        <TextBlock Text="已回退为占位画面。请检查显卡驱动与 D3D11 可用性，或点击重试。" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                        <TextBlock Text="已回退为占位画面。请检查显卡驱动与 D3D11 可用性，或点击重试。" FontSize="12" Foreground="{StaticResource Brush.Text2}" Margin="0,6,0,0" TextWrapping="Wrap"/>
                         <Grid Margin="0,16,0,0">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" Style="{StaticResource BtnSecondary}" Content="返回设备列表" Command="{Binding DisconnectCommand}"/>
-                            <Button Grid.Column="2" Style="{StaticResource BtnInk}" Content="重试" Command="{Binding RetryCommand}"/>
+                            <Button Grid.Column="0" Style="{StaticResource BtnSecondary}" Content="返回设备列表" Command="{Binding DisconnectCommand}" FocusVisualStyle="{StaticResource WaitFocusRing}"/>
+                            <Button x:Name="RenderErrorRetryButton" Grid.Column="2" Style="{StaticResource BtnInk}" Content="重试" Command="{Binding RetryCommand}" FocusVisualStyle="{StaticResource WaitFocusRing}"/>
                         </Grid>
                     </StackPanel>
                 </Border>
@@ -330,7 +342,7 @@
 
             <!-- 连接失败 -->
             <Border Background="#A6081020" Visibility="{Binding ShowFailedOverlay, Converter={StaticResource BoolToVis}}">
-                <Border Width="460" Background="White" CornerRadius="20" Padding="26" HorizontalAlignment="Center" VerticalAlignment="Center" Effect="{StaticResource Shadow.Pop}">
+                <Border Width="456" Background="White" CornerRadius="20" Padding="28,26" HorizontalAlignment="Center" VerticalAlignment="Center" Effect="{StaticResource Shadow.Pop}">
                     <StackPanel>
                         <Border Width="44" Height="44" CornerRadius="13" Background="{StaticResource Brush.DangerSoft}" HorizontalAlignment="Left">
                             <Path Data="{StaticResource Icon.Warn}" Width="21" Height="21" Stretch="Uniform" Stroke="{StaticResource Brush.Danger}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -344,11 +356,11 @@
                                 <TextBlock Text="{Binding ErrorHint}" FontSize="12" Foreground="{StaticResource Brush.Text2}" Margin="6,0,0,0" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
-                        <TextBlock Text="{Binding FailureContextText, Mode=OneWay}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,10,0,0" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding FailureContextText, Mode=OneWay}" FontSize="11.5" Foreground="{StaticResource Brush.Text2}" Margin="0,10,0,0" TextWrapping="Wrap"/>
                         <Grid Margin="0,18,0,0">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" Style="{StaticResource BtnSecondary}" Content="返回设备列表" Height="40" Command="{Binding DisconnectCommand}"/>
-                            <Button Grid.Column="2" Style="{StaticResource BtnInk}" Height="40" Command="{Binding RetryCommand}">
+                            <Button Grid.Column="0" Style="{StaticResource BtnSecondary}" Content="返回设备列表" Height="40" Command="{Binding DisconnectCommand}" FocusVisualStyle="{StaticResource WaitFocusRing}"/>
+                            <Button x:Name="FailureRetryButton" Grid.Column="2" Style="{StaticResource BtnInk}" Height="40" Command="{Binding RetryCommand}" FocusVisualStyle="{StaticResource WaitFocusRing}">
                                 <TextBlock Text="重试连接" FontSize="13" FontWeight="SemiBold"/>
                             </Button>
                         </Grid>
@@ -590,7 +602,7 @@
                                 <StackPanel>
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="虚拟屏 1" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink800}"/>
-                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                                     </StackPanel>
                                     <TextBlock Text="需被控端虚拟显示驱动（IDD）支持" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
                                 </StackPanel>
@@ -599,7 +611,7 @@
                                 <StackPanel Margin="0,0,52,0">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="虚拟屏" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                                     </StackPanel>
                                     <TextBlock Text="新建一块独立屏幕，被控端物理屏幕不受影响" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
@@ -609,7 +621,7 @@
                                 <StackPanel Margin="0,0,52,0">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="关闭被控显示器" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                                     </StackPanel>
                                     <TextBlock Text="仅关闭物理屏幕，远控画面与虚拟屏持续输出" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
@@ -694,7 +706,7 @@
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=sound}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="声音" Style="{StaticResource SubTitle}"/>
-                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                             </StackPanel>
                             <TextBlock Text="被控端输出" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
                             <Grid Style="{StaticResource SubRowGrid}">
@@ -718,7 +730,7 @@
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=security}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="安全" Style="{StaticResource SubTitle}"/>
-                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                             </StackPanel>
                             <TextBlock Text="本次会话" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
                             <Grid Style="{StaticResource SubRowGrid}">
@@ -798,7 +810,7 @@
                                 <StackPanel Orientation="Horizontal">
                                     <Path Data="{StaticResource Icon.Terminal}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                     <TextBlock Text="远程命令行" Margin="9,0,0,0" VerticalAlignment="Center"/>
-                                    <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                    <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                                 </StackPanel>
                             </Button>
                             <Button Style="{StaticResource CcItemButton}" Height="38" Command="{Binding OpenPortMapCommand}">
@@ -859,7 +871,7 @@
                             </Border>
                             <TextBlock Text="{Binding PlaceholderTitle}" FontSize="17" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="10,0,0,0" VerticalAlignment="Center"/>
                             <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="6" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                                <TextBlock Text="TODO 占位" FontSize="10" FontWeight="SemiBold" Foreground="#B27B00"/>
+                                <TextBlock Text="TODO 占位" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/>
                             </Border>
                         </StackPanel>
                         <Button Style="{StaticResource IconButtonSmall}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding ClosePlaceholderCommand}">

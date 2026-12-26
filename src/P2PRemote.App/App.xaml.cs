@@ -5,6 +5,7 @@ using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
 using P2PRemote.App.Views;
+using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 
 namespace P2PRemote.App;
@@ -153,6 +154,50 @@ public partial class App : Application
             remoteVm.ClosePlaceholderCommand.Execute(null);
             await Task.Delay(50).ConfigureAwait(true);
             Step("RemoteWindow OK");
+
+            // 首帧等待覆盖窗口：连接中 / 慢网 / 超时三态布局与绑定资源验证（不显示窗口）
+            var waitVm = new FirstFrameWaitViewModel(
+                "设备 4321", "987 654 321", "设", target.WallpaperUri,
+                () => { }, () => Task.CompletedTask, () => { });
+            var waitOverlay = new FirstFrameWaitOverlayWindow { DataContext = waitVm };
+            waitVm.Apply(1, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null,
+                "正在发现局域网设备…", TimeSpan.FromSeconds(3), false, false, null, null, null));
+            if (waitOverlay.Content is FrameworkElement waitContent)
+            {
+                Measure(waitContent, 1280, 752);
+                waitVm.Apply(1, new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay,
+                    "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(9), true, false, null, null, null));
+                Measure(waitContent, 1280, 752);
+                waitVm.Apply(1, new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay,
+                    "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(16), true, false, null, null, null));
+                Measure(waitContent, 1280, 752);
+                waitVm.Apply(1, new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay,
+                    "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(17), true, false, null, null, null));
+                if (waitVm.CancelCommand.CanExecute(null))
+                {
+                    throw new InvalidOperationException("Fading 期间取消命令应禁用");
+                }
+            }
+            var reducedVm = new FirstFrameWaitViewModel(
+                "协助设备 4321", "987 654 321", "协", null,
+                () => { }, () => Task.CompletedTask, () => { }, reducedMotion: true);
+            var reducedOverlay = new FirstFrameWaitOverlayWindow { DataContext = reducedVm };
+            reducedVm.Apply(2, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(9), true, false, null, null, null));
+            if (reducedOverlay.Content is FrameworkElement reducedContent)
+            {
+                Measure(reducedContent, 920, 512);
+                reducedVm.Apply(2, new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect,
+                    "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(16), true, false, null, null, null));
+                Measure(reducedContent, 920, 512);
+            }
+            Step("FirstFrameWaitOverlay OK");
 
             await auth.DisposeAsync().ConfigureAwait(true);
             Step("SMOKE PASS");
