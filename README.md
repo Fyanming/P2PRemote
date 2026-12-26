@@ -694,9 +694,9 @@ dotnet run --project tests/P2PRemote.AgentIT -c Release -- harness \
 #    远程 CLI 覆盖服务端地址：--auth host:port --punch host:port --relay host:port
 ```
 
-Linux 实测结果（2026-12-26 验收修复后，合并 origin/main 2f7d1f8）：解决方案（含 WPF App 交叉编译）Release 构建 0 警告 0 错误；SelfTest 34/34 PASS；ProtocolIT `e2e` 33/33 PASS；`cross-account` 28/28 PASS；`AgentIT` 158/158 PASS（含 DEF 回归、NEW-01~05 回归、生产全链路 E2E 直连+强制中继 12 项（每场景 6 项））；Node 契约脚本 36/36 PASS。
+Linux 实测结果（2026-12-26 R3 修复后，合并 origin/main Host WPF/首帧等待/连接进度）：解决方案（含 WPF App/Host 交叉编译）Release 构建 0 警告 0 错误；SelfTest 39/39 PASS（含中继 2.5K60/4K 降级/直连 4K60/自适应策略与协议 2 项）；ProtocolIT `e2e` 33/33 PASS；`cross-account` 28/28 PASS；`agent-e2e` PASS；`AgentIT` 175/175 PASS（含 DEF/NEW 回归、HarnessGate 5 项、AuditChain 7 项、生产全链路 E2E 直连+强制中继各 8 项）；Node 契约脚本 36/36 PASS。
 
-Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建产物运行，不编译）：`AgentIT winsmoke` 20/20 PASS；生产 CLI 真实公网全链路两实例（`AgentCli host` + `AgentCli controller` + `AgentCli run`，Auth `8.163.29.60:10163` / Punch `47.114.87.165:3478`，同账号）通过：`PPE1 握手成功（直连）`（双端）、Host/Controller 两实例、危险命令（因命令含 `' + '` 命中危险规则）**两步确认**（需 `y` + `CONFIRM`）→ 执行成功 `HARNESS_RESULT PASS state=exited exitCode=0`、输出 `full-chain-real-ok`、Host 审计含逻辑 `sessionId`/`scope=logical`/`exec_finished`、双端审计无口令/无输出全文；测试后已清理 Windows 临时目录与进程。
+Windows 验证（`8.163.29.60:22266`，仅拷贝 Linux 构建产物运行，不编译；GPU 机 `:32322` 当前不可达）：`App --smoke-test` SMOKE PASS、`Host --smoke-test` HOST_SMOKE PASS、`AgentIT winsmoke` 20/20 PASS；`ProtocolIT live` 真实公网 29/29 PASS（强制中继 200KB 大帧 24,370ms）；生产 CLI 真实公网全链路两实例（含 HARNESS_APPROVAL_REQUIRED 首次授权 + 两步确认 + `verify-audit` 双端 PASS）通过。早期 GPU 机记录：生产 CLI 真实公网全链路两实例（`AgentCli host` + `AgentCli controller` + `AgentCli run`，Auth `8.163.29.60:10163` / Punch `47.114.87.165:3478`，同账号）通过：`PPE1 握手成功（直连）`（双端）、Host/Controller 两实例、危险命令（因命令含 `' + '` 命中危险规则）**两步确认**（需 `y` + `CONFIRM`）→ 执行成功 `HARNESS_RESULT PASS state=exited exitCode=0`、输出 `full-chain-real-ok`、Host 审计含逻辑 `sessionId`/`scope=logical`/`exec_finished`、双端审计无口令/无输出全文；测试后已清理 Windows 临时目录与进程。
 
 真实环境与 Windows 实机实测结果（2026-12-26，服务端 `feat/e2e-server` 0df26ea/00e8af3 已部署）：
 
@@ -785,7 +785,7 @@ Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建�
 - 控制端：设置页新增 **Agent 接入** Tab（总开关、Token 显示/复制/轮换、允许设备、Harness 授权撤销、管理员请求开关、426 版本门控、安全边界/接入信息/最近事件）；侧栏新增 **Agent 会话**（会话列表、等待确认倒计时、流式输出/取消、最近作业、API 状态）与 **审计记录**（搜索/分类/详情/导出/打开目录）；新增 `HarnessApprovalWindow`、`ConfirmDialogWindow`。
 - 被控端：新增 **Agent 操作设置窗口**（总开关/管理员开关二次确认、确认超时、权限状态、审计入口）、`AgentConfirmWindow`（普通单步/危险与管理员两步二次确认，勾选核对项才可用红色确认按钮，`b` 返回上一步不重置倒计时，Esc/关闭/超时拒绝）、`AgentIndicatorWindow`（顶置悬浮指示条+一键停止，不隐藏）、托盘菜单（Agent 设置/审计/立即停止并断开）、`HostAuditWindow`；`HostSessionRunner` 新增 `IHostChannel4Handler` 在真实入连上并行运行 `Channel4Server`（传入已验证 sameOwner/e2e）。
 - Windows Server（8.163.29.60 Session 0）：`P2PRemote.App.exe --smoke-test` → `SMOKE PASS`（含 AgentSettingsView/AgentSessionsView/AgentAuditView/HarnessApprovalWindow/ConfirmDialogWindow 等）；`P2PRemote.Host.exe --smoke-test` → `HOST_SMOKE PASS`（含 AgentHostSettingsWindow/HostAuditWindow/AgentConfirmWindow 两步/管理员请求/AgentIndicatorWindow）。
-- **未完成/受阻**：GPU 验证机 `8.163.29.60:32322` 当前 TCP 可连但 SSH 服务立即关闭（连接建立后无 banner），无法进入交互 Session 8；因此 Session 8 真实视觉/交互验收未执行（仅有 Session 0 WPF 运行时冒烟），列为残留项。
+- **未完成/受阻**：GPU 验证机 `8.163.29.60:32322` 当前 TCP 可连但 SSH 服务立即关闭（连接建立后无 banner），无法进入交互 Session 8；另在服务器交互 Session 1 通过 PsExec 启动 Host 窗口并截图仅得空白画面（未取得有效交互桌面渲染证据，进程/临时文件已清理）。因此 Session 8 真实视觉/交互验收未执行（仅 Session 0 WPF 运行时冒烟 PASS），列为残留项。
 
 ### 8.2 HARNESS_APPROVAL_REQUIRED 首次接入门控
 
@@ -793,7 +793,7 @@ Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建�
 - 进程指纹 = SHA-256(可执行路径 | 启动时间UTC | PID | Token 指纹)；Token 指纹 = SHA-256(token) 前 16 hex，展示只露后 4 位，不存 Token 明文。
 - 未授权 HTTP 返回 `403 {"code":"HARNESS_APPROVAL_REQUIRED",...}` 并触发本机确认（WPF `HarnessApprovalWindow` / CLI 控制台 prompt / `--harness-approval auto|deny|off`）；WS 头鉴权同样 403、首帧鉴权返回 error+关闭 4003；Harness 侧 `ProtocolIT/HarnessCli` 与 `AgentCli run` 自动重试等待授权。
 - 设备范围 = 全局 `allowedDeviceIds` ∩ 该 Harness 勾选范围，空 = 拒绝；会话创建/exec/管理员请求均校验 `DEVICE_NOT_ALLOWED`；同一指纹进程不重复弹窗；Token 轮换清空全部 Harness 授权（K6）并踢出 WS，审计 `harness_approval_required/approved/denied/revoked` 与 `harness_authorizations_cleared`。
-- 回归：`HarnessGateTests` 5 项 + FullChainTests 每场景新增 `harness-approval-flow/audit` 断言全部 PASS（AgentIT 175/175）。
+- 回归：`HarnessGateTests` 5 项 + FullChainTests 每场景新增 `harness-approval-flow/audit` 断言全部 PASS（AgentIT 175/175）；Windows 真实公网全链路（AgentCli）实测：首个 health 返回 403 → controller 控制台 `HARNESS_APPROVAL_REQUIRED` 进程=AgentCli.exe tokenFp=…c018 提示输入 y → 允许后 Harness 重试成功，Controller 审计含 `harness_approval_required/approved`，`verify-audit` 双端 PASS（Host 9 条/Controller 37 条）。
 
 ### 8.3 DEF-05（最小权限/管理员门控）
 
