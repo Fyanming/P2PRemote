@@ -126,6 +126,7 @@ internal static class R3RegressionTests
         await TestGateCooldownUnknownExpiryAsync(check).ConfigureAwait(false);
         await TestSharedStoreAndAuditDirAsync(check).ConfigureAwait(false);
         TestRedactionWhitelist(check);
+        await CliApprovalTests.RunAsync(check).ConfigureAwait(false);
     }
 
     private static async Task TestAuditChainStrictAsync(Action<string, bool, string?> check)

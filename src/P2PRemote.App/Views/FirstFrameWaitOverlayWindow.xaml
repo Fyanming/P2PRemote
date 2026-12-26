@@ -250,7 +250,7 @@
                         </Grid>
                     </StackPanel>
 
-                    <!-- ===== 15s 超时面板（底层继续，不取消连接） ===== -->
+                    <!-- ===== 30s 超时面板（底层继续，不取消连接；低带宽中继可继续等待/重试） ===== -->
                     <StackPanel>
                         <StackPanel.Style>
                             <Style TargetType="StackPanel">
@@ -305,14 +305,14 @@
                         </Border>
                         <TextBlock x:Name="TimeoutTitleText" Text="等待首帧超时" FontSize="18" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"
                                    Margin="0,12,0,0" AutomationProperties.LiveSetting="Polite"/>
-                        <TextBlock Text="已等待 15 秒仍未收到视频画面，网络可能较慢或当前路径拥塞。" FontSize="12.5"
+                        <TextBlock Text="已等待 30 秒仍未收到视频画面，网络可能较慢或当前路径拥塞（低带宽中继首帧可能较久，已自动重试请求关键帧并降档）。" FontSize="12.5"
                                    Foreground="{StaticResource Brush.Text2}" Margin="0,7,0,0" TextWrapping="Wrap" LineHeight="20"/>
                         <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}"
                                 BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,12,0,0">
                             <TextBlock Text="{Binding TimeoutSummaryText}" FontSize="11.5" Foreground="{StaticResource Brush.Text2}"
                                        TextWrapping="Wrap"/>
                         </Border>
-                        <TextBlock Text="底层连接仍在继续，不会自动中断；选择「继续等待」不会重新连接。" FontSize="11.5"
+                        <TextBlock Text="底层连接仍在继续，不会自动中断；选择「继续等待」不重连、不重置耗时；选择「重试」重新建立连接。" FontSize="11.5"
                                    Foreground="{StaticResource Brush.Text2}" Margin="0,10,0,0" TextWrapping="Wrap"/>
                         <Grid Margin="0,16,0,0">
                             <Grid.ColumnDefinitions>

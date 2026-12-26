@@ -13,5 +13,6 @@
     <ProjectReference Include="..\..\src\P2PRemote.Session\P2PRemote.Session.csproj" />
     <ProjectReference Include="..\..\src\P2PRemote.Host\P2PRemote.Host.csproj" />
     <ProjectReference Include="..\..\src\P2PRemote.Agent\P2PRemote.Agent.csproj" />
+    <ProjectReference Include="..\..\src\P2PRemote.AgentCli\P2PRemote.AgentCli.csproj" />
   </ItemGroup>
 </Project>

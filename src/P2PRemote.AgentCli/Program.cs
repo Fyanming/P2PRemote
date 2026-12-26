@@ -84,8 +84,10 @@ internal static class Program
                     --token-file <path>        API token 文件（默认 %LocalAppData%\\P2PRemote\\agent\\api-token.dat）
                     --audit-dir <dir>          控制端审计目录
                     --allow-admin-request      允许向被控端发起管理员模式请求（默认关）
+                    --harness-approval <mode>  首次 Harness 接入审批：prompt（默认控制台确认）/ auto（自动允许）/ deny（拒绝）
                     --auth/--punch/--relay     覆盖服务地址（同上）
                     --dev-plaintext-key        仅非 Windows 跨平台测试：明文保护器
+                    --dev-plaintext-auth       仅本地自动化测试：回环 Auth 使用明文 HTTP（非回环拒绝）
 
               P2PRemote.AgentCli run --url http://127.0.0.1:47821 --token <token> --device <目标设备码> --command "<命令>"
                   [--shell powershell|cmd] [--cwd <dir>] [--timeout-ms <n>] [--wait-timeout-ms <n>]
@@ -108,18 +110,24 @@ internal static class Program
     private static ServerEndpoints BuildEndpoints(CliOptions opts)
     {
         ServerEndpoints source = ServerEndpoints.Default;
+        string authHost = opts.GetOverrideEndPoint("auth", source.AuthHost, source.AuthPort, out _) ?? source.AuthHost;
+        bool devPlaintextAuth = opts.Has("dev-plaintext-auth");
+        if (devPlaintextAuth && (!System.Net.IPAddress.TryParse(authHost, out System.Net.IPAddress? authIp) || !System.Net.IPAddress.IsLoopback(authIp)))
+        {
+            throw new ArgumentException("--dev-plaintext-auth 仅允许回环 Auth 地址（仅限本地自动化测试）");
+        }
         return new ServerEndpoints
         {
-            AuthHost = opts.GetOverrideEndPoint("auth", source.AuthHost, source.AuthPort, out int authPort) ?? source.AuthHost,
+            AuthHost = authHost,
             AuthPort = opts.ApplyPort("auth", source.AuthPort),
             PunchHost = opts.GetOverrideEndPoint("punch", source.PunchHost, source.PunchPort, out _) ?? source.PunchHost,
             PunchPort = opts.ApplyPort("punch", source.PunchPort),
             RelayHost = opts.GetOverrideEndPoint("relay", source.RelayHost, source.RelayPort, out _) ?? source.RelayHost,
             RelayPort = opts.ApplyPort("relay", source.RelayPort),
-            AuthUseTls = source.AuthUseTls,
-            AuthCertSha256Pins = source.AuthCertSha256Pins,
+            AuthUseTls = devPlaintextAuth ? false : source.AuthUseTls,
+            AuthCertSha256Pins = devPlaintextAuth ? Array.Empty<string>() : source.AuthCertSha256Pins,
             PunchSigningPublicKeys = source.PunchSigningPublicKeys,
-            RequireE2E = source.RequireE2E,
+            RequireE2E = devPlaintextAuth ? false : source.RequireE2E,
             E2EHandshakeTimeoutMs = source.E2EHandshakeTimeoutMs,
             DirectHandshakeTimeoutMs = source.DirectHandshakeTimeoutMs,
         };
@@ -247,54 +255,11 @@ internal static class Program
             RequireHarnessApproval = harnessApprovalMode != "off",
         };
         await using var runner = new AgentControllerRunner(runnerOptions);
-        if (runner.HarnessGate is { } gate)
-        {
-            // P1-06：审批回调可能在多个连接线程并发触发，CLI 统一串行化读取，保证输入归属唯一
-            using var approvalLock = new SemaphoreSlim(1, 1);
-            gate.ApprovalRequired += request =>
-            {
-                approvalLock.Wait();
-                try
-                {
-                    // 首次接入授权（UI §5.6）：生产由 WPF 弹窗确认；CLI 支持 prompt（默认控制台）/ auto（自动化测试）/ deny
-                    Console.WriteLine($"[controller] HARNESS_APPROVAL_REQUIRED 进程={request.Process.ProcessName} pid={request.Process.Pid} path={request.Process.ExecutablePath} tokenFp={HarnessFingerprint.ShortTokenFingerprint(request.TokenFingerprint)}");
-                    bool approve = false;
-                    if (harnessApprovalMode == "auto")
-                    {
-                        approve = true;
-                    }
-                    else if (harnessApprovalMode == "prompt")
-                    {
-                        Console.Write($"允许该 Harness 接入？允许设备=[{string.Join(",", allowed)}] 输入 y 允许，其他拒绝: ");
-                        Console.Out.Flush();
-                        try
-                        {
-                            string? line = Console.ReadLine();
-                            approve = string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
-                                       string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase);
-                        }
-                        catch
-                        {
-                            approve = false;
-                        }
-                    }
-                    if (approve)
-                    {
-                        HarnessAuthorization? auth = gate.Approve(request, allowed);
-                        Console.WriteLine(auth is null ? "[controller] 授权请求已过期（Token 已轮换），未写入授权" : "[controller] 已允许 Harness 接入");
-                    }
-                    else
-                    {
-                        gate.Deny(request, "cli_rejected");
-                        Console.WriteLine("[controller] 已拒绝本次 Harness 接入（冷却后可重新触发审批，Harness 持续收到 403 HARNESS_APPROVAL_REQUIRED）");
-                    }
-                }
-                finally
-                {
-                    approvalLock.Release();
-                }
-            };
-        }
+        // BLK-01：审批处理器生命周期必须覆盖整个 controller 运行期（之前 using var 在 if 块结束即释放信号量，
+        // 导致异步审批回调抛 ObjectDisposedException 被门控 Task.Run 的 catch 吞掉，prompt/auto 永不授权）。
+        using var approvalHandler = runner.HarnessGate is { } gate
+            ? new CliHarnessApprovalHandler(gate, harnessApprovalMode, allowed)
+            : null;
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {

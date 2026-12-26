@@ -26,19 +26,21 @@ public sealed record AdaptiveDecision(
     int ScalePercent = 100);
 
 /// <summary>
-/// 中继自适应码率/画质控制器（Host 视频发送侧）：
-/// 初始 500 kbps（frp 隧道有效约 0.5 Mbps），范围 200–800 kbps；拥塞时先降码率（*0.7，向下取 50k 步进，最低 200k），
-/// 码率已到底仍拥塞时降帧率（60→30→15，优先保可用性与帧率而非高码率画质）；
+/// 中继低带宽自适应码率/画质控制器（Host 视频发送侧，依据真实公网中继实测约 100 kbps 调整）：
+/// 初始 100 kbps、最低 64 kbps、最高 800 kbps；拥塞时先降码率（*0.7，最低 64k），
+/// 码率到底仍拥塞时降帧率（60→30→15→10→5），仍拥塞时降分辨率缩放（100%→75%→50%→25%）；
 /// 连续 5s 健康（RTT<200ms、重传率<1%、发送背压<100ms）后每 5s 上探 +50 kbps（最高 800 kbps）。
 /// 每次判定输出可读日志原因；所有变更立即作用于 Host 编码器并下发 video.policy。
 /// </summary>
 public sealed class RelayAdaptiveBitrateController
 {
-    public const int RelayInitialBitrateKbps = 500;
-    public const int RelayMinBitrateKbps = 200;
+    public const int RelayInitialBitrateKbps = 100;
+    public const int RelayMinBitrateKbps = 64;
     public const int RelayMaxBitrateKbps = 800;
-    public const int RelayMinFps = 15;
+    public const int RelayMinFps = 5;
     public const int RelayMaxFpsCap = 60;
+    public const int RelayInitialFps = 15;
+    private static readonly int[] FpsLadder = [5, 10, 15, 30, 60];
     public const double CongestionRetransmitRatio = 0.05;
     public const double CongestionRttMs = 400;
     public const double CongestionAvgBackpressureMs = 250;
@@ -50,13 +52,13 @@ public sealed class RelayAdaptiveBitrateController
     public const int UpgradeStepKbps = 50;
     public const double DownScaleFactor = 0.7;
     public const double MinChangeIntervalMs = 1500;
-    public const int RelayMinScalePercent = 50;
+    public const int RelayMinScalePercent = 25;
     public const int ResolutionDownStepPercent = 25;
 
     private double _stableSeconds;
     private DateTimeOffset? _lastChange;
 
-    public RelayAdaptiveBitrateController(int initialBitrateKbps = RelayInitialBitrateKbps, int initialFps = RelayMaxFpsCap)
+    public RelayAdaptiveBitrateController(int initialBitrateKbps = RelayInitialBitrateKbps, int initialFps = RelayInitialFps)
     {
         CurrentBitrateKbps = Math.Clamp(initialBitrateKbps, RelayMinBitrateKbps, RelayMaxBitrateKbps);
         CurrentFps = Math.Clamp(initialFps, RelayMinFps, RelayMaxFpsCap);
@@ -92,11 +94,10 @@ public sealed class RelayAdaptiveBitrateController
             string detail = $"rtt={sample.RttMs:F0}ms loss={sample.RetransmitRatio * 100:F1}% sendBackpressure={sample.AvgSendBackpressureMs:F0}/{sample.MaxSendBackpressureMs:F0}ms inFlight={sample.InFlight}/{sample.Cwnd:F0}";
             if (CurrentBitrateKbps > RelayMinBitrateKbps)
             {
-                int next = (int)Math.Round(CurrentBitrateKbps * DownScaleFactor / 50.0) * 50;
-                next = Math.Clamp(next, RelayMinBitrateKbps, CurrentBitrateKbps - 50);
+                int next = Math.Max(RelayMinBitrateKbps, (int)Math.Round(CurrentBitrateKbps * DownScaleFactor));
                 if (next >= CurrentBitrateKbps)
                 {
-                    next = Math.Max(RelayMinBitrateKbps, CurrentBitrateKbps - 50);
+                    next = Math.Max(RelayMinBitrateKbps, CurrentBitrateKbps - 8);
                 }
                 int old = CurrentBitrateKbps;
                 CurrentBitrateKbps = next;
@@ -106,8 +107,7 @@ public sealed class RelayAdaptiveBitrateController
             }
             if (CurrentFps > RelayMinFps)
             {
-                int nextFps = CurrentFps > 30 ? 30 : RelayMinFps;
-                nextFps = Math.Clamp(nextFps, RelayMinFps, CurrentFps - 1);
+                int nextFps = NextLowerFps(CurrentFps);
                 int oldFps = CurrentFps;
                 CurrentFps = nextFps;
                 _lastChange = sample.Timestamp;
@@ -151,20 +151,37 @@ public sealed class RelayAdaptiveBitrateController
         return NoChange($"relay healthy stable={_stableSeconds:F1}s bitrate={CurrentBitrateKbps}kbps fps={CurrentFps}");
     }
 
+    public static int NextLowerFps(int currentFps)
+    {
+        int next = RelayMinFps;
+        foreach (int candidate in FpsLadder)
+        {
+            if (candidate < currentFps)
+            {
+                next = candidate;
+            }
+        }
+        return next;
+    }
+
     private AdaptiveDecision NoChange(string reason) => new(false, CurrentBitrateKbps, CurrentFps, false, false, false, reason, ScalePercent: CurrentScalePercent);
 }
 
 /// <summary>
-/// 视频流路径策略（D 中继策略）：
-/// - Relay：强制上限 2560×1600@60（等比适配且偶数尺寸），初始 500 kbps、自适应 200–800 kbps；
+/// 视频流路径策略（D 中继低带宽策略）：
+/// - Relay：绝对上限 2560×1600@60；按真实公网中继约 100 kbps 实测采用低带宽初始档 1280×720@15、初始 100 kbps、
+///   自适应 64–800 kbps（帧率 15→10→5，分辨率缩放 100%→75%→50%→25%），首帧小关键帧 + 显式降级提示；
 /// - Direct/LAN：保持 4K60（上限 3840×2160@60；更小分辨率允许最高 120fps），使用 Host 配置码率；
-/// - 请求超过上限时生成显式降级原因与提示（不静默），供 hello/video.policy 回执与 UI 展示。
+/// - 请求超过上限/中继低带宽档时生成显式降级原因与提示（不静默），供 hello/video.policy 回执与 UI 展示。
 /// </summary>
 public sealed record VideoStreamPolicy
 {
     public const int RelayMaxWidth = 2560;
     public const int RelayMaxHeight = 1600;
     public const int RelayMaxFps = 60;
+    public const int RelayInitialWidth = 1280;
+    public const int RelayInitialHeight = 720;
+    public const int RelayInitialFps = RelayAdaptiveBitrateController.RelayInitialFps;
     public const int DirectMaxWidth = 3840;
     public const int DirectMaxHeight = 2160;
     public const int Direct4KMaxFps = 60;
@@ -261,36 +278,60 @@ public sealed record VideoStreamPolicy
         int maxFps = relay ? RelayMaxFps : (is4KRequest ? Direct4KMaxFps : DirectSmallMaxFps);
 
         // P1-08：请求分辨率参与目标尺寸计算（在路径上限内按请求盒等比适配源）
+        // BLK-03：中继低带宽档进一步限制初始目标为 ≤1280×720@15，避免 ~100 kbps 下首个关键帧过大导致首帧等待超时
         int boxW = reqW > 0 ? reqW : maxW;
         int boxH = reqH > 0 ? reqH : maxH;
         int limitW = Math.Min(maxW, boxW);
         int limitH = Math.Min(maxH, boxH);
+        if (relay)
+        {
+            limitW = Math.Min(limitW, RelayInitialWidth);
+            limitH = Math.Min(limitH, RelayInitialHeight);
+        }
         (int targetW, int targetH) = FitWithin(srcW, srcH, limitW, limitH);
         int desiredFps = reqFps > 0 ? reqFps : srcFps;
-        int targetFps = Math.Max(1, Math.Min(Math.Min(srcFps, desiredFps), maxFps));
+        int initialFpsCap = relay ? Math.Min(RelayInitialFps, maxFps) : maxFps;
+        int targetFps = Math.Max(1, Math.Min(Math.Min(srcFps, desiredFps), initialFpsCap));
 
         bool requestExceedsCap = reqW > maxW || reqH > maxH || desiredFps > maxFps;
-        bool resDegraded = requestExceedsCap || (unknownPath && (srcW > maxW || srcH > maxH));
-        bool fpsDegraded = desiredFps > maxFps;
-        bool degraded = resDegraded || fpsDegraded || unknownPath;
+        bool degraded = relay || requestExceedsCap || unknownPath;
         string? reason = null;
         string? notice = null;
-        if (degraded)
+        if (relay)
         {
             var parts = new List<string>();
             if (unknownPath)
             {
                 parts.Add("链路路径未知，按中继保守策略 fail-closed");
             }
+            parts.Add($"中继低带宽档初始 {targetW}×{targetH}@{targetFps}（上限 {maxW}×{maxH}@{maxFps}，实测约 100 kbps）");
+            if (reqW > maxW || reqH > maxH)
+            {
+                parts.Add($"分辨率请求 {reqW}×{reqH}（源 {srcW}×{srcH}）超过上限 {maxW}×{maxH}");
+            }
+            else if (reqW > RelayInitialWidth || reqH > RelayInitialHeight)
+            {
+                parts.Add($"分辨率请求 {reqW}×{reqH}（源 {srcW}×{srcH}）按低带宽档初始限制为 {targetW}×{targetH}");
+            }
+            if (desiredFps > maxFps)
+            {
+                parts.Add($"帧率请求 {desiredFps}fps 超过上限 {maxFps}fps（低带宽档初始限制为 {targetFps}fps）");
+            }
+            else if (desiredFps > RelayInitialFps)
+            {
+                parts.Add($"帧率请求 {desiredFps}fps 按低带宽档初始限制为 {targetFps}fps");
+            }
+            reason = string.Join("；", parts);
+            notice = $"中继低带宽档：初始 {targetW}×{targetH}@{targetFps} / {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps（自适应 {RelayAdaptiveBitrateController.RelayMinBitrateKbps}-{RelayAdaptiveBitrateController.RelayMaxBitrateKbps} kbps，帧率最低 {RelayAdaptiveBitrateController.RelayMinFps}fps，缩放最低 {RelayAdaptiveBitrateController.RelayMinScalePercent}%）；上限 {maxW}×{maxH}@{maxFps}；{reason}（显式降级，非静默）";
+        }
+        else if (degraded)
+        {
+            var parts = new List<string>();
             if (reqW > maxW || reqH > maxH)
             {
                 parts.Add($"分辨率 {reqW}×{reqH}（源 {srcW}×{srcH}）超过上限 {maxW}×{maxH}，已降级为 {targetW}×{targetH}");
             }
-            else if (unknownPath && (srcW > maxW || srcH > maxH))
-            {
-                parts.Add($"源分辨率 {srcW}×{srcH} 超过保守上限 {maxW}×{maxH}，已降级为 {targetW}×{targetH}");
-            }
-            if (fpsDegraded)
+            if (desiredFps > maxFps)
             {
                 parts.Add($"帧率 {desiredFps}fps 超过上限 {maxFps}fps，已降级为 {targetFps}fps");
             }
@@ -299,13 +340,7 @@ public sealed record VideoStreamPolicy
                 parts.Add($"目标 {targetW}×{targetH}@{targetFps} 受路径策略约束");
             }
             reason = string.Join("；", parts);
-            notice = relay
-                ? $"中继链路强制上限 {RelayMaxWidth}×{RelayMaxHeight}@{RelayMaxFps}：{reason}（显式降级，非静默）；初始码率 {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps（自适应 {RelayAdaptiveBitrateController.RelayMinBitrateKbps}-{RelayAdaptiveBitrateController.RelayMaxBitrateKbps} kbps，优先保帧率与可用性）"
-                : $"链路上限 {maxW}×{maxH}@{maxFps}：{reason}（显式降级，非静默）";
-        }
-        else if (relay)
-        {
-            notice = $"中继链路上限 {RelayMaxWidth}×{RelayMaxHeight}@{RelayMaxFps}：当前 {targetW}×{targetH}@{targetFps}；初始码率 {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps（自适应 {RelayAdaptiveBitrateController.RelayMinBitrateKbps}-{RelayAdaptiveBitrateController.RelayMaxBitrateKbps} kbps，优先保帧率与可用性）";
+            notice = $"链路上限 {maxW}×{maxH}@{maxFps}：{reason}（显式降级，非静默）";
         }
         else if (targetW != srcW || targetH != srcH || targetFps != srcFps)
         {
@@ -348,11 +383,13 @@ public sealed record VideoStreamPolicy
         int clampedFps = Math.Clamp(fps, 1, MaxFps);
         int clampedScale = Math.Clamp(scalePercent, RelayAdaptiveBitrateController.RelayMinScalePercent, 100);
         bool fpsChanged = clampedFps != TargetFps;
-        (int baseW, int baseH) = FitWithin(SourceWidth, SourceHeight, MaxWidth, MaxHeight);
+        int baseMaxW = IsRelay ? Math.Min(MaxWidth, RelayInitialWidth) : MaxWidth;
+        int baseMaxH = IsRelay ? Math.Min(MaxHeight, RelayInitialHeight) : MaxHeight;
+        (int baseW, int baseH) = FitWithin(SourceWidth, SourceHeight, baseMaxW, baseMaxH);
         int scaledW = Math.Max(2, (int)Math.Round(baseW * clampedScale / 100.0)) & ~1;
         int scaledH = Math.Max(2, (int)Math.Round(baseH * clampedScale / 100.0)) & ~1;
-        scaledW = Math.Min(MaxWidth & ~1, Math.Max(2, scaledW));
-        scaledH = Math.Min(MaxHeight & ~1, Math.Max(2, scaledH));
+        scaledW = Math.Min(baseMaxW & ~1, Math.Max(2, scaledW));
+        scaledH = Math.Min(baseMaxH & ~1, Math.Max(2, scaledH));
         bool resChanged = scaledW != TargetWidth || scaledH != TargetHeight;
         return this with
         {
@@ -362,7 +399,8 @@ public sealed record VideoStreamPolicy
             TargetFps = clampedFps,
             Degraded = Degraded || fpsChanged || resChanged,
             DegradeReason = string.IsNullOrEmpty(reason) ? DegradeReason : (string.IsNullOrEmpty(DegradeReason) ? reason : DegradeReason + "；" + reason),
-            Notice = $"中继链路上限 {RelayMaxWidth}×{RelayMaxHeight}@{RelayMaxFps}：实际 {scaledW}×{scaledH}@{clampedFps}（缩放 {clampedScale}%）；当前码率 {clampedBitrate} kbps（自适应 {MinBitrateKbps}-{MaxBitrateKbps} kbps）" +
+            Notice = (IsRelay ? "中继低带宽档" : "链路策略") +
+                     $"（上限 {(IsRelay ? RelayMaxWidth : MaxWidth)}×{(IsRelay ? RelayMaxHeight : MaxHeight)}@{(IsRelay ? RelayMaxFps : MaxFps)}）：实际 {scaledW}×{scaledH}@{clampedFps}（初始基准 {baseW}×{baseH} 缩放 {clampedScale}%）；当前码率 {clampedBitrate} kbps（自适应 {MinBitrateKbps}-{MaxBitrateKbps} kbps，最低 {RelayAdaptiveBitrateController.RelayMinScalePercent}%/{RelayAdaptiveBitrateController.RelayMinFps}fps）" +
                      ((Degraded || fpsChanged || resChanged) ? " · 已降级" : string.Empty) +
                      (string.IsNullOrEmpty(reason) ? string.Empty : $"，{reason}"),
         };

@@ -482,6 +482,9 @@ internal static class WindowsSmoke
             await Task.Delay(150);
             checks.Add("windows-session-close-visibility", delStatus == 200 && !env.Visibility.IsVisible,
                 $"delete={delStatus} state={(delBody.TryGetProperty("state", out var ds) ? ds.GetString() : "?")}");
+
+            // BLK-01：真实 AgentCli 子进程 --harness-approval prompt/auto/deny（Windows 实机）
+            await CliApprovalTests.RunAsync((name, ok, detail) => checks.Add("windows-" + name, ok, detail));
         }
         catch (Exception ex)
         {

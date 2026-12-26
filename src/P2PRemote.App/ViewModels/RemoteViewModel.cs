@@ -792,7 +792,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         int selectedHz = index == 3 ? Math.Min(Fps, 60) : Fps;
         if (index != 0 && IsRelayPath && (selected.Width > VideoStreamPolicy.RelayMaxWidth || selected.Height > VideoStreamPolicy.RelayMaxHeight || selectedHz > VideoStreamPolicy.RelayMaxFps))
         {
-            string capNotice = $"当前为 Relay 中继：强制上限 2560×1600@60，{selected.Width}×{selected.Height}@{selectedHz} 请求将显式降级（不静默）";
+            string capNotice = $"当前为 Relay 中继低带宽档：上限 2560×1600@60，初始 {VideoStreamPolicy.RelayInitialWidth}×{VideoStreamPolicy.RelayInitialHeight}@{VideoStreamPolicy.RelayInitialFps} / {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps；{selected.Width}×{selected.Height}@{selectedHz} 请求将显式降级（不静默）";
             OnUi(() =>
             {
                 LinkPolicyNoticeText = capNotice;
@@ -876,7 +876,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             IsRelayPath = true;
         }
         string summary = relay
-            ? $"Relay 中继 · 上限 2560×1600@60 · 实际 {policy.Width ?? _hostWidth}×{policy.Height ?? _hostHeight}@{policy.Fps ?? Fps} · 目标 {(policy.BitrateKbps ?? _targetBitrateKbps)} kbps"
+            ? $"Relay 中继低带宽档 · 上限 2560×1600@60 · 实际 {policy.Width ?? _hostWidth}×{policy.Height ?? _hostHeight}@{policy.Fps ?? Fps} · 目标 {(policy.BitrateKbps ?? _targetBitrateKbps)} kbps"
             : $"直连 · 实际 {policy.Width ?? _hostWidth}×{policy.Height ?? _hostHeight}@{policy.Fps ?? Fps}";
         if (policy.Degraded == true)
         {
@@ -1360,7 +1360,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             IsRelayPath = path == ConnectionPath.Relay;
             if (IsRelayPath)
             {
-                LinkPolicyNoticeText = "Relay 中继链路：强制上限 2560×1600@60，初始码率 500 kbps 自适应（200–800 kbps）；4K/超限请求将显式降级";
+                LinkPolicyNoticeText = $"Relay 中继低带宽档：上限 2560×1600@60，初始 {VideoStreamPolicy.RelayInitialWidth}×{VideoStreamPolicy.RelayInitialHeight}@{VideoStreamPolicy.RelayInitialFps} / {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps 自适应（{RelayAdaptiveBitrateController.RelayMinBitrateKbps}–{RelayAdaptiveBitrateController.RelayMaxBitrateKbps} kbps，帧率最低 {RelayAdaptiveBitrateController.RelayMinFps}fps/缩放最低 {RelayAdaptiveBitrateController.RelayMinScalePercent}%）；4K/超限请求将显式降级，首帧较慢可继续等待或重试";
                 ShowLinkPolicyNotice = true;
             }
             else
@@ -1420,6 +1420,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
             controller.HostHelloReceived += hello => OnUi(() => ApplyHostHello(capturedAttempt, hello));
             controller.VideoPolicyReceived += policy => OnUi(() => ApplyVideoPolicy(capturedAttempt, policy));
+            controller.FirstFrameRetryRequested += retryCount => OnUi(() => OnFirstFrameRetry(capturedAttempt, retryCount));
 
             _runTask = Task.Run(async () =>
             {
@@ -1488,6 +1489,22 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         if (!string.IsNullOrEmpty(hello.Path) || hello.BitrateKbps is > 0 || hello.Degraded is not null)
         {
             ApplyVideoPolicy(attemptId, hello);
+        }
+    }
+
+    /// <summary>BLK-03：首帧等待中自动重试请求关键帧，更新等待详情并显示中继低带宽降档提示。</summary>
+    private void OnFirstFrameRetry(int attemptId, int retryCount)
+    {
+        if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
+        {
+            return;
+        }
+        AdvanceWaitState(attemptId, machine => machine.FirstFrameRetryRequested(retryCount, Now()));
+        HandleLog($"[ui] 首帧等待较慢，已自动重试请求关键帧 x{retryCount}（中继低带宽将自动降档）");
+        if (IsRelayPath)
+        {
+            LinkPolicyNoticeText = $"中继低带宽：首帧传输较慢，已自动重试请求关键帧 x{retryCount}；低带宽档初始 {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps（{RelayAdaptiveBitrateController.RelayMinBitrateKbps}–{RelayAdaptiveBitrateController.RelayMaxBitrateKbps} kbps），将自动降低帧率/分辨率";
+            ShowLinkPolicyNotice = true;
         }
     }
 

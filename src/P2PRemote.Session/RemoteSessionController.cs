@@ -28,7 +28,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
     /// <param name="helloTimeout">
     /// 等待被控端 hello 的超时；null 保持默认 15 秒（CLI/probe 兼容）。
-    /// 传 <see cref="Timeout.InfiniteTimeSpan"/> 时只受 runCts（取消/连接关闭/error 消息）控制，由上层状态机负责 15 秒 UX 超时。
+    /// 传 <see cref="Timeout.InfiniteTimeSpan"/> 时只受 runCts（取消/连接关闭/error 消息）控制，由上层状态机负责 30 秒 UX 超时（低带宽首帧更宽容）。
     /// </param>
     public RemoteSessionController(
         ArqConnection connection,
@@ -67,12 +67,19 @@ public sealed class RemoteSessionController : IAsyncDisposable
     /// <summary>收到 video.policy 时在控制循环线程触发（订阅者异常被隔离）。</summary>
     public event Action<ControlMessage>? VideoPolicyReceived;
 
+    /// <summary>BLK-03：首帧等待期间周期重试请求关键帧（默认 6s 一次，可通过属性调整/关闭），参数为累计重试次数。</summary>
+    public TimeSpan FirstFrameRetryInterval { get; set; } = TimeSpan.FromSeconds(6);
+
+    /// <summary>首帧等待中发起关键帧重试请求时触发（后台线程；UI 需切回 Dispatcher）。</summary>
+    public event Action<int>? FirstFrameRetryRequested;
+
     public async Task<ControllerSessionStats> RunAsync(CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _runCts = runCts;
         var sw = Stopwatch.StartNew();
         int received = 0, decoded = 0, rendered = 0, decodeErrors = 0;
+        Task? firstFrameRetryTask = null;
         long receivedBytes = 0;
         double decodeMsTotal = 0, renderMsTotal = 0;
         string? lastError = null;
@@ -134,6 +141,41 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
             // hello 之后由后台控制循环持续接收 display.result 等消息，避免与帧循环竞争读取控制信道。
             _controlLoopTask = Task.Run(() => ControlLoopAsync(runCts.Token), CancellationToken.None);
+            // BLK-03：首帧未到达期间周期性请求关键帧并提示（低带宽中继大关键帧/自适应降档需要重试与更长等待）
+            TimeSpan retryInterval = FirstFrameRetryInterval;
+            firstFrameRetryTask = Task.Run(async () =>
+            {
+                int retries = 0;
+                try
+                {
+                    while (!runCts.IsCancellationRequested && Volatile.Read(ref received) == 0 && retryInterval > TimeSpan.Zero)
+                    {
+                        await Task.Delay(retryInterval, runCts.Token).ConfigureAwait(false);
+                        if (runCts.IsCancellationRequested || Volatile.Read(ref received) > 0)
+                        {
+                            break;
+                        }
+                        retries++;
+                        _log?.Invoke($"[controller] 首帧等待中：重试请求关键帧 #{retries}（低带宽中继将按策略降档/重建编码器）");
+                        try
+                        {
+                            FirstFrameRetryRequested?.Invoke(retries);
+                        }
+                        catch (Exception ex)
+                        {
+                            _log?.Invoke($"[controller] 首帧重试事件订阅者异常已忽略: {ex.Message}");
+                        }
+                        await RequestKeyFrameAsync(runCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"[controller] 首帧重试请求异常: {ex.Message}");
+                }
+            }, CancellationToken.None);
 
             while (!runCts.IsCancellationRequested)
             {
@@ -154,7 +196,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 {
                     break;
                 }
-                received++;
+                Interlocked.Increment(ref received);
                 receivedBytes += frame.WireSize;
 
                 long decodeStart = Stopwatch.GetTimestamp();
@@ -203,6 +245,16 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 {
                 }
             }
+            if (firstFrameRetryTask is not null)
+            {
+                try
+                {
+                    await firstFrameRetryTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
             FailPendingDisplay(new ConnectionClosedException("会话已结束"));
             _controlLoopTask = null;
             _runCts = null;
@@ -211,7 +263,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
         double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
         return new ControllerSessionStats
         {
-            FramesReceived = received,
+            FramesReceived = Volatile.Read(ref received),
             FramesDecoded = decoded,
             FramesRendered = rendered,
             DecodeErrors = decodeErrors,

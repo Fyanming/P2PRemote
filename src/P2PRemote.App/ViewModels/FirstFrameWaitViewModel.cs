@@ -125,7 +125,7 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
             ConnectionPath path = _snapshot.ConfirmedPath ?? _snapshot.CandidatePath;
             return path switch
             {
-                ConnectionPath.Relay => "中继转发大帧传输可能需要更久",
+                ConnectionPath.Relay => "中继低带宽（初始 100 kbps）转发大关键帧可能需要更久，将自动重试并降档",
                 ConnectionPath.LanDirect or ConnectionPath.WanDirect => "大帧编码与传输可能需要更久",
                 _ => "可继续等待，或取消后重试",
             };

@@ -56,9 +56,11 @@ internal static class Program
         await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);
         await Run("输入控制端闸门/暂停释放/快捷键开关", InputTests.TestInputControllerGateAndRelease);
         await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
-        await Run("首帧等待状态机（8s/15s/继续等待/失败/竞态）", FirstFrameWaitTests.TestStateMachine);
+        await Run("首帧等待状态机（8s/30s/重试/继续等待/失败/竞态）", FirstFrameWaitTests.TestStateMachine);
         await Run("中继 2.5K60 上限 / 4K 显式降级 / 直连 4K60 与自适应码率策略", () => { VideoPolicyTests.TestPolicyAndAdaptive(); return Task.CompletedTask; });
+        await Run("中继低带宽档（100/64–800 kbps、低分辨率/帧率档、首帧等待/重试与降级提示）", () => { VideoPolicyTests.TestRelayLowBandwidthProfile(); return Task.CompletedTask; });
         await Run("视频路径策略协议（hello/video.policy 中继降级与直连 4K60）", TestVideoPolicyProtocol);
+        await Run("首帧等待重试关键帧（控制端周期重试/事件/降档提示）", TestFirstFrameRetryAsync);
         await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
         await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
 
@@ -472,12 +474,14 @@ internal static class Program
         var relay = await RunCaseAsync("relay", "relay", 3840, 2160, 60, 6);
         Assert(string.Equals(relay.Hello.Path, "relay", StringComparison.OrdinalIgnoreCase), $"hello.path 应为 relay: {relay.Hello.Path}");
         Assert(relay.Hello.Width <= 2560 && relay.Hello.Height <= 1600 && relay.Hello.Fps <= 60, $"中继 hello 超出 2.5K60: {relay.Hello.Width}x{relay.Hello.Height}@{relay.Hello.Fps}");
-        Assert(relay.Hello.Degraded == true && relay.Hello.Message is not null && relay.Hello.Message.Contains("降级", StringComparison.Ordinal), $"中继 4K 请求 hello 未显式降级: degraded={relay.Hello.Degraded} msg={relay.Hello.Message}");
-        Assert(relay.Hello.MaxWidth == 2560 && relay.Hello.MaxHeight == 1600 && relay.Hello.MaxFps == 60, "中继 hello 应携带上限字段");
+        Assert(relay.Hello.Degraded == true && relay.Hello.Message is not null && relay.Hello.Message.Contains("降级", StringComparison.Ordinal) && relay.Hello.Message.Contains("低带宽", StringComparison.Ordinal), $"中继 4K 请求 hello 未显式降级/低带宽提示: degraded={relay.Hello.Degraded} msg={relay.Hello.Message}");
+        Assert(relay.Hello.Width <= 1280 && relay.Hello.Height <= 720 && relay.Hello.Fps <= 15, $"中继 hello 应落低带宽初始档 ≤1280×720@15: {relay.Hello.Width}x{relay.Hello.Height}@{relay.Hello.Fps}");
+        Assert(relay.Hello.MaxWidth == 2560 && relay.Hello.MaxHeight == 1600 && relay.Hello.MaxFps == 60, "中继 hello 应携带绝对上限字段");
         Assert(relay.Policy is not null, "未收到 video.policy");
-        Assert(string.Equals(relay.Policy!.Path, "relay", StringComparison.OrdinalIgnoreCase) && relay.Policy.BitrateKbps == 500, $"video.policy 中继初始码率应为 500kbps: path={relay.Policy.Path} bitrate={relay.Policy.BitrateKbps}");
-        Assert(relay.Policy.Degraded == true && relay.Policy.Width <= 2560 && relay.Policy.Height <= 1600 && relay.Policy.Fps <= 60, "video.policy 中继字段错误");
-        Assert(relay.Policy.BitrateKbps is >= 200 and <= 800, "中继码率超出 200-800kbps 自适应范围");
+        Assert(string.Equals(relay.Policy!.Path, "relay", StringComparison.OrdinalIgnoreCase) && relay.Policy.BitrateKbps == 100, $"video.policy 中继初始码率应为 100kbps: path={relay.Policy.Path} bitrate={relay.Policy.BitrateKbps}");
+        Assert(relay.Policy.Degraded == true && relay.Policy.Width <= 1280 && relay.Policy.Height <= 720 && relay.Policy.Fps <= 15, $"video.policy 中继低带宽档字段错误: {relay.Policy.Width}x{relay.Policy.Height}@{relay.Policy.Fps}");
+        Assert(relay.Policy.BitrateKbps is >= 64 and <= 800, "中继码率超出 64-800kbps 自适应范围");
+        Assert(relay.Policy.Message is not null && relay.Policy.Message.Contains("低带宽", StringComparison.Ordinal), $"video.policy 缺少低带宽降级提示: {relay.Policy.Message}");
         Assert(relay.Rendered == 6, $"中继降级路径帧数不足: {relay.Rendered}");
 
         var direct = await RunCaseAsync("direct", "direct", 3840, 2160, 60, 6);
@@ -486,6 +490,92 @@ internal static class Program
         Assert(direct.Hello.Width == 320 && direct.Hello.Height == 180 && direct.Hello.Fps == 60, $"直连 hello 尺寸/帧率异常: {direct.Hello.Width}x{direct.Hello.Height}@{direct.Hello.Fps}");
         Assert(direct.Policy is not null && string.Equals(direct.Policy!.Path, "direct", StringComparison.OrdinalIgnoreCase) && direct.Policy.Degraded != true && direct.Policy.BitrateKbps == 20_000, $"直连 video.policy 应使用配置码率且不降级: {direct.Policy?.BitrateKbps}");
         Assert(direct.Rendered == 6, $"直连路径帧数不足: {direct.Rendered}");
+    }
+
+    private static async Task TestFirstFrameRetryAsync()
+    {
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var controllerConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var hostConn = await acceptTask;
+        await using var decoder = new SyntheticVideoDecoder();
+        var renderer = new NullVideoRenderer();
+        var controller = new RemoteSessionController(controllerConn, decoder, renderer, null)
+        {
+            NegotiatedPath = "relay",
+            FirstFrameRetryInterval = TimeSpan.FromMilliseconds(120),
+        };
+        int retryEvents = 0;
+        var retrySeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.FirstFrameRetryRequested += count =>
+        {
+            Interlocked.Exchange(ref retryEvents, count);
+            if (count >= 2)
+            {
+                retrySeen.TrySetResult();
+            }
+        };
+        int keyFrameRequests = 0;
+        var hostTask = Task.Run(async () =>
+        {
+            var control = new ControlChannel(hostConn);
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            // 读取 start_video 后回 hello，但不发送任何视频帧（模拟低带宽大关键帧尚未到达）
+            while (true)
+            {
+                ControlMessage? msg = await control.ReceiveAsync(readCts.Token).ConfigureAwait(false);
+                if (msg is null)
+                {
+                    return;
+                }
+                if (msg.Type == ControlMessageTypes.StartVideo)
+                {
+                    await control.SendAsync(new ControlMessage
+                    {
+                        Type = ControlMessageTypes.Hello,
+                        ProtocolVersion = ControlChannel.ProtocolVersion,
+                        Role = "host",
+                        Width = 1280,
+                        Height = 720,
+                        Fps = 15,
+                        Codec = "H264",
+                        Path = "relay",
+                        BitrateKbps = 100,
+                        Degraded = true,
+                        Message = "中继低带宽档：初始 1280×720@15 / 100 kbps",
+                        MaxWidth = VideoStreamPolicy.RelayMaxWidth,
+                        MaxHeight = VideoStreamPolicy.RelayMaxHeight,
+                        MaxFps = VideoStreamPolicy.RelayMaxFps,
+                    }, readCts.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (msg.Type == ControlMessageTypes.RequestKeyFrame)
+                {
+                    Interlocked.Increment(ref keyFrameRequests);
+                }
+            }
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task<ControllerSessionStats> controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        await retrySeen.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        await Task.Delay(160).ConfigureAwait(false);
+        cts.Cancel();
+        try
+        {
+            await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+        Assert(Volatile.Read(ref retryEvents) >= 2, $"首帧等待重试事件不足: {Volatile.Read(ref retryEvents)}");
+        Assert(Volatile.Read(ref keyFrameRequests) >= 1, $"首帧重试未向被控端发送 request_keyframe: {Volatile.Read(ref keyFrameRequests)}");
+        Assert(controller.HostHello is not null && controller.HostHello.Degraded == true && controller.HostHello.Message is not null && controller.HostHello.Message.Contains("低带宽", StringComparison.Ordinal), "低带宽 hello/降级提示未记录");
+        await hostConn.DisposeAsync().ConfigureAwait(false);
+        await Task.WhenAny(hostTask, Task.Delay(500)).ConfigureAwait(false);
     }
 
     private static async Task TestSyntheticPipeline(double lossRate, int frames)

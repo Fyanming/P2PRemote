@@ -6,7 +6,7 @@ public enum FirstFrameWaitState
     Idle,
     Connecting,
     WaitingFirstFrame,
-    /// <summary>已等待 ≥15s，超时面板显示中；底层连接继续运行，不取消任何任务。</summary>
+    /// <summary>已等待 ≥30s（低带宽中继下大关键帧/降档重试需要更久），超时面板显示中；底层连接继续运行，不取消任何任务。</summary>
     TimedOut,
     /// <summary>首帧已 Present，覆盖层 240ms 淡出中。</summary>
     Fading,
@@ -17,7 +17,11 @@ public enum FirstFrameWaitState
 
 public sealed record FirstFrameWaitOptions(TimeSpan SlowThreshold, TimeSpan TimeoutThreshold)
 {
-    public static FirstFrameWaitOptions Default { get; } = new(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(15));
+    /// <summary>8s 锁存慢网提示（批量/低带宽中继首帧可能较长，不中断，仅提示并允许重试关键帧）。</summary>
+    public const double DefaultSlowSeconds = 8;
+    /// <summary>BLK-03：实测 ~100 kbps 下 200KB 关键帧约 16.3s；默认超时阈值提高到 30s，避免低带宽首帧被误判。</summary>
+    public const double DefaultTimeoutSeconds = 30;
+    public static FirstFrameWaitOptions Default { get; } = new(TimeSpan.FromSeconds(DefaultSlowSeconds), TimeSpan.FromSeconds(DefaultTimeoutSeconds));
 }
 
 public sealed record FirstFrameWaitSnapshot(
@@ -50,7 +54,7 @@ public sealed record FirstFrameWaitSnapshot(
 /// <summary>
 /// 纯首帧等待状态机：Connecting → WaitingFirstFrame → (Fading) → Streaming，含 TimedOut / Failed / Cancelled。
 /// 无 I/O、无定时器、无线程依赖；时间由调用方传入（生产用 Stopwatch 单调时钟，测试用假时钟）。
-/// 8s 慢网提示锁存；15s 超时不中断底层连接；ContinueWaiting 仅撤超时；每次尝试一个新实例。
+/// 8s 慢网提示锁存；30s 超时不中断底层连接；ContinueWaiting 仅撤超时；首帧重试请求更新详情；每次尝试一个新实例。
 /// </summary>
 public sealed class FirstFrameWaitStateMachine
 {
@@ -193,7 +197,22 @@ public sealed class FirstFrameWaitStateMachine
         }
     }
 
-    /// <summary>UI 200ms 计时：更新真实已等待时间；锁存慢网；首次达到 15s 进入 TimedOut（不取消底层）。</summary>
+    /// <summary>控制端首帧等待中周期重试请求关键帧：记录重试次数并更新详情提示（保持当前状态与超时计时）。</summary>
+    public void FirstFrameRetryRequested(int retryCount, TimeSpan now)
+    {
+        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
+        {
+            return;
+        }
+        UpdateElapsed(now);
+        if (_elapsed >= _options.SlowThreshold)
+        {
+            _isSlow = true;
+        }
+        _detail = $"首帧等待较慢（已 {_elapsed.TotalSeconds:F0}s），已重试请求关键帧 x{retryCount}（中继低带宽将自动降档）…";
+    }
+
+    /// <summary>UI 200ms 计时：更新真实已等待时间；锁存慢网；首次达到超时阈值进入 TimedOut（不取消底层）。</summary>
     public void Tick(TimeSpan now)
     {
         if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
