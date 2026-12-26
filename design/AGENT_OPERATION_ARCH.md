@@ -19,12 +19,18 @@
 |---|---|---|
 | D1 | **不做内置 AI 面板、不内置模型**；只提供对外接口，由用户自己的 Harness 接入驱动；模型与自然语言理解全部留在 Harness 侧，软件不接模型 | §3、§4 |
 | D2 | 接口形态在**本地 HTTP/WebSocket** 与 **MCP** 中选定一种，带 token 鉴权；定义会话建立、命令执行与流式输出、取消、审计查询、权限设置的接口契约与消息 schema | §4（选型结论：**本地 HTTP + WebSocket**） |
-| D3 | 被控端**仅 Windows** | §3、§5、§9 |
-| D4 | **统一并复用信道 4**：信道表冻结为 `4 = Terminal / AgentExec`；远程终端与 Agent 操作共用信道 4 | §5 |
+| D3 | 被控端**仅 Windows** | §3、§5、§10 |
+| D4 | **统一并复用信道 4**：信道表冻结为 `3 剪贴板 / 4 Terminal-AgentExec / 5 文件传输 / 6 音频 / 7 端口映射`；远程终端与 Agent 操作共用信道 4 | §5、§10 |
 | D5 | **逐条命令确认 + 审计**；**管理员权限显式开启**（默认关）；**不做无人值守** | §5、§7 |
-| D6 | **先补传输 E2E 与对端认证**，再上 Agent 执行 | §6、§9 |
+| D6 | **先补传输 E2E 与对端认证**，再上 Agent 执行 | §6、§9、§10 |
 | D7 | 其余按保守默认：仅同账号免密设备可被操作（跨账号不开放）；默认最小权限；禁止静默后台执行 | §2、§7 |
-| D8 | 不自行扩大范围；与现有设计/票据/仓库现状的关键冲突列在 §10 交用户拍板 | §10 |
+| D8 | 不自行扩大范围；与现有设计/票据/仓库现状的关键冲突列在 §11 交用户拍板 | §11 |
+| D9 | **批准服务端 E2E 扩展**：Auth 登记设备公钥、Punch 下发并签名对端身份 | §6、§9 |
+| D10 | **Auth 加 HTTPS**：无域名使用自签证书 + 客户端固定证书指纹；为不强制旧客户端升级，同一端口兼容明文 HTTP 与 HTTPS（双栈） | §9.1.1 |
+| D11 | **旧客户端版本门控、不强制升级**：旧客户端保持 legacy 链路；新功能（E2E/Agent）按版本与能力位门控 | §9.1.5、§9.5、§9.7 |
+| D12 | **信道表冻结**：`3 剪贴板 / 4 终端(AgentExec) / 5 文件传输 / 6 音频 / 7 端口映射` | §2.5、§5.1 |
+| D13 | **MVP 仅同账号、不开放跨账号 Agent**（现有跨账号票据授权仅继续服务普通远控，逻辑不变） | §7.1、§8 |
+| D14 | **审计本机保留 90 天**（被控端本地权威审计 + 控制端本地审计；不上传服务端） | §7.4、§9.7 |
 
 ---
 
@@ -34,8 +40,9 @@
 2. **架构位置**：控制端新增本机 **Agent API 服务**（`P2PRemote.Agent` 或 Session 内模块）+ **会话池/作业队列**；被控端 Host 新增 **信道 4 服务端 + 命令执行器 + 本地策略/逐条确认 + 本地审计 + 可见性提示**。不新增服务器链路；控制端不提供 UI 对话入口（仅设置页、token 管理、被控端确认与审计查看）。
 3. **信道 4 协议**：在 `Terminal / AgentExec` 信道上用结构化 JSON 消息承载「作业」协议（`exec_request` → `exec_waiting_confirm` → `exec_accepted` → `exec_output` 分块 → `exec_exit/exec_denied` 回执），并预留 `pty_*` 消息给远程终端；不复用控制信道 0。
 4. **E2E 与对端认证（前置）**：每设备 Ed25519 身份密钥 + 会话内 X25519 临时密钥握手（绑定 Punch `session` 与设备 ID）+ HKDF + AES-256-GCM/ChaCha20-Poly1305；在 `IDatagramLink` 层加密，直连与中继路径统一生效；需服务端最小改动（Auth 登记设备公钥、Punch 下发对端公钥与服务器签名），客户端内置服务器验签公钥。**纯客户端零服务端改动无法实现可信对端认证**（§6.6）。
-5. **权限模型**：MVP 仅同账号免密；被控端本机逐条确认（默认拒绝、超时拒绝）；危险命令策略 + 管理员默认禁止（需被控端本机显式开启并确认，仅当前会话有效）；无无人值守；被控端常驻可见指示器；审计为被控端本地权威 JSONL，控制端本地审计经本机 API 查询。
-6. **必须先解决的冲突**：信道表其余编号冲突（代码 `FileTransfer=4/Terminal=5` 等）、E2E 所需服务端改动与 Auth 明文 HTTP、设备在线状态无接口、Harness 与客户端是否同一 Windows 用户会话、审计查询范围——详见 §10。
+5. **权限模型**：MVP 仅同账号免密；被控端本机逐条确认（默认拒绝、超时拒绝）；危险命令策略 + 管理员默认禁止（需被控端本机显式开启并确认，仅当前会话有效）；无无人值守；被控端常驻可见指示器；审计为被控端本地权威 JSONL（保留 90 天），控制端本地审计经本机 API 查询。
+6. **已拍板并落地到设计的三项**：① 批准服务端 E2E 扩展（Auth 设备公钥登记、Punch 对端身份签名下发）；② Auth 加 HTTPS（自签证书 + 客户端固定指纹；同端口双栈兼容旧 HTTP 客户端）；③ 旧客户端版本门控、不强制升级；信道表冻结为 `3/4/5/6/7`；MVP 仅同账号；审计本机保留 90 天。服务端改动清单与接口契约见 §9。
+7. **仍需拍板/确认的冲突**：设备在线状态无接口（`presence` 固定 `unknown`）、Harness 与客户端是否同一 Windows 用户会话、UI 范围仅四类、直连握手超时调至 5s——详见 §11。
 
 ---
 
@@ -85,9 +92,9 @@
 | `README.md:79-86` | 3 | 4 | 5 | 6 | — |
 | 团队档案/并行任务约定 | 5 | — | — | — | 6 |
 | 本任务描述 | — | — | 4 | — | — |
-| **本次冻结（D4）** | 待确认（建议 3） | 待确认（建议 5） | **4** | 待确认（建议 6） | 待确认（建议 7） |
+| **已冻结（D4/D12）** | **3** | **5** | **4** | **6** | **7** |
 
-- 信道号写在包头 1 字节（`TransportConstants.cs:32-35`），两端必须一致。**4=Terminal/AgentExec 已冻结**；其余编号见 §10-C1，动工前须统一。
+- 信道号写在包头 1 字节（`TransportConstants.cs:32-35`），两端必须一致。**已冻结：`3=剪贴板 / 4=Terminal-AgentExec / 5=文件传输 / 6=音频 / 7=端口映射`**；实现前须把 `TransportConstants.MuxChannelIds` 与 README/DESIGN_SPEC 及并行任务同步（当前仅常量，无实现依赖，改动安全）。
 
 ---
 
@@ -143,8 +150,8 @@
 | `src/P2PRemote.Agent/`（新增） | 新增 | `AgentApiServer`（HTTP/WS）、`SessionPool`、`JobStore`、`AgentPolicyConfig`、`ControllerAuditSink`、token 管理 |
 | `src/P2PRemote.Host/Channel4/`（新增） | 新增 | `Channel4Server`、`CommandExecutor`（Windows）、`ExecPolicyEngine`、`HostAuditLog`、`HostVisibility` |
 | `src/P2PRemote.App/`（WPF，全仓库） | 修改 | 设置页（API 开关/token/允许设备/管理员请求开关/审计查看）；被控端设置与确认弹窗、可见性提示；**不做 AI 面板** |
-| `server/auth/auth-server.js`、`server/punch/punch-server.js` | 修改（需拍板） | 设备公钥登记/查询；Punch 下发并签名对端身份（§6.6） |
-| `tests/P2PRemote.SelfTest`、`tests/P2PRemote.ProtocolIT`、新增 `tests/P2PRemote.AgentIT` | 修改/新增 | E2E 握手/防篡改/防重放、信道 4 协议、API 契约与验收（§9） |
+| `server/auth/auth-server.js`、`server/punch/punch-server.js`、`server/relay/watchdog/frp-watchdog.ps1`、`server/README.md`、`server/PROTOCOL.md` | 修改（已批准，详见 §9） | Auth HTTPS 双栈/设备公钥/版本门控；Punch 对端身份签名下发/TLS 回调；巡检适配 |
+| `tests/P2PRemote.SelfTest`、`tests/P2PRemote.ProtocolIT`、新增 `tests/P2PRemote.AgentIT`、`tests/contracts/` | 修改/新增 | E2E 握手/防篡改/防重放、信道 4 协议、API 契约、服务端 mock 与契约夹具（§9.6、§10） |
 
 ### 3.3 信任边界与禁止事项
 
@@ -187,7 +194,7 @@
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /v1/health` | 存活/版本：`{"ok":true,"version":"x.y.z","protocolVersion":1,"apiEnabled":true}` |
-| `GET /v1/devices` | 当前账号设备列表（来自 Auth `GET /api/device`）：`{"ok":true,"devices":[{"deviceId":"924018573","name":null,"isCurrentDevice":true,"presence":"unknown"}]}`。**现状服务端无单设备在线查询**，`presence` 固定 `unknown`（§10-C4） |
+| `GET /v1/devices` | 当前账号设备列表（来自 Auth `GET /api/device`）：`{"ok":true,"devices":[{"deviceId":"924018573","name":null,"isCurrentDevice":true,"presence":"unknown"}]}`。**现状服务端无单设备在线查询**，`presence` 固定 `unknown`（§11-C4） |
 | `POST /v1/sessions` | 建立到目标设备的 Agent 会话（仅同账号；复用 `ConnectionNegotiator` + PPE1 + 信道 4 `agent_hello`）。同一设备已有活跃会话时返回现有会话（`reused:true`） |
 | `GET /v1/sessions` | 列出会话（状态、设备、创建时间、最后活动时间） |
 | `GET /v1/sessions/{sessionId}` | 查询单个会话状态/能力/策略 |
@@ -325,7 +332,7 @@
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /v1/audit` | 查询**控制端**审计（`%LocalAppData%\P2PRemote\audit\agent-controller-*.jsonl`）；被控端审计仅在 Host 本机查看/导出，不经 API 暴露（§10-C6） |
+| `GET /v1/audit` | 查询**控制端**审计（`%LocalAppData%\P2PRemote\audit\agent-controller-*.jsonl`）；被控端审计仅在 Host 本机查看/导出，不经 API 暴露；本机保留 90 天（D14） |
 
 查询参数：`from`、`to`（ISO-8601）、`deviceId`、`sessionId`、`jobId`、`event`、`limit`（默认 50，最大 200）、`cursor`。
 
@@ -438,27 +445,28 @@
 | `OUTPUT_EVICTED` | 410 | 输出缓冲已淘汰，仅剩审计摘要 |
 | `RATE_LIMITED` / `BUSY` | 429 | 本地限流或队列满 |
 | `CONNECT_FAILED` | 502 | 打洞/中继/ARQ 失败 |
-| `PEER_AUTH_FAILED` | 502 | E2E 对端认证失败（签名/身份/会话绑定不通过） |
+| `PEER_AUTH_FAILED` | 502 | E2E 对端认证失败（Punch 签名/身份/会话绑定/PPE1 握手不通过） |
+| `PEER_E2E_UNAVAILABLE` | 502 | 对端为旧客户端（legacy，无 E2E），新客户端 fail-closed 拒绝（§9.5） |
 | `INTERNAL_ERROR` | 500 | 未预期错误 |
 
 ---
 
 ## 5. 信道 4：Terminal / AgentExec 协议（冻结）
 
-### 5.1 信道表冻结（D4）
+### 5.1 信道表冻结（D4/D12）
 
 | 信道 | 用途 | 状态 |
 |---|---|---|
 | 0 | 控制（`hello / start_video / request_keyframe / bye / error / input`） | 现状不变 |
 | 1 | 视频帧（M2c） | 现状不变 |
 | 2 | 输入事件 | 现状不变 |
-| 3 | 剪贴板 | 预留（编号见 §10-C1） |
+| 3 | 剪贴板 | 冻结（预留） |
 | **4** | **Terminal / AgentExec（远程终端与 Agent 操作共用）** | **冻结（D4）**；MVP 只实现 `exec_*` 作业消息，`pty_*` 预留 |
-| 5 | 文件传输 | 建议（原代码 4 → 5；见 §10-C1） |
-| 6 | 音频 | 建议（现状 6） |
-| 7 | 端口映射 | 建议（见 §10-C1） |
+| 5 | 文件传输 | 冻结（原代码 4 → 5） |
+| 6 | 音频 | 冻结（现状 6） |
+| 7 | 端口映射 | 冻结（新增） |
 
-- 实现前必须把 `TransportConstants.MuxChannelIds` 更新为冻结值，并同步 `README.md`、`DESIGN_SPEC.md` 及并行任务；当前仅常量，无实现依赖，改动安全。
+- 实现前必须把 `TransportConstants.MuxChannelIds` 更新为冻结值（`Clipboard=3, Terminal=4, FileTransfer=5, Audio=6, PortMapping=7`），并同步 `README.md`、`DESIGN_SPEC.md` 及并行任务；当前仅常量，无实现依赖，改动安全。
 - 不改控制信道 0 承载 Agent 消息；会话关闭沿用信道 0 `bye` + ARQ Close。
 
 ### 5.2 封装与消息清单
@@ -522,20 +530,19 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
 ### 6.1 目标与威胁
 
 - 目标：数据面（直连与中继）**机密性 + 完整性 + 双向对端认证**；防中间人替换对端/注入命令、防重放、防 Punch 响应伪造；会话级前向保密。
-- 不在本方案内解决：Auth 仍为明文 HTTP 的凭据传输风险（§10-C2）、服务端账号体系与审计、流量分析。
+- 不在本方案内解决：服务端账号体系与审计、流量分析。Auth 凭据传输由 HTTPS + 证书指纹固定解决（D10，详见 §9.2）。
 
 ### 6.2 身份与密钥
 
-- **设备身份**：每设备生成 Ed25519 长期密钥对（`device_identity_key`）；私钥 DPAPI（CurrentUser）存 `%LocalAppData%\P2PRemote\keys\device_identity.key`；公钥 `identityPub`（32 字节 base64url）在设备申领/首次启用时登记到 Auth（`POST /api/device/identity`，用 `device_id + device_secret` 认证；`GET /api/device/identity?device_id=` 供 Punch 查询，服务端内部调用）。
+- **设备身份**：每设备生成 Ed25519 长期密钥对（`device_identity_key`）；私钥 DPAPI（CurrentUser）存 `%LocalAppData%\P2PRemote\keys\device_identity.key`；公钥 `identityPub`（32 字节 base64url）在设备申领/首次启用时登记到 Auth（`POST /api/device/identity`，用 `device_id + device_secret` 认证；`GET /api/device/identity?device_id=` 供 Punch 查询，契约见 §9.1）。
 - **会话临时密钥**：每次连接生成 X25519 临时密钥对（内存，不落盘），握手后派生会话密钥，连接关闭即销毁。
-- **服务器签名密钥**：服务端 Ed25519 签名密钥（Auth/Punch 共享配置，私钥仅在服务器）；客户端内置其公钥（`ServerEndpoints` 配置），用于验证 Punch 下发的对端身份绑定。
+- **Punch 签名密钥**：Punch 服务器持有 Ed25519 签名私钥（`P2P_PUNCH_SIGNING_KEY`，仅在 47.114.87.165），客户端内置其公钥/`sig_key_id`（`ServerEndpoints` 配置），用于验证 `punch`/`incoming` 的对端身份绑定（§9.2）。
 
-### 6.3 Punch 身份绑定（服务端最小改动）
+### 6.3 Punch 身份绑定（已批准，契约见 §9.2）
 
-- `punch` / `incoming` 新增字段：`peer_device_id`、`peer_identity`（Ed25519 公钥 base64url）、`server_sig`。
-- `server_sig` = 服务器 Ed25519 签名，覆盖规范化字符串：
-  `PPE1|v1|session|initiator_device_id|responder_device_id|initiator_identity|responder_identity|same_owner|expires`。
-- 客户端收到 `punch`/`incoming` 后**先验签**（内置服务器公钥），校验 `session`、双方设备 ID、`peer_identity` 与签名一致；失败则中止连接（不发起探测/ARQ）。这同时修复了「Punch 收包不校验来源/可伪造 incoming」的问题。
+- `punch` / `incoming` 在双方均支持 E2E 时新增字段：`e2e:true`、`peer_device_id`、`peer_identity`（Ed25519 公钥 base64url）、`sig_alg:"ed25519"`、`sig_key_id`、`server_sig`；旧客户端/legacy 路径返回 `e2e:false` 且不含身份字段。
+- `server_sig` = Punch 服务器 Ed25519 签名，覆盖规范化字符串（含 type、session、双方设备 ID 与公钥、same_owner、peer 端点、relay、initiator、e2e、expires），完整定义见 §9.2.4。
+- 客户端收到 `punch`/`incoming` 后**先验签**（内置 Punch 公钥），校验 `session`、双方设备 ID、`peer_identity`、端点与签名一致；失败则中止连接（不发起探测/ARQ）。这同时修复了「Punch 收包不校验来源/可伪造 incoming」的问题。
 
 ### 6.4 握手（在链路建立后、ARQ Connect 之前）
 
@@ -572,22 +579,20 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
   - 直连：`UdpDatagramLink` → `EncryptedDatagramLink` → `ArqConnection`
   - 中继：`UdpDatagramLink` → `RelayDatagramLink`（0x01/0x02/0x03）→ `EncryptedDatagramLink` → `ArqConnection`
   - 即 Relay 只看到 `0x02 + session + 密文`；ARQ 的 Connect/Ack/Nack/Ping/Pong/Data 全部在加密帧内。
-- 兼容：旧客户端无 PPE1 无法与新端建连（见 §10-C2 过渡策略）。
+- 兼容：按版本/能力位门控（D11）。旧↔旧继续 legacy 明文链路（不强制升级）；新↔新走 PPE1；新↔旧由新端 fail-closed 拒绝（`PEER_E2E_UNAVAILABLE`），不降级明文。完整矩阵见 §9.5。
 
-### 6.6 与现有连接流程整合与最小服务端改动
+### 6.6 与现有连接流程整合与服务端改动（已批准）
 
 **客户端改动**：
 - `ConnectionNegotiator.EstablishAsync`：直连探测成功/Relay ready 后，先执行 `Ppe1Handshake`（角色由 `offer.IsInitiator` 决定），再用 `EncryptedDatagramLink` 包装后调用 `ArqConnection.ConnectAsync/AcceptAsync`。
 - 直连路径总预算：现有 `DirectHandshakeTimeoutMs = 3000`（`ConnectionNegotiator.cs:63`）需覆盖 PPE1 握手 + ARQ 握手；建议调至 5000ms（可配置），超时仍回退中继（中继路径重新完整握手）。
-- `PunchClient`：解析并校验 `peer_identity`/`server_sig`；提供 `PunchOffer.PeerIdentity`；验签失败抛 `PeerAuthenticationException`。
+- `PunchClient`：解析 `e2e` 并校验 `peer_identity`/`server_sig`；提供 `PunchOffer.PeerIdentity`；验签失败/`e2e:false` 抛对应异常（`PeerAuthenticationException` / `PeerE2eUnavailableException`）。
 - 被控端 `AcceptAsync` 同样执行 responder 握手与验签。
 
-**服务端最小改动（需用户拍板，§10-C2）**：
-1. Auth：`devices[id]` 增加 `identity_pub`；新增 `POST /api/device/identity`（设备凭证认证登记/轮换公钥）与内部查询接口；`/api/device/verify` 可附带返回 `identity_pub`。
-2. Punch：`connect` 校验通过后查询双方 `identity_pub`，在 `punch`/`incoming` 中附加 `peer_device_id`、`peer_identity`、`server_sig`；配置服务器 Ed25519 签名私钥；`punch`/`incoming` 其他字段不变。
-3. 兼容性：新字段为追加；旧客户端忽略新字段仍可用旧链路（但**新 Host 强制要求 PPE1** 时旧控制端会被拒）。过渡期方案（如服务端下发 `e2e_required` 或版本门控）需用户决定。
-
-**零服务端改动降级（不推荐，仅列出）**：TOFU（首次见到的对端公钥按 deviceId 固定，变更告警）+ 人工核对指纹。无法防御首次连接中间人，且无法证明设备归属账号；需用户明确拍板才可采用。
+**服务端改动（已批准，逐项契约与文件级清单见 §9）**：
+1. Auth：HTTPS（自签证书 + 客户端指纹固定；同端口兼容旧 HTTP）；`devices[id]` 增加 `identity_pub`；新增 `POST/GET /api/device/identity`、`GET /api/meta`；版本门控与 426 拒绝；`/api/device/verify` 附带返回 `identity_pub`。
+2. Punch：HTTPS 回调 Auth（校验证书指纹）；`register` 接收 `client_version/caps`；`connect` 通过后查询双方 `identity_pub`，在 `punch`/`incoming` 中附加 `e2e/peer_device_id/peer_identity/sig_alg/sig_key_id/server_sig/expires`；配置 Punch Ed25519 签名私钥；既有 connect/ticket 字段与顺序不变。
+3. 兼容性：新字段均为追加；旧客户端忽略未知字段继续 legacy 链路（不强制升级）；新客户端 fail-closed。TOFU 降级方案已否决，不采用。
 
 ---
 
@@ -617,7 +622,7 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
 
 ### 7.4 审计
 
-**被控端（权威）**：`%ProgramData%\P2PRemote\audit\agent-host-YYYYMM.jsonl`，append-only，JSONL，字段见 §5.4；保留期默认 90 天（可配置，§10-C6）；容量上限轮转。
+**被控端（权威）**：`%ProgramData%\P2PRemote\audit\agent-host-YYYYMM.jsonl`，append-only，JSONL，字段见 §5.4；**本机保留 90 天（D14）**，按日/月文件清理超过 90 天的日志，容量上限轮转。
 - 命令文本：默认记录并按常见敏感模式（`password=`、`token=`、`Authorization`、`-Password` 等）掩码，同时记录原始命令 SHA-256 以便比对；是否允许完整明文留存由用户决定（保守默认脱敏）。
 - 输出：默认**不记录** stdout/stderr 全文，只记录字节数、截断标志、可选 SHA-256 摘要。
 - 不记录：连接密码、`device_secret`、账号 token、票据、E2E 私钥/会话密钥。
@@ -627,7 +632,7 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
 
 **关联**：`jobId`（控制端生成）↔ `hostAuditId`（被控端生成）↔ `sessionId` ↔ `confirmId`；时间戳统一 UTC。
 
-**服务端**：现状仅 Auth 登录/密码/票据审计（`server/PROTOCOL.md` §2.3），不记录命令；MVP 不上报命令/审计到服务端（如需集中审计见 §10-C6）。
+**服务端**：仅 Auth 登录/密码/票据/设备公钥审计（§9.1.6），不记录命令；MVP 不上报命令/审计到服务端（D14：审计仅本机保留 90 天）。
 
 ---
 
@@ -644,41 +649,383 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
 | 远程终端（未实现） | 共用信道 4 与 `CommandExecutor`/策略/审计；`pty_*` 消息预留，MVP 不实现 |
 | Auth 登录 token | 用于 `GET /v1/devices`（Auth `/api/device`）；不参与会话内认证 |
 
-**服务端改动（仅 E2E 所需，均需用户拍板）**：
-1. Auth：设备身份公钥登记/查询（`identity_pub`）；服务器签名密钥配置。
-2. Punch：`punch`/`incoming` 追加 `peer_device_id / peer_identity / server_sig`；不改变既有字段与票据校验流程。
-3. （建议但独立）Auth 目前为明文 HTTP（`AuthClient.cs:131`），密码/token/票据在公网明文传输；建议改 HTTPS 或至少列入风险接受（§10-C2）。
+**服务端改动（已批准，契约与文件级清单见 §9）**：
+1. Auth：HTTPS 双栈（自签证书 + 客户端固定指纹，兼容旧 HTTP 客户端）；设备身份公钥登记/查询（`identity_pub`）；`/api/meta` 与版本门控（426）；`/api/device/verify` 附带公钥；新增审计事件。
+2. Punch：HTTPS + 指纹回调 Auth；`register` 接收 `client_version/caps`；`connect` 校验通过后查询双方公钥并在 `punch`/`incoming` 追加 `e2e / peer_device_id / peer_identity / sig_alg / sig_key_id / server_sig / expires`；Punch 签名私钥配置；既有字段、顺序与票据校验流程不变。
+3. Relay：**无代码改动**（数据面密文透传）。
 4. 其余（细粒度授权、服务端审计汇总、可续期票据、跨账号 Agent）**不在 MVP 范围**，未设计改动。
 
 ---
 
-## 9. 最小落地顺序、涉及模块与验收点
+## 9. 服务端改动清单与接口契约（已批准）
 
-> 顺序原则：先冻结常量与 E2E（D6），再被控端执行，再控制端 API，最后 UI 与验收。每阶段可独立验收，不把未验证项写成已通过。
+> 适用对象：服务器构建师与客户端开发。除特别注明外，字段 `snake_case`（与现有服务端协议一致），时间为 Unix 毫秒；公钥/签名为 **base64url 无填充**；文件路径按线上部署目录（`C:\p2p-relay\`、`C:\p2p-punch\`）说明，仓库内对应 `server/`。
+
+### 9.0 改动总览与部署顺序
+
+| 服务 | 仓库文件 | 改动性质 | 兼容策略 |
+|---|---|---|---|
+| Auth | `server/auth/auth-server.js` | HTTPS 双栈、`/api/meta`、设备公钥接口、版本门控、审计 | 旧 HTTP 客户端继续可用（`P2P_AUTH_ALLOW_HTTP=1`）；新字段均为追加 |
+| Punch | `server/punch/punch-server.js` | HTTPS+指纹回调 Auth、Ed25519 签名、`register/connect` 版本与能力、`punch/incoming` 签名下发 | 旧客户端无版本/能力 → legacy 路径（`e2e:false`）；既有字段与票据流程不变 |
+| Relay | `server/relay/relay-server.js` | **无代码改动**（仅回归） | 中继只转发客户端密文 payload，0x01/0x02/0x03 不变 |
+| 巡检 | `server/relay/watchdog/frp-watchdog.ps1` | 增加 HTTPS 健康检查（保留 HTTP 检查） | 双栈期间两者均通 |
+| 文档 | `server/PROTOCOL.md`、`server/README.md`、`server/relay/frp/conf1.example.toml` | 协议、环境变量、证书/密钥与部署/回滚说明；frp 示例无改动 | frp 映射不变（10163→8080） |
+| 测试 | `tests/P2PRemote.ProtocolIT/MockServers.cs`、`tests/contracts/` | mock 服务端与契约夹具（客户端先行开发） | — |
+
+**部署顺序**：① 在服务器生成证书与密钥（不入库）→ ② 先升级 AuthServer（HTTPS 双栈 + 新接口 + 版本配置，旧客户端不受影响）→ ③ 验证 HTTPS/HTTP 与新接口 → ④ 再升级 PunchServer（HTTPS 回调 + 签名 + 新字段，旧客户端 legacy 不受影响）→ ⑤ 验证新旧客户端连接 → ⑥ 发布新客户端（HTTPS 指纹固定 + Punch 公钥固定 + PPE1）。
+**约束**：不重启 frpmgr、不改云安全组、不改 frp 映射；Auth 仍监听内网 `0.0.0.0:8080`（公网 TCP 10163）。
+
+### 9.1 AuthServer 契约
+
+#### 9.1.1 HTTPS 双栈、自签证书与指纹固定（D10）
+
+- 端口不变：`0.0.0.0:8080`（`P2P_AUTH_PORT`），frp `10163 → 127.0.0.1:8080` 不变。
+- 双栈实现（仅 Node 标准库）：用 `net.createServer` 接收 TCP，按首字节分流——`0x16`（TLS ClientHello）交给 `https.createServer`，否则交给 `http.createServer`；`P2P_AUTH_ALLOW_HTTP=0` 时明文连接直接销毁（仅在旧客户端退役后启用）。这样**旧 HTTP 客户端无需升级即可继续使用**（D11）。
+- 新增环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `P2P_AUTH_TLS_CERT` | `<脚本目录>\certs\auth-cert.pem` | 服务器证书 PEM（自签，SAN 含 IP） |
+| `P2P_AUTH_TLS_KEY` | `<脚本目录>\certs\auth-key.pem` | 私钥 PEM（PKCS#8），ACL 仅 SYSTEM/管理员可读 |
+| `P2P_AUTH_ALLOW_HTTP` | `1` | `1`=同时接受明文 HTTP（兼容旧客户端）；`0`=仅 HTTPS |
+| `P2P_AUTH_TLS_MIN_VERSION` | `TLSv1.2` | 最低 TLS 版本 |
+| `P2P_MIN_CLIENT_VERSION` | 空（禁用） | 硬性最低客户端版本；空=不拒绝旧客户端（D11 不强制升级） |
+| `P2P_E2E_MIN_CLIENT_VERSION` | `0.3.0`（按实际发版号填写） | E2E 功能门控版本（身份接口/新客户端能力） |
+
+- 自签证书生成（Windows 服务器 PowerShell，示例）：
+  ```powershell
+  $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=P2PRemote Auth" `
+    -KeyAlgorithm ECDSA_P256 -HashAlgorithm SHA256 -KeyExportPolicy Exportable `
+    -KeyUsage DigitalSignature,KeyEncipherment -CertStoreLocation "Cert:\LocalMachine\My" `
+    -TextExtension @("2.5.29.17={text}IPAddress=8.163.29.60&IPAddress=127.0.0.1") `
+    -NotAfter (Get-Date).AddYears(10)
+  # 导出 cert/key 为 PEM 至 C:\p2p-relay\certs\（auth-cert.pem / auth-key.pem），
+  # 并记录 cert.RawData 的 SHA-256（64 位小写 hex）作为客户端固定指纹
+  ```
+  证书/私钥**不入库、不写日志**；目录 ACL 仅 SYSTEM/Administrators；`C:\p2p-relay\backup\` 备份同样限制访问。
+- 客户端固定指纹方案（.NET）：`ServerEndpoints` 增加 `AuthUseTls=true`、`AuthCertSha256Pins`（1~2 个 64 位小写 hex，支持轮换）；`AuthClient` 使用 `https://8.163.29.60:10163`，在 `RemoteCertificateValidationCallback` 中计算 `SHA256(cert.RawData)` 与固定列表比对——匹配即通过（不校验主机名/CA 链，因无域名自签）；不匹配立即失败，错误码 `AUTH_TLS_PIN_MISMATCH`，**不回退明文 HTTP**。
+- 证书轮换：客户端同时固定新旧两个指纹 → 服务器切新证书 → 旧指纹在下个客户端版本移除。`GET /api/meta` 返回当前 `cert_sha256` 便于部署核对（信任根仍是客户端内置指纹）。
+
+#### 9.1.2 设备公钥登记 `POST /api/device/identity`
+
+- 用途：设备登记/轮换 Ed25519 身份公钥；客户端首次生成密钥后调用，之后每次启动可幂等调用。
+- 鉴权：设备凭证放 body（与 `POST /api/device/password` 一致：`device_id + device_secret`），**不要求**账号 token。
+- 请求头：`Content-Type: application/json`、`X-P2P-Client-Version: <semver>`、`X-P2P-Client-Protocol: 2`。
+- 请求体：
+  ```json
+  {
+    "device_id": "123456789",
+    "device_secret": "<48位hex>",
+    "identity_pub": "<base64url(32字节 Ed25519 公钥)>",
+    "alg": "ed25519"
+  }
+  ```
+- 校验顺序与响应：
+
+| 情况 | 响应 |
+|---|---|
+| 缺 `device_id`/`device_secret`/`identity_pub` | `400 {"ok":false,"error":"需要 device_id、device_secret 和 identity_pub"}` |
+| `alg` 非 `ed25519`（缺省按 ed25519） | `400 {"ok":false,"error":"不支持的算法"}` |
+| `identity_pub` 非 base64url 或解码后非 32 字节 | `400 {"ok":false,"error":"identity_pub 必须为 32 字节 Ed25519 公钥"}` |
+| 客户端版本低于 `P2P_E2E_MIN_CLIENT_VERSION` 或缺失 | `426 {"ok":false,"code":"E2E_CLIENT_VERSION_REQUIRED","error":"当前客户端版本不支持端到端认证，请升级","e2e_min_client_version":"0.3.0"}` |
+| 设备不存在或 `device_secret` 不匹配 | `401 {"ok":false,"error":"设备凭证无效"}` |
+| 来源限速（建议复用授权来源限速桶，60 次/分） | `429 {"ok":false,"error":"请求过于频繁，请稍后再试"}` |
+| 首次登记 / 公钥相同（幂等） | `200 {"ok":true,"device_id":"123456789","identity_pub":"...","updated":false}` |
+| 公钥不同（轮换覆盖，旧公钥立即失效） | `200 {"ok":true,"device_id":"123456789","identity_pub":"...","updated":true}` |
+| 请求体 > 64 KiB | `413 {"ok":false,"error":"请求体过大"}` |
+
+- 存储：`data.json` → `devices[id].identity_pub`（string）、`devices[id].identity_updated`（ms）；原子写入（沿用 `saveDb`）。
+- 审计：每次成功调用写 `device_identity_set`（`device_id, owner, updated, source`）；不记录 `device_secret`。
+
+#### 9.1.3 设备公钥查询 `GET /api/device/identity?device_id=<9位>`
+
+- 用途：Punch 在 `connect` 时查询双方公钥；**只返回公钥，不返回 owner/secret**。无鉴权（与现有 `/api/device/verify`、`/api/ticket/verify` 同级内部接口；公钥非机密）。
+- 响应：
+
+| 情况 | 响应 |
+|---|---|
+| 设备存在且已登记 | `200 {"ok":true,"device_id":"123456789","identity_pub":"<base64url>","updated":1798300000000}` |
+| 设备存在但未登记公钥 | `200 {"ok":true,"device_id":"123456789","identity_pub":null}` |
+| 设备不存在 | `200 {"ok":false,"error":"设备不存在"}` |
+| `device_id` 缺失或非 9 位数字 | `400 {"ok":false,"error":"需要 9 位 device_id"}` |
+
+- 同时扩展 `POST /api/device/verify` 成功响应：追加 `"identity_pub": "<base64url>|null"`（既有 `ok/owner` 不变，旧 Punch 忽略）。
+
+#### 9.1.4 元数据 `GET /api/meta`（无鉴权）
+
+```json
+{
+  "ok": true,
+  "protocol": 2,
+  "min_client_version": null,
+  "e2e_min_client_version": "0.3.0",
+  "features": { "e2e": true, "device_identity": true, "ticket": true, "password": true },
+  "auth_tls": { "https": true, "cert_sha256": "<64位小写hex>" }
+}
+```
+
+- 新客户端在启动/登录后调用；旧客户端不调用，无影响。
+
+#### 9.1.5 版本门控（D11）
+
+- 新客户端每个 Auth 请求携带：`X-P2P-Client-Version: <major.minor.patch>`、`X-P2P-Client-Protocol: 2`。
+- **硬性下限** `P2P_MIN_CLIENT_VERSION`（默认空=关闭，不强制升级）：设置后，除 `/api/meta` 与内部接口（`/api/device/verify`、`/api/ticket/verify`、`GET /api/device/identity`）外的 `/api/*`，版本缺失或低于下限 →：
+  ```json
+  HTTP/1.1 426 Upgrade Required
+  {"ok":false,"code":"CLIENT_VERSION_TOO_OLD","error":"客户端版本过低，请升级","min_client_version":"0.4.0"}
+  ```
+- **E2E 功能门控** `P2P_E2E_MIN_CLIENT_VERSION`：低于该版本或缺失版本头 → 旧接口按 legacy 正常服务；仅 `POST /api/device/identity` 返回 `426 E2E_CLIENT_VERSION_REQUIRED`（§9.1.2）。
+- 版本比较：数字逐段比较 `major.minor.patch`；无法解析视为低于门控（不触发硬性下限拒绝，除非下限已配置）。
+- 审计：拒绝时写 `client_version_rejected`（`source, path, client_version, reason`），不记录请求体。
+
+#### 9.1.6 Auth 审计新增事件
+
+| event | 字段 | 触发 |
+|---|---|---|
+| `device_identity_set` | `device_id, owner, updated, source` | 公钥首次登记/轮换成功 |
+| `client_version_rejected` | `source, path, client_version, reason` | 硬性下限拒绝或 E2E 门控拒绝 |
+
+其余事件与现有审计行为不变；不记录密码、设备密钥、token、票据明文。
+
+### 9.2 PunchServer 契约
+
+#### 9.2.1 新增配置与密钥
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `P2P_AUTH_USE_TLS` | `1` | Punch 回调 Auth 使用 HTTPS |
+| `P2P_AUTH_TLS_PIN_SHA256` | 空 | Auth 证书 DER SHA-256 固定指纹（64 位小写 hex）；自签时必填（与 `P2P_AUTH_TLS_CA` 二选一） |
+| `P2P_AUTH_TLS_CA` | 空 | 备选：Auth 证书 PEM 路径（需 IP SAN） |
+| `P2P_PUNCH_SIGNING_KEY` | `<脚本目录>\keys\punch-signing-key.pem` | Punch Ed25519 签名私钥（PKCS#8 PEM），ACL 仅 SYSTEM/管理员 |
+| `P2P_PUNCH_SIGNING_KEY_ID` | `k1` | 签名密钥 ID，随消息下发；客户端固定 `key_id → 公钥`（支持 1~2 个用于轮换） |
+| `P2P_MIN_CLIENT_VERSION` | 空（禁用） | 硬性下限（与 Auth 保持一致） |
+| `P2P_E2E_MIN_CLIENT_VERSION` | `0.3.0` | E2E 能力所需最低版本（与 Auth 一致） |
+
+- 签名私钥生成：`openssl genpkey -algorithm ED25519 -out punch-signing-key.pem`，导出公钥（base64url 32 字节）随客户端发布内置；私钥不入库、不写日志。
+- Punch 的 Auth 回调（verify / ticket verify / identity 查询）统一 HTTPS + 固定指纹校验；TLS 校验失败按不可用处理（fail-closed）：`verifyDevice` 失败、`verifyTicket` 返回 `unavailable`（客户端看到既有 `授权服务暂不可用`）、`getIdentity` 返回 `unavailable`。
+
+#### 9.2.2 `register` 扩展（向后兼容）
+
+- 请求（新增字段可选，旧客户端不传）：
+  ```json
+  {"type":"register","device_id":"123456789","device_secret":"<48位hex>","client_version":"0.3.0","caps":["e2e"]}
+  ```
+- 规则：
+  - 硬性下限开启且 `client_version` 缺失/过低 → `{"type":"error","code":"CLIENT_VERSION_TOO_OLD","error":"客户端版本过低，请升级","min_client_version":"..."}`；
+  - 在线记录（`devices` Map）追加保存：`clientVersion`、`caps`（仅保留已知字符串，数组 ≤16 项、每项 ≤32 字符）、`identityPub`（来自 `verifyDevice` 响应，可空）；`heartbeat` 更新地址/时间时保留这些字段；
+  - `registered` 响应追加（旧客户端忽略）：`server_protocol: 2, e2e_available: true, e2e_min_client_version: "0.3.0"`；
+  - 未传 `client_version/caps` 的旧客户端按 legacy 处理（`caps=[]`），不报错（D11）。
+
+#### 9.2.3 `connect` 时序与既有票据流程衔接
+
+严格保持现有顺序，仅在其后追加 E2E 步骤：
+
+1. 限速（每来源 IP 60/分、每发起设备 30/分）——不变；
+2. 校验发起方/目标均已注册且在线——不变；
+3. 计算 `same_owner`——不变；
+4. 跨账号：必须带 `ticket`，调用 Auth `/api/ticket/verify`（HTTPS+指纹）——**逻辑与错误文本完全不变**（`跨账号连接需要设备密码授权票据` / `连接授权无效或已过期` / `授权服务暂不可用`）；MVP Agent 仅同账号，票据继续服务普通远控；
+5. **E2E 判定**：`e2e = src.caps 含 "e2e" && dst.caps 含 "e2e" && src.clientVersion >= e2e_min && dst.clientVersion >= e2e_min && 双方 identity_pub 非空`。
+   - 公钥缺失时调用 Auth `GET /api/device/identity?device_id=`（HTTPS，超时 2s）取 `src`/`dst` 公钥；
+   - 查询失败（超时/5xx/TLS 指纹不符）→ `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`（保留原错误文本，兼容旧客户端字符串匹配）；
+   - 设备未登记公钥（`identity_pub:null`）→ `e2e=false`（走 legacy 消息）。
+6. 生成 `session`（16 字节随机 hex，32 位）——不变；
+7. 若 `e2e=true`：加载签名私钥并分别签发 `punch`（发起方视角）与 `incoming`（被控方视角）；私钥不可用/签名失败 → `{"type":"error","code":"E2E_SIGNING_UNAVAILABLE","error":"端到端认证服务暂不可用"}`（fail-closed，不降级）；
+8. 下发消息（原字段不变，追加字段）：
+
+`punch`（发往发起方）示例：
+
+```json
+{
+  "type": "punch",
+  "session": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "same_owner": true,
+  "peer_ip": "1.2.3.4",
+  "peer_port": 12345,
+  "relay_host": "8.163.29.60",
+  "relay_port": 63187,
+  "initiator": true,
+  "e2e": true,
+  "peer_device_id": "987654321",
+  "peer_identity": "<目标设备 Ed25519 公钥 base64url>",
+  "expires": 1798300120000,
+  "sig_alg": "ed25519",
+  "sig_key_id": "k1",
+  "server_sig": "<base64url(64字节 Ed25519 签名)>"
+}
+```
+
+`incoming`（发往被控方）：字段同上，`initiator:false`，`peer_ip/peer_port` 为发起方地址，`peer_device_id/peer_identity` 为发起方设备 ID/公钥，`server_sig` 按被控方视角重新签名。
+
+- `e2e=false`（legacy）：原字段 + `"e2e": false`，**不含** `peer_device_id/peer_identity/expires/sig_alg/sig_key_id/server_sig`；旧客户端忽略 `e2e` 照常工作。
+
+#### 9.2.4 签名内容（逐字节规范）
+
+- 算法：Ed25519（Node：`crypto.sign(null, Buffer.from(canonical, 'utf8'), privateKey)`），签名 64 字节，base64url 无填充。
+- 规范化签名串（UTF-8，`|` 分隔）：
+
+```text
+PPE1|v1|<type>|<session>|<initiator_device_id>|<responder_device_id>|<initiator_identity>|<responder_identity>|<same_owner>|<peer_device_id>|<peer_identity>|<peer_ip>|<peer_port>|<relay_host>|<relay_port>|<initiator>|<e2e>|<expires>
+```
+
+| 占位 | 取值 |
+|---|---|
+| `<type>` | `punch` 或 `incoming`（收件方视角的消息类型） |
+| `<session>` | 32 位小写 hex |
+| `<initiator_device_id>` / `<responder_device_id>` | 发起方 `srcId` / 被控方 `dstId` |
+| `<initiator_identity>` / `<responder_identity>` | 发起方 / 被控方 Ed25519 公钥 base64url |
+| `<same_owner>` | `1` / `0` |
+| `<peer_device_id>` / `<peer_identity>` | 该收件方消息中的对端设备 ID / 公钥（`punch` 为 dst，`incoming` 为 src） |
+| `<peer_ip>` / `<peer_port>` | 该收件方消息中 `peer_ip` / `peer_port` 的原样字符串 |
+| `<relay_host>` / `<relay_port>` | 下发的中继地址原样字符串 |
+| `<initiator>` | `true` / `false` |
+| `<e2e>` | `true` |
+| `<expires>` | Unix 毫秒，`now + 120000` |
+
+- 客户端验签顺序：① 按 `sig_key_id` 查内置 Punch 公钥（未知 key → 拒绝）→ ② 按上表用收到的字段重算签名串并验签 → ③ 校验 `session` 为 32 位 hex、`peer_device_id` 为 9 位数字且非本机、`peer_identity` 解码 32 字节、`initiator` 与本机角色一致、`same_owner` 与本机账号关系一致（同账号必须 true）、`expires >= now - 5 分钟`（时钟偏差容限可配置）。任一失败 → `PEER_AUTH_FAILED`，不探测、不建 ARQ。
+
+#### 9.2.5 失败处理与错误码
+
+| 场景 | Punch 响应 | 客户端行为 |
+|---|---|---|
+| 硬性版本过低 | `{"type":"error","code":"CLIENT_VERSION_TOO_OLD","error":"客户端版本过低，请升级","min_client_version":"..."}` | 新客户端提示升级并中止；旧客户端显示错误文本 |
+| 对端 legacy | 正常下发 `e2e:false` | 旧客户端继续；新客户端 `PEER_E2E_UNAVAILABLE` 中止（fail-closed） |
+| 签名密钥不可用 | `{"type":"error","code":"E2E_SIGNING_UNAVAILABLE","error":"端到端认证服务暂不可用"}` | 中止并提示服务端异常 |
+| Auth 不可达/指纹不符 | 既有错误文本 + `code:"AUTH_UNAVAILABLE"` | 按现有 `AuthUnavailable` 分类 |
+| 客户端验签失败 | — | `PEER_AUTH_FAILED`，不重试同一消息；可重新 `connect` 取新 session |
+
+### 9.3 客户端依赖清单：新接口、调用时机、失败与降级
+
+| # | 调用 | 调用时机 | 要点 | 失败/降级策略 |
+|---|---|---|---|---|
+| 1 | `GET /api/meta`（HTTPS） | 启动/登录后、首次连接前 | 校验 TLS 指纹；读取版本门控与 `features.e2e` | 指纹不符 → `AUTH_TLS_PIN_MISMATCH`（不降级 HTTP）；网络失败 → 稍后重试，不阻塞离线 UI；`features.e2e=false` → 禁用 Agent 并提示服务端未就绪 |
+| 2 | `POST /api/device/identity`（HTTPS） | 设备首次生成密钥后；之后每次启动幂等调用 | 带版本头；body 见 §9.1.2 | 失败指数退避重试（1s/2s/4s…，上限 60s）；**不重新生成密钥**；426 → 提示升级；被控端登记成功前拒绝 Agent 会话（fail-closed） |
+| 3 | 既有 Auth 接口（login/register/device/password/authorize 等） | 不变 | 改为 `https://` + 固定指纹 + 版本头 | 426 → 按 §9.1.5 提示升级；TLS 指纹不符 → 硬失败告警，不回退 HTTP |
+| 4 | Punch `register` | 上线/重注册 | 追加 `client_version`、`caps:["e2e"]` | `CLIENT_VERSION_TOO_OLD` → 提示升级；其余沿用现有重试 |
+| 5 | Punch `connect` 与 `punch/incoming` 解析 | 发起/接收连接 | 校验 `server_sig`（内置 Punch 公钥/`sig_key_id`）；读取 `e2e/peer_device_id/peer_identity/expires` | `e2e:false` → 新端 `PEER_E2E_UNAVAILABLE`（Agent 禁止，普通远控默认也拒绝）；验签失败 → `PEER_AUTH_FAILED`；不探测、不建 ARQ、不降级明文 |
+| 6 | PPE1 握手 + 加密链路 | 探测成功/Relay ready 后、ARQ 前 | 见 §6.4/§6.5；校验对端公钥 == Punch 下发 `peer_identity` | 直连失败可回退中继重试一次完整握手；仍失败 → `PEER_AUTH_FAILED` |
+| 7 | 被控端 `AcceptAsync` 链路 | 同上（responder） | 同上 | 同上；旧客户端无法完成握手，不降级明文 |
+
+- **凭据/密钥存放**：`device_identity_key`（DPAPI CurrentUser）、Auth 证书指纹列表、Punch 公钥表（`key_id → base64url`）随客户端发布/配置；不写日志、不写审计。
+- **契约先行开发（不阻塞于服务端）**：
+  1. 扩展 `tests/P2PRemote.ProtocolIT/MockServers.cs`：mock Auth 提供测试自签 HTTPS 证书（固定测试指纹）、`/api/meta`、`/api/device/identity` POST/GET、`/api/device/verify` 带 `identity_pub`、426 门控；mock Punch 用测试 Ed25519 私钥签名 `punch/incoming`，支持 `caps/version`、`e2e:false`、错误注入（篡改字段/过期/未知 `sig_key_id`/签名错误）。
+  2. `tests/contracts/` 存放 JSON 契约夹具（请求/响应/签名串示例/错误响应），Node 侧校验脚本与 `ProtocolIT` 双向比对字段名、类型与签名串逐字节一致。
+  3. 客户端按本文 schema 实现 `AuthClient`/`PunchClient`/`Ppe1Handshake`/`EncryptedDatagramLink`，先用 mock 跑通全部用例；服务端就绪后仅替换端点与真实指纹/公钥做联调（§9.6）。
+  4. 服务端可用 `node --check` + 本地脚本自测证书、签名串与状态码，不依赖客户端完成。
+
+### 9.4 服务端改动文件级清单
+
+**`server/auth/auth-server.js`**
+- 顶部：`require('https')`、`require('net')`；新增 §9.1.1 配置；加载 cert/key（`ALLOW_HTTP=1` 且证书缺失时告警并仅 HTTP；`ALLOW_HTTP=0` 且证书缺失则启动失败）。
+- 监听：由 `http.createServer(handler).listen(...)` 改为 `net.createServer` 首字节分流（`0x16`→HTTPS，否则 HTTP/销毁），仍监听 `0.0.0.0:PORT`。
+- 新增路由：`GET /api/meta`；`POST /api/device/identity`；`GET /api/device/identity`。
+- 新增前置中间件：版本门控（硬性下限 426、E2E 门控 426、审计 `client_version_rejected`）。
+- 修改：`POST /api/device/verify` 成功响应追加 `identity_pub`（可空）；其余既有路由与错误文本不变。
+- 存储：`devices[id].identity_pub`、`identity_updated`（`saveDb` 原子写）；旧版读取忽略。
+- 审计：新增 `device_identity_set`、`client_version_rejected`。
+
+**`server/punch/punch-server.js`**
+- 顶部：`require('https')`、`require('fs')`、`require('crypto')`；新增 §9.2.1 配置；启动时加载签名私钥（失败仅告警，`connect` 对 e2e 请求返回 `E2E_SIGNING_UNAVAILABLE`）。
+- 回调：封装 `authRequest(path, body, timeoutMs)`，HTTPS + 固定指纹（或 CA）校验；替换 `verifyDevice`/`verifyTicket` 的 `http.request`；新增 `getIdentity(deviceId)`。
+- `register`：解析 `client_version/caps`；硬性版本门控；在线记录追加 `clientVersion/caps/identityPub`；`registered` 追加 `server_protocol/e2e_available/e2e_min_client_version`。
+- `heartbeat`：确认刷新 `lastSeen/addr/port` 时保留新字段。
+- `connect`：票据校验后追加 E2E 判定、公钥获取、签名与字段下发；原字段与错误文本不变；新增错误 `code`（`CLIENT_VERSION_TOO_OLD` / `E2E_SIGNING_UNAVAILABLE` / `AUTH_UNAVAILABLE`）。
+- 新增 `canonicalOfferString(...)` 与 `signOffer(...)`（§9.2.4），独立函数便于测试。
+
+**`server/relay/relay-server.js`**
+- **无代码改动**；仅回归验证转发密文帧（`0x02 + session + 密文`）与 120s 空闲清理。
+
+**`server/relay/watchdog/frp-watchdog.ps1`**
+- `Test-Http` 支持忽略/校验证书（本地健康检查跳过校验即可）；新增 `https://127.0.0.1:8080/` 与 `https://8.163.29.60:10163/` 检查；保留现有 HTTP 检查（双栈期）；状态行追加 `authHttps/publicHttps`（不破坏既有字段）；重启逻辑不变。
+
+**`server/punch/watchdog/punch-watchdog.ps1`**
+- 无协议改动；回归确认 UDP 3478 心跳正常。
+
+**`server/README.md`**
+- 新增环境变量表；证书/签名密钥生成、存放、ACL 与轮换步骤；Auth 双栈说明；部署顺序（先 Auth 后 Punch）；验证命令（`curl -k https://.../api/meta`、`curl --pinnedpubkey` 或 `--cacert`）；回滚步骤与新旧兼容矩阵。
+
+**`server/PROTOCOL.md`**
+- §2：Auth 基础地址改 `https://8.163.29.60:10163`（兼容期同时接受 HTTP）；版本头；`/api/meta`；`/api/device/identity` POST/GET；`/api/device/verify` 扩展；426 与错误码；审计新增事件。
+- §3：Punch `register/connect` 新字段、E2E 判定、`punch/incoming` 新字段、签名规范（§9.2.4）、错误码。
+- §4：Relay 注明 payload 为客户端密文、协议不变。
+
+**`server/relay/frp/conf1.example.toml`、`start-*.bat`、`install-*-hardening.ps1`**
+- 无需改动（证书/密钥默认位于脚本目录 `certs/`、`keys/`）；若使用自定义环境变量，按 README 在计划任务动作中注入并重启对应任务。
+
+### 9.5 新旧版本兼容矩阵（D11）
+
+| 控制端 | 被控端 | 服务端下发 | 结果 |
+|---|---|---|---|
+| 旧 | 旧 | `e2e:false`（旧端忽略） | 现状 legacy 明文链路，普通远控可用；无 Agent |
+| 新 | 新 | `e2e:true` + 签名身份 | HTTPS + PPE1 加密；Agent 可用（受被控端策略/逐条确认约束） |
+| 新 | 旧 | `e2e:false` | 新端 fail-closed：`PEER_E2E_UNAVAILABLE`，不降级明文；Agent 不可用 |
+| 旧 | 新 | 新 Host 要求 PPE1，旧端无握手 | 连接失败/超时；新 Host 不降级明文 |
+| 新（低于 `e2e_min`） | 新 | 不判定为 e2e | 新端按 legacy/fail-closed 处理并提示升级 |
+
+- 旧客户端（无版本头）在 Auth/Punch 均按 legacy 处理；`P2P_MIN_CLIENT_VERSION` 默认空，确保**不强制升级**。
+- 新客户端对普通远控默认也要求 E2E（`RequireE2E=true`；仅本地调试可配置关闭，Agent 始终强制）。
+
+### 9.6 联调依赖与验收点
+
+**可先于服务端就绪完成（mock/契约）**：
+- 客户端全部新代码：HTTPS 指纹校验、`/api/meta`、公钥登记、版本头与 426 处理、Punch 签名校验、PPE1 握手与加密链路、Host 信道 4/API/审计/确认。
+- `MockServers` 覆盖：Auth HTTPS 自签 + 指纹、`/api/meta`、identity POST/GET、verify 带公钥、426 门控、限速；Punch 签名（正常/篡改/过期/未知 `sig_key_id`/`e2e:false`/`CLIENT_VERSION_TOO_OLD`/`E2E_SIGNING_UNAVAILABLE`）。
+- 契约夹具：Node 侧脚本与 `ProtocolIT` 双向校验字段与签名串逐字节一致。
+
+**必须等服务端就绪（真实环境）**：
+1. Auth 真实证书指纹与客户端固定指纹一致；HTTPS 握手成功；旧 HTTP 客户端仍可访问（双栈）。
+2. `POST /api/device/identity` 真实持久化（重启 Auth 后仍在；幂等 `updated:false`；轮换 `updated:true`）；Punch 能查询双方公钥。
+3. Punch 真实签名 `punch/incoming`：跨网络直连/中继均完成 PPE1 握手并传输 20KB 校验数据；抓包确认中继仅见密文；篡改消息被客户端拒绝。
+4. 版本门控：旧客户端连新服务端成功（legacy）；新客户端连旧对端得到 `PEER_E2E_UNAVAILABLE`；开启硬性下限时 426 正确。
+5. 既有回归：注册/登录/设备/密码/authorize/票据/Punch connect（同账号+跨账号）/Relay 全部通过；公网 `ProtocolIT` 用例全绿。
+6. 回滚演练（测试或低峰）：回滚 Punch/Auth 后旧客户端可用、新客户端 fail-closed 且错误可读；`data.json` 新字段不丢。
+
+**服务端验收清单**：
+- Auth：`/api/meta` 正确；identity 接口 200/400/401/413/426/429；幂等/轮换；审计落盘；HTTPS/HTTP 双栈；证书缺失时行为符合配置。
+- Punch：`register` legacy/new；`connect` 同账号/跨账号票据回归；`e2e:true` 字段齐全且签名串可被独立脚本复算通过；`e2e:false` 无身份字段；错误码齐全；Auth TLS 指纹不符时 fail-closed。
+- Relay：密文转发正常、协议无变化。
+- Watchdog：HTTPS/HTTP 健康检查均正常，状态行不破坏既有巡检解析。
+
+### 9.7 兼容性与回滚注意
+
+- **数据兼容**：`data.json` 新增 `devices[id].identity_pub`、`identity_updated`；旧版 Auth 忽略未知字段，回滚无需改数据；重新升级后客户端幂等重登记即可。
+- **部署顺序**：先 Auth（HTTPS 双栈 + 新接口），后 Punch（HTTPS 回调 + 签名）；客户端最后发布。
+- **回滚顺序**：先回滚 Punch，再回滚 Auth（沿用 README 原则）。
+  - 回滚 Punch 后：新客户端收不到签名身份（`e2e` 缺失按 legacy 处理）→ 新↔新被新端 fail-closed 拒绝；旧↔旧正常。**回滚窗口内新客户端不可用，需提前知会。**
+  - 回滚 Auth 但保留新 Punch：`/api/device/identity` 404 → Punch 视 `identity_pub=null` → `e2e=false` → 新端 fail-closed，旧端正常。
+  - 证书/私钥回滚：保留旧证书与指纹，客户端双指纹可平滑；私钥泄露需立即轮换并更新客户端指纹。
+- **安全**：证书/签名私钥仅存服务器受保护目录（ACL 仅 SYSTEM/Administrators），不入库、不写日志；`P2P_AUTH_ALLOW_HTTP` 仅在旧客户端存在期间为 1，后续关闭时机交用户确认。
+- **不强制升级**：旧客户端在 Auth（HTTP 双栈）、Punch（legacy 字段 + `e2e:false`）、Relay（协议不变）三条链路保持可用；新功能仅新版本可用。
+
+---
+
+## 10. 最小落地顺序、涉及模块与验收点
+
+> 顺序原则：先冻结常量与 E2E（D6），再被控端执行，再控制端 API，最后 UI 与验收。服务端（§9）与客户端阶段 1/2 可并行开发，先用 `MockServers` + `tests/contracts/` 契约夹具联调，真实环境验收在 §9.6 列出。每阶段可独立验收，不把未验证项写成已通过。
 
 ### 阶段 0：冻结信道表与常量
-- **改动**：`TransportConstants.MuxChannelIds`（4=Terminal/AgentExec；其余按 §10-C1 拍板结果）；同步 `README.md`、`DESIGN_SPEC.md` 与并行任务。
+- **改动**：`TransportConstants.MuxChannelIds` 冻结为 `Clipboard=3, Terminal=4, FileTransfer=5, Audio=6, PortMapping=7`（D12）；同步 `README.md`、`DESIGN_SPEC.md` 与并行任务。
 - **验收**：编译通过；现有 SelfTest/ProtocolIT 全绿；全仓无旧 `FileTransfer=4/Terminal=5` 引用残留。
 
-### 阶段 1：E2E 身份与 Punch 身份绑定
-- **模块**：`P2PRemote.Crypto/DeviceIdentity`、`AuthClient`、`PunchClient`、`server/auth`、`server/punch`、`MockServers`。
-- **内容**：设备 Ed25519 密钥生成/DPAPI 存取；Auth 登记/查询公钥；Punch 下发并签名对端身份；客户端验签并校验 session/双方设备 ID。
+### 阶段 1：E2E 身份、HTTPS 与 Punch 身份绑定
+- **模块**：`P2PRemote.Crypto/DeviceIdentity`、`AuthClient`、`PunchClient`、`ServerEndpoints`、`server/auth`、`server/punch`、`MockServers`、`tests/contracts`。
+- **内容**：设备 Ed25519 密钥生成/DPAPI 存取；Auth HTTPS 指纹固定（`AuthUseTls`/`AuthCertSha256Pins`）、`/api/meta`、版本头与 426 处理；Auth 登记/查询公钥；Punch 下发并签名对端身份；客户端验签并校验 session/双方设备 ID；服务端按 §9.1/§9.2 实现（可并行）。
 - **验收**：
-  - 设备首次启动生成密钥并登记；重启后复用同一密钥；
-  - 篡改 `punch/incoming` 任一字段（`peer_identity`、`session`、`same_owner`、设备 ID）→ 客户端验签失败并中止，不发起探测/ARQ；
-  - 错误服务器公钥 → 拒绝；未知/未登记对端 → 拒绝；
-  - 现有同账号/跨账号普通远控流程回归通过（票据逻辑不变）。
+  - 设备首次启动生成密钥并登记；重启后复用同一密钥；`updated:false/true` 幂等与轮换正确；
+  - Auth 指纹不匹配 → `AUTH_TLS_PIN_MISMATCH`（不回退 HTTP）；旧 HTTP 客户端仍可访问（双栈）；
+  - 篡改 `punch/incoming` 任一字段（`peer_identity`、`session`、`same_owner`、设备 ID、`peer_ip`）→ 客户端验签失败并中止，不发起探测/ARQ；
+  - 错误 Punch 公钥/未知 `sig_key_id`/过期 → 拒绝；未知/未登记对端 → 拒绝；
+  - 旧客户端（无版本/能力）走 legacy `e2e:false`；现有同账号/跨账号普通远控流程回归通过（票据逻辑不变）。
 
 ### 阶段 2：PPE1 握手与加密数据面
 - **模块**：`P2PRemote.Crypto/Ppe1Handshake`、`EncryptedDatagramLink`、`ConnectionNegotiator`、`PunchClient`；测试 `SelfTest`/`ProtocolIT`。
-- **内容**：ClientHello/ServerHello/ClientAuth；HKDF + AEAD；重放窗口；直连与中继两条路径均接入；超时与回退；直连握手预算调至 5s（可配置）。
+- **内容**：ClientHello/ServerHello/ClientAuth；HKDF + AEAD；重放窗口；直连与中继两条路径均接入；超时与回退；直连握手预算调至 5s（可配置）；真实环境联调按 §9.6。
 - **验收**：
   - 抓包验证：直连与中继路径均无明文 ARQ 载荷（命令/输出/控制消息不可见）；Relay 仅见 `0x02+session+密文`；
   - 冒充对端（攻击者自签身份）→ 握手失败 `PEER_AUTH_FAILED`；
   - 重放旧 ClientAuth/旧 Data 帧 → 拒绝；跨 `session` 重放 → 拒绝；
   - 丢包/重复/乱序装饰链路下 M1 自测与 M2c 合成回环全绿；
   - 直连握手失败/超时仍能正确回退中继并完成握手+ARQ；
-  - 旧端无 PPE1 与新端连接被明确拒绝（错误可读）。
+  - 新端对 legacy 对端（`e2e:false`）返回 `PEER_E2E_UNAVAILABLE`（错误可读，不降级明文）。
 
 ### 阶段 3：被控端 Agent 执行（Host，仅 Windows）
 - **模块**：`P2PRemote.Session/Channel4`（消息定义）、`P2PRemote.Host/Channel4`（`Channel4Server`、`CommandExecutor`、`ExecPolicyEngine`、`HostAuditLog`、`HostVisibility`）、`HostSettings`。
@@ -711,24 +1058,26 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
 
 ---
 
-## 10. 关键冲突与需用户拍板的点
+## 11. 关键冲突与待确认点（更新）
 
-| # | 冲突/缺口 | 事实与依据 | 需拍板 | 建议 |
-|---|---|---|---|---|
-| **C1** | 信道表其余编号冲突 | 代码/README：`Clipboard=3, FileTransfer=4, Terminal=5, Audio=6`（`TransportConstants.cs:47-56`、`README.md:79-86`）；团队档案：剪贴板 5、端口映射 6；用户已冻结 `4=Terminal/AgentExec` | 3/5/6/7 的最终归属，并通知并行任务同步 | `0 Control / 1 Video / 2 Input / 3 Clipboard / 4 Terminal-AgentExec / 5 FileTransfer / 6 Audio / 7 PortMapping`；仅改常量与文档，无实现依赖，现在改成本最低 |
-| **C2** | E2E 需服务端改动 + Auth 明文 HTTP | 设备公钥登记/查询与 Punch 签名需改 Auth/Punch；Auth 当前为 `http://` 明文（`AuthClient.cs:131`），密码/token/票据公网明文；Punch UDP 无签名 | ① 是否批准 Auth/Punch 最小改动与上线方式（服务端为线上共享）；② 是否同时给 Auth 加 HTTPS（或接受现状风险）；③ 旧客户端过渡策略（强制 PPE1 或版本门控） | 批准最小改动；Auth 加 TLS 或明确风险接受；当前客户端少，建议统一升级并强制 PPE1，不做长过渡 |
-| **C3** | 票据授权与 Agent 操作的关系 | 现有票据 120s 一次性、绑定发起设备，只证明连接授权；MVP 仅同账号不使用票据 | 确认 MVP 不开放跨账号 Agent（当前按 D7 保守默认）；若后续要开，需另设计（票据 TTL/续期、Agent 权限语义、服务端改动） | 保持同账号；跨账号留到后续单独立项 |
-| **C4** | 仓库现状缺口 | 本快照无 `App`/`Host` 项目、无账号 token/设备密钥存储实现；Auth `GET /api/device` 仅返回 `device_id/created`，Punch `heartbeat_ack` 只有在线总数 → 无法提供单设备在线状态 | 确认在全仓库对齐模块路径；`GET /v1/devices` 的 `presence` 是否接受 MVP 固定 `unknown`，或需要服务端新增在线查询（扩大服务端改动） | 接受 `unknown`（连接时由 Punch 判定）；不为此扩大服务端范围 |
-| **C5** | Harness 与客户端运行环境 | 本机 API 仅绑定 `127.0.0.1`、token 存于当前 Windows 用户 DPAPI | 确认 Harness 与 P2PRemote 是否同一 Windows 用户会话；若 Harness 在 WSL/容器/其他用户，回环与 DPAPI 不通用 | 按同用户会话设计；跨环境接入需另行决策（命名管道/端口/证书），本步不做 |
-| **C6** | 审计范围与保留 | `/v1/audit` 仅控制端审计；被控端审计仅本机查看/导出；服务端不汇总 | 确认是否接受 MVP 范围；保留期默认 90 天是否合适；是否需要后续服务端汇总（新需求） | 接受本地审计；保留期做成可配置 |
-| **C7** | 本快照 `DESIGN_SPEC` 无 Agent 相关 UI | 需新增设置项、确认弹窗、可见性提示、审计查看；不做 AI 面板 | 确认 UI 范围仅限上述四类（不含对话入口） | 按此范围交 UI 任务 |
-| **C8** | 直连握手超时预算 | 现有直连 ARQ 握手超时 3s（`ConnectionNegotiator.cs:63`），加入 PPE1 握手后偏紧 | 是否接受将直连预算调到 5s（可配置） | 接受；中继回退逻辑不变 |
+> C1/C2/C3/C6 已由用户拍板（见 §0 D9–D14），此处保留决策记录；仍需确认的为 C4/C5/C7/C8。
+
+| # | 事项 | 事实与依据 | 状态 / 需拍板 |
+|---|---|---|---|
+| **C1** | 信道表编号冲突 | 代码/README：`Clipboard=3, FileTransfer=4, Terminal=5, Audio=6`；团队档案：剪贴板 5、端口映射 6 | **已解决（D4/D12）**：冻结 `3 剪贴板 / 4 Terminal-AgentExec / 5 文件传输 / 6 音频 / 7 端口映射`；需同步常量/README/DESIGN_SPEC 与并行任务 |
+| **C2** | E2E 服务端改动 + Auth HTTPS | 设备公钥登记/查询与 Punch 签名需改 Auth/Punch；Auth 原为明文 HTTP（`AuthClient.cs:131`）；Punch UDP 无签名 | **已解决（D9/D10/D11）**：批准 Auth/Punch 最小改动；Auth 加 HTTPS（自签 + 客户端固定指纹，同端口双栈兼容旧 HTTP）；旧客户端版本门控、不强制升级；契约见 §9 |
+| **C3** | 票据授权与 Agent 关系 | 票据 120s 一次性、绑定发起设备，只证明连接授权 | **已解决（D13）**：MVP 仅同账号、不开放跨账号 Agent；票据流程不变继续服务普通远控 |
+| **C4** | 仓库现状缺口 | 本快照无 `App`/`Host` 项目、无账号 token/设备密钥存储实现；Auth `GET /api/device` 仅返回 `device_id/created`，Punch `heartbeat_ack` 只有在线总数 → 无单设备在线状态 | **待确认**：全仓库模块路径对齐；`GET /v1/devices` 的 `presence` 是否接受固定 `unknown`（建议接受，不为此扩服务端） |
+| **C5** | Harness 与客户端运行环境 | 本机 API 仅绑定 `127.0.0.1`、token 存于当前 Windows 用户 DPAPI | **待确认**：Harness 与 P2PRemote 是否同一 Windows 用户会话（建议按同用户设计；跨 WSL/容器/其他用户需另行决策） |
+| **C6** | 审计范围与保留 | `/v1/audit` 仅控制端审计；被控端审计仅本机查看/导出；服务端不汇总 | **已解决（D14）**：本机保留 90 天；不上传服务端 |
+| **C7** | 本快照 `DESIGN_SPEC` 无 Agent 相关 UI | 需新增设置项、确认弹窗、可见性提示、审计查看；不做 AI 面板 | **待确认**：UI 范围仅限上述四类（不含对话入口） |
+| **C8** | 直连握手超时预算 | 现有直连 ARQ 握手超时 3s（`ConnectionNegotiator.cs:63`），加入 PPE1 握手后偏紧 | **待确认**：直连预算调至 5s（可配置，建议接受；中继回退逻辑不变） |
 
 ---
 
-## 11. 风险与边界（MVP）
+## 12. 风险与边界（MVP）
 
-- **传输**：E2E 只覆盖数据面；Auth 明文 HTTP 风险需 C2 决策；Punch 签名密钥轮换需支持双公钥过渡（实现细节）。
+- **传输**：E2E 覆盖数据面；Auth 凭据传输由 HTTPS + 指纹固定解决（D10），但 `P2P_AUTH_ALLOW_HTTP=1` 兼容期内旧客户端仍走明文 HTTP（D11 的取舍），关闭时机需后续确认；Punch 签名密钥需支持 `sig_key_id` 双密钥轮换。
 - **提示词注入**：Harness 侧模型可能被远端输出/文件诱导；本软件不做模型，但通过逐条本机确认、危险规则、管理员默认关、输出不自动回灌来限制影响面。
 - **危险命令绕过**：静态规则不能覆盖脚本/混淆；确认是主防线；不承诺「规则拦截所有危险命令」。
 - **可用性**：逐条确认意味着每条命令都需被控端用户在场点击；这是 D5 的明确取舍，不提供无人值守/批量自动批准。
@@ -738,9 +1087,10 @@ exec_request ──策略拒绝──▶ exec_denied(POLICY_DENIED / ADMIN_REQUI
 
 ---
 
-## 12. 参考
+## 13. 参考
 
-- [server/PROTOCOL.md](../server/PROTOCOL.md)
+- [server/PROTOCOL.md](../server/PROTOCOL.md)、[server/README.md](../server/README.md)（部署/回滚/巡检）
+- 服务端源码：[auth-server.js](../server/auth/auth-server.js)、[punch-server.js](../server/punch/punch-server.js)、[relay-server.js](../server/relay/relay-server.js)、[frp-watchdog.ps1](../server/relay/watchdog/frp-watchdog.ps1)
 - [README.md](../README.md)（§1 模块、§2 设计、§4 验证、§5 已知限制）
 - [WORK_SUMMARY_CLIENT_AUTH.md](../WORK_SUMMARY_CLIENT_AUTH.md)
 - UI 规范：`/home/trae/p2premote-design-baseline/design/DESIGN_SPEC.md`（§5.2 `/agent`、§6 功能入口映射 L521/L530、§8.6 待确认 L621）
