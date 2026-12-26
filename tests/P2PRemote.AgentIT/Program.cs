@@ -63,6 +63,7 @@ internal static class Program
         await RunTest("模拟 Harness CLI 端到端", TestHarnessCliAsync);
         await RunTest("缺陷报告回归（DEF-01~DEF-23 客户端归属项）", () => DefectRegressionTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
         await RunTest("生产全链路 E2E（Harness→API→PPE1 加密会话→信道4→Host 确认→输出→审计）", () => FullChainTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
+        await RunTest("HARNESS_APPROVAL_REQUIRED 首次接入门控（403/进程指纹/设备范围/WS/轮换清空/审计）", () => HarnessGateTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
 
         Console.WriteLine();
         int failed = Checks.Count(c => !c.Ok);

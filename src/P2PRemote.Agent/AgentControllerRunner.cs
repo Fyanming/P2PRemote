@@ -17,6 +17,10 @@ public sealed class AgentControllerRunnerOptions
     public string? TokenPath { get; init; }
     public Action<string>? Log { get; init; }
     public bool SkipIdentityRegistration { get; init; }
+    /// <summary>HARNESS_APPROVAL_REQUIRED 首次接入门控（默认开启；关闭仅用于离线/自动化测试明确配置）。</summary>
+    public bool RequireHarnessApproval { get; init; } = true;
+    public IHarnessProcessResolver? HarnessResolver { get; init; }
+    public string? HarnessAuthPath { get; init; }
 }
 
 /// <summary>
@@ -38,6 +42,7 @@ public sealed class AgentControllerRunner : IAsyncDisposable
     private readonly DeferredEventSink _events;
     private readonly AgentSessionPool _pool;
     private readonly AgentApiServer _server;
+    private readonly AgentHarnessGate? _harnessGate;
     private readonly Action<string>? _log;
     private int _disposed;
 
@@ -66,7 +71,15 @@ public sealed class AgentControllerRunner : IAsyncDisposable
         _transport = new NegotiatorAgentTransport(_endpoints, options.DeviceId, options.DeviceSecret, options.Identity, _registrar, _log);
         _events = new DeferredEventSink();
         _pool = new AgentSessionPool(options.Settings, _transport, _directory, _jobs, _audit, _events, _log);
-        _server = new AgentApiServer(options.Settings, _tokens, _directory, _pool, _jobs, _audit, _log);
+        if (options.RequireHarnessApproval)
+        {
+            string defaultAuthPath = options.TokenPath is { Length: > 0 }
+                ? Path.Combine(Path.GetDirectoryName(options.TokenPath) ?? Path.GetTempPath(), "harness-auth.json")
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PRemote", "agent", "harness-auth.json");
+            string authPath = string.IsNullOrEmpty(options.HarnessAuthPath) ? defaultAuthPath : options.HarnessAuthPath!;
+            _harnessGate = new AgentHarnessGate(new AgentHarnessAuthStore(authPath), options.Settings.ListenPort, options.HarnessResolver, _audit);
+        }
+        _server = new AgentApiServer(options.Settings, _tokens, _directory, _pool, _jobs, _audit, _log, _harnessGate);
         _events.Target = _server;
     }
 
@@ -77,6 +90,7 @@ public sealed class AgentControllerRunner : IAsyncDisposable
     public ControllerAuditSink Audit => _audit;
     public AgentTokenStore TokenStore => _tokens;
     public DeviceIdentityRegistrar Registrar => _registrar;
+    public AgentHarnessGate? HarnessGate => _harnessGate;
     public int Port => _server.Port;
     public string Token => _tokens.CurrentToken ?? string.Empty;
 
@@ -92,6 +106,10 @@ public sealed class AgentControllerRunner : IAsyncDisposable
             }
         }
         _server.Start();
+        if (_harnessGate is not null)
+        {
+            _harnessGate.ServerPort = _server.Port;
+        }
         _log?.Invoke($"[agent-controller] 本机 API 已启动 url=http://127.0.0.1:{_server.Port} device={_options.DeviceId} allowed=[{string.Join(",", _options.Settings.AllowedDeviceIds)}] audit={_options.Settings.AuditDirectory}");
     }
 

@@ -51,7 +51,15 @@ internal static class HarnessCli
             return ((int)resp.StatusCode, doc.RootElement.Clone());
         }
 
-        var health = await Send(HttpMethod.Get, "v1/health").ConfigureAwait(false);
+        (int Status, JsonElement Body) health = await Send(HttpMethod.Get, "v1/health").ConfigureAwait(false);
+        for (int retry = 0; retry < 30 && health.Status == 403 &&
+            health.Body.TryGetProperty("code", out var gateCode) && gateCode.GetString() == "HARNESS_APPROVAL_REQUIRED"; retry++)
+        {
+            // UI §5.6：未授权时本机返回 403，Harness 等待用户在控制端确认后重试
+            o.Out.WriteLine("health: HTTP 403 HARNESS_APPROVAL_REQUIRED（等待本机用户授权，重试中…）");
+            await Task.Delay(200, ct).ConfigureAwait(false);
+            health = await Send(HttpMethod.Get, "v1/health").ConfigureAwait(false);
+        }
         o.Out.WriteLine($"health: HTTP {health.Status} {health.Body.GetRawText()}");
         if (health.Status != 200)
         {
@@ -66,6 +74,12 @@ internal static class HarnessCli
         await using TestWsClient ws = await TestWsClient.ConnectAsync(port, o.Token, ct).ConfigureAwait(false);
         o.Out.WriteLine("ws: connected (header auth)");
         var sub = await Send(HttpMethod.Post, "v1/sessions", new { deviceId = o.DeviceId, waitMs = 20000 }).ConfigureAwait(false);
+        for (int retry = 0; retry < 30 && sub.Status == 403 &&
+            sub.Body.TryGetProperty("code", out var gateCode2) && gateCode2.GetString() == "HARNESS_APPROVAL_REQUIRED"; retry++)
+        {
+            await Task.Delay(200, ct).ConfigureAwait(false);
+            sub = await Send(HttpMethod.Post, "v1/sessions", new { deviceId = o.DeviceId, waitMs = 20000 }).ConfigureAwait(false);
+        }
         o.Out.WriteLine($"session: HTTP {sub.Status} {sub.Body.GetRawText()}");
         if (sub.Status is not (200 or 201))
         {

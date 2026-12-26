@@ -38,9 +38,12 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         public Dictionary<string, string> Headers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         public byte[] Body { get; init; } = Array.Empty<byte>();
         public string RemoteAddress { get; init; } = string.Empty;
+        public int RemotePort { get; init; }
     }
 
     private readonly AgentSettings _settings;
+    private readonly AgentHarnessGate? _harnessGate;
+    private readonly AsyncLocal<HarnessAuthorization?> _harnessContext = new();
     private readonly AgentTokenStore _tokens;
     private readonly IAccountDeviceDirectory _directory;
     private readonly AgentSessionPool _pool;
@@ -66,9 +69,11 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         AgentSessionPool pool,
         JobStore jobs,
         ControllerAuditSink audit,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        AgentHarnessGate? harnessGate = null)
     {
         _settings = settings;
+        _harnessGate = harnessGate;
         _tokens = tokens;
         _directory = directory;
         _pool = pool;
@@ -78,6 +83,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     }
 
     public string Version { get; init; } = "0.3.0";
+    public AgentHarnessGate? HarnessGate => _harnessGate;
+    public event Action<string, string?, string?, object>? EventPublished;
     public int Port => _port;
     public string? CurrentToken => _tokens.CurrentToken;
 
@@ -112,6 +119,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         _settings.TokenConfigured = true;
         // NEW-03：token 轮换后旧 token 已建立的 WebSocket 订阅立即失效并关闭
         CloseAllWsClients(4001, "token rotated");
+        // K6：轮换后清空 Harness 首次接入授权，Harness 需重新确认
+        _harnessGate?.ClearForTokenRotation();
         _audit.Write("api_request", detail: new Dictionary<string, object?>
         {
             ["action"] = "token_rotated",
@@ -204,7 +213,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                 NetworkStream stream = client.GetStream();
                 using var readCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
                 readCts.CancelAfter(TimeSpan.FromSeconds(15));
-                HttpRequest? request = await ReadRequestAsync(stream, remote.Address.ToString(), readCts.Token).ConfigureAwait(false);
+                HttpRequest? request = await ReadRequestAsync(stream, remote.Address.ToString(), remote.Port, readCts.Token).ConfigureAwait(false);
                 if (request is null)
                 {
                     return;
@@ -258,6 +267,16 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                 {
                     await WriteJsonAsync(stream, 429, ErrorBody("RATE_LIMITED", "请求过于频繁", retryAfterMs), _cts.Token).ConfigureAwait(false);
                     return;
+                }
+                if (_harnessGate is not null)
+                {
+                    HarnessGateResult gateResult = _harnessGate.Authenticate(request.RemoteAddress, request.RemotePort, token, request.Path);
+                    if (!gateResult.Authorized)
+                    {
+                        await WriteJsonAsync(stream, 403, ErrorBody(gateResult.Code ?? "HARNESS_APPROVAL_REQUIRED", gateResult.Message ?? "Harness 首次接入需本机授权"), _cts.Token).ConfigureAwait(false);
+                        return;
+                    }
+                    _harnessContext.Value = gateResult.Authorization;
                 }
                 var sw = Stopwatch.StartNew();
                 ApiResult result;
@@ -389,7 +408,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         return JsonSerializer.SerializeToUtf8Bytes(body, JsonOptions);
     }
 
-    private async Task<HttpRequest?> ReadRequestAsync(NetworkStream stream, string remoteAddress, CancellationToken ct)
+    private async Task<HttpRequest?> ReadRequestAsync(NetworkStream stream, string remoteAddress, int remotePort, CancellationToken ct)
     {
         var headerBytes = new List<byte>(1024);
         byte[] one = new byte[1];
@@ -468,6 +487,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                 Headers = headers,
                 Body = Array.Empty<byte>(),
                 RemoteAddress = remoteAddress,
+                RemotePort = remotePort,
             };
         }
         byte[] body = new byte[contentLength];
@@ -490,6 +510,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             Headers = headers,
             Body = body,
             RemoteAddress = remoteAddress,
+            RemotePort = remotePort,
         };
     }
 
@@ -599,6 +620,29 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         return Ok(new Dictionary<string, object?> { ["devices"] = list });
     }
 
+    private void EnsureHarnessDeviceAllowed(string deviceId)
+    {
+        if (_harnessGate is null)
+        {
+            return;
+        }
+        HarnessAuthorization? auth = _harnessContext.Value;
+        if (auth is null || !_harnessGate.IsDeviceAllowed(auth, deviceId, d => _settings.IsDeviceAllowed(d)))
+        {
+            throw new AgentApiException(403, "DEVICE_NOT_ALLOWED", "设备不在该 Harness 授权范围或全局允许设备列表中");
+        }
+    }
+
+    private void EnsureHarnessDeviceAllowedForSession(string sessionId)
+    {
+        if (_harnessGate is null)
+        {
+            return;
+        }
+        SessionSnapshot snapshot = _pool.GetSession(sessionId);
+        EnsureHarnessDeviceAllowed(snapshot.DeviceId);
+    }
+
     private async Task<ApiResult> HandleSessionsAsync(HttpRequest request, string[] seg, CancellationToken ct)
     {
         if (seg.Length == 2 && request.Method == "GET")
@@ -610,6 +654,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         {
             JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
             string deviceId = RequireString(obj, "deviceId");
+            EnsureHarnessDeviceAllowed(deviceId);
             int? waitMs = OptionalInt(obj, "waitMs");
             if (waitMs is < 0 or > 60000)
             {
@@ -650,6 +695,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         }
         if (seg.Length == 4 && seg[3] == "admin-request" && request.Method == "POST")
         {
+            EnsureHarnessDeviceAllowedForSession(seg[2]);
             JsonElement obj = ParseJsonObject(request.Body, allowEmpty: true);
             string? reason = OptionalString(obj, "reason");
             await _pool.AdminRequestAsync(seg[2], reason).ConfigureAwait(false);
@@ -664,6 +710,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
 
     private async Task<ApiResult> HandleExecAsync(string sessionId, HttpRequest request, CancellationToken ct)
     {
+        EnsureHarnessDeviceAllowedForSession(sessionId);
         JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
         string command = RequireString(obj, "command");
         if (string.IsNullOrEmpty(command))
@@ -1036,7 +1083,9 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         public volatile string? SubscribeJobId;
         public long LastInboundTicks = Environment.TickCount64;
         public bool Authenticated;
+        public HarnessAuthorization? HarnessAuth;
         public string RemoteAddress = string.Empty;
+        public int RemotePort;
         public readonly TcpClient Tcp;
         public readonly Stream Stream;
         public readonly Task WriterTask;
@@ -1177,12 +1226,23 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             headerAuthenticated = true;
         }
         // NEW-03/DEF-17：WS 升级同样纳入请求限流（头鉴权按 token 计数；首帧鉴权握手按来源 IP 计数并在首帧认证后再次按 token 计数）
+        HarnessAuthorization? headerHarnessAuth = null;
         if (headerAuthenticated)
         {
             if (!CheckRateLimit(authHeader!, request.RemoteAddress, out int wsRetryAfterMs))
             {
                 await WriteJsonAsync(stream, 429, ErrorBody("RATE_LIMITED", "请求过于频繁", wsRetryAfterMs), _cts.Token).ConfigureAwait(false);
                 return;
+            }
+            if (_harnessGate is not null)
+            {
+                HarnessGateResult gateResult = _harnessGate.Authenticate(request.RemoteAddress, request.RemotePort, authHeader!, "/v1/events", isWebSocket: true);
+                if (!gateResult.Authorized)
+                {
+                    await WriteJsonAsync(stream, 403, ErrorBody(gateResult.Code ?? "HARNESS_APPROVAL_REQUIRED", gateResult.Message ?? "Harness 首次接入需本机授权"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                headerHarnessAuth = gateResult.Authorization;
             }
         }
         else if (!CheckRateLimit("ws-handshake", request.RemoteAddress, out int handshakeRetryAfterMs))
@@ -1216,7 +1276,9 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         var ws = new WsClient(client, stream, _settings.WsMaxBufferedBytes)
         {
             Authenticated = headerAuthenticated,
+            HarnessAuth = headerHarnessAuth,
             RemoteAddress = request.RemoteAddress,
+            RemotePort = request.RemotePort,
         };
         using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, ws.Cts.Token);
         try
@@ -1391,6 +1453,22 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                     ws.BeginClose(1008, "rate limited");
                     return false;
                 }
+                if (_harnessGate is not null)
+                {
+                    HarnessGateResult gateResult = _harnessGate.Authenticate(ws.RemoteAddress, ws.RemotePort, token!, "/v1/events", isWebSocket: true);
+                    if (!gateResult.Authorized)
+                    {
+                        ws.SendText(JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["type"] = "error",
+                            ["code"] = gateResult.Code ?? "HARNESS_APPROVAL_REQUIRED",
+                            ["message"] = gateResult.Message ?? "Harness 首次接入需本机授权",
+                        }, JsonOptions));
+                        ws.BeginClose(4003, "approval required");
+                        return false;
+                    }
+                    ws.HarnessAuth = gateResult.Authorization;
+                }
                 ws.Authenticated = true;
                 RegisterWsClient(ws);
                 ws.SendText("{\"type\":\"auth_ok\"}");
@@ -1493,6 +1571,13 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             ["data"] = data,
         };
         string json = JsonSerializer.Serialize(envelope, JsonOptions);
+        try
+        {
+            EventPublished?.Invoke(eventName, sessionId, jobId, data);
+        }
+        catch
+        {
+        }
         List<WsClient> targets;
         lock (_wsGate)
         {

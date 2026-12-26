@@ -182,9 +182,27 @@ internal static class FullChainTests
                 Log = ControllerLog,
             });
             await using var controllerRunnerDisposable = controllerRunner;
+            bool harnessApprovalRequired = false;
+            bool harnessApproved = false;
+            if (controllerRunner.HarnessGate is { } gate)
+            {
+                gate.ApprovalRequired += req =>
+                {
+                    harnessApprovalRequired = true;
+                    gate.Approve(req, [hostId]);
+                    harnessApproved = true;
+                };
+            }
             await controllerRunner.StartAsync(cts.Token).ConfigureAwait(false);
             check($"fullchain-{tag}-controller-started", controllerRunner.Registrar.Registered && controllerRunner.Port > 0,
                 $"port={controllerRunner.Port} registered={controllerRunner.Registrar.Registered}");
+
+            // HARNESS_APPROVAL_REQUIRED 首次接入门控：无预置授权记录时首个请求应 403 -> 本机确认后 Harness 重试成功
+            {
+                string gatePath = Path.Combine(tempRoot, "agent", "harness-auth.json");
+                check($"fullchain-{tag}-harness-gate-configured", controllerRunner.HarnessGate is not null && File.Exists(controllerRunner.HarnessGate!.Store.FilePath) == false,
+                    $"gate={controllerRunner.HarnessGate is not null} path={gatePath}");
+            }
 
             string command = OperatingSystem.IsWindows()
                 ? "Write-Output ('full-' + 'chain-ok') token=hostchainsecret"
@@ -221,6 +239,9 @@ internal static class FullChainTests
             check($"fullchain-{tag}-ppe1-encrypted", hostPpe1 && controllerPpe1 && (!forceRelay || relayUsed),
                 $"hostPpe1={hostPpe1} controllerPpe1={controllerPpe1} relayUsed={relayUsed}");
 
+            check($"fullchain-{tag}-harness-approval-flow", harnessApprovalRequired && harnessApproved &&
+                controllerRunner.HarnessGate?.Store.List().Any(a => a.AllowedDeviceIds.Contains(hostId, StringComparer.Ordinal)) == true,
+                $"required={harnessApprovalRequired} approved={harnessApproved} grants={controllerRunner.HarnessGate?.Store.List().Count ?? 0}");
             bool promptShown = promptOutput.ToString().Contains("命令确认", StringComparison.Ordinal);
             check($"fullchain-{tag}-host-confirm-path", promptShown && visibility.ActiveSessionCount >= 0,
                 $"promptShown={promptShown}");
@@ -242,6 +263,8 @@ internal static class FullChainTests
                                !hostAuditText.Contains("full-chain-ok", StringComparison.Ordinal);
             bool controllerAuditOk = controllerAuditText.Contains("\"event\":\"exec_requested\"", StringComparison.Ordinal) &&
                                      controllerAuditText.Contains("\"event\":\"exec_finished\"", StringComparison.Ordinal) &&
+                                     controllerAuditText.Contains("\"event\":\"harness_approval_required\"", StringComparison.Ordinal) &&
+                                     controllerAuditText.Contains("\"event\":\"harness_approved\"", StringComparison.Ordinal) &&
                                      controllerAuditText.Contains(sid, StringComparison.Ordinal) &&
                                      !controllerAuditText.Contains("hostchainsecret", StringComparison.Ordinal);
             check($"fullchain-{tag}-audit-both-sides", hostAuditOk && controllerAuditOk,

@@ -227,6 +227,7 @@ internal static class Program
         string? identityPath = opts.TryGet("identity", out string? ip) ? ip : null;
         IKeyProtector? protector = ResolveProtector(opts);
         DeviceIdentity identity = DeviceIdentityStore.LoadOrCreate(identityPath, protector);
+        string harnessApprovalMode = opts.Get("harness-approval", "prompt").ToLowerInvariant();
         var runnerOptions = new AgentControllerRunnerOptions
         {
             Settings = settings,
@@ -238,8 +239,47 @@ internal static class Program
             TokenProtector = protector,
             TokenPath = opts.TryGet("token-file", out string? tf) ? tf : null,
             Log = MakeLog("controller"),
+            RequireHarnessApproval = harnessApprovalMode != "off",
         };
         await using var runner = new AgentControllerRunner(runnerOptions);
+        if (runner.HarnessGate is { } gate)
+        {
+            gate.ApprovalRequired += request =>
+            {
+                // 首次接入授权（UI §5.6）：生产由 WPF 弹窗确认；CLI 支持 prompt（默认控制台）/ auto（自动化测试）/ deny
+                Console.WriteLine($"[controller] HARNESS_APPROVAL_REQUIRED 进程={request.Process.ProcessName} pid={request.Process.Pid} path={request.Process.ExecutablePath} tokenFp={HarnessFingerprint.ShortTokenFingerprint(request.TokenFingerprint)}");
+                bool approve = false;
+                if (harnessApprovalMode == "auto")
+                {
+                    approve = true;
+                }
+                else if (harnessApprovalMode == "prompt")
+                {
+                    Console.Write($"允许该 Harness 接入？允许设备=[{string.Join(",", allowed)}] 输入 y 允许，其他拒绝: ");
+                    Console.Out.Flush();
+                    try
+                    {
+                        string? line = Console.ReadLine();
+                        approve = string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                        approve = false;
+                    }
+                }
+                if (approve)
+                {
+                    gate.Approve(request, allowed);
+                    Console.WriteLine("[controller] 已允许 Harness 接入");
+                }
+                else
+                {
+                    gate.Deny(request, "cli_rejected");
+                    Console.WriteLine("[controller] 已拒绝本次 Harness 接入（360 秒内不重复打扰，Harness 持续收到 403 HARNESS_APPROVAL_REQUIRED）");
+                }
+            };
+        }
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {
@@ -297,6 +337,13 @@ internal static class Program
         }
 
         var health = await SendAsync(HttpMethod.Get, "v1/health").ConfigureAwait(false);
+        for (int retry = 0; retry < 60 && health.Status == 403 && health.Body.ValueKind == JsonValueKind.Object &&
+            health.Body.TryGetProperty("code", out var gateCode) && gateCode.GetString() == "HARNESS_APPROVAL_REQUIRED"; retry++)
+        {
+            Console.WriteLine("health: HTTP 403 HARNESS_APPROVAL_REQUIRED（等待本机用户在被控端/控制端确认，重试中…）");
+            await Task.Delay(500).ConfigureAwait(false);
+            health = await SendAsync(HttpMethod.Get, "v1/health").ConfigureAwait(false);
+        }
         Console.WriteLine($"health: HTTP {health.Status} {health.Raw}");
         if (health.Status != 200)
         {
