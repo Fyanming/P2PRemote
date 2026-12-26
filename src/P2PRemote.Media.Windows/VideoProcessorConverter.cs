@@ -21,8 +21,10 @@ public sealed class VideoProcessorConverter : IDisposable
         D3D11VideoResources resources,
         int inputWidth,
         int inputHeight,
+        Format inputFormat,
         int outputWidth,
         int outputHeight,
+        Format outputFormat,
         int frameRate = 60)
     {
         _videoDevice = resources.VideoDevice;
@@ -46,6 +48,28 @@ public sealed class VideoProcessorConverter : IDisposable
         _videoContext.VideoProcessorSetStreamFrameFormat(_processor, 0, VideoFrameFormat.Progressive);
         _videoContext.VideoProcessorSetStreamSourceRect(_processor, 0, true, new RawRect(0, 0, inputWidth, inputHeight));
         _videoContext.VideoProcessorSetStreamDestRect(_processor, 0, true, new RawRect(0, 0, outputWidth, outputHeight));
+        _videoContext.VideoProcessorSetOutputTargetRect(_processor, true, new RawRect(0, 0, outputWidth, outputHeight));
+
+        // 显式设置色彩空间：RGB 全范围 <-> YCbCr BT.709 有限范围（H.264 常用）。
+        var inputColorSpace = new VideoProcessorColorSpace
+        {
+            Usage = 0,
+            RGB_Range = 0,          // RGB full range (0-255)
+            YCbCr_Matrix = 1,       // BT.709
+            YCbCr_xvYCC = 0,
+            Nominal_Range = inputFormat == Format.NV12 ? 1u : 2u, // NV12: studio/limited; RGB: full
+        };
+        var outputColorSpace = new VideoProcessorColorSpace
+        {
+            Usage = 0,
+            RGB_Range = 0,
+            YCbCr_Matrix = 1,
+            YCbCr_xvYCC = 0,
+            Nominal_Range = outputFormat == Format.NV12 ? 1u : 2u,
+        };
+        _videoContext.VideoProcessorSetStreamColorSpace(_processor, 0, inputColorSpace);
+        _videoContext.VideoProcessorSetOutputColorSpace(_processor, outputColorSpace);
+        _videoContext.VideoProcessorSetStreamAutoProcessingMode(_processor, 0, false);
     }
 
     /// <summary>把 input 纹理转换到 output 纹理（尺寸/格式由构造参数决定）。</summary>

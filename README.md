@@ -3,7 +3,7 @@ P2PRemote —— P2P 直连优先的远程控制软件，内核基于 RustDesk �
 
 本仓库当前包含重新实现的 **.NET 10 客户端核心**（自包含部署），覆盖 M1 传输内核、M2 视频管线与 M2c 视频帧经 mux 信道 1 的端到端回环。
 
-> 执行环境为 Linux，**DXGI / D3D11 / Media Foundation / Win32 相关代码只在 Linux 上做了编译与 win-x64 发布验证，未在 Windows 实机运行**；跨平台部分（ARQ 传输、mux、帧协议、Annex-B、合成视频回环）已在 Linux 实际运行通过。详见下方「验证状态」。
+> 验证状态：跨平台部分（ARQ 传输、mux、帧协议、Annex-B、合成视频回环）已在 Linux 与 Windows 实机（SelfTest 全部通过）运行验证；**Windows 媒体管线（DXGI 抓屏、D3D11 BGRA↔NV12、MFT 编解码、D3D11 渲染窗口）已于 2026-12-26 在中继服务器 8.163.29.60（Windows 11 26200 / Intel HD Graphics 6000）的交互桌面会话中完成实机回环验证**；该服务器上 Intel QSV 硬编 MFT 运行失败并触发自动回退软件编码、无硬件 H.264 解码 MFT，因此「硬编可用 / 硬解可用 / 4K60」仍需在具备可用硬件 MFT 的机器上验证。详见 4.4 / 4.5。
 
 ---
 
@@ -38,7 +38,8 @@ P2PRemote.sln
 │   │   ├── Input/InputEvent.cs     输入事件协议定义（mux 信道 2，Win32 注入留待后续阶段）
 │   │   └── ServerEndpoints.cs      服务端地址配置
 │   ├── P2PRemote.Media.Windows/    M2 Windows 媒体实现（net10.0-windows，Vortice 3.9.0）
-│   │   ├── DxgiDesktopCapture.cs   DXGI Desktop Duplication 抓屏（ACCESS_LOST 重建、可选重复上一帧）
+│   │   ├── DxgiDesktopCapture.cs   DXGI Desktop Duplication 抓屏（全适配器输出选择、ACCESS_LOST 重建、可选重复上一帧）
+│   │   ├── DxgiOutputEnumerator.cs 枚举所有 DXGI 适配器输出（虚拟显示器/多显卡环境选择输出所属适配器）
 │   │   ├── D3D11VideoResources.cs  共享 D3D11 设备/VideoDevice/VideoContext/DeviceManager、NV12 读写与 staging
 │   │   ├── VideoProcessorConverter.cs GPU BGRA→NV12（编码前）与 NV12→BGRA（渲染）D3D11 VideoProcessor Blt
 │   │   ├── MftTransformSession.cs  MFT 激活、异步事件专用线程（阻塞 GetEvent）、事件计数缓存、ProcessOutput 封装
@@ -47,10 +48,11 @@ P2PRemote.sln
 │   │   ├── MftH264Decoder.cs       H.264 解码：硬件 MFT（D3D11 Device Manager）优先，失败自动回退软件 MFT
 │   │   ├── D3D11VideoRenderer.cs   NV12 上传 → VideoProcessor 转 BGRA → SwapChain Present
 │   │   ├── Win32Window.cs          本机回环预览用最小 Win32 窗口
-│   │   ├── MftProbe.cs             Windows 能力探测输出
+│   │   ├── MftProbe.cs             Windows 能力探测输出（会话/硬件与软件 MFT/DXGI 输出）
+│   │   ├── VideoProcessorSelfTest.cs 诊断命令 vp-test：BGRA↔NV12 转换与 NV12 读写自检
 │   │   └── MediaFoundationRuntime.cs MFStartup/Shutdown 与常量（含解码器 PROVIDES_SAMPLES=0x1000）
 │   └── P2PRemote.Client/           Windows 可执行程序（net10.0-windows，win-x64 自包含）
-│       └── Program.cs              probe / capture-test / loopback 命令
+│       └── Program.cs              probe / capture-test / vp-test / loopback 命令
 └── tests/
     └── P2PRemote.SelfTest/         跨平台自测控制台（net10.0）
         └── Program.cs              M1/协议/中继/丢包/合成 M2c 回环测试
@@ -168,30 +170,35 @@ dotnet run --project tests/P2PRemote.SelfTest -c Release
 
 当前环境实测结果：全部 10 项 PASS（详见最后一次运行输出）。
 
-### 4.3 Windows 本机验证步骤（需在 Windows 上执行，Linux 无法运行）
+### 4.3 Windows 本机验证步骤（需在 Windows 交互桌面会话中执行）
+
+> **必须在已登录的交互式桌面会话（console / 物理或虚拟显示器）中运行**。通过 SSH、Windows 服务或 Session 0 启动时没有桌面输出，DXGI 输出枚举为空（`capture-test` / `loopback` 会报「未找到任何 DXGI 输出」，旧版本表现为 `HRESULT 0x887A0022`），这是 Windows 平台限制而非程序错误。
 
 ```powershell
-# 1) 构建 / 探测硬件能力：应列出 H.264 编码器/解码器 MFT（HW/SW、Async/Sync）与 DXGI 输出
+# 1) 探测硬件能力：进程 SessionId、HW/SW H.264 编解码 MFT、DXGI 适配器与输出
 dotnet run --project src\P2PRemote.Client -c Release -- probe
 
-# 2) 仅验证 DXGI Desktop Duplication 抓屏（抓帧期间请移动鼠标或窗口）
-dotnet run --project src\P2PRemote.Client -c Release -- capture-test --frames 60 --seconds 5
+# 2) 诊断 D3D11 VideoProcessor BGRA↔NV12 转换与 NV12 读写路径
+dotnet run --project src\P2PRemote.Client -c Release -- vp-test
 
-# 3) M2c 无窗口回环校验（推荐先跑，自动化友好；桌面静止时会重复上一帧）
-dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --frames 120 --seconds 15
+# 3) 仅验证 DXGI Desktop Duplication 抓屏（打印首帧 BGRA 像素统计）
+dotnet run --project src\P2PRemote.Client -c Release -- capture-test --frames 60 --seconds 6
 
-# 4) M2c 窗口预览回环：弹出预览窗口，显示的是经 UDP 回环+解码后的桌面画面
-dotnet run --project src\P2PRemote.Client -c Release -- loopback --seconds 20
+# 4) M2c 无窗口回环校验（推荐先跑，自动化友好；桌面静止时会重复上一帧）
+dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --seconds 10
 
-# 5) 验证软件编解码路径（跳过硬件 MFT 枚举）
-dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --software-only --frames 60 --seconds 10
+# 5) M2c 窗口预览回环：弹出预览窗口，显示的是经 UDP 回环+解码后的桌面画面
+dotnet run --project src\P2PRemote.Client -c Release -- loopback --seconds 15
 
-# 6) 自包含发布（win-x64，内含 .NET 运行时，无需目标机安装 SDK）
+# 6) 验证软件编解码路径（跳过硬件 MFT 枚举）
+dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --software-only --seconds 10
+
+# 7) 自包含发布（win-x64，内含 .NET 运行时，无需目标机安装 SDK）
 dotnet publish src\P2PRemote.Client\P2PRemote.Client.csproj -c Release -r win-x64 --self-contained true -o publish\win-x64
 publish\win-x64\P2PRemote.Client.exe probe
-publish\win-x64\P2PRemote.Client.exe loopback --no-window --frames 120 --seconds 15
+publish\win-x64\P2PRemote.Client.exe loopback --no-window --seconds 10
 
-# 7) Windows 上运行跨平台自测
+# 8) Windows 上运行跨平台自测
 dotnet run --project tests\P2PRemote.SelfTest -c Release
 ```
 
@@ -203,30 +210,52 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 
 若 `probe` 未列出硬件编码器，`loopback` 日志应出现 `[encoder] 硬件编码器不可用... 自动回退软件编码`，且 `hello` 中 `hardware=False`、`fallback=原因`——这也是硬件不可用时自动回退路径的验证方式。若硬件编码器初始化成功但首帧运行失败，则会出现 `硬件编码运行失败... 运行时回退软件编码`。
 
-### 4.4 Linux 上已执行的验证（如实标注）
+### 4.4 验证矩阵（编译 + 实机，如实标注）
 
-| 项目 | Linux 编译 | Linux 实际运行 | 需 Windows 实机验证 |
+| 项目 | Linux 编译/发布 | Linux 实际运行 | Windows 实机（8.163.29.60） |
 |---|---|---|---|
-| P2PRemote.Transport（ARQ/mux/UDP/中继封装） | ✅ | ✅ SelfTest 全部通过 | — |
-| P2PRemote.Video（帧协议/AnnexB/合成编解码） | ✅ | ✅ SelfTest 全部通过 | — |
-| P2PRemote.Session（Host/Controller/控制/视频信道/回环） | ✅ | ✅ 合成管线回环通过 | 真实分辨率/帧率下的表现 |
-| P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ❌ 未运行（协议假设） | ⚠️ 需与线上服务联调 |
-| DXGI Desktop Duplication 抓屏 | ✅ 编译通过（win-x64 发布成功） | ❌ 无法运行 | ⚠️ `capture-test` / `loopback` |
-| D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ⚠️ 观察回环颜色/分辨率 |
-| MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ `probe` + `loopback` 日志 |
-| MFT H.264 硬件解码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ `probe` + `loopback` 日志 |
-| D3D11 SwapChain 渲染 + Win32 窗口 | ✅ 编译通过 | ❌ | ⚠️ 窗口预览回环 |
-| win-x64 自包含发布 | ✅ `dotnet publish` 成功（约 80MB，含 `P2PRemote.Client.exe`） | ❌ 未在 Windows 启动 | ⚠️ 运行发布产物 |
+| P2PRemote.Transport（ARQ/mux/UDP/中继封装） | ✅ | ✅ SelfTest 全部通过 | ✅ SelfTest 全部通过（Windows 10.0.26200 / .NET 10.0.14） |
+| P2PRemote.Video（帧协议/AnnexB/合成编解码） | ✅ | ✅ SelfTest 全部通过 | ✅ SelfTest 全部通过 |
+| P2PRemote.Session（Host/Controller/控制/视频信道） | ✅ | ✅ 合成管线回环通过 | ✅ 真实桌面回环通过（见 4.5） |
+| P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ❌ 未运行（协议假设） | ⚠️ 未联调（本次只做本机回环验证） |
+| DXGI Desktop Duplication 抓屏 | ✅ 编译通过 | ❌ 无法运行 | ✅ 交互 Session 1：2560x1600，60 帧/1664ms ≈ 36 fps；Session 0 无输出（不可用） |
+| D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ✅ `vp-test` 合成图校验通过；真实桌面首帧 NV12 亮度均值 43.3（非黑屏） |
+| MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ Intel QSV MFT 可枚举，但运行时报 `E_UNEXPECTED (0x8000FFFF)`（DXGI 表面输入与系统内存输入均失败）→ **自动回退软件 `H264 Encoder MFT` 成功** |
+| MFT H.264 硬件解码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ 未发现硬件 H.264 解码 MFT（仅 HW MJPEG/VP8）→ **自动回退软件 `Microsoft H264 Video Decoder MFT` 成功** |
+| D3D11 SwapChain 渲染 + Win32 窗口 | ✅ 编译通过 | ❌ | ✅ 预览窗口 `P2PRemoteRenderWindow` 可见（1296x839），截图确认窗口内显示经回环解码的桌面画面 |
+| win-x64 自包含发布 | ✅ `dotnet publish` 成功（约 80MB，含 `P2PRemote.Client.exe`） | ❌ | ✅ 服务器上以 .NET SDK 10.0.403 构建并运行；未单独在服务器上运行 Linux 发布的产物 |
+
+### 4.5 Windows 实机验证记录（2026-12-26，中继服务器 8.163.29.60）
+
+环境：Windows NT 10.0.26200（Windows 11），Intel Core i5-5350U（2 核 4 线程，8GB），Intel HD Graphics 6000（驱动 20.19.15.5171），.NET SDK 10.0.403 / 运行时 10.0.14。桌面显示为 Intel 适配器 Output[0] `\\.\DISPLAY4` 2560x1600 @ (0,0)（GameViewer/RustDesk 虚拟显示驱动）。
+
+**SSH 会话限制**：通过 SSH 登录后的进程位于 **Session 0（services，非交互）**，`probe` 显示 DXGI 输出为空，`capture-test`/`loopback` 报「未找到 DXGI 输出」（旧版本为 `HRESULT 0x887A0022`）。本次验证通过临时 SYSTEM 计划任务将测试进程启动到服务器已登录的交互桌面 **Session 1**（用户 laofei，证明进程内 `SessionId=1`）中执行；验证结束后已删除临时计划任务与测试目录。
+
+实测结果：
+
+| 步骤 | 命令（Session 1） | 结果 |
+|---|---|---|
+| probe | `probe` | 进程 `SessionId=1`；HW 编码器：`Intel® Quick Sync Video H.264 Encoder MFT`（HW Async）；SW 编码器：`H264 Encoder MFT`；HW H.264 解码器：无（仅有 Intel HW MJPEG/VP8）；SW 解码器：`Microsoft H264 Video Decoder MFT`；DXGI：`Adapter[0] Intel(R) HD Graphics 6000 / Output[0] \\.\DISPLAY4 2560x1600 attached=True`；D3D11 `Level_11_1`，DeviceManager 可用 |
+| vp-test | `vp-test` | BGRA 源图亮度 mean=119.8；BGRA→NV12 mean=121.6（min 20 / max 223）；NV12→BGRA mean=118.8；NV12 上传/回读自检通过 |
+| capture-test | `capture-test --frames 60 --seconds 6` | exit 0；2560x1600，60 帧 / 1664 ms ≈ **36.0 fps**；首帧 BGRA 回读 `Y mean=31.8 min=10 max=255`（与桌面截图一致，非空帧） |
+| loopback（无窗口） | `loopback --no-window --seconds 10` | exit 0；收帧/解码/渲染 = 103/103/103，解码错误 0；**10.1 fps**，1.88 Mbps；解码均值 52.56 ms；编码器：Intel QSV 失败（DXGI 表面输入与系统内存输入均 `E_UNEXPECTED`）→ 回退软件 `H264 Encoder MFT`；解码器：无 HW MFT → 回退软件 `Microsoft H264 Video Decoder MFT`；ARQ 回环 retrans=0、invalid=0 |
+| loopback（窗口） | `loopback --seconds 15` | exit 0；收帧/解码/渲染 = 237/237/237，解码错误 0；**15.6 fps**，4.83 Mbps；解码均值 53.14 ms、渲染均值 5.78 ms；ARQ retrans=1504（本机高码率突发下重传，全部恢复，invalid=0）；预览窗口 `P2PRemoteRenderWindow` 可见、尺寸 1296x839、标题「P2PRemote 回环预览 2560x1600@60」，将其置前后截图确认窗口内显示了经 UDP 回环解码的桌面画面（同桌面回环产生递归镜像属预期） |
+| SelfTest | `dotnet run --project tests\P2PRemote.SelfTest -c Release` | 10 项全部 PASS（Windows 10.0.26200，.NET 10.0.14） |
+
+结论与边界：
+
+- **已验证**：交互桌面下 DXGI Desktop Duplication 可用（2560x1600，36 fps 抓屏）；GPU BGRA→NV12 与 NV12→BGRA 转换正确；真实桌面帧经 H.264 软编 → ARQ 信道 1 → H.264 软解 → D3D11 渲染窗口完整闭环，无解码错误；MFT 硬件编码/解码初始化或运行失败时自动回退软件路径工作正常；Win32 预览窗口可见并呈现实时回环画面。
+- **未验证 / 受限**：该服务器 2 核 CPU + 旧版 Intel HD 6000 驱动下 2560x1600 软件编解码仅约 **10~16 fps**（4K60 与硬编吞吐未验证）；Intel QSV 硬编 MFT 虽被枚举但运行时 `E_UNEXPECTED`，硬件 H.264 解码 MFT 不存在，因此**硬件编解码成功路径需在具备可用硬件 MFT 的 Windows 机器上复验**；SSH/服务（Session 0）无法访问 DXGI，部署为服务形态时需额外处理交互会话/驱动支持；Auth/Punch/Relay 服务端协议仍未联调。
 
 ---
 
 ## 5. 已知限制 / 后续阶段
 
 - **未包含**：仿 uu 远程的桌面端 UI、输入注入（Win32 SendInput）、远程命令行、文件传输、剪贴板、音频、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。
-- **4K60**：管线已按单帧完整分辨率设计（MTU 1200、窗口 2048 包、pacing、GPU 转换、硬编零拷贝输入），但 Linux 无法实测 4K60 延迟与吞吐，需在 Windows 用 `--bitrate` / 真实分辨率验证并按实测调优（窗口、pacing、GOP、码率）。
+- **4K60 / 硬件编解码**：管线已按单帧完整分辨率设计（MTU 1200、窗口 2048 包、pacing、GPU 转换、硬编 DXGI 表面输入），但中继服务器上 2560x1600 软件编解码仅约 10~16 fps，且 Intel QSV 硬编 MFT 运行时报 `E_UNEXPECTED`、无硬件 H.264 解码 MFT；**4K60 与硬编/硬解成功路径仍需在具备可用硬件 MFT 的 Windows 机器上实测并调优**（窗口、pacing、GOP、码率、多线程）。
 - **解码输出路径**：硬件解码表面目前在解码器内回读为系统内存 NV12 再上传渲染，逻辑简单但多一次 GPU↔CPU 往返；后续可改为 D3D11 纹理零拷贝直渲（跨解码/渲染设备共享纹理或同设备渲染）。
 - **关键帧强制**：`RequestKeyFrame` 通过样本属性 `MFSampleExtension_VideoEncodePictureType=IDR` 尽力而为，未接入 `ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)`；不支持的编码器会在下一个 GOP（默认 2s）恢复。
-- **抓屏细节**：全帧抓取 + 全帧转换，未利用 dirty rects/move rects 优化；未合成硬件鼠标指针（Desktop Duplication 帧默认不含指针，后续需读取 pointer shape 绘制）；多显卡笔记本默认使用 D3D11 默认适配器的输出，极少数双显卡直连显示器场景可能需要按输出所属适配器创建设备。
+- **抓屏细节**：全帧抓取 + 全帧转换，未利用 dirty rects/move rects 优化；未合成硬件鼠标指针（Desktop Duplication 帧默认不含指针，后续需读取 pointer shape 绘制）；已按所有 DXGI 适配器枚举输出并在拥有目标输出的适配器上创建设备（适配虚拟显示器/多显卡）；**DXGI Desktop Duplication 要求交互式桌面会话**，SSH/服务 Session 0 下枚举不到输出。
 - **中继/打洞/认证**：协议字段未与线上服务核对；中继当前为数据报封装假设，若服务端要求连接/会话建立握手需同步调整 `RelayDatagramLink`。
 - **传输层**：视频信道按要求采用可靠有序传输（ARQ 信道 1）；弱网高丢包下可能出现队头阻塞影响实时性，后续可增加不可靠/部分可靠模式或帧级丢弃策略（当前由发送端背压自然降帧）。
-- **测试**：跨平台自测为控制台断言程序（无 xUnit 依赖），覆盖点见 4.2；Windows 侧未做自动化测试，仅提供 `probe` / `capture-test` / `loopback` 手动验证命令。
+- **测试**：跨平台自测为控制台断言程序（无 xUnit 依赖），覆盖点见 4.2，已在 Linux 与 Windows 通过；Windows 媒体链路目前用 `probe` / `vp-test` / `capture-test` / `loopback` 做实测验证，尚未固化为自动化断言测试。

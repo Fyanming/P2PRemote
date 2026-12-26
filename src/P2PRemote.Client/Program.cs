@@ -27,6 +27,9 @@ internal static class Program
                     return 0;
                 case "capture-test":
                     return await RunCaptureTestAsync(ParseArgs(args.Skip(1)));
+                case "vp-test":
+                    VideoProcessorSelfTest.Run();
+                    return 0;
                 case "loopback":
                     return await RunLoopbackAsync(ParseArgs(args.Skip(1)));
                 default:
@@ -66,7 +69,10 @@ internal static class Program
                   列出 Media Foundation H.264 编码器/解码器 MFT（HW/SW）与 DXGI 输出。
 
               P2PRemote.Client capture-test [--output 0] [--frames 60] [--seconds 5]
-                  仅验证 DXGI Desktop Duplication 抓屏（移动鼠标/窗口可产生新帧）。
+                  仅验证 DXGI Desktop Duplication 抓屏（移动鼠标/窗口可产生新帧，并回读首帧 BGRA 像素统计）。
+
+              P2PRemote.Client vp-test
+                  诊断 D3D11 VideoProcessor 的 BGRA↔NV12 转换与 NV12 读写路径。
 
               P2PRemote.Client loopback [选项]
                   本机端到端回环：DXGI 抓屏 → GPU BGRA→NV12 → MFT H.264 编码（硬编优先/软编回退）
@@ -78,7 +84,7 @@ internal static class Program
                     --no-repeat-last      桌面静止时不重复上一帧（默认回环会重复以保证连续帧）
                     --bitrate 20000000    编码码率 bps（默认 20 Mbps）
                     --fps 60              采集/编码帧率（默认 60）
-                    --output 0            DXGI 输出序号（多显示器）
+                    --output -1           DXGI 输出序号（默认 -1 自动选主显示器；多显示器可指定全局序号）
                     --software-only       强制软件编解码（验证软编/软解路径）
             """);
     }
@@ -112,7 +118,7 @@ internal static class Program
 
     private static async Task<int> RunCaptureTestAsync(Dictionary<string, string?> args)
     {
-        int outputIndex = GetInt(args, "--output", 0);
+        int outputIndex = GetInt(args, "--output", -1);
         int frames = GetInt(args, "--frames", 60);
         double seconds = args.TryGetValue("--seconds", out var sv) && double.TryParse(sv, out double s) ? s : 5.0;
 
@@ -140,10 +146,82 @@ internal static class Program
             {
                 Console.WriteLine($"  已抓取 {count} 帧, seq={frame.Sequence}, {frame.Width}x{frame.Height}, 耗时 {sw.ElapsedMilliseconds} ms");
             }
+            if (count == 1)
+            {
+                try
+                {
+                    byte[] bgra = capture.ReadCurrentBgra();
+                    Console.WriteLine($"  首帧 BGRA 回读: {DescribeBgra(bgra)}");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  首帧 BGRA 回读失败: {ex.Message}");
+                }
+            }
         }
         sw.Stop();
         Console.WriteLine($"抓屏测试结束: {count} 帧, {count / Math.Max(sw.Elapsed.TotalSeconds, 0.001):F1} fps");
         return count > 0 ? 0 : 1;
+    }
+
+    private static string DescribeBgra(byte[] bgra)
+    {
+        if (bgra.Length < 4)
+        {
+            return "空数据";
+        }
+        int pixels = bgra.Length / 4;
+        int step = Math.Max(1, pixels / 20000);
+        int min = 255, max = 0;
+        long sum = 0, count = 0;
+        for (int i = 0; i < pixels; i += step)
+        {
+            int b = bgra[i * 4], g = bgra[i * 4 + 1], r = bgra[i * 4 + 2];
+            int y = (int)(0.114 * b + 0.587 * g + 0.299 * r);
+            if (y < min) min = y;
+            if (y > max) max = y;
+            sum += y;
+            count++;
+        }
+        return $"Y mean={(double)sum / Math.Max(1, count):F1} min={min} max={max} samples={count}";
+    }
+
+    private static string DescribeLuma(DecodedVideoFrame frame)
+    {
+        if (frame.Nv12.Length < frame.Width * frame.Height || frame.Width <= 0 || frame.Height <= 0)
+        {
+            return "无有效 Y 平面";
+        }
+        int step = Math.Max(1, frame.Width * frame.Height / 20000);
+        int min = 255, max = 0;
+        long sum = 0, count = 0;
+        int ySize = frame.YStride * frame.Height;
+        int yPlaneSize = Math.Min(frame.Nv12.Length, Math.Max(ySize, frame.Width * frame.Height));
+        // 按行跨越遍历 Y 平面（跳过行填充）
+        for (int y = 0; y < frame.Height; y += Math.Max(1, step / Math.Max(1, frame.Width)))
+        {
+            int row = y * frame.YStride;
+            for (int x = 0; x < frame.Width; x += Math.Max(1, step / Math.Max(1, frame.Height)))
+            {
+                int index = row + x;
+                if (index >= frame.Nv12.Length)
+                {
+                    break;
+                }
+                byte v = frame.Nv12[index];
+                if (v < min) min = v;
+                if (v > max) max = v;
+                sum += v;
+                count++;
+            }
+        }
+        if (count == 0)
+        {
+            return "无采样";
+        }
+        double mean = (double)sum / count;
+        string hint = max - min <= 2 ? "（近乎纯色/可能为空白画面）" : "";
+        return $"Y mean={mean:F1} min={min} max={max} samples={count}{hint}";
     }
 
     private static async Task<int> RunLoopbackAsync(Dictionary<string, string?> args)
@@ -155,7 +233,7 @@ internal static class Program
         bool softwareOnly = HasFlag(args, "--software-only");
         int bitrate = GetInt(args, "--bitrate", 20_000_000);
         int fps = GetInt(args, "--fps", 60);
-        int outputIndex = GetInt(args, "--output", 0);
+        int outputIndex = GetInt(args, "--output", -1);
 
         Console.WriteLine("=== P2PRemote M2c 本机回环（DXGI → GPU NV12 → H.264 MFT → ARQ 信道 1 → H.264 解码 → D3D11 渲染） ===");
         Console.WriteLine($"模式: {(noWindow ? "无窗口解码校验" : "窗口预览")}, 目标秒数={seconds}, 目标帧数={(targetFrames <= 0 ? "不限" : targetFrames)}, 强制软件编解码={softwareOnly}");
@@ -192,7 +270,7 @@ internal static class Program
         var log = new Action<string>(msg => Console.WriteLine("  " + msg));
 
         // 被控端流水线：采集 → 编码 → 信道 1
-        await using var encoder = new MftH264Encoder(options, log);
+        await using var encoder = new MftH264Encoder(options, log, capture.VideoResources);
         Console.WriteLine($"编码器: {encoder.Name} (硬件={encoder.IsHardware}, 回退={encoder.FallbackReason ?? "无"})");
         var host = new RemoteSessionHost(hostConn, capture, encoder, log);
         Task<HostSessionStats> hostTask = Task.Run(() => host.RunAsync(cts.Token));
@@ -257,6 +335,8 @@ internal static class Program
         long lastLogMs = 0;
 
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        Console.WriteLine($"开始回环接收，运行 {seconds:F1}s 后结束（{(noWindow ? "无窗口" : "窗口预览")}）");
+        bool loggedLuma = false;
         try
         {
             while (!cts.IsCancellationRequested && !timeoutCts.IsCancellationRequested)
@@ -267,7 +347,10 @@ internal static class Program
                 }
 
                 bool gotFrame = false;
-                while (videoChannel.TryReceive(out var frame) && frame is not null)
+                // 内层也要检查超时/取消/目标帧数，避免帧积压时长时间出不来。
+                while (!cts.IsCancellationRequested && !timeoutCts.IsCancellationRequested &&
+                       (targetFrames <= 0 || rendered < targetFrames) &&
+                       videoChannel.TryReceive(out var frame) && frame is not null)
                 {
                     gotFrame = true;
                     received++;
@@ -300,6 +383,11 @@ internal static class Program
                     {
                         decoded++;
                         decodeMsTotal += decodeMs;
+                        if (!loggedLuma)
+                        {
+                            loggedLuma = true;
+                            Console.WriteLine($"  首帧解码输出: {df.Width}x{df.Height} seq={df.Sequence} key={df.IsKeyFrame} NV12={DescribeLuma(df)}");
+                        }
                         long renderStart = Stopwatch.GetTimestamp();
                         renderer.Render(df);
                         renderMsTotal += Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds;

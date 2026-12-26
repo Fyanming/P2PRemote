@@ -22,17 +22,30 @@ public sealed class D3D11VideoResources : IDisposable
     public IMFDXGIDeviceManager? DeviceManager { get; }
 
     public D3D11VideoResources()
+        : this(null)
+    {
+    }
+
+    /// <summary>在指定 DXGI 适配器上创建设备（Desktop Duplication 需要与输出位于同一适配器）；adapter 为 null 时使用默认硬件适配器。</summary>
+    public D3D11VideoResources(IDXGIAdapter? adapter)
     {
         MediaFoundationRuntime.EnsureStarted();
         var flags = DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport;
         ID3D11Device device;
-        try
+        if (adapter is null)
         {
-            device = D3D11.D3D11CreateDevice(DriverType.Hardware, flags, new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0 });
+            try
+            {
+                device = D3D11.D3D11CreateDevice(DriverType.Hardware, flags, new[] { FeatureLevel.Level_11_1, FeatureLevel.Level_11_0 });
+            }
+            catch
+            {
+                device = D3D11.D3D11CreateDevice(DriverType.Hardware, flags, new[] { FeatureLevel.Level_11_0 });
+            }
         }
-        catch
+        else
         {
-            device = D3D11.D3D11CreateDevice(DriverType.Hardware, flags, new[] { FeatureLevel.Level_11_0 });
+            device = CreateDeviceOnAdapter(adapter, flags, FeatureLevel.Level_11_1, FeatureLevel.Level_11_0);
         }
         Device = device;
         Context = device.ImmediateContext;
@@ -50,6 +63,36 @@ public sealed class D3D11VideoResources : IDisposable
             // 无法创建设备管理器时，硬件 MFT 初始化会失败并回退软件编解码。
             DeviceManager = null;
         }
+    }
+
+    private static ID3D11Device CreateDeviceOnAdapter(IDXGIAdapter adapter, DeviceCreationFlags flags, params FeatureLevel[] levels)
+    {
+        Exception? lastError = null;
+        for (int i = 0; i < levels.Length; i++)
+        {
+            FeatureLevel[] tryLevels = i == 0 ? levels : new[] { levels[i] };
+            ID3D11Device? device = null;
+            ID3D11DeviceContext? context = null;
+            try
+            {
+                var result = D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, flags, tryLevels, out ID3D11Device createdDevice, out FeatureLevel _, out ID3D11DeviceContext createdContext);
+                result.CheckError();
+                device = createdDevice;
+                context = createdContext;
+                if (device is not null)
+                {
+                    context?.Dispose();
+                    return device;
+                }
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                device?.Dispose();
+                context?.Dispose();
+            }
+        }
+        throw new InvalidOperationException("无法在目标 DXGI 适配器上创建 D3D11 设备", lastError);
     }
 
     public ID3D11Texture2D CreateTexture(

@@ -14,32 +14,35 @@ public sealed class MftH264Encoder : IVideoEncoder
 {
     private readonly VideoPipelineOptions _options;
     private readonly Action<string>? _log;
+    private readonly D3D11VideoResources? _sharedResources;
     private MftEncoderCore? _core;
     private string? _fallbackReason;
-    private bool _fallbackTried;
+    private bool _softwareFallback;
+    private int _hardwareMode; // 0 = 硬件编码 + DXGI 表面输入；1 = 硬件编码 + 系统内存输入
     private bool _forceKeyFrame;
     private int _disposed;
 
-    public MftH264Encoder(VideoPipelineOptions options, Action<string>? log = null)
+    public MftH264Encoder(VideoPipelineOptions options, Action<string>? log = null, D3D11VideoResources? sharedResources = null)
     {
         _options = options;
         _log = log;
+        _sharedResources = sharedResources;
 
         if (options.PreferHardwareEncode)
         {
             try
             {
-                _core = new MftEncoderCore(options, hardware: true, log);
+                _core = new MftEncoderCore(options, hardware: true, log, sharedResources, preferDxgiInput: true);
             }
             catch (Exception ex)
             {
-                _fallbackTried = true;
+                _softwareFallback = true;
                 _fallbackReason = $"硬件编码器不可用: {ex.Message}";
                 _log?.Invoke("[encoder] " + _fallbackReason + "，自动回退软件编码");
             }
         }
 
-        _core ??= new MftEncoderCore(options, hardware: false, log);
+        _core ??= new MftEncoderCore(options, hardware: false, log, sharedResources, preferDxgiInput: false);
     }
 
     public string Name => _core?.Name ?? "uninitialized";
@@ -57,19 +60,35 @@ public sealed class MftH264Encoder : IVideoEncoder
             throw new ObjectDisposedException(nameof(MftH264Encoder));
         }
 
-        try
+        while (true)
         {
-            return ValueTask.FromResult(_core!.Encode(frame, ref _forceKeyFrame, ct));
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException && _core!.IsHardware && _options.PreferHardwareEncode && !_fallbackTried)
-        {
-            _fallbackTried = true;
-            _fallbackReason = $"硬件编码运行失败: {ex.Message}";
-            _log?.Invoke("[encoder] " + _fallbackReason + "，运行时回退软件编码");
-            _core.Dispose();
-            _core = new MftEncoderCore(_options, hardware: false, _log);
-            _core.ForceKeyFrame();
-            return ValueTask.FromResult(_core.Encode(frame, ref _forceKeyFrame, ct));
+            try
+            {
+                return ValueTask.FromResult(_core!.Encode(frame, ref _forceKeyFrame, ct));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (_core!.IsHardware && _options.PreferHardwareEncode && _hardwareMode == 0)
+                {
+                    _hardwareMode = 1;
+                    _log?.Invoke($"[encoder] 硬件编码（DXGI 表面输入）失败: {ex.Message}，改用系统内存输入重试硬件编码");
+                    _core.Dispose();
+                    _core = new MftEncoderCore(_options, hardware: true, _log, _sharedResources, preferDxgiInput: false);
+                    _core.ForceKeyFrame();
+                    continue;
+                }
+                if (_core.IsHardware && _options.PreferHardwareEncode && !_softwareFallback)
+                {
+                    _softwareFallback = true;
+                    _fallbackReason = $"硬件编码运行失败: {ex.Message}";
+                    _log?.Invoke("[encoder] " + _fallbackReason + "，运行时回退软件编码");
+                    _core.Dispose();
+                    _core = new MftEncoderCore(_options, hardware: false, _log, _sharedResources, preferDxgiInput: false);
+                    _core.ForceKeyFrame();
+                    continue;
+                }
+                throw;
+            }
         }
     }
 
@@ -94,8 +113,10 @@ internal sealed class MftEncoderCore : IDisposable
     private readonly int _height;
     private readonly int _fps;
     private readonly long _durationHns;
+    private readonly D3D11VideoResources? _sharedResources;
 
     private D3D11VideoResources? _resources;
+    private bool _ownsResources;
     private MftTransformSession? _session;
     private VideoProcessorConverter? _converter;
     private readonly ID3D11Texture2D?[] _nv12Textures = new ID3D11Texture2D?[2];
@@ -107,16 +128,21 @@ internal sealed class MftEncoderCore : IDisposable
     private bool _dxgiInputFailed;
     private bool _forceKeyFrameOnce;
     private bool _producedOutput;
+    private bool _loggedInputStats;
     private int _disposed;
 
     public bool IsHardware => _hardware;
     public string Name => _name;
 
-    public MftEncoderCore(VideoPipelineOptions options, bool hardware, Action<string>? log)
+    private readonly bool _preferDxgiInput;
+
+    public MftEncoderCore(VideoPipelineOptions options, bool hardware, Action<string>? log, D3D11VideoResources? sharedResources = null, bool preferDxgiInput = true)
     {
         _options = options;
         _log = log;
+        _sharedResources = sharedResources;
         _hardware = hardware;
+        _preferDxgiInput = preferDxgiInput;
         _width = Math.Max(2, options.Width & ~1);
         _height = Math.Max(2, options.Height & ~1);
         _fps = Math.Max(1, options.FrameRate);
@@ -139,7 +165,8 @@ internal sealed class MftEncoderCore : IDisposable
 
     private void Initialize()
     {
-        _resources = new D3D11VideoResources();
+        _resources = _sharedResources ?? new D3D11VideoResources();
+        _ownsResources = _sharedResources is null;
         if (_hardware && _resources.DeviceManager is null)
         {
             throw new InvalidOperationException("无法创建 DXGI Device Manager，硬件编码不可用");
@@ -168,12 +195,12 @@ internal sealed class MftEncoderCore : IDisposable
         _name = _session.Name;
         _log?.Invoke($"[encoder] 使用 MFT: {_name} (hardware={_hardware}, async={_session.IsAsync}, providesSamples={_session.ProvidesSamples})");
 
-        _converter = new VideoProcessorConverter(_resources!, _width, _height, _width, _height, _fps);
+        _converter = new VideoProcessorConverter(_resources!, _width, _height, Vortice.DXGI.Format.B8G8R8A8_UNorm, _width, _height, Vortice.DXGI.Format.NV12, _fps);
         // 双缓冲 NV12 输入纹理：避免异步硬件编码器尚未读完上一帧时被下一帧覆盖。
         _nv12Textures[0] = _resources!.CreateNv12Texture(_width, _height);
         _nv12Textures[1] = _resources.CreateNv12Texture(_width, _height);
         _nv12Staging = _resources.CreateStagingTexture(_width, _height, Vortice.DXGI.Format.NV12, CpuAccessFlags.Read);
-        _useDxgiInput = _hardware && _resources.DeviceManager is not null;
+        _useDxgiInput = _hardware && _preferDxgiInput && _resources.DeviceManager is not null;
 
         _session.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, 0);
         _session.ProcessMessage(TMessageType.MessageNotifyStartOfStream, 0);
@@ -475,6 +502,11 @@ internal sealed class MftEncoderCore : IDisposable
                 else
                 {
                     byte[] nv12 = _resources!.ReadNv12(nv12Texture, _nv12Staging!, _width, _height);
+                    if (!_loggedInputStats)
+                    {
+                        _loggedInputStats = true;
+                        _log?.Invoke("[encoder] 首帧 NV12 输入统计: " + DescribeNv12Luma(nv12, _width, _height));
+                    }
                     sample = MftSampleHelper.CreateSampleFromBytes(nv12, timeHns, _durationHns);
                 }
 
@@ -521,6 +553,27 @@ internal sealed class MftEncoderCore : IDisposable
         }
         DrainOutputs(session, frame, results);
         return results;
+    }
+
+    private static string DescribeNv12Luma(byte[] nv12, int width, int height)
+    {
+        int ySize = width * height;
+        if (nv12.Length < ySize || width <= 0 || height <= 0)
+        {
+            return "数据长度不足";
+        }
+        int step = Math.Max(1, ySize / 20000);
+        int min = 255, max = 0;
+        long sum = 0, count = 0;
+        for (int i = 0; i < ySize; i += step)
+        {
+            byte v = nv12[i];
+            if (v < min) min = v;
+            if (v > max) max = v;
+            sum += v;
+            count++;
+        }
+        return $"Y mean={(double)sum / Math.Max(1, count):F1} min={min} max={max} samples={count}";
     }
 
     private static void TryForceKeyFrameOnSample(IMFSample sample)
@@ -709,7 +762,10 @@ internal sealed class MftEncoderCore : IDisposable
         }
         _nv12Staging?.Dispose();
         _nv12Staging = null;
-        _resources?.Dispose();
+        if (_ownsResources)
+        {
+            _resources?.Dispose();
+        }
         _resources = null;
     }
 }

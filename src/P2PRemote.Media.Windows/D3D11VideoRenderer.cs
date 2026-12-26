@@ -42,7 +42,7 @@ public sealed class D3D11VideoRenderer : IVideoRenderer
         };
         _swapChain = factory.CreateSwapChainForHwnd(_resources.Device, hwnd, desc, null, null);
 
-        _converter = new VideoProcessorConverter(_resources, _width, _height, _width, _height, 60);
+        _converter = new VideoProcessorConverter(_resources, _width, _height, Format.NV12, _width, _height, Format.B8G8R8A8_UNorm, 60);
         _nv12Texture = _resources.CreateNv12Texture(_width, _height);
         _uploadStaging = _resources.CreateStagingTexture(_width, _height, Format.NV12, CpuAccessFlags.Write);
     }
@@ -77,7 +77,7 @@ public sealed class D3D11VideoRenderer : IVideoRenderer
         }
         _swapChain.ResizeBuffers(2, (uint)width, (uint)height, Format.B8G8R8A8_UNorm, SwapChainFlags.None).CheckError();
         _converter.Dispose();
-        _converter = new VideoProcessorConverter(_resources, width, height, width, height, 60);
+        _converter = new VideoProcessorConverter(_resources, width, height, Format.NV12, width, height, Format.B8G8R8A8_UNorm, 60);
         _nv12Texture.Dispose();
         _nv12Texture = _resources.CreateNv12Texture(width, height);
         _uploadStaging.Dispose();
