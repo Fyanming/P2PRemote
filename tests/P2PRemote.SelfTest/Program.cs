@@ -52,6 +52,7 @@ internal static class Program
         await Run("LAN 发现缓存 10 分钟", TestLanCacheTtl);
         await Run("控制信道显示控制请求/回执/临时模式恢复", TestDisplayControlSession);
         await Run("首帧等待状态机（8s/15s/继续等待/失败/竞态）", FirstFrameWaitTests.TestStateMachine);
+        await Run("首帧等待状态机边界/竞态/防重触发（补充）", FirstFrameWaitTests.TestEdgesAndRaces);
         await Run("输入事件协议序列化与边界校验", InputTests.TestInputEventValidation);
         await Run("输入信道 2 端到端收发与消息边界校验", InputTests.TestInputChannelEndToEnd);
         await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);

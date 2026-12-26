@@ -646,8 +646,11 @@ internal static class Program
             {
                 var hostLogs = new List<string>();
                 var guestLogs = new List<string>();
+                var guestProgress = new List<ConnectionProgress>();
                 object logSync = new();
+                int hostRound = 1;
                 var hostReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var hostReady2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Action<string> hostLog = msg =>
                 {
                     lock (logSync)
@@ -657,7 +660,7 @@ internal static class Program
                     Console.WriteLine("HOST_LOG " + msg);
                     if (msg.Contains("打洞注册成功"))
                     {
-                        hostReady.TrySetResult();
+                        (Volatile.Read(ref hostRound) == 1 ? hostReady : hostReady2).TrySetResult();
                     }
                 };
                 Action<string> guestLog = msg =>
@@ -668,10 +671,17 @@ internal static class Program
                     }
                     Console.WriteLine("GUEST_LOG " + msg);
                 };
+                Action<ConnectionProgress> guestProgressHandler = progress =>
+                {
+                    lock (logSync)
+                    {
+                        guestProgress.Add(progress);
+                    }
+                };
                 using var e2eCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-                e2eCts.CancelAfter(TimeSpan.FromSeconds(25));
+                e2eCts.CancelAfter(TimeSpan.FromSeconds(40));
                 var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog);
-                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog);
+                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, onProgress: guestProgressHandler);
                 Task<ArqConnection>? hostTask = null;
                 ArqConnection? hostConn = null;
                 ArqConnection? guestConn = null;
@@ -691,6 +701,30 @@ internal static class Program
                     var guestExchange = ExchangeAsGuestAsync(guestConn.GetChannel(MuxChannelIds.Control), e2eCts.Token);
                     await Task.WhenAll(hostExchange, guestExchange);
                     checks.Add(("negotiator-cross-account-e2e", true, local ? "本地桩" : "远端端点"));
+                    ConnectionProgress[] progressSnapshot;
+                    lock (logSync)
+                    {
+                        progressSnapshot = guestProgress.ToArray();
+                    }
+                    bool progressSeqOk = progressSnapshot.Length >= 2;
+                    for (int i = 1; i < progressSnapshot.Length; i++)
+                    {
+                        if (progressSnapshot[i].Sequence <= progressSnapshot[i - 1].Sequence)
+                        {
+                            progressSeqOk = false;
+                        }
+                    }
+                    bool progressContentOk = progressSnapshot.Any(p => p.Stage == ConnectionStage.Punching)
+                        && progressSnapshot.Any(p => p.CandidatePath != ConnectionPath.Unknown)
+                        && progressSnapshot.All(p => !string.IsNullOrEmpty(p.Detail));
+                    bool progressNoSecret = progressSnapshot.All(p =>
+                        !p.Detail.Contains(hostPassword3, StringComparison.Ordinal)
+                        && !p.Detail.Contains("127.0.0.1", StringComparison.Ordinal)
+                        && !p.Detail.Contains("0x", StringComparison.OrdinalIgnoreCase));
+                    checks.Add(("negotiator-progress-sequence", progressSeqOk && progressContentOk && progressNoSecret,
+                        $"count={progressSnapshot.Length} stages={string.Join(",", progressSnapshot.Select(p => p.Stage).Distinct())}"));
+                    checks.Add(("negotiator-progress-no-secret", progressNoSecret,
+                        progressNoSecret ? null : "进度详情疑似包含密码/IP/会话号"));
                     if (local)
                     {
                         bool retried;
@@ -700,6 +734,36 @@ internal static class Program
                         }
                         checks.Add(("negotiator-ticket-expired-refetch-retry", retried,
                             retried ? null : "日志未出现重新取票重试"));
+                    }
+                    // 断开重试等价路径（本地桩）：释放旧连接后用同一套凭证完整重连，必须重新取票（新票据）而不是复用旧票据。
+                    if (local && localAuthState is not null)
+                    {
+                        int authBefore = localAuthState.AuthorizeSuccessCount;
+                        if (guestConn is not null)
+                        {
+                            await guestConn.DisposeAsync();
+                            guestConn = null;
+                        }
+                        if (hostConn is not null)
+                        {
+                            await hostConn.DisposeAsync();
+                            hostConn = null;
+                        }
+                        Volatile.Write(ref hostRound, 2);
+                        hostTask = hostNegotiator.AcceptAsync(hostNeg.DeviceId!, hostNeg.DeviceSecret!, e2eCts.Token);
+                        await hostReady2.Task.WaitAsync(TimeSpan.FromSeconds(10), e2eCts.Token);
+                        guestConn = await guestNegotiator.ConnectAsync(
+                            guestNeg.DeviceId!, guestNeg.DeviceSecret!, hostNeg.DeviceId!, hostPassword3, e2eCts.Token);
+                        hostConn = await hostTask.WaitAsync(TimeSpan.FromSeconds(15), e2eCts.Token);
+                        var hostExchange2 = ExchangeAsHostAsync(hostConn.GetChannel(MuxChannelIds.Control), e2eCts.Token);
+                        var guestExchange2 = ExchangeAsGuestAsync(guestConn.GetChannel(MuxChannelIds.Control), e2eCts.Token);
+                        await Task.WhenAll(hostExchange2, guestExchange2);
+                        int authAfter = localAuthState.AuthorizeSuccessCount;
+                        ConnectionPath retryPath = guestNegotiator.LastPathKind;
+                        checks.Add(("negotiator-retry-reconnect-refetch-ticket",
+                            retryPath is ConnectionPath.LanDirect or ConnectionPath.WanDirect or ConnectionPath.Relay
+                            && authAfter == authBefore + 1,
+                            $"auth_before={authBefore} auth_after={authAfter} path={retryPath}"));
                     }
                 }
                 catch (Exception ex)

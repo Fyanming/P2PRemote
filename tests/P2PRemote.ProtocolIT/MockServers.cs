@@ -63,6 +63,11 @@ internal sealed class MockAuthState
     /// <summary>测试钩子：为 true 时下一张签发的票据立即过期，用于验证客户端票据过期后的重新取票重试。</summary>
     public bool ExpireNextTicketOnce { get; set; }
 
+    private int _authorizeSuccessCount;
+
+    /// <summary>成功签发票据次数（测试用：验证断开重试会重新向 Auth 取票）。</summary>
+    public int AuthorizeSuccessCount => Volatile.Read(ref _authorizeSuccessCount);
+
     public (int Status, Dictionary<string, object?> Body) Register(string? username, string? password)
     {
         if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
@@ -273,6 +278,7 @@ internal sealed class MockAuthState
                 expires = now - 1;
             }
             _tickets[Sha256Hex(ticket)] = new TicketRecord(deviceId, requesterId, now, expires);
+            Interlocked.Increment(ref _authorizeSuccessCount);
             return (200, new Dictionary<string, object?>
             {
                 ["ok"] = true,

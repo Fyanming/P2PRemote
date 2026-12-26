@@ -232,6 +232,202 @@ internal static class FirstFrameWaitTests
         Check(machine.Snapshot.Stage == ConnectionStage.Relay, "Fading 后进度应忽略");
     }
 
+    /// <summary>验收补充：阈值边界、首帧/超时/失败竞态、防重触发、进度/hello 边界、路径映射与重启重置。</summary>
+    public static async Task TestEdgesAndRaces()
+    {
+        await Task.CompletedTask;
+
+        // 1) 阈值精确边界（7.999s/8s、14.999s/15s）
+        var m = new FirstFrameWaitStateMachine();
+        var t0 = TimeSpan.FromSeconds(1000);
+        m.Start(t0);
+        m.Tick(t0 + TimeSpan.FromMilliseconds(7999));
+        Check(!m.IsSlow && m.State == FirstFrameWaitState.Connecting && m.IsWaitingForFirstFrame, "7.999s 不应慢网/超时");
+        m.Tick(t0 + TimeSpan.FromMilliseconds(8000));
+        Check(m.IsSlow && m.State == FirstFrameWaitState.Connecting, "8.000s 应进入慢网且未超时");
+        m.Tick(t0 + TimeSpan.FromMilliseconds(14999));
+        Check(m.State == FirstFrameWaitState.Connecting && m.IsSlow, "14.999s 不应超时");
+        m.Tick(t0 + TimeSpan.FromMilliseconds(15000));
+        Check(m.State == FirstFrameWaitState.TimedOut, "15.000s 应进入超时");
+        Check(m.IsOverlayVisible && m.IsWaitingForFirstFrame, "TimedOut 应显示覆盖层且仍属于等待首帧集合");
+        Check(m.Snapshot.Elapsed == TimeSpan.FromSeconds(15), "超时耗时应为精确 15s");
+
+        // 2) 自定义阈值与负时间差钳制
+        var custom = new FirstFrameWaitStateMachine(new FirstFrameWaitOptions(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5)));
+        custom.Start(TimeSpan.FromSeconds(100));
+        custom.Tick(TimeSpan.FromSeconds(90));
+        Check(custom.Snapshot.Elapsed == TimeSpan.Zero && !custom.IsSlow, "时钟回退/负差值应钳制为 0 且不触发慢网");
+        custom.Tick(TimeSpan.FromSeconds(102));
+        Check(custom.IsSlow && custom.State == FirstFrameWaitState.Connecting, "自定义慢网阈值 2s 应生效");
+        custom.Tick(TimeSpan.FromSeconds(104.999));
+        Check(custom.State == FirstFrameWaitState.Connecting, "自定义超时阈值前不应超时");
+        custom.Tick(TimeSpan.FromSeconds(105));
+        Check(custom.State == FirstFrameWaitState.TimedOut, "自定义超时阈值 5s 应生效");
+
+        // 3) 首帧先到：后续 Tick 不得再进入超时/Fading 不被 Tick 改变
+        var early = new FirstFrameWaitStateMachine();
+        early.Start(TimeSpan.Zero);
+        early.TransportConnected(ConnectionPath.WanDirect, true, "same_owner", TimeSpan.FromSeconds(1));
+        early.Tick(TimeSpan.FromSeconds(14.5));
+        early.FirstFramePresented(TimeSpan.FromSeconds(14.5));
+        Check(early.State == FirstFrameWaitState.Fading, "14.5s 首帧应进入 Fading");
+        early.Tick(TimeSpan.FromSeconds(20));
+        Check(early.State == FirstFrameWaitState.Fading && early.Snapshot.Elapsed == TimeSpan.FromSeconds(14.5),
+            "Fading 后 Tick 不得触发超时或改变记录耗时");
+        early.FadeCompleted();
+        early.Tick(TimeSpan.FromSeconds(40));
+        Check(early.State == FirstFrameWaitState.Streaming, "Streaming 后 Tick 应无副作用");
+
+        // 4) 15s 边界同一时刻：超时→首帧 与 首帧→超时 两种顺序
+        var tie1 = new FirstFrameWaitStateMachine();
+        tie1.Start(TimeSpan.Zero);
+        tie1.TransportConnected(ConnectionPath.Relay, false, "ticket", TimeSpan.FromSeconds(2));
+        tie1.Tick(TimeSpan.FromSeconds(15));
+        Check(tie1.State == FirstFrameWaitState.TimedOut, "tie1 应先超时");
+        tie1.FirstFramePresented(TimeSpan.FromSeconds(15));
+        Check(tie1.State == FirstFrameWaitState.Fading, "超时后到达的首帧应直接 Fading");
+        tie1.FadeCompleted();
+        Check(tie1.State == FirstFrameWaitState.Streaming, "tie1 应完成 Streaming");
+
+        var tie2 = new FirstFrameWaitStateMachine();
+        tie2.Start(TimeSpan.Zero);
+        tie2.TransportConnected(ConnectionPath.Relay, false, "ticket", TimeSpan.FromSeconds(2));
+        tie2.FirstFramePresented(TimeSpan.FromSeconds(15));
+        Check(tie2.State == FirstFrameWaitState.Fading, "tie2 首帧先到应进入 Fading");
+        tie2.Tick(TimeSpan.FromSeconds(16));
+        Check(tie2.State == FirstFrameWaitState.Fading, "首帧先到后同帧 Tick 不得进入超时");
+
+        // 5) 失败/取消竞态：超时后失败→首帧忽略；Fading 中失败→淡出完成无效；重复失败保留首个文案
+        var race = new FirstFrameWaitStateMachine();
+        race.Start(TimeSpan.Zero);
+        race.TransportConnected(ConnectionPath.LanDirect, true, "token", TimeSpan.FromSeconds(1));
+        race.Tick(TimeSpan.FromSeconds(15));
+        race.Fail("连接超时", "首失败", "重试");
+        Check(race.State == FirstFrameWaitState.Failed && race.Snapshot.ErrorTitle == "连接超时", "超时后失败应进入 Failed");
+        race.Fail("会话异常", "次失败", "重试");
+        Check(race.Snapshot.ErrorTitle == "连接超时" && race.Snapshot.ErrorMessage == "首失败", "Failed 后重复 Fail 应保留首个错误文案");
+        race.FirstFramePresented(TimeSpan.FromSeconds(16));
+        race.FadeCompleted();
+        race.ContinueWaiting();
+        Check(race.State == FirstFrameWaitState.Failed, "Failed 后首帧/淡出/继续等待均应无效");
+        race.Cancel();
+        Check(race.State == FirstFrameWaitState.Cancelled, "Failed 后取消应进入 Cancelled");
+
+        var fadeFail = new FirstFrameWaitStateMachine();
+        fadeFail.Start(TimeSpan.Zero);
+        fadeFail.TransportConnected(ConnectionPath.WanDirect, true, "same_owner", TimeSpan.FromSeconds(1));
+        fadeFail.FirstFramePresented(TimeSpan.FromSeconds(2));
+        fadeFail.Fail("渲染错误", "D3D 不可用", "重试");
+        fadeFail.FadeCompleted();
+        fadeFail.FirstFramePresented(TimeSpan.FromSeconds(3));
+        Check(fadeFail.State == FirstFrameWaitState.Failed, "Fading 中失败后淡出完成/迟到首帧不得改状态");
+
+        // 6) Idle 边界、Start 完整重置
+        var idle = new FirstFrameWaitStateMachine();
+        idle.Fail("标题", "消息", "提示");
+        idle.Cancel();
+        idle.HostHelloReceived(1920, 1080, 60, "enc", true, null);
+        Check(idle.State == FirstFrameWaitState.Idle && idle.Snapshot.ErrorTitle is null && idle.Snapshot.Detail == string.Empty,
+            "Idle 应忽略 Fail/Cancel/hello");
+
+        var reset = new FirstFrameWaitStateMachine();
+        reset.Start(TimeSpan.FromSeconds(10), null);
+        Check(reset.Snapshot.Detail == "正在准备连接…", "Start 未传详情应回落默认准备文案");
+        reset.ReportProgress(new ConnectionProgress(1, ConnectionStage.Direct, ConnectionPath.LanDirect, null, "正在发现局域网设备…"));
+        reset.TransportConnected(ConnectionPath.LanDirect, true, "token", TimeSpan.FromSeconds(11));
+        reset.Tick(TimeSpan.FromSeconds(20));
+        reset.Fail("失败", "原因", "提示");
+        reset.Start(TimeSpan.FromSeconds(100), "正在重试连接…");
+        var rs = reset.Snapshot;
+        Check(rs.State == FirstFrameWaitState.Connecting && rs.Stage == ConnectionStage.Preparing
+            && rs.CandidatePath == ConnectionPath.Unknown && rs.ConfirmedPath is null
+            && rs.Elapsed == TimeSpan.Zero && !rs.IsSlow && !rs.TimeoutAcknowledged
+            && rs.ErrorTitle is null && rs.ErrorMessage is null && rs.ErrorHint is null
+            && rs.Detail == "正在重试连接…",
+            "Start 应完整重置阶段/路径/耗时/慢网/超时确认/错误文案");
+        reset.ReportProgress(new ConnectionProgress(1, ConnectionStage.Punching, ConnectionPath.Unknown, null, "重新开始序号"));
+        Check(reset.Snapshot.Stage == ConnectionStage.Punching, "Start 后序号应重置并接受新尝试进度");
+
+        // 7) 防重触发：尺寸变化/重复回调不改变状态；超时确认后不再自动超时；继续等待保持阶段/耗时且不重连
+        var noRetrigger = new FirstFrameWaitStateMachine();
+        noRetrigger.Start(TimeSpan.Zero);
+        noRetrigger.TransportConnected(ConnectionPath.Relay, false, "ticket", TimeSpan.FromSeconds(1));
+        noRetrigger.FirstFramePresented(TimeSpan.FromSeconds(3));
+        noRetrigger.FadeCompleted();
+        for (int i = 0; i < 5; i++)
+        {
+            noRetrigger.FirstFramePresented(TimeSpan.FromSeconds(4 + i));
+            noRetrigger.FadeCompleted();
+            noRetrigger.Tick(TimeSpan.FromSeconds(10 + i));
+        }
+        Check(noRetrigger.State == FirstFrameWaitState.Streaming, "重复首帧/淡出/尺寸类回调不得重入等待层");
+
+        var ack = new FirstFrameWaitStateMachine();
+        ack.Start(TimeSpan.Zero);
+        ack.ReportProgress(new ConnectionProgress(1, ConnectionStage.Direct, ConnectionPath.WanDirect, null, "正在建立直连…"));
+        ack.Tick(TimeSpan.FromSeconds(15));
+        Check(ack.State == FirstFrameWaitState.TimedOut, "未建立连接 15s 应超时");
+        ack.ReportProgress(new ConnectionProgress(2, ConnectionStage.Punching, ConnectionPath.Unknown, null, "超时期间底层进度"));
+        Check(ack.State == FirstFrameWaitState.TimedOut && ack.Snapshot.Detail == "超时期间底层进度",
+            "超时期间（未确认路径）应更新底层进度但保持超时面板");
+        ack.ContinueWaiting();
+        var ackSnap = ack.Snapshot;
+        Check(ackSnap.State == FirstFrameWaitState.Connecting && ackSnap.TimeoutAcknowledged
+            && ackSnap.Stage == ConnectionStage.Punching && ackSnap.Elapsed == TimeSpan.FromSeconds(15),
+            "未连接继续等待应回 Connecting、保留阶段与耗时");
+        ack.Tick(TimeSpan.FromSeconds(60));
+        Check(ack.State == FirstFrameWaitState.Connecting && ack.Snapshot.Elapsed == TimeSpan.FromSeconds(60),
+            "确认继续等待后不得再次自动超时且耗时继续累计");
+        ack.TransportConnected(ConnectionPath.WanDirect, true, "same_owner", TimeSpan.FromSeconds(61));
+        Check(ack.State == FirstFrameWaitState.WaitingFirstFrame && ack.Snapshot.ConfirmedPath == ConnectionPath.WanDirect,
+            "确认继续等待后连接建立应进入 WaitingFirstFrame 并确认路径");
+
+        // 8) 进度/hello 边界与路径映射
+        var prog = new FirstFrameWaitStateMachine();
+        prog.Start(TimeSpan.Zero);
+        prog.ReportProgress(new ConnectionProgress(0, ConnectionStage.Direct, ConnectionPath.LanDirect, null, "序号0"));
+        prog.ReportProgress(new ConnectionProgress(-1, ConnectionStage.Direct, ConnectionPath.LanDirect, null, "负序号"));
+        Check(prog.Snapshot.Stage == ConnectionStage.Preparing, "序号 <= 0 的进度应忽略");
+        prog.ReportProgress(new ConnectionProgress(1, ConnectionStage.Preparing, ConnectionPath.Unknown, null, "正在准备连接…"));
+        Check(prog.Snapshot.Stage == ConnectionStage.Preparing, "Preparing 进度应允许但显示为连接中");
+        prog.ReportProgress(new ConnectionProgress(2, ConnectionStage.Punching, ConnectionPath.Unknown, null, "正在打洞探测…"));
+        prog.ReportProgress(new ConnectionProgress(2, ConnectionStage.Direct, ConnectionPath.LanDirect, null, "重复序号"));
+        Check(prog.Snapshot.Stage == ConnectionStage.Punching, "重复序号进度应忽略");
+        prog.HostHelloReceived(1920, 1080, 60, "enc", true, null);
+        Check(prog.Snapshot.Detail == "正在打洞探测…", "未进入等待首帧阶段前 hello 不应改写详情");
+        prog.TransportConnected(ConnectionPath.Relay, false, "ticket", TimeSpan.FromSeconds(2));
+        prog.HostHelloReceived(null, null, null, null, null, "old host");
+        Check(prog.Snapshot.Detail == "已收到被控端信息，等待视频首帧…", "hello 字段缺失也应退化为安全文案");
+        prog.Tick(TimeSpan.FromSeconds(16));
+        Check(prog.State == FirstFrameWaitState.TimedOut, "prog 应超时");
+        var progDetailBefore = prog.Snapshot.Detail;
+        prog.ReportProgress(new ConnectionProgress(3, ConnectionStage.Direct, ConnectionPath.LanDirect, null, "迟到进度"));
+        Check(prog.Snapshot.Detail == progDetailBefore && prog.Snapshot.ConfirmedPath == ConnectionPath.Relay,
+            "已确认路径后超时期间迟到进度不得覆盖路径/详情");
+        prog.HostHelloReceived(2560, 1600, 60, "enc", true, null);
+        Check(prog.Snapshot.Detail == "已收到被控端信息，等待视频首帧…" && prog.State == FirstFrameWaitState.TimedOut,
+            "超时期间 hello 只更新底层详情并保持 TimedOut");
+        prog.FirstFramePresented(TimeSpan.FromSeconds(17));
+        prog.HostHelloReceived(1280, 720, 60, "enc", true, null);
+        Check(prog.State == FirstFrameWaitState.Fading, "Fading 后 hello 不得改变状态");
+
+        Check(ConnectionPath.LanDirect.ToDisplayName() == "LAN Direct"
+            && ConnectionPath.WanDirect.ToDisplayName() == "WAN Direct"
+            && ConnectionPath.Relay.ToDisplayName() == "Relay"
+            && ConnectionPath.Unknown.ToDisplayName() == "链路选择中",
+            "路径展示映射错误");
+        Check(ConnectionPath.LanDirect.ToConnectionTypeText() == "LAN Direct"
+            && ConnectionPath.WanDirect.ToConnectionTypeText() == "WAN Direct"
+            && ConnectionPath.Relay.ToConnectionTypeText() == "Relay"
+            && ConnectionPath.Unknown.ToConnectionTypeText() == "连接中",
+            "顶栏连接类型映射错误");
+        Check(ConnectionPathExtensions.FromLastPath("lan") == ConnectionPath.LanDirect
+            && ConnectionPathExtensions.FromLastPath("direct") == ConnectionPath.WanDirect
+            && ConnectionPathExtensions.FromLastPath("relay") == ConnectionPath.Relay
+            && ConnectionPathExtensions.FromLastPath("other") == ConnectionPath.Unknown,
+            "LastPath 兼容映射错误");
+    }
+
     private static void Check(bool condition, string message)
     {
         if (!condition)

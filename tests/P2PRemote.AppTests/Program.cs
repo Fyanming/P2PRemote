@@ -1,0 +1,923 @@
+using System.Collections;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Text;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using P2PRemote.App.Infrastructure;
+using P2PRemote.App.ViewModels;
+using P2PRemote.App.Views;
+using P2PRemote.Session;
+
+namespace P2PRemote.AppTests;
+
+/// <summary>
+/// Windows 端（无交互桌面可运行）首帧等待 UI 适配层与覆盖窗口契约测试：
+/// 状态→文案/命令映射、慢网/超时/淡出保内容、无伪造百分比、Token 颜色、无障碍属性、精简动效与布局尺寸。
+/// 只实例化并离屏测量，不显示窗口、不建立网络连接。
+/// </summary>
+internal static class Program
+{
+    private static int _failed;
+    private static readonly List<string> Failures = new();
+
+    [STAThread]
+    private static int Main()
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        LoadResources(app);
+
+        Run("状态映射与命令门控", TestStateMappingAndCommands);
+        Run("慢网文案/路径/继续等待/标题", TestSlowHintAndTexts);
+        Run("耗时格式化与按秒通知", TestElapsedFormattingAndNotification);
+        Run("无伪造进度/百分比/ETA", TestNoFakeProgress);
+        Run("覆盖层资源/Token/无障碍/混合布局", TestOverlayContract);
+        Run("覆盖层外部关闭转发判定（FFW-01）", TestOverlayCloseStatic);
+        Run("壁纸异步加载与跨账号隐私", TestWallpaperPrivacy);
+        Run("静态顶栏路径映射（FFW-09）", TestStaticResolveConnectionType);
+        Run("流程线程亲和性（清理门竞争时后台线程停止计时器/标量通知）", TestBackgroundThreadAffinity);
+        Run("覆盖层真实 Closing 转发（FFW-01/M2，离屏窗口）", TestOverlayCloseLifecycle);
+        Run("RemoteWindow 覆盖层跟随/最小化/Fading/重建（FFW-01/02，离屏）", TestRemoteWindowOverlayLifecycle);
+
+        Console.WriteLine();
+        if (_failed == 0)
+        {
+            Console.WriteLine("APP_TESTS PASS");
+            return 0;
+        }
+        Console.WriteLine($"APP_TESTS FAIL ({_failed}):");
+        foreach (string f in Failures)
+        {
+            Console.WriteLine("  - " + f);
+        }
+        return 1;
+    }
+
+    private static void LoadResources(Application app)
+    {
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/P2PRemote.App;component/Resources/Tokens.xaml"),
+        });
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/P2PRemote.App;component/Resources/Icons.xaml"),
+        });
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("pack://application:,,,/P2PRemote.App;component/Resources/Controls.xaml"),
+        });
+        app.Resources["BoolToVis"] = new BoolToVisibilityConverter();
+        app.Resources["InvBoolToVis"] = new BoolToVisibilityConverter { Invert = true };
+        app.Resources["InverseBool"] = new InverseBoolConverter();
+        app.Resources["NullOrEmptyToVis"] = new NullOrEmptyToVisibilityConverter();
+        app.Resources["NotNullToVis"] = new NullOrEmptyToVisibilityConverter { Invert = true };
+        app.Resources["StringEquals"] = new StringEqualsToBoolConverter();
+        app.Resources["StringEqualsToVis"] = new StringEqualsToVisibilityConverter();
+        app.Resources["IntEquals"] = new IntEqualsToBoolConverter();
+        app.Resources["NumberEquals"] = new NumberEqualsToBoolConverter();
+        app.Resources["EnumEquals"] = new EnumEqualsToBoolConverter();
+    }
+
+    private static void Run(string name, Action test)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            test();
+            Console.WriteLine($"[PASS] {name} ({sw.ElapsedMilliseconds} ms)");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Failures.Add($"{name}: {ex.Message}");
+            Console.WriteLine($"[FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void Check(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new Exception(message);
+        }
+    }
+
+    private static FirstFrameWaitSnapshot Snap(
+        FirstFrameWaitState state,
+        ConnectionStage stage = ConnectionStage.Preparing,
+        ConnectionPath candidate = ConnectionPath.Unknown,
+        ConnectionPath? confirmed = null,
+        double seconds = 0,
+        bool slow = false,
+        bool ack = false,
+        string detail = "正在准备连接…")
+        => new(state, stage, candidate, confirmed, detail, TimeSpan.FromSeconds(seconds), slow, ack, null, null, null);
+
+    private static FirstFrameWaitViewModel NewVm(
+        string? wallpaper = null,
+        Action? continueWaiting = null,
+        Func<Task>? retry = null,
+        Action? cancel = null,
+        bool reducedMotion = true,
+        Func<bool>? canRetry = null)
+        => new(
+            "设备 4321",
+            "987 654 321",
+            "设",
+            wallpaper,
+            continueWaiting ?? (() => { }),
+            retry ?? (() => Task.CompletedTask),
+            cancel ?? (() => { }),
+            canRetry,
+            reducedMotion: reducedMotion);
+
+    private static void TestStateMappingAndCommands()
+    {
+        int cancelCount = 0;
+        var vm = NewVm(cancel: () => cancelCount++);
+        Check(!vm.IsVisible && !vm.IsTimedOut && !vm.IsFading && !vm.IsStreaming, "Idle 不应可见");
+        Check(vm.CancelCommand.CanExecute(null) == false, "Idle 取消应不可用");
+        Check(vm.ContinueWaitingCommand.CanExecute(null) == false && vm.RetryCommand.CanExecute(null) == false, "Idle 继续/重试应不可用");
+        Check(vm.WindowTitle == "连接中 · P2PRemote", $"Idle 标题错误: {vm.WindowTitle}");
+
+        vm.Apply(1, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 1.2, false, false, "正在发现局域网设备…"));
+        Check(vm.IsVisible && vm.ShowWaitingPanel && !vm.ShowTimeoutPanel, "Connecting 应显示等待面板");
+        Check(vm.StageText == "当前阶段：直连" && vm.PathText == "LAN Direct · 连接中", $"Connecting 阶段/路径错误: {vm.StageText} / {vm.PathText}");
+        Check(vm.DetailText == "正在发现局域网设备…", "Connecting 详情错误");
+        Check(vm.CancelCommand.CanExecute(null) && !vm.ContinueWaitingCommand.CanExecute(null) && !vm.RetryCommand.CanExecute(null), "Connecting 命令门控错误");
+        Check(vm.WindowTitle == "连接中 · P2PRemote", $"Connecting 标题错误: {vm.WindowTitle}");
+        vm.CancelCommand.Execute(null);
+        Check(cancelCount == 1, "Connecting 取消应触发回调");
+
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 3, false, false, "连接已建立，等待被控端响应…"));
+        Check(vm.PathText == "Relay" && vm.StageText == "当前阶段：等待首帧", "WaitingFirstFrame 路径/阶段错误");
+        Check(vm.WindowTitle == "等待首帧 · 设备 4321", $"WaitingFirstFrame 标题错误: {vm.WindowTitle}");
+        Check(vm.CancelCommand.CanExecute(null), "WaitingFirstFrame 取消应可用");
+
+        vm.Apply(1, Snap(FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16, true, false, "已收到被控端信息，等待视频首帧…"));
+        Check(vm.ShowTimeoutPanel && !vm.ShowWaitingPanel && vm.IsTimedOut, "TimedOut 应显示超时面板");
+        Check(vm.ContinueWaitingCommand.CanExecute(null) && vm.RetryCommand.CanExecute(null) && vm.CancelCommand.CanExecute(null), "TimedOut 命令应可用");
+        Check(vm.WindowTitle == "等待首帧超时 · 设备 4321", $"TimedOut 标题错误: {vm.WindowTitle}");
+        Check(vm.TimeoutSummaryText.Contains("当前阶段：等待首帧") && vm.TimeoutSummaryText.Contains("Relay") && vm.TimeoutSummaryText.Contains("已等待 00:16"),
+            $"超时摘要错误: {vm.TimeoutSummaryText}");
+
+        vm.SetRetrying(true);
+        Check(vm.IsRetrying && !vm.ContinueWaitingCommand.CanExecute(null) && !vm.RetryCommand.CanExecute(null), "重试中应禁用继续等待/断开重试");
+        Check(vm.CancelCommand.CanExecute(null), "重试清理期间取消仍应可用");
+        vm.SetRetrying(false);
+        Check(vm.RetryCommand.CanExecute(null), "重试结束后重试命令应恢复");
+
+        // Retry canRetry 注入 false 时应禁用
+        var noRetry = NewVm(canRetry: () => false);
+        noRetry.Apply(2, Snap(FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16, true, false));
+        Check(!noRetry.RetryCommand.CanExecute(null), "canRetry=false 时应禁用断开重试");
+
+        // Fading 不可取消（M2）
+        vm.Apply(1, Snap(FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16, true, false));
+        vm.Apply(1, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16.2, true, false));
+        Check(vm.IsFading && vm.IsVisible && !vm.CancelCommand.CanExecute(null) && !vm.ContinueWaitingCommand.CanExecute(null) && !vm.RetryCommand.CanExecute(null),
+            "Fading 应不可取消/继续/重试（M2）");
+        Check(vm.WindowTitle == "等待首帧超时 · 设备 4321", $"超时进入 Fading 标题应保持超时态: {vm.WindowTitle}");
+
+        vm.Apply(1, Snap(FirstFrameWaitState.Streaming, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16.5, true, false));
+        Check(!vm.IsVisible && vm.IsStreaming && !vm.CancelCommand.CanExecute(null), "Streaming 应隐藏并禁用取消");
+
+        vm.Apply(1, Snap(FirstFrameWaitState.Failed, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 17, true, false));
+        Check(!vm.IsVisible && !vm.CancelCommand.CanExecute(null), "Failed 应隐藏等待层并禁用取消（由错误卡片提供操作）");
+        Check(vm.WindowTitle == "连接失败 · 设备 4321", $"Failed 标题错误: {vm.WindowTitle}");
+
+        vm.Apply(1, Snap(FirstFrameWaitState.Cancelled));
+        Check(!vm.IsVisible && vm.WindowTitle == "已取消 · 设备 4321", "Cancelled 标题/可见性错误");
+    }
+
+    private static void TestSlowHintAndTexts()
+    {
+        var vm = NewVm();
+        // <8s 无慢网
+        vm.Apply(1, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 7.9, false, false));
+        Check(!vm.ShowSlowHint, "7.9s 不应显示慢网提示");
+
+        // 8s 连接阶段慢网（直连）
+        vm.Apply(1, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 8, true, false));
+        Check(vm.ShowSlowHint && vm.SlowHintTitle == "网络较慢，仍在建立连接…" && vm.SlowHintSubtitle == "可继续等待，或取消后重试",
+            $"连接阶段慢网文案错误: {vm.SlowHintTitle} / {vm.SlowHintSubtitle}");
+
+        // 等待首帧：Relay / WAN Direct / LAN Direct / Unknown 副文分支（S1）
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 8.1, true, false));
+        Check(vm.SlowHintTitle == "网络较慢，仍在等待首帧…" && vm.SlowHintSubtitle == "中继转发大帧传输可能需要更久",
+            $"Relay 慢网文案错误: {vm.SlowHintTitle} / {vm.SlowHintSubtitle}");
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect, 8.2, true, false));
+        Check(vm.SlowHintSubtitle == "大帧编码与传输可能需要更久", $"WAN Direct 慢网副文错误: {vm.SlowHintSubtitle}");
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.LanDirect, ConnectionPath.LanDirect, 8.3, true, false));
+        Check(vm.SlowHintSubtitle == "大帧编码与传输可能需要更久", $"LAN Direct 慢网副文错误: {vm.SlowHintSubtitle}");
+
+        // 继续等待（S2）：ack 后文案切换，慢网保留
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 20, true, true));
+        Check(vm.ShowSlowHint && vm.SlowHintTitle == "仍在等待首帧，网络较慢…" && vm.SlowHintSubtitle == "已确认继续等待，本实例不再自动超时",
+            $"继续等待慢网文案错误: {vm.SlowHintTitle} / {vm.SlowHintSubtitle}");
+
+        // 继续等待但未连接：标题应为建立连接
+        vm.Apply(1, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Punching, ConnectionPath.Unknown, null, 20, true, true));
+        Check(vm.SlowHintTitle == "仍在建立连接，网络较慢…" && vm.SlowHintSubtitle == "可继续等待，或取消后重试",
+            $"未连接继续等待慢网文案错误: {vm.SlowHintTitle} / {vm.SlowHintSubtitle}");
+        Check(vm.PathText == "链路选择中", $"未知候选路径应显示链路选择中: {vm.PathText}");
+
+        // Fading 保慢网（FFW-05）：等待面板保留最后一帧内容
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 9, true, false));
+        Check(vm.ShowSlowHint, "Fading 前应显示慢网提示");
+        vm.Apply(1, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 9.2, true, false));
+        Check(vm.ShowSlowHint && vm.ShowWaitingPanel && !vm.ShowTimeoutPanel, "Fading 应保留慢网提示与等待面板（FFW-05）");
+
+        // Fading 保超时面板
+        vm.Apply(1, Snap(FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16, true, false));
+        vm.Apply(1, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16.2, true, false));
+        Check(vm.ShowTimeoutPanel && !vm.ShowSlowHint && !vm.ShowWaitingPanel, "超时进入 Fading 应保留超时面板且隐藏慢网/等待面板");
+
+        // 新尝试状态变化后 Fading 保内容标记复位
+        vm.Apply(2, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Preparing, ConnectionPath.Unknown, null, 0, false, false));
+        Check(!vm.ShowSlowHint && vm.ShowWaitingPanel && vm.AttemptId == 2, "新尝试应复位慢网/超时保留标记");
+        // 新尝试直接 Fading（非慢网）不应带出旧慢网提示
+        vm.Apply(3, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 1, false, false));
+        Check(!vm.ShowSlowHint && !vm.ShowTimeoutPanel, "非慢网进入 Fading 不应显示慢网提示");
+
+        // 路径展示三态
+        vm.Apply(4, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 1, false, false));
+        Check(vm.PathText == "LAN Direct · 连接中", "候选 LAN 路径错误");
+        vm.Apply(4, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.WanDirect, null, 1, false, false));
+        Check(vm.PathText == "WAN Direct · 连接中", "候选 WAN 路径错误");
+        vm.Apply(4, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Relay, ConnectionPath.Relay, null, 1, false, false));
+        Check(vm.PathText == "Relay · 连接中", "候选 Relay 路径错误");
+        vm.Apply(4, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Punching, ConnectionPath.Unknown, null, 1, false, false));
+        Check(vm.PathText == "链路选择中", "未知路径错误");
+        vm.Apply(4, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect, 1, false, false));
+        Check(vm.PathText == "WAN Direct", "确认路径错误");
+
+        // 阶段文案（四主阶段 + 连接中占位）
+        foreach ((ConnectionStage stage, string expected) in new[]
+        {
+            (ConnectionStage.Preparing, "当前阶段：连接中"),
+            (ConnectionStage.Punching, "当前阶段：打洞"),
+            (ConnectionStage.Direct, "当前阶段：直连"),
+            (ConnectionStage.Relay, "当前阶段：中继"),
+            (ConnectionStage.WaitingFirstFrame, "当前阶段：等待首帧"),
+        })
+        {
+            vm.Apply(5, Snap(FirstFrameWaitState.WaitingFirstFrame, stage, ConnectionPath.Relay, ConnectionPath.Relay, 1, false, false));
+            Check(vm.StageText == expected, $"阶段文案错误: {stage} -> {vm.StageText}");
+        }
+    }
+
+    private static void TestElapsedFormattingAndNotification()
+    {
+        Check(FirstFrameWaitViewModel.FormatElapsed(TimeSpan.Zero) == "00:00", "00:00 格式错误");
+        Check(FirstFrameWaitViewModel.FormatElapsed(TimeSpan.FromSeconds(59.9)) == "00:59", "00:59 格式错误");
+        Check(FirstFrameWaitViewModel.FormatElapsed(TimeSpan.FromSeconds(61)) == "01:01", "01:01 格式错误");
+        Check(FirstFrameWaitViewModel.FormatElapsed(TimeSpan.FromSeconds(3661)) == "01:01:01", "hh:mm:ss 格式错误");
+        Check(FirstFrameWaitViewModel.FormatElapsed(TimeSpan.FromSeconds(-5)) == "00:00", "负耗时钳制错误");
+
+        var vm = NewVm();
+        var elapsedNotifications = new List<string>();
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(FirstFrameWaitViewModel.ElapsedText))
+            {
+                elapsedNotifications.Add(vm.ElapsedText);
+            }
+        };
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 9.0, true, false));
+        elapsedNotifications.Clear();
+        foreach (double t in new[] { 9.2, 9.4, 9.6, 9.8 })
+        {
+            vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, t, true, false));
+        }
+        Check(elapsedNotifications.Count == 0, $"同一秒内 200ms tick 不应触发 ElapsedText 通知（S6），实际 {elapsedNotifications.Count} 次");
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 10.0, true, false));
+        Check(elapsedNotifications.Count == 1 && vm.ElapsedText == "已等待 00:10", "跨秒应恰好通知一次 ElapsedText");
+    }
+
+    private static void TestNoFakeProgress()
+    {
+        var vm = NewVm();
+        // 遍历所有状态检查对外可见文案
+        var snapshots = new[]
+        {
+            Snap(FirstFrameWaitState.Connecting, ConnectionStage.Punching, ConnectionPath.Unknown, null, 12, true, false, "正在打洞探测…"),
+            Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 12, true, false, "已收到被控端信息，等待视频首帧…"),
+            Snap(FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 18, true, false, "已收到被控端信息，等待视频首帧…"),
+            Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 18.2, true, false, "已收到被控端信息，等待视频首帧…"),
+        };
+        foreach (var snap in snapshots)
+        {
+            vm.Apply(1, snap);
+            foreach (string text in new[]
+            {
+                vm.StageText, vm.DetailText, vm.PathText, vm.ElapsedText, vm.TimeoutSummaryText,
+                vm.SlowHintTitle, vm.SlowHintSubtitle, vm.WindowTitle, vm.HostInfoText,
+            })
+            {
+                Check(!text.Contains('%') && !text.Contains("ETA", StringComparison.OrdinalIgnoreCase)
+                    && !text.Contains("预计") && !text.Contains("剩余"),
+                    $"等待文案出现伪造进度/百分比/ETA: {text}");
+            }
+        }
+        vm.SetHostInfo("编码器：AMDh264Encoder · 硬件 · 2560×1600");
+        Check(vm.HostInfoText.Contains("AMDh264Encoder") && !vm.HostInfoText.Contains('%'), "hello 编码器信息错误");
+    }
+
+    private static void TestOverlayContract()
+    {
+        var vm = NewVm(reducedMotion: true);
+        var overlay = new FirstFrameWaitOverlayWindow { DataContext = vm };
+        Check(overlay.ShowActivated == false && overlay.ShowInTaskbar == false, "覆盖窗口不应抢初始焦点/出现在任务栏");
+        Check(overlay.AllowsTransparency, "覆盖窗口应允许透明以承载淡出");
+        var cancelBtn = (Button?)overlay.FindName("CancelButton");
+        var continueBtn = (Button?)overlay.FindName("ContinueButton");
+        var retryBtn = (Button?)overlay.FindName("RetryButton");
+        var stageText = (TextBlock?)overlay.FindName("StageTextBlock");
+        var slowText = (TextBlock?)overlay.FindName("SlowHintTitleText");
+        var timeoutText = (TextBlock?)overlay.FindName("TimeoutTitleText");
+        Check(cancelBtn is not null && continueBtn is not null && retryBtn is not null && stageText is not null && slowText is not null && timeoutText is not null,
+            "覆盖层关键控件缺失");
+
+        // 无障碍：按钮名称 + LiveRegion Polite（M5）
+        Check(AutomationProperties.GetName(cancelBtn!) == "取消连接并返回设备列表", "取消按钮无障碍名称错误");
+        Check(AutomationProperties.GetName(continueBtn!) == "继续等待首帧", "继续按钮无障碍名称错误");
+        Check(AutomationProperties.GetName(retryBtn!) == "断开并重试连接", "断开重试按钮无障碍名称错误");
+        Check(AutomationProperties.GetLiveSetting(stageText!) == AutomationLiveSetting.Polite, "阶段文字缺少 LiveSetting=Polite");
+        Check(AutomationProperties.GetLiveSetting(slowText!) == AutomationLiveSetting.Polite, "慢网标题缺少 LiveSetting=Polite");
+        Check(AutomationProperties.GetLiveSetting(timeoutText!) == AutomationLiveSetting.Polite, "超时标题缺少 LiveSetting=Polite");
+
+        // 颜色/对比度 Token（M4/S3）
+        Check(IsColor(stageText!.Foreground, 0x0B55CC), $"阶段文字应为 Brand700 #0B55CC，实际 {stageText.Foreground}");
+        Check(IsColor(TryFindResource(overlay, "Brush.Brand500"), 0x3A7BFC), "Brand500 应为 #3A7BFC");
+        Check(IsColor(TryFindResource(overlay, "Brush.WarnInk"), 0xB27B00), "WarnInk 应为 #B27B00");
+        Check(IsColor(TryFindResource(overlay, "Brush.Online"), 0x2ED63B), "Online 应为 #2ED63B");
+        Check(IsColor(TryFindResource(overlay, "Brush.Ink800"), 0x242424), "Ink800 应为 #242424");
+
+        // 等待态：布局、卡片规格、按钮样式/高度、旋转色、无进度条/百分比
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 9, true, false, "已收到被控端信息，等待视频首帧…"));
+        Measure(overlay, 1280, 752);
+        var texts = Collect<TextBlock>(overlay);
+        Check(overlay.Title == "等待首帧 · 设备 4321", $"覆盖层标题应随状态更新: '{overlay.Title}'");
+        Check(texts.All(t => !t.Text.Contains('%') && !t.Text.Contains("ETA", StringComparison.OrdinalIgnoreCase)), "覆盖层文案出现百分比/ETA");
+        Check(Collect<ProgressBar>(overlay).Count == 0, "覆盖层不得包含进度条");
+        var card = Collect<Border>(overlay).FirstOrDefault(b => Math.Abs(b.Width - 456) < 0.1 && b.CornerRadius.TopLeft == 20);
+        Check(card is not null, "卡片应为 456 宽 / 圆角 20");
+        Check(cancelBtn!.Height == 38 && continueBtn!.Height == 40 && retryBtn!.Height == 40, "按钮高度错误");
+        var cancelBg = cancelBtn!.Background as SolidColorBrush;
+        var continueBg = continueBtn!.Background as SolidColorBrush;
+        Check(cancelBg is not null && cancelBg.Color == Colors.White, "取消按钮应为 BtnSecondary 白底");
+        Check(continueBg is not null && IsColor(continueBtn!.Background, 0x242424), $"继续等待应为 BtnInk #242424，实际 {continueBtn.Background}");
+        Check(IsColor(retryBtn!.Background, 0xFFFFFF) || retryBtn.Background is null, "断开重试应为 BtnSecondary");
+        bool spinnerBrand = Collect<Ellipse>(overlay).Any(e => IsColor(e.Stroke, 0x3A7BFC) && Math.Abs(e.StrokeThickness - 2.5) < 0.01);
+        Check(spinnerBrand, "旋转指示弧应为 2.5 厚 Brand500 #3A7BFC");
+        // 慢网提示在 ReducedMotion 下直接可见且完全不透明（M3）
+        var slowBorder = Collect<Border>(overlay).FirstOrDefault(b => IsColor(b.Background, 0xFFF6DE));
+        Check(slowBorder is not null && slowBorder.Visibility == Visibility.Visible && Math.Abs(slowBorder.Opacity - 1) < 0.01,
+            $"减少动效下慢网提示应直接可见/不透明: {slowBorder?.Visibility}/{slowBorder?.Opacity}");
+        Check(Collect<Path>(overlay).Any(p => IsColor(p.Stroke, 0xB27B00)), "慢网警告图标应使用 WarnInk #B27B00");
+        Check(cancelBtn.Command is not null && cancelBtn.Command.CanExecute(null), "等待态取消按钮应可执行");
+        Check(!IsEffectivelyVisible(continueBtn!) && !IsEffectivelyVisible(retryBtn!), "等待态不应显示超时按钮");
+        Check(IsEffectivelyVisible(cancelBtn!), "等待态取消按钮应可见: " + DescribeVisibilityChain(cancelBtn!));
+
+        // 超时态：超时面板显示、等待面板折叠、按钮可见、摘要与耗时
+        vm.Apply(1, Snap(FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 16, true, false, "已收到被控端信息，等待视频首帧…"));
+        Measure(overlay, 920, 512);
+        var timeoutTexts = Collect<TextBlock>(overlay);
+        Check(timeoutTexts.Any(t => t.Text == "等待首帧超时" && IsEffectivelyVisible(t)), "超时标题应可见");
+        Check(timeoutTexts.Any(t => t.Text.Contains("已等待 15 秒仍未收到视频画面")), "超时正文缺失");
+        Check(timeoutTexts.Any(t => t.Text.Contains("当前阶段：等待首帧") && t.Text.Contains("Relay") && t.Text.Contains("已等待 00:16")), "超时摘要未显示真实阶段/路径/耗时");
+        Check(IsEffectivelyVisible(continueBtn) && IsEffectivelyVisible(retryBtn) && !IsEffectivelyVisible(cancelBtn), "超时态按钮显隐错误");
+        Check(continueBtn.Command?.CanExecute(null) == true && retryBtn.Command?.CanExecute(null) == true, "超时态继续等待/断开重试应可执行");
+        Check(Collect<ProgressBar>(overlay).Count == 0 && Collect<TextBlock>(overlay).All(t => !t.Text.Contains('%')), "超时态不得出现进度条/百分比");
+        // 920x512 最小窗口下卡片不溢出
+        var timeoutCard = Collect<Border>(overlay).FirstOrDefault(b => Math.Abs(b.Width - 456) < 0.1 && b.CornerRadius.TopLeft == 20);
+        Check(timeoutCard is not null && timeoutCard.ActualHeight > 0 && timeoutCard.ActualHeight <= 512,
+            $"920×512 下卡片不应溢出: {timeoutCard?.ActualHeight}");
+
+        // Fading 保慢网：应用 Fading 后慢网与取消行保持不跳动（结构不变）
+        vm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect, 9, true, false, "已收到被控端信息，等待视频首帧…"));
+        Measure(overlay, 1280, 752);
+        double slowHeightBefore = slowBorder!.ActualHeight;
+        vm.Apply(1, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect, 9.2, true, false, "已收到被控端信息，等待视频首帧…"));
+        Measure(overlay, 1280, 752);
+        Check(slowBorder.Visibility == Visibility.Visible && Math.Abs(slowBorder.ActualHeight - slowHeightBefore) < 0.1,
+            "Fading 期间慢网提示应保持可见且高度不跳变（FFW-05）");
+        Check(!cancelBtn.Command!.CanExecute(null), "Fading 取消按钮应禁用（M2）");
+    }
+
+    private static void TestOverlayCloseStatic()
+    {
+        var method = typeof(FirstFrameWaitOverlayWindow).GetMethod(
+            "ShouldForwardOverlayClose",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)
+            ?? throw new Exception("未找到 ShouldForwardOverlayClose");
+        bool Forward(bool allowClose, bool closed, bool shuttingDown, bool ownerLoaded)
+            => (bool)(method.Invoke(null, new object[] { allowClose, closed, shuttingDown, ownerLoaded }) ?? false);
+        Check(Forward(false, false, false, true), "正常外部关闭应转发给 owner");
+        Check(!Forward(true, false, false, true), "owner 主动关闭（AllowClose）不应转发");
+        Check(!Forward(false, true, false, true), "已关闭覆盖层不应再转发");
+        Check(!Forward(false, false, true, true), "应用关闭中不应转发");
+        Check(!Forward(false, false, false, false), "owner 未加载不应转发");
+    }
+
+    private static void TestWallpaperPrivacy()
+    {
+        // 跨账号/无壁纸：不加载、不显示
+        var assist = NewVm(wallpaper: null);
+        Check(!assist.HasWallpaper && assist.WallpaperSource is null, "无壁纸（含跨账号）不得展示壁纸");
+        // 同账号壁纸：后台异步解码后可用
+        const string uri = "pack://application:,,,/P2PRemote.App;component/Assets/Wallpapers/wallpaper-home.jpg";
+        var normal = NewVm(wallpaper: uri);
+        bool loaded = WaitFor(() => normal.HasWallpaper && normal.WallpaperSource is not null, 5000);
+        Check(loaded, "同账号壁纸未能后台解码加载（或加载失败回退渐变）");
+        Check(assist.WallpaperSource is null, "跨账号 VM 不应被同账号壁纸缓存污染");
+    }
+
+    private static void TestStaticResolveConnectionType()
+    {
+        var method = typeof(RemoteViewModel).GetMethod(
+            "ResolveConnectionTypeText",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)
+            ?? throw new Exception("未找到 ResolveConnectionTypeText");
+        string Resolve(FirstFrameWaitSnapshot snap) => (string)(method.Invoke(null, new object[] { snap }) ?? string.Empty);
+        Check(Resolve(Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 1))
+            == "LAN Direct · 连接中", "候选 LAN 顶栏文案错误");
+        Check(Resolve(Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.WanDirect, null, 1))
+            == "WAN Direct · 连接中", "候选 WAN 顶栏文案错误");
+        Check(Resolve(Snap(FirstFrameWaitState.Connecting, ConnectionStage.Relay, ConnectionPath.Relay, null, 1))
+            == "Relay · 连接中", "候选 Relay 顶栏文案错误");
+        Check(Resolve(Snap(FirstFrameWaitState.Connecting, ConnectionStage.Punching, ConnectionPath.Unknown, null, 1))
+            == "链路选择中", "未知候选顶栏文案错误");
+        Check(Resolve(Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 1))
+            == "Relay", "确认路径顶栏文案错误");
+    }
+
+    private static void TestBackgroundThreadAffinity()
+    {
+        // 覆盖 FFW-03 清理串行门竞争时 CleanupSessionCoreAsync 可能在后台线程调用 DispatcherTimer.Stop 与 NotifyInputState 的场景。
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        timer.Start();
+        Exception? timerError = null;
+        Task.Run(() =>
+        {
+            try
+            {
+                timer.Stop();
+                timer.Start();
+                timer.Stop();
+            }
+            catch (Exception ex)
+            {
+                timerError = ex;
+            }
+        }).Wait();
+        Check(timerError is null, $"后台线程启停 DispatcherTimer 抛异常: {timerError?.GetType().Name}: {timerError?.Message}");
+
+        var source = new NotifySource();
+        var block = new TextBlock();
+        block.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(NotifySource.Value)) { Source = source });
+        Exception? dispatcherError = null;
+        Application.Current!.DispatcherUnhandledException += (_, e) =>
+        {
+            dispatcherError ??= e.Exception;
+            e.Handled = true;
+        };
+        Exception? notifyError = null;
+        Task.Run(() =>
+        {
+            try
+            {
+                source.Value = "后台值";
+            }
+            catch (Exception ex)
+            {
+                notifyError = ex;
+            }
+        }).Wait();
+        Pump();
+        Check(notifyError is null, $"后台线程 PropertyChanged 抛异常: {notifyError?.GetType().Name}: {notifyError?.Message}");
+        Check(dispatcherError is null, $"后台 PropertyChanged 导致 Dispatcher 异常: {dispatcherError?.GetType().Name}: {dispatcherError?.Message}");
+        Check(block.Text == "后台值", $"后台线程 PropertyChanged 未更新绑定: '{block.Text}'");
+    }
+
+    private static void TestOverlayCloseLifecycle()
+    {
+        // 等待态：覆盖层被外部关闭（Alt+F4 最终走 Close→Closing）应转发主窗口取消语义，而不是只关掉覆盖层。
+        int cancelCalls = 0;
+        Window? owner = null;
+        FirstFrameWaitOverlayWindow? overlay = null;
+        owner = new Window
+        {
+            Width = 320,
+            Height = 240,
+            Left = -4000,
+            Top = -4000,
+            WindowStyle = WindowStyle.None,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        owner.Closing += (_, _) =>
+        {
+            if (overlay is not null)
+            {
+                overlay.AllowClose = true; // 模拟 RemoteWindow.OnWindowClosing
+            }
+        };
+        owner.Show();
+        Pump();
+        var waitVm = NewVm(cancel: () =>
+        {
+            cancelCalls++;
+            owner.Close();
+        }, reducedMotion: true);
+        waitVm.Apply(1, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 3, false, false));
+        overlay = new FirstFrameWaitOverlayWindow
+        {
+            Owner = owner,
+            DataContext = waitVm,
+            ShowActivated = false,
+            ShowInTaskbar = false,
+            Left = -4000,
+            Top = -4000,
+            Width = 320,
+            Height = 240,
+        };
+        overlay.Show();
+        Pump();
+        Check(overlay.IsLoaded && !overlay.IsClosed, "覆盖层应已显示");
+        overlay.Close();
+        Pump();
+        Check(cancelCalls == 1, $"等待态外部关闭应转发取消命令一次，实际 {cancelCalls}");
+        Check(!owner.IsVisible && owner.IsLoaded == false, "取消回调后主窗口应关闭");
+        Check(overlay.IsClosed, "覆盖层应随主窗口关闭");
+
+        // Fading：取消命令禁用；外部关闭不得走取消回调，但必须关闭主窗口且覆盖层不残留（FFW-01/M2）。
+        int cancelCalls2 = 0;
+        Window? owner2 = null;
+        FirstFrameWaitOverlayWindow? overlay2 = null;
+        owner2 = new Window
+        {
+            Width = 320,
+            Height = 240,
+            Left = -4000,
+            Top = -4000,
+            WindowStyle = WindowStyle.None,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        owner2.Closing += (_, _) =>
+        {
+            if (overlay2 is not null)
+            {
+                overlay2.AllowClose = true;
+            }
+        };
+        owner2.Show();
+        Pump();
+        var fadeVm = NewVm(cancel: () => cancelCalls2++, reducedMotion: true);
+        fadeVm.Apply(2, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 4, false, false));
+        overlay2 = new FirstFrameWaitOverlayWindow
+        {
+            Owner = owner2,
+            DataContext = fadeVm,
+            ShowActivated = false,
+            ShowInTaskbar = false,
+            Left = -4000,
+            Top = -4000,
+            Width = 320,
+            Height = 240,
+        };
+        overlay2.Show();
+        Pump();
+        overlay2.Close();
+        Pump();
+        Check(cancelCalls2 == 0, "Fading 外部关闭不应执行取消命令");
+        Check(!owner2.IsVisible && owner2.IsLoaded == false, "Fading 外部关闭应关闭主窗口（窗口关闭按钮语义）");
+        Check(overlay2.IsClosed, "Fading 覆盖层应关闭");
+
+        // owner 主动关闭（AllowClose=true）：覆盖层直接关闭，不再转发。
+        int cancelCalls3 = 0;
+        var owner3 = new Window
+        {
+            Width = 320,
+            Height = 240,
+            Left = -4000,
+            Top = -4000,
+            WindowStyle = WindowStyle.None,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        owner3.Show();
+        Pump();
+        var vm3 = NewVm(cancel: () => cancelCalls3++, reducedMotion: true);
+        vm3.Apply(3, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 3, false, false));
+        var overlay3 = new FirstFrameWaitOverlayWindow
+        {
+            Owner = owner3,
+            DataContext = vm3,
+            ShowActivated = false,
+            ShowInTaskbar = false,
+            Left = -4000,
+            Top = -4000,
+            Width = 320,
+            Height = 240,
+        };
+        overlay3.Show();
+        Pump();
+        overlay3.AllowClose = true;
+        overlay3.Close();
+        Pump();
+        Check(cancelCalls3 == 0 && overlay3.IsClosed && owner3.IsVisible, "AllowClose=true 时覆盖层应独立关闭且不转发");
+        owner3.Close();
+        Pump();
+    }
+
+    private static void TestRemoteWindowOverlayLifecycle()
+    {
+        var store = new P2PRemote.App.Services.SessionStore();
+        var settings = new P2PRemote.App.Services.SettingsService(store);
+        var auth = new P2PRemote.App.Services.AuthService(store);
+        var toast = new P2PRemote.App.Services.ToastService();
+        var target = new P2PRemote.App.Models.DeviceModel
+        {
+            DeviceId = "987654321",
+            IsLocal = false,
+            DisplayName = "设备 4321",
+            SpecText = "设备码 987 654 321",
+            SecondaryText = "同账号设备",
+            Presence = P2PRemote.App.Models.DevicePresence.Unknown,
+            WallpaperKey = "home",
+        };
+        target.ApplyWallpaper(true);
+        var vm = new RemoteViewModel(
+            new RemoteRequest { Device = target, IsViewOnly = false, IsAssist = false },
+            auth,
+            settings,
+            toast)
+        {
+            SuppressAutoStart = true,
+        };
+        var window = new RemoteWindow
+        {
+            DataContext = vm,
+            Left = -4000,
+            Top = -4000,
+            Width = 1280,
+            Height = 800,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        try
+        {
+            window.Show();
+            Pump();
+            var videoArea = (FrameworkElement?)window.FindName("VideoArea");
+            Check(videoArea is not null && videoArea.ActualWidth > 100 && videoArea.ActualHeight > 100,
+                $"视频区布局异常: {videoArea?.ActualWidth}x{videoArea?.ActualHeight}");
+            Check(OwnedOverlays(window).Count == 0, "Idle 时不应创建等待覆盖层");
+
+            // 进入等待：立即创建覆盖层并覆盖 VideoArea，不抢焦点。
+            vm.Wait.Apply(1, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 1, false, false, "正在发现局域网设备…"));
+            Pump();
+            var overlays = OwnedOverlays(window);
+            Check(overlays.Count == 1 && overlays[0].IsVisible && !overlays[0].IsClosed, "等待态应显示唯一覆盖层");
+            FirstFrameWaitOverlayWindow overlay = overlays[0];
+            Check(overlay.ShowActivated == false && overlay.Owner == window, "覆盖层应为 owned 且不抢初始激活");
+            Check(Math.Abs(overlay.Width - videoArea!.ActualWidth) < 1 && Math.Abs(overlay.Height - videoArea.ActualHeight) < 1,
+                $"覆盖层尺寸应匹配 VideoArea: overlay={overlay.Width}x{overlay.Height} area={videoArea.ActualWidth}x{videoArea.ActualHeight}");
+
+            // 尺寸变化跟随（不重触发新等待层）
+            window.Width = 1000;
+            window.Height = 640;
+            Pump();
+            Check(Math.Abs(overlay.Width - videoArea.ActualWidth) < 1 && Math.Abs(overlay.Height - videoArea.ActualHeight) < 1,
+                $"窗口缩放后覆盖层应跟随: overlay={overlay.Width}x{overlay.Height} area={videoArea.ActualWidth}x{videoArea.ActualHeight}");
+            Check(OwnedOverlays(window).Count == 1 && ReferenceEquals(OwnedOverlays(window)[0], overlay), "窗口缩放不应重建/新增等待层");
+
+            // 最小化隐藏，恢复重显（等待态）
+            window.WindowState = WindowState.Minimized;
+            Pump();
+            Check(!overlay.IsVisible, "最小化时应隐藏覆盖层");
+            window.WindowState = WindowState.Normal;
+            Pump();
+            Check(overlay.IsVisible && !overlay.IsClosed, "恢复后等待态应重显覆盖层");
+
+            // FFW-02：最小化期间首帧到达进入 Fading；恢复后不得重现可交互等待层
+            window.WindowState = WindowState.Minimized;
+            Pump();
+            vm.Wait.Apply(1, Snap(FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.LanDirect, ConnectionPath.LanDirect, 2, false, false, "连接已建立，等待被控端响应…"));
+            Pump();
+            Check(!overlay.IsVisible, "最小化期间进入 Fading 不应显示覆盖层");
+            window.WindowState = WindowState.Normal;
+            Pump();
+            Thread.Sleep(60);
+            Pump();
+            Check(!overlay.IsVisible || overlay.IsHitTestVisible == false, "从最小化恢复时 Fading 覆盖层不得以可交互形态重现（FFW-02）");
+            Check(!overlay.IsHitTestVisible || !overlay.IsVisible, "Fading 覆盖层不得可交互");
+
+            // 进入 Streaming 关闭覆盖层
+            vm.Wait.Apply(1, Snap(FirstFrameWaitState.Streaming, ConnectionStage.WaitingFirstFrame, ConnectionPath.LanDirect, ConnectionPath.LanDirect, 2.5, false, false, "连接已建立，等待被控端响应…"));
+            Pump();
+            Check(OwnedOverlays(window).Count(o => !o.IsClosed) == 0, "Streaming 后应关闭覆盖层");
+
+            // FFW-01：等待态覆盖层被外部关闭时重建，不暴露无等待层的远控窗口
+            vm.Wait.Apply(2, Snap(FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 3, false, false, "连接已建立，等待被控端响应…"));
+            Pump();
+            var current = OwnedOverlays(window).FirstOrDefault(o => !o.IsClosed);
+            Check(current is not null && current.IsVisible, "新尝试应显示等待覆盖层");
+            current!.AllowClose = true; // 绕过转发以模拟覆盖层被外部销毁
+            current.Close();
+            Pump();
+            var rebuilt = OwnedOverlays(window).FirstOrDefault(o => !o.IsClosed && o.IsVisible);
+            Check(rebuilt is not null && !ReferenceEquals(rebuilt, current),
+                "覆盖层被外部关闭后应重建等待层（FFW-01）");
+
+            // 失败态关闭覆盖层（不残留）
+            vm.Wait.Apply(2, Snap(FirstFrameWaitState.Failed, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay, 4, false, false));
+            Pump();
+            Check(OwnedOverlays(window).Count(o => !o.IsClosed) == 0, "Failed 后不应残留覆盖层");
+        }
+        finally
+        {
+            try
+            {
+                window.Close();
+            }
+            catch
+            {
+            }
+            try
+            {
+                Pump();
+                vm.DisposeAsync().AsTask().Wait(5000);
+            }
+            catch
+            {
+            }
+            try
+            {
+                auth.DisposeAsync().AsTask().Wait(2000);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static List<FirstFrameWaitOverlayWindow> OwnedOverlays(Window owner)
+        => Application.Current!.Windows.OfType<FirstFrameWaitOverlayWindow>().Where(o => ReferenceEquals(o.Owner, owner)).ToList();
+
+    private sealed class NotifySource : INotifyPropertyChanged
+    {
+        private string _value = string.Empty;
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public string Value
+        {
+            get => _value;
+            set
+            {
+                _value = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Value)));
+            }
+        }
+    }
+
+    private static object? TryFindResource(FrameworkElement element, string key)
+        => element.TryFindResource(key);
+
+    private static bool IsEffectivelyVisible(DependencyObject element)
+    {
+        DependencyObject? current = element;
+        while (current is not null)
+        {
+            if (current is Window)
+            {
+                break;
+            }
+            if (current is UIElement ui && ui.Visibility != Visibility.Visible)
+            {
+                return false;
+            }
+            DependencyObject? parent = LogicalTreeHelper.GetParent(current);
+            if (parent is null && current is Visual or System.Windows.Media.Media3D.Visual3D)
+            {
+                parent = VisualTreeHelper.GetParent(current);
+            }
+            current = parent;
+        }
+        return true;
+    }
+
+    private static string DescribeVisibilityChain(DependencyObject element)
+    {
+        var parts = new List<string>();
+        DependencyObject? current = element;
+        while (current is not null && current is not Window)
+        {
+            string vis = current is UIElement ui ? ui.Visibility.ToString() : "-";
+            parts.Add($"{current.GetType().Name}({vis})");
+            DependencyObject? parent = LogicalTreeHelper.GetParent(current);
+            if (parent is null && current is Visual or System.Windows.Media.Media3D.Visual3D)
+            {
+                parent = VisualTreeHelper.GetParent(current);
+            }
+            current = parent;
+        }
+        return string.Join(" <- ", parts);
+    }
+
+    private static bool IsColor(object? brushOrBrushToken, int rgb)
+    {
+        Color? color = brushOrBrushToken switch
+        {
+            SolidColorBrush sb => sb.Color,
+            Color direct => direct,
+            _ => (Color?)null,
+        };
+        return color is { } value && value.R == ((rgb >> 16) & 0xFF) && value.G == ((rgb >> 8) & 0xFF) && value.B == (rgb & 0xFF);
+    }
+
+    private static void Measure(Window window, double width, double height)
+    {
+        if (window.Content is not FrameworkElement content)
+        {
+            return;
+        }
+        content.ApplyTemplate();
+        content.Measure(new Size(width, height));
+        content.Arrange(new Rect(0, 0, width, height));
+        content.UpdateLayout();
+        Pump();
+    }
+
+    private static void Pump()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => frame.Continue = false));
+        Dispatcher.PushFrame(frame);
+    }
+
+    private static bool WaitFor(Func<bool> condition, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition() && sw.ElapsedMilliseconds < timeoutMs)
+        {
+            var frame = new DispatcherFrame();
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => frame.Continue = false));
+            Dispatcher.PushFrame(frame);
+            Thread.Sleep(15);
+        }
+        return condition();
+    }
+
+    private static List<T> Collect<T>(DependencyObject root) where T : DependencyObject
+    {
+        var result = new List<T>();
+        var stack = new Stack<DependencyObject>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            DependencyObject current = stack.Pop();
+            if (current is T match)
+            {
+                result.Add(match);
+            }
+            foreach (object child in LogicalTreeHelper.GetChildren(current))
+            {
+                if (child is DependencyObject d)
+                {
+                    stack.Push(d);
+                }
+                else if (child is IEnumerable enumerable and not string)
+                {
+                    foreach (object item in enumerable)
+                    {
+                        if (item is DependencyObject dd)
+                        {
+                            stack.Push(dd);
+                        }
+                    }
+                }
+            }
+            if (current is Visual or System.Windows.Media.Media3D.Visual3D)
+            {
+                int visualCount = VisualTreeHelper.GetChildrenCount(current);
+                for (int i = 0; i < visualCount; i++)
+                {
+                    DependencyObject v = VisualTreeHelper.GetChild(current, i);
+                    stack.Push(v);
+                }
+            }
+        }
+        return result;
+    }
+}
