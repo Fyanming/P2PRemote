@@ -252,7 +252,7 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
      - 校验通过：生成 32 位 hex `session`，分别下发 `punch` 与 `incoming`（字段与原协议一致）。
 6. 跨账号连接的无票据/错误票据拒绝不消耗票据；合法票据在校验成功后即作废，重放会被拒绝。
 
-> 兼容性影响：跨账号连接从“无校验”变为“必须提供有效票据”。同账号连接、注册、心跳、打洞/中继地址下发均不变。客户端需按本协议先调用 `/api/device/authorize` 获取票据并在 `connect` 中携带 `ticket`（客户端对接另行安排）。
+> 兼容性影响：跨账号连接从“无校验”变为“必须提供有效票据”。同账号连接、注册、心跳、打洞/中继地址下发均不变。客户端需按本协议先调用 `/api/device/authorize` 获取票据并在 `connect` 中携带 `ticket`（客户端已对接，见第 7 节）。
 
 ## 4. RelayServer：UDP 二进制帧（8.163.29.60:63187 → 127.0.0.1:3479）
 
@@ -285,3 +285,18 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 - `POST /api/device/authorize` 的 429 响应同时提供 JSON `retry_after` 与 HTTP `Retry-After` 头（秒）。
 - 失败锁定与限速状态仅保存在内存中，服务重启会重置；票据与设备密码哈希持久化在 `data.json`。
 - 密码设置接口使用设备密钥认证；请妥善保存 `device_secret`（仅创建时返回一次）。
+
+## 7. 客户端对接说明（.NET 10 客户端 `src/P2PRemote.Session`）
+
+客户端协议层已按本协议完成对接（UI 上的密码设置与取票提示另行接线）：
+
+| 服务端接口/字段 | 客户端入口 | 行为要点 |
+|---|---|---|
+| `POST /api/device/password` | `AuthClient.SetDevicePasswordAsync(deviceId, deviceSecret, password)` | `device_id`/`device_secret` 放 JSON body 认证；返回 `DevicePasswordResult { Ok, Error, DeviceId, Updated, HttpStatus }`；400/401 原样返回 `Error` |
+| `POST /api/device/authorize` | `AuthClient.AuthorizeAsync(deviceId, password, requesterDeviceId?)` | 返回 `AuthorizeResult { Ok, Error, Ticket, ExpiresInSeconds, DeviceId, HttpStatus, RetryAfterSeconds }`；`requester_device_id` 非空时随请求发送；429 时 `RetryAfterSeconds` 优先取 JSON `retry_after`，缺失回退解析 `Retry-After` 响应头 |
+| Punch `connect.ticket` | `PunchClient.RequestPunchAsync(targetDeviceId, timeout, ticket, ct)` | `ticket` 非空时随 `connect` 发送；`type:error` 抛 `PunchException`（`ServerError` 为原始错误文本）；不传 `ticket` 的旧重载保持同账号免密行为 |
+| 跨账号一键连接 | `ConnectionNegotiator.ConnectAsync(deviceId, deviceSecret, targetDeviceId, connectionPassword, ct)` | 自动调用 `authorize`（带本机 `requester_device_id`）取票并携带 `ticket`；Punch 返回“连接授权无效或已过期”时自动重新取票重试一次；授权失败抛 `ConnectionAuthorizationException`，含 `Failure`（`PasswordRequired/InvalidCredentials/RateLimited/Rejected/AuthUnavailable`）、`HttpStatus`、`RetryAfterSeconds`、`ServerError` |
+| 被控端接收 | `ConnectionNegotiator.AcceptAsync(deviceId, deviceSecret, ct)` | 无需改动：Punch 校验票据后才下发 `incoming`，沿用 `same_owner` 字段 |
+| `POST /api/ticket/verify` | 客户端不直接调用 | 仅由 PunchServer 在 `connect` 时同步调用 |
+
+客户端协议联调工具 `ProtocolIT cross-account` 覆盖：Auth 密码设置/覆盖与 authorize 取票、5 次失败锁定与来源限速 429 `Retry-After`、Punch 无票/错票/改密撤销票据/发起设备绑定不匹配（不消耗票据）/有效票据下发 `punch`+`incoming`/重放拒绝、同账号免密，以及 `ConnectionNegotiator` 跨账号端到端（本地桩另含票据过期自动重取重试）。公网联调结果见仓库根目录 `README.md` 4.6 节。

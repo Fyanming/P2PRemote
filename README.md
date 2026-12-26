@@ -31,10 +31,10 @@ P2PRemote.sln
 │   │   ├── ControlChannel.cs       mux 信道 0 的 JSON 控制消息（hello/start_video/request_keyframe/bye/input）
 │   │   ├── RemoteSessionHost.cs    被控端：采集→编码→信道 1，处理 start_video / 关键帧请求
 │   │   ├── RemoteSessionController.cs 控制端：信道 1→解码→渲染，解码失败请求关键帧
-│   │   ├── ConnectionNegotiator.cs 打洞优先、失败自动回退中继，再建 ARQ
-│   │   ├── Punch/PunchClient.cs    打洞协调客户端（UDP 3478，共享 ARQ 同一 socket）
+│   │   ├── ConnectionNegotiator.cs 打洞优先、失败自动回退中继；跨账号自动取票（失败重取一次）再建 ARQ
+│   │   ├── Punch/PunchClient.cs    打洞协调客户端（UDP 3478，共享 ARQ 同一 socket；connect 支持 ticket）
 │   │   ├── Relay/RelayDatagramLink.cs 中继封装链路（UDP 63187）
-│   │   ├── Auth/AuthClient.cs      注册/登录/设备申领/设备列表（TCP 10163）
+│   │   ├── Auth/AuthClient.cs      注册/登录/设备申领/设备列表/设备密码/授权票据（TCP 10163）
 │   │   ├── Input/InputEvent.cs     输入事件协议定义（mux 信道 2，Win32 注入留待后续阶段）
 │   │   └── ServerEndpoints.cs      服务端地址配置
 │   ├── P2PRemote.Media.Windows/    M2 Windows 媒体实现（net10.0-windows，Vortice 3.9.0）
@@ -57,8 +57,8 @@ P2PRemote.sln
     ├── P2PRemote.SelfTest/         跨平台自测控制台（net10.0）
     │   └── Program.cs              M1/协议/中继/丢包/合成 M2c 回环测试
     └── P2PRemote.ProtocolIT/       服务端协议联调工具（Auth/Punch/Relay，net10.0）
-        ├── Program.cs              mock-server / auth / punch-check / host / guest 命令
-        └── MockServers.cs          与线上 Node.js 服务端行为一致的本地协议桩
+        ├── Program.cs              mock-server / auth / punch-check / cross-account / host / guest 命令
+        └── MockServers.cs          与线上 Node.js 服务端行为一致的本地协议桩（含设备密码/授权票据/锁定限速）
 ```
 
 ### 视频管线
@@ -152,12 +152,55 @@ P2PRemote.sln
 ### 3.2 客户端校准实现
 
 - `AuthClient`（`Auth/AuthClient.cs`）：`HttpClient` 实现 HTTP JSON API，Bearer token 放请求头；`CreateDeviceAsync(token)` 替代原 `ClaimDeviceAsync`；`DeviceInfo` 仅保留 `device_id/created`。
+  - 新增 `SetDevicePasswordAsync(deviceId, deviceSecret, password)`（`POST /api/device/password`：设备凭证认证、6–128 位、返回首次设置/覆盖 `Updated`，400/401 原样返回）。
+  - 新增 `AuthorizeAsync(deviceId, password, requesterDeviceId?)`（`POST /api/device/authorize`：返回 64 位 hex `Ticket`、`ExpiresInSeconds`、`HttpStatus`、`RetryAfterSeconds`；429 时 `RetryAfterSeconds` 优先取 JSON `retry_after`，缺失则解析 `Retry-After` 响应头）。
 - `PunchClient`（`Punch/PunchClient.cs`）：按真实字段/流程实现注册、心跳（含 `need_register` 自动重注册）、`connect`→`punch/incoming` 解析、服务端 session 传递、`type:error` 异常上报；修复探测超时死循环（原先 `Task.WhenAny` 未检查取消导致不可达对端时永不回退）。
+  - `RequestPunchAsync` 新增 `ticket` 重载：非空时随 `connect` 携带，用于跨账号授权；同账号不传 `ticket` 保持免密。
+  - `type:error` 统一抛出 `PunchException`（继承 `InvalidOperationException`），`ServerError` 保留服务端原始错误文本，便于区分“跨账号需要票据 / 票据无效 / 授权服务不可用”等场景。
 - `RelayDatagramLink`（`Relay/RelayDatagramLink.cs`）：按 `0x01/0x02/0x03` 帧协议实现；提供 `WaitReadyAsync` 等待 ready=2；按 10s 重新注册保活；转发 payload 不带额外头。
 - `ConnectionNegotiator`：
   - 使用服务端生成的 session，不再本地计算 sessionId；
   - 打洞探测成功后仍需在 3s 内完成直连 ARQ 握手，否则回退中继（解决跨网络实测中出现的“单向可达导致一侧直连、一侧中继”死锁）；
-  - 回退中继时改用独立的新 UDP socket，避免对端仍在重试的直连 ARQ 包打到旧 socket 上被中继链路误当 payload 接收。
+  - 回退中继时改用独立的新 UDP socket，避免对端仍在重试的直连 ARQ 包打到旧 socket 上被中继链路误当 payload 接收；
+  - 跨账号授权：`ConnectAsync(deviceId, deviceSecret, targetDeviceId, connectionPassword, ct)` 先调用 Auth `AuthorizeAsync`（`requester_device_id` 绑定本机设备）取票，再在 `connect` 携带 `ticket`；票据被 Punch 拒绝（过期/无效/重放）时自动重新取票并重试一次；不传密码的既有重载保持同账号免密路径不变；
+  - 明确错误：`ConnectionAuthorizationException` 携带 `Failure`（`PasswordRequired / InvalidCredentials / RateLimited / Rejected / AuthUnavailable`）、`HttpStatus`、`RetryAfterSeconds` 与服务端原始错误 `ServerError`，供后续 UI 展示密码输入/重试倒计时提示。
+
+### 3.3 跨账号“设备码 + 密码”客户端对接（2026-12-26 新增）
+
+服务端协议以 `server/PROTOCOL.md` 第 2.2 / 3.3 节为准，客户端对接链路如下：
+
+| 环节 | 客户端调用 | 说明 |
+|---|---|---|
+| 被控端设置/更新连接密码 | `AuthClient.SetDevicePasswordAsync(deviceId, deviceSecret, password)` | 设备凭证放 JSON body；密码 6–128 位；更新成功后服务端撤销该设备存量票据；`Updated` 区分首次/覆盖 |
+| 控制端取票 | `AuthClient.AuthorizeAsync(targetDeviceId, password, myDeviceId)` | 建议传 `requester_device_id`（9 位本机设备码）绑定发起设备；返回 `Ticket`/`ExpiresInSeconds`；401 表示设备码或密码错误；429 读取 `RetryAfterSeconds` |
+| Punch 发起连接 | `PunchClient.RequestPunchAsync(targetId, timeout, ticket, ct)` | 跨账号携带 64 位 hex `ticket`；同账号传 `null` 免密；服务端返回无票据/票据无效/授权服务不可用时抛 `PunchException` |
+| 一键建连 | `ConnectionNegotiator.ConnectAsync(deviceId, deviceSecret, targetDeviceId, connectionPassword, ct)` | 自动取票并在 `connect` 携带 `ticket`；票据被拒/过期自动重取重试一次；无密码重载保持同账号免密；授权失败抛 `ConnectionAuthorizationException` |
+| 被控端接收 | `ConnectionNegotiator.AcceptAsync(deviceId, deviceSecret, ct)` | 无需改动：Punch 在票据校验通过后才下发 `incoming`，`same_owner` 字段继续透传 |
+
+示例（UI 接线时使用）：
+
+```csharp
+// 被控端：设置/更新连接密码（6–128 位）
+var setResult = await auth.SetDevicePasswordAsync(deviceId, deviceSecret, newPassword);
+if (!setResult.Ok) { /* 显示 setResult.Error，400 长度/参数错误，401 设备凭证无效 */ }
+
+// 控制端：同账号免密（不传密码）
+var sameAccountConn = await negotiator.ConnectAsync(myDeviceId, myDeviceSecret, targetDeviceId, ct);
+
+// 控制端：跨账号设备码 + 密码（自动 authorize 取票、携带 ticket、票据被拒自动重取重试一次）
+try
+{
+    var conn = await negotiator.ConnectAsync(myDeviceId, myDeviceSecret, targetDeviceId, password, ct);
+}
+catch (ConnectionAuthorizationException ex) when (ex.Failure == ConnectionAuthorizationFailure.RateLimited)
+{
+    // ex.RetryAfterSeconds 秒后可重试；ex.Message 已包含服务端错误与等待提示
+}
+catch (ConnectionAuthorizationException ex)
+{
+    // InvalidCredentials=密码错误；PasswordRequired=未提供密码；Rejected=票据被拒；AuthUnavailable=授权服务不可用
+}
+```
 
 ---
 
@@ -202,22 +245,29 @@ dotnet run --project tests/P2PRemote.SelfTest -c Release
 # 1) 本地协议桩（可选 --direct-fail 双方探测不可达；--asymmetric-probe 仅发起方探测不可达）
 dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- mock-server
 
-# 2) Auth 全流程（注册/重复注册/错误密码/登录/申请设备/设备列表）
+# 2) Auth 全流程（注册/重复注册/错误密码/登录/申请设备/设备列表/
+#    设置更新设备密码/authorize 取票）
 dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- auth --auth 127.0.0.1:<port>
 
 # 3) 打洞注册/心跳/离线目标错误
 dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- punch-check \
   --punch 127.0.0.1:<port> --relay 127.0.0.1:<port> --device-id <id> --device-secret <secret>
 
-# 4) 双进程连接（host 为被控方/接收入口，guest 为发起方）
+# 4) 跨账号“设备码+密码”全流程（不传端点自动起进程内本地桩，含票据过期重取重试与来源限速；
+#    传 --auth/--punch/--relay 则跑公网/远端端点）
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- cross-account
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- cross-account \
+  --auth <authHost:port> --punch <punchHost:port> --relay <relayHost:port> --timeout 120
+
+# 5) 双进程连接（host 为被控方/接收入口，guest 为发起方；guest 加 --password 走跨账号取票）
 dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- host \
   --punch 127.0.0.1:<port> --relay 127.0.0.1:<port> --device-id <hostId> --device-secret <hostSecret> [--relay-only]
 dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- guest \
   --punch 127.0.0.1:<port> --relay 127.0.0.1:<port> --device-id <guestId> --device-secret <guestSecret> \
-  --target <hostId> [--relay-only]
+  --target <hostId> [--auth <authHost:port>] [--password <连接密码>] [--relay-only]
 ```
 
-本地验证覆盖：Auth 10 项、Punch 注册/错误凭证/离线目标/心跳 4 项、打洞直连双进程、强制中继双进程、双方探测失败回退中继、非对称探测（一侧探测成功但直连握手超时）回退中继，结果见 4.6。
+本地验证覆盖：Auth 17 项、Punch 注册/错误凭证/离线目标/心跳 4 项、cross-account 27 项（Auth 设备密码设置/覆盖、authorize 取票与旧密码拒绝、5 次失败锁定 429 与锁定中正确密码仍 429、来源限速 429 Retry-After、Punch 跨账号无票/错票/改密撤销/发起设备绑定不匹配不消耗票据/有效票据下发 punch+incoming/重放拒绝、同账号免密、ConnectionNegotiator 错误分类与票据过期自动重取重试端到端）、打洞直连双进程、强制中继双进程、双方探测失败回退中继、非对称探测（一侧探测成功但直连握手超时）回退中继，结果见 4.6。
 
 ### 4.3 Windows 本机验证步骤（需在 Windows 交互桌面会话中执行）
 
@@ -266,8 +316,8 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 | P2PRemote.Transport（ARQ/mux/UDP/中继封装） | ✅ | ✅ SelfTest 全部通过 | ✅ SelfTest 全部通过（Windows 10.0.26200 / .NET 10.0.14） |
 | P2PRemote.Video（帧协议/AnnexB/合成编解码） | ✅ | ✅ SelfTest 全部通过 | ✅ SelfTest 全部通过 |
 | P2PRemote.Session（Host/Controller/控制/视频信道） | ✅ | ✅ 合成管线回环通过 | ✅ 真实桌面回环通过（见 4.5） |
-| P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ✅ ProtocolIT 本地协议桩+双进程全部通过 | ✅ 公网端点 Auth/Punch/Relay 联调通过（见 4.6） |
-| P2PRemote.ProtocolIT（协议联调工具） | ✅ | ✅ 本地 6 类场景全部通过 | ✅ 已发布 win-x64 自包含并在两台 Windows 服务器完成公网联调（见 4.6） |
+| P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ✅ ProtocolIT 本地协议桩+双进程全部通过 | ✅ 公网端点 Auth/Punch/Relay 联调通过（含跨账号密码授权端到端，见 4.6） |
+| P2PRemote.ProtocolIT（协议联调工具） | ✅ | ✅ 本地协议桩+双进程全部通过（含 cross-account 27 项） | ✅ 在 Windows 服务器完成公网跨账号端到端联调（26 项全过，见 4.6） |
 | DXGI Desktop Duplication 抓屏 | ✅ 编译通过 | ❌ 无法运行 | ✅ 交互 Session 1：2560x1600，60 帧/1664ms ≈ 36 fps；Session 0 无输出（不可用） |
 | D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ✅ `vp-test` 合成图校验通过；真实桌面首帧 NV12 亮度均值 43.3（非黑屏） |
 | MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ Intel QSV MFT 可枚举，但运行时报 `E_UNEXPECTED (0x8000FFFF)`（DXGI 表面输入与系统内存输入均失败）→ **自动回退软件 `H264 Encoder MFT` 成功** |
@@ -313,6 +363,9 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 | 跨网络强制中继（同上两机，session 由真实 Punch 下发，经 8.163.29.60:63187） | 公网 Punch + Relay | ✅ 6/6 通过 | 连续 6 次 `path=relay`，中继注册 ready=2、双向 ARQ 20KB 校验通过 |
 | 本地协议桩 Auth / Punch-check / 直连 / 强制中继 / 双方探测失败回退 / 非对称探测回退 | Linux 本地协议桩 + 双进程 | ✅ 全部通过 | 非对称场景：host 探测失败回退中继，guest 探测成功但 3s 直连握手超时后改新 socket 登记中继，两侧汇合成功 |
 | 跨平台 SelfTest（含按真实协议重写的假中继） | Linux | ✅ 10/10 通过 | 中继测试断言注册端点数=2、转发包数>0 |
+| **新增** Auth 扩展接口（设备密码设置/覆盖、authorize 取票、错误码） | Linux 代理 → 8.163.29.60:10163 | ✅ 17/17 通过 | `AUTH_RESULT PASS`（含 POST /api/device/password 首次/覆盖、旧密码 authorize 401、requester_device_id 格式 400、64 位 hex 票据 expires_in=120） |
+| **新增** 本地 cross-account 全流程（含票据过期重取重试、来源限速、失败锁定） | Linux 进程内本地协议桩 | ✅ 27/27 通过 | `CROSS_ACCOUNT_RESULT PASS`；票据过期钩子触发 `重新取票重试` 后端到端直连 ARQ 20KB 校验通过 |
+| **新增** 公网跨账号端到端：authorize → Punch connect 携带 ticket → Auth `/api/ticket/verify` → punch/incoming → ARQ | Windows 中继服务器 8.163.29.60 → Auth 8.163.29.60:10163 / Punch 47.114.87.165:3478 / Relay 8.163.29.60:63187 | ✅ 26/26 通过 | `CROSS_ACCOUNT_RESULT PASS`；Auth 设置/覆盖密码、旧密码/错密码 401、5 次失败锁定 429（`retry_after=300`）、Punch 无票/错票/改密撤销/发起设备不匹配/重放拒绝、有效票据下发 `punch`+`incoming`（`session_match=True same_owner=False`）、同账号免密、ConnectionNegotiator 跨账号直连 ARQ 20KB 校验通过（观察到公网映射 `39.186.45.20:7547/7548`，`path=direct`） |
 
 **联调中发现并修复的客户端问题**：
 
@@ -324,18 +377,18 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 - 公网“打洞失败自动回退中继”仅在跨网络 8 次自动路径中由 3 次自然回退触发（且本地 mock 非对称/不可达场景覆盖），未覆盖对称型 NAT/运营商 CGNAT/移动网络等更多 NAT 类型；
 - Punch 心跳 `need_register` 触发的自动重注册逻辑已实现，但未在公网通过重启打洞服务或等待 30s 超时实测；
 - 长时保活（超过 11.5s 心跳周期、中继 120s 空闲清理）与多会话并发未实测；
-- 跨账号“设备码+密码”中的密码校验/授权不在现有服务端协议内（Punch 只返回 `same_owner`，不校验密码），本阶段未实现/未验证客户端密码层；
+- 跨账号“设备码+密码”协议层已实现并公网验证；**未实测项**：公网上等待真实 120 秒票据自然过期（过期重取路径由本地协议桩钩子模拟验证）、真实对称型 NAT/CGNAT 下的跨账号打洞/中继、以及 UI 侧密码设置与取票提示接线（另行安排）；
 - 4K60 视频流经公网 Punch/Relay 的带宽、时延与稳定性不在本次范围（仅用 20KB ARQ 消息验证链路连通与可靠性）。
 
 ---
 
 ## 5. 已知限制 / 后续阶段
 
-- **未包含**：仿 uu 远程的桌面端 UI、输入注入（Win32 SendInput）、远程命令行、文件传输、剪贴板、音频、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。
+- **未包含**：仿 uu 远程的桌面端 UI、输入注入（Win32 SendInput）、远程命令行、文件传输、剪贴板、音频、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
 - **4K60 / 硬件编解码**：管线已按单帧完整分辨率设计（MTU 1200、窗口 2048 包、pacing、GPU 转换、硬编 DXGI 表面输入），但中继服务器上 2560x1600 软件编解码仅约 10~16 fps，且 Intel QSV 硬编 MFT 运行时报 `E_UNEXPECTED`、无硬件 H.264 解码 MFT；**4K60 与硬编/硬解成功路径仍需在具备可用硬件 MFT 的 Windows 机器上实测并调优**（窗口、pacing、GOP、码率、多线程）。
 - **解码输出路径**：硬件解码表面目前在解码器内回读为系统内存 NV12 再上传渲染，逻辑简单但多一次 GPU↔CPU 往返；后续可改为 D3D11 纹理零拷贝直渲（跨解码/渲染设备共享纹理或同设备渲染）。
 - **关键帧强制**：`RequestKeyFrame` 通过样本属性 `MFSampleExtension_VideoEncodePictureType=IDR` 尽力而为，未接入 `ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)`；不支持的编码器会在下一个 GOP（默认 2s）恢复。
 - **抓屏细节**：全帧抓取 + 全帧转换，未利用 dirty rects/move rects 优化；未合成硬件鼠标指针（Desktop Duplication 帧默认不含指针，后续需读取 pointer shape 绘制）；已按所有 DXGI 适配器枚举输出并在拥有目标输出的适配器上创建设备（适配虚拟显示器/多显卡）；**DXGI Desktop Duplication 要求交互式桌面会话**，SSH/服务 Session 0 下枚举不到输出。
-- **中继/打洞/认证**：已按线上真实协议完成联调（HTTP 认证 API、Punch `connect`/`punch`/`incoming` 与服务端 session、Relay `0x01/0x02/0x03` 帧协议），但仍受限于测试覆盖：更多 NAT 类型、长时心跳/中继空闲清理、多会话并发与真实 4K 视频流经中继的吞吐未验证；同机经 frp 回环的双进程中继测试存在偶发失败（跨网络稳定），需后续复测定位。认证服务端无密码校验接口，跨账号远程的密码验证需客户端/被控端自定义权限层。
+- **中继/打洞/认证**：已按线上真实协议完成联调（HTTP 认证 API、Punch `connect`/`punch`/`incoming` 与服务端 session、Relay `0x01/0x02/0x03` 帧协议、跨账号设备密码与一次性授权票据），但仍受限于测试覆盖：更多 NAT 类型、长时心跳/中继空闲清理、多会话并发与真实 4K 视频流经中继的吞吐未验证；同机经 frp 回环的双进程中继测试存在偶发失败（跨网络稳定），需后续复测定位。认证服务端已提供设备连接密码（scrypt 加盐哈希）/authorize 取票/票据校验接口，客户端协议层已对接并验证；UI 侧密码设置与取票提示待另行接线。
 - **传输层**：视频信道按要求采用可靠有序传输（ARQ 信道 1）；弱网高丢包下可能出现队头阻塞影响实时性，后续可增加不可靠/部分可靠模式或帧级丢弃策略（当前由发送端背压自然降帧）。
 - **测试**：跨平台自测为控制台断言程序（无 xUnit 依赖），覆盖点见 4.2，已在 Linux 与 Windows 通过；Windows 媒体链路目前用 `probe` / `vp-test` / `capture-test` / `loopback` 做实测验证，尚未固化为自动化断言测试。

@@ -25,6 +25,26 @@ public sealed class AuthModels
 
     [JsonPropertyName("devices")]
     public List<DeviceInfo>? Devices { get; set; }
+
+    [JsonPropertyName("updated")]
+    public bool? Updated { get; set; }
+
+    [JsonPropertyName("ticket")]
+    public string? Ticket { get; set; }
+
+    [JsonPropertyName("expires_in")]
+    public int? ExpiresIn { get; set; }
+
+    [JsonPropertyName("retry_after")]
+    public int? RetryAfter { get; set; }
+
+    /// <summary>HTTP 状态码（非 JSON 字段）。</summary>
+    [JsonIgnore]
+    public int HttpStatus { get; set; }
+
+    /// <summary>429 时距可重试的秒数：优先 JSON retry_after，其次 Retry-After 响应头（非 JSON 字段）。</summary>
+    [JsonIgnore]
+    public int? RetryAfterSeconds { get; set; }
 }
 
 public sealed class DeviceInfo
@@ -54,10 +74,45 @@ public sealed class LoginResult
     public IReadOnlyList<DeviceInfo> Devices { get; init; } = Array.Empty<DeviceInfo>();
 }
 
+/// <summary>设置/更新设备连接密码（POST /api/device/password）的结果。</summary>
+public sealed class DevicePasswordResult
+{
+    public bool Ok { get; init; }
+    public string? Error { get; init; }
+    public string? DeviceId { get; init; }
+
+    /// <summary>true 表示覆盖已有密码，false 表示首次设置。</summary>
+    public bool Updated { get; init; }
+
+    public int HttpStatus { get; init; }
+    public int? RetryAfterSeconds { get; init; }
+}
+
+/// <summary>凭设备码 + 连接密码申请授权票据（POST /api/device/authorize）的结果。</summary>
+public sealed class AuthorizeResult
+{
+    public bool Ok { get; init; }
+    public string? Error { get; init; }
+
+    /// <summary>64 位 hex 短时票据（默认 120 秒有效、一次性）。</summary>
+    public string? Ticket { get; init; }
+
+    public int ExpiresInSeconds { get; init; }
+    public string? DeviceId { get; init; }
+    public int HttpStatus { get; init; }
+
+    /// <summary>429（失败锁定或来源限速）时建议等待的秒数。</summary>
+    public int? RetryAfterSeconds { get; init; }
+
+    public bool RateLimited => HttpStatus == 429;
+}
+
 /// <summary>
 /// 登录/注册服务客户端：8.163.29.60 TCP 10163（服务端内部 8080，经 frp 映射），HTTP JSON API：
 /// POST /api/register、POST /api/login、POST /api/device（申请并绑定设备，需 Bearer token）、
-/// GET /api/device（设备列表，需 Bearer token）。
+/// GET /api/device（设备列表，需 Bearer token）、
+/// POST /api/device/password（设备凭证认证，设置/更新 6–128 位连接密码）、
+/// POST /api/device/authorize（设备码 + 连接密码换取 120 秒一次性票据，支持 429 Retry-After）。
 /// </summary>
 public sealed class AuthClient : IAsyncDisposable
 {
@@ -127,6 +182,69 @@ public sealed class AuthClient : IAsyncDisposable
         return response.Devices ?? new List<DeviceInfo>();
     }
 
+    /// <summary>
+    /// 被控端设置/更新连接密码（POST /api/device/password）：使用 device_id + device_secret 认证，
+    /// 密码长度 6–128 位；更新后服务端会撤销该设备此前签发的所有未使用票据。
+    /// 常见失败：400 参数/长度不合法、401 设备凭证无效。
+    /// </summary>
+    public async Task<DevicePasswordResult> SetDevicePasswordAsync(
+        string deviceId,
+        string deviceSecret,
+        string password,
+        CancellationToken ct = default)
+    {
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/device/password", new Dictionary<string, object?>
+        {
+            ["device_id"] = deviceId,
+            ["device_secret"] = deviceSecret,
+            ["password"] = password,
+        });
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
+        return new DevicePasswordResult
+        {
+            Ok = response.Ok,
+            Error = response.Error,
+            DeviceId = response.DeviceId,
+            Updated = response.Updated ?? false,
+            HttpStatus = response.HttpStatus,
+            RetryAfterSeconds = response.RetryAfterSeconds,
+        };
+    }
+
+    /// <summary>
+    /// 控制端凭目标设备码 + 连接密码申请短时授权票据（POST /api/device/authorize）。
+    /// requester_device_id 可选但推荐传入（须为 9 位数字），传入后票据会绑定发起设备，Punch connect 时必须是该设备使用。
+    /// 失败：400 参数错误、401 设备码或密码错误、429 触发失败锁定或来源限速（RetryAfterSeconds 给出等待秒数）。
+    /// </summary>
+    public async Task<AuthorizeResult> AuthorizeAsync(
+        string deviceId,
+        string password,
+        string? requesterDeviceId = null,
+        CancellationToken ct = default)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["device_id"] = deviceId,
+            ["password"] = password,
+        };
+        if (!string.IsNullOrEmpty(requesterDeviceId))
+        {
+            body["requester_device_id"] = requesterDeviceId;
+        }
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/device/authorize", body);
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
+        return new AuthorizeResult
+        {
+            Ok = response.Ok,
+            Error = response.Error,
+            Ticket = response.Ticket,
+            ExpiresInSeconds = response.ExpiresIn ?? 0,
+            DeviceId = response.DeviceId,
+            HttpStatus = response.HttpStatus,
+            RetryAfterSeconds = response.RetryAfterSeconds,
+        };
+    }
+
     private static HttpRequestMessage BuildJsonRequest(HttpMethod method, string path, object body)
     {
         string json = JsonSerializer.Serialize(body, JsonOptions);
@@ -148,10 +266,18 @@ public sealed class AuthClient : IAsyncDisposable
     private async Task<AuthModels> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        int status = (int)response.StatusCode;
+        int? headerRetryAfter = ParseRetryAfterSeconds(response);
         string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(body))
         {
-            return new AuthModels { Ok = false, Error = $"认证服务返回空响应 (HTTP {(int)response.StatusCode})" };
+            return new AuthModels
+            {
+                Ok = false,
+                Error = $"认证服务返回空响应 (HTTP {status})",
+                HttpStatus = status,
+                RetryAfterSeconds = headerRetryAfter,
+            };
         }
 
         AuthModels? model;
@@ -161,17 +287,57 @@ public sealed class AuthClient : IAsyncDisposable
         }
         catch (JsonException)
         {
-            return new AuthModels { Ok = false, Error = $"认证服务响应无法解析 (HTTP {(int)response.StatusCode})" };
+            return new AuthModels
+            {
+                Ok = false,
+                Error = $"认证服务响应无法解析 (HTTP {status})",
+                HttpStatus = status,
+                RetryAfterSeconds = headerRetryAfter,
+            };
         }
         if (model is null)
         {
-            return new AuthModels { Ok = false, Error = $"认证服务响应为空 (HTTP {(int)response.StatusCode})" };
+            return new AuthModels
+            {
+                Ok = false,
+                Error = $"认证服务响应为空 (HTTP {status})",
+                HttpStatus = status,
+                RetryAfterSeconds = headerRetryAfter,
+            };
         }
+        model.HttpStatus = status;
+        model.RetryAfterSeconds = model.RetryAfter ?? headerRetryAfter;
         if (!model.Ok && string.IsNullOrEmpty(model.Error) && !response.IsSuccessStatusCode)
         {
-            model.Error = $"HTTP {(int)response.StatusCode}";
+            model.Error = $"HTTP {status}";
         }
         return model;
+    }
+
+    private static int? ParseRetryAfterSeconds(HttpResponseMessage response)
+    {
+        if (response.Headers.RetryAfter is { } retryAfter)
+        {
+            if (retryAfter.Delta is { } delta)
+            {
+                return Math.Max(0, (int)Math.Ceiling(delta.TotalSeconds));
+            }
+            if (retryAfter.Date is { } date)
+            {
+                return Math.Max(0, (int)Math.Ceiling((date - DateTimeOffset.UtcNow).TotalSeconds));
+            }
+        }
+        if (response.Headers.TryGetValues("Retry-After", out var values))
+        {
+            foreach (string value in values)
+            {
+                if (int.TryParse(value.Trim(), out int seconds))
+                {
+                    return Math.Max(0, seconds);
+                }
+            }
+        }
+        return null;
     }
 
     public ValueTask DisposeAsync()

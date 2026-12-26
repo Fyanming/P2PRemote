@@ -17,6 +17,17 @@ public sealed record PunchOffer(
     public bool Direct => PeerEndPoint is not null;
 }
 
+/// <summary>打洞服务返回 type:error 时抛出；<see cref="ServerError"/> 为服务端原始错误文本。</summary>
+public sealed class PunchException : InvalidOperationException
+{
+    public PunchException(string message, string serverError) : base(message)
+    {
+        ServerError = serverError;
+    }
+
+    public string ServerError { get; }
+}
+
 /// <summary>
 /// 打洞协调客户端（47.114.87.165 UDP 3478）。使用与应用共享的 <see cref="IDatagramLink"/>，
 /// 这样服务端观察到的 NAT 映射就是后续 ARQ 使用的同一端口。
@@ -24,9 +35,10 @@ public sealed record PunchOffer(
 /// 服务端真实协议（每包一条 JSON，字段 snake_case）：
 /// - 注册: {type:"register", device_id, device_secret} -> {type:"registered", your_ip, your_port} / {type:"error", error}
 /// - 心跳: {type:"heartbeat", device_id} -> {type:"heartbeat_ack", online_devices[, need_register]}
-/// - 发起: {type:"connect", device_id, dst_id} -> 发起方收 {type:"punch", session, same_owner, peer_ip, peer_port,
+/// - 发起: {type:"connect", device_id, dst_id[, ticket]} -> 发起方收 {type:"punch", session, same_owner, peer_ip, peer_port,
 ///         relay_host, relay_port, initiator:true}；被控方收 {type:"incoming", ... initiator:false}。
 ///   session 由服务端生成（32 位十六进制），中继与探测标签都使用该 session。
+///   同账号 connect 免密；跨账号必须携带 ticket（Auth /api/device/authorize 换取），否则返回 error。
 ///   服务端不单独下发“打洞失败转中继”消息，relay_host/relay_port 随 punch/incoming 一并返回，由客户端探测失败后回退。
 /// </summary>
 public sealed class PunchClient : IAsyncDisposable
@@ -103,7 +115,8 @@ public sealed class PunchClient : IAsyncDisposable
                     }
                     if (type == "error")
                     {
-                        throw new InvalidOperationException($"打洞注册失败: {GetString(root, "error") ?? "未知错误"}");
+                        string error = GetString(root, "error") ?? "未知错误";
+                        throw new PunchException($"打洞注册失败: {error}", error);
                     }
                 }
             }
@@ -114,8 +127,15 @@ public sealed class PunchClient : IAsyncDisposable
         }
     }
 
-    /// <summary>主动发起方：请求与目标设备打洞，等待服务端下发的 session 与对端/中继地址。</summary>
-    public async Task<PunchOffer> RequestPunchAsync(string targetDeviceId, TimeSpan timeout, CancellationToken ct = default)
+    /// <summary>主动发起方（免密路径）：同账号直接 connect，跨账号由服务端拒绝并抛出 <see cref="PunchException"/>。</summary>
+    public Task<PunchOffer> RequestPunchAsync(string targetDeviceId, TimeSpan timeout, CancellationToken ct = default)
+        => RequestPunchAsync(targetDeviceId, timeout, ticket: null, ct);
+
+    /// <summary>
+    /// 主动发起方：请求与目标设备打洞，等待服务端下发的 session 与对端/中继地址。
+    /// ticket 非空时随 connect 携带，用于跨账号授权（同账号可传 null）。
+    /// </summary>
+    public async Task<PunchOffer> RequestPunchAsync(string targetDeviceId, TimeSpan timeout, string? ticket, CancellationToken ct = default)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
@@ -125,6 +145,10 @@ public sealed class PunchClient : IAsyncDisposable
             ["device_id"] = _deviceId,
             ["dst_id"] = targetDeviceId,
         };
+        if (!string.IsNullOrWhiteSpace(ticket))
+        {
+            request["ticket"] = ticket.Trim();
+        }
         // 注意：服务端每次 connect 都会生成新 session 并通知双方，丢包时不自动重发，避免产生多个会话。
         await SendJsonAsync(request, ct).ConfigureAwait(false);
 
@@ -143,7 +167,8 @@ public sealed class PunchClient : IAsyncDisposable
                     }
                     if (type == "error")
                     {
-                        throw new InvalidOperationException($"打洞协调失败: {GetString(root, "error") ?? "未知错误"}");
+                        string error = GetString(root, "error") ?? "未知错误";
+                        throw new PunchException($"打洞协调失败: {error}", error);
                     }
                 }
             }
@@ -174,7 +199,8 @@ public sealed class PunchClient : IAsyncDisposable
                     }
                     if (type == "error")
                     {
-                        throw new InvalidOperationException($"打洞协调失败: {GetString(root, "error") ?? "未知错误"}");
+                        string error = GetString(root, "error") ?? "未知错误";
+                        throw new PunchException($"打洞协调失败: {error}", error);
                     }
                 }
             }

@@ -30,6 +30,7 @@ internal static class Program
                 "mock-server" => await RunMockServerAsync(options),
                 "auth" => await RunAuthAsync(options),
                 "punch-check" => await RunPunchCheckAsync(options),
+                "cross-account" => await RunCrossAccountAsync(options),
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
@@ -53,16 +54,21 @@ internal static class Program
                   --direct-fail 双方探测地址均不可达；--asymmetric-probe 仅发起方探测不可达（模拟单向可达）。
 
               ProtocolIT auth --auth host:port
-                  对认证服务执行 register / login / 申请设备 / 设备列表全流程校验。
+                  对认证服务执行 register / login / 申请设备 / 设备列表 / 设置更新设备密码 / authorize 取票全流程校验。
 
               ProtocolIT punch-check --punch host:port --relay host:port --device-id ID --device-secret SECRET
                   校验打洞注册（含错误凭证）、心跳 heartbeat_ack、目标离线错误处理。
 
-              ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--relay-only] [--timeout 40]
+              ProtocolIT cross-account [--auth host:port --punch host:port --relay host:port] [--timeout 90]
+                  跨账号“设备码+密码”全流程：Auth 设置/更新密码、authorize 取票、失败锁定 429、
+                  Punch 跨账号无票/错票/绑定不匹配/重放拒绝与有效票据下发、同账号免密、ConnectionNegotiator 端到端。
+                  不传端点时自动启动进程内本地协议桩（含票据过期后自动重取重试场景）；传入三个端点时跑公网/远端联调。
+
+              ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40]
                   被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ ARQ 收发校验。
 
-              ProtocolIT guest --punch host:port --relay host:port --device-id ID --device-secret SECRET --target TARGET [--relay-only] [--timeout 40]
-                  发起方：注册打洞 → connect → punch → 打洞探测/中继回退 → ARQ 收发校验。
+              ProtocolIT guest --punch host:port --relay host:port --device-id ID --device-secret SECRET --target TARGET [--auth host:port] [--password PW] [--relay-only] [--timeout 40]
+                  发起方：注册打洞 → connect（给定 --password 时先 authorize 取票并携带 ticket）→ punch → 打洞探测/中继回退 → ARQ 收发校验。
             """);
     }
 
@@ -73,7 +79,7 @@ internal static class Program
         var authState = new MockAuthState();
         await using var relay = new MockRelayServer();
         await using var auth = new MockAuthServer(authState);
-        await using var punch = new MockPunchServer(authState, relay.EndPoint, directFail, asymmetricProbe);
+        await using var punch = new MockPunchServer(authState, auth.Port, relay.EndPoint, directFail, asymmetricProbe);
         string ready = JsonSerializer.Serialize(new Dictionary<string, object?>
         {
             ["auth"] = $"127.0.0.1:{auth.Port}",
@@ -154,18 +160,61 @@ internal static class Program
                               login2.Devices.Any(d => d.DeviceId == device1.DeviceId);
         checks.Add(("login-returns-devices", loginDevicesOk, login2.Error ?? $"count={login2.Devices.Count}"));
 
+        // 跨账号密码授权新接口：设置/更新设备连接密码 + authorize 取票
+        const string devicePassword = "Passw0rd#Auth";
+        const string updatedPassword = "Passw0rd#Auth2";
+
+        var shortPassword = await auth.SetDevicePasswordAsync(device1.DeviceId!, device1.DeviceSecret!, "12345");
+        checks.Add(("device-password-too-short-rejected",
+            !shortPassword.Ok && shortPassword.HttpStatus == 400 && shortPassword.Error?.Contains("6-128") == true,
+            shortPassword.Error ?? $"http={shortPassword.HttpStatus}"));
+
+        var badSecret = await auth.SetDevicePasswordAsync(device1.DeviceId!, "deadbeef", devicePassword);
+        checks.Add(("device-password-invalid-secret-rejected",
+            !badSecret.Ok && badSecret.HttpStatus == 401 && badSecret.Error?.Contains("设备凭证") == true,
+            badSecret.Error ?? $"http={badSecret.HttpStatus}"));
+
+        var setPassword = await auth.SetDevicePasswordAsync(device1.DeviceId!, device1.DeviceSecret!, devicePassword);
+        checks.Add(("device-password-set",
+            setPassword.Ok && !setPassword.Updated && setPassword.DeviceId == device1.DeviceId,
+            setPassword.Error ?? $"updated={setPassword.Updated}"));
+
+        var updatePassword = await auth.SetDevicePasswordAsync(device1.DeviceId!, device1.DeviceSecret!, updatedPassword);
+        checks.Add(("device-password-update",
+            updatePassword.Ok && updatePassword.Updated && updatePassword.DeviceId == device1.DeviceId,
+            updatePassword.Error ?? $"updated={updatePassword.Updated}"));
+
+        var oldPassword = await auth.AuthorizeAsync(device1.DeviceId!, devicePassword, device2.DeviceId);
+        checks.Add(("authorize-old-password-rejected",
+            !oldPassword.Ok && oldPassword.HttpStatus == 401 && oldPassword.Error == "设备码或密码错误",
+            oldPassword.Error ?? $"http={oldPassword.HttpStatus}"));
+
+        var badRequester = await auth.AuthorizeAsync(device1.DeviceId!, updatedPassword, "12345");
+        checks.Add(("authorize-invalid-requester-rejected",
+            !badRequester.Ok && badRequester.HttpStatus == 400 && badRequester.Error?.Contains("requester_device_id") == true,
+            badRequester.Error ?? $"http={badRequester.HttpStatus}"));
+
+        var authorize = await auth.AuthorizeAsync(device1.DeviceId!, updatedPassword, device2.DeviceId);
+        bool ticketShape = authorize.Ticket is { Length: 64 } ticket && ticket.All(Uri.IsHexDigit);
+        checks.Add(("authorize-ticket-issued",
+            authorize.Ok && ticketShape && authorize.ExpiresInSeconds > 0 && authorize.DeviceId == device1.DeviceId,
+            authorize.Error ?? $"expires_in={authorize.ExpiresInSeconds}"));
+
         Console.WriteLine($"AUTH_USER {username} DEVICES {device1.DeviceId} {device2.DeviceId}");
-        return PrintAuthResult(checks);
+        return PrintResult(checks, "AUTH_RESULT");
     }
 
-    private static int PrintAuthResult(List<(string Name, bool Ok, string? Detail)> checks)
+    private static int PrintAuthResult(List<(string Name, bool Ok, string? Detail)> checks) =>
+        PrintResult(checks, "AUTH_RESULT");
+
+    private static int PrintResult(List<(string Name, bool Ok, string? Detail)> checks, string resultTag)
     {
         foreach (var (name, ok, detail) in checks)
         {
-            Console.WriteLine($"[{(ok ? "PASS" : "FAIL")}] {name}{(ok ? "" : $" ({detail})")}");
+            Console.WriteLine($"[{(ok ? "PASS" : "FAIL")}] {name}{(string.IsNullOrEmpty(detail) ? "" : $" ({detail})")}");
         }
         bool pass = checks.Count > 0 && checks.All(c => c.Ok);
-        Console.WriteLine(pass ? "AUTH_RESULT PASS" : "AUTH_RESULT FAIL");
+        Console.WriteLine($"{resultTag} {(pass ? "PASS" : "FAIL")}");
         return pass ? 0 : 1;
     }
 
@@ -237,6 +286,457 @@ internal static class Program
         return pass ? 0 : 1;
     }
 
+    private static async Task<int> RunCrossAccountAsync(CliOptions o)
+    {
+        var checks = new List<(string Name, bool Ok, string? Detail)>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(o.GetInt("timeout", 90)));
+        MockAuthState? localAuthState = null;
+        MockRelayServer? localRelay = null;
+        MockAuthServer? localAuth = null;
+        MockPunchServer? localPunch = null;
+        bool local = !o.Has("auth") && !o.Has("punch") && !o.Has("relay");
+        ServerEndpoints endpoints;
+        if (local)
+        {
+            localAuthState = new MockAuthState();
+            localRelay = new MockRelayServer();
+            localAuth = new MockAuthServer(localAuthState);
+            localPunch = new MockPunchServer(localAuthState, localAuth.Port, localRelay.EndPoint, directFail: false, asymmetricProbe: false);
+            endpoints = new ServerEndpoints
+            {
+                AuthHost = "127.0.0.1",
+                AuthPort = localAuth.Port,
+                PunchHost = "127.0.0.1",
+                PunchPort = localPunch.EndPoint.Port,
+                RelayHost = "127.0.0.1",
+                RelayPort = localRelay.EndPoint.Port,
+            };
+            Console.WriteLine($"CROSS_ACCOUNT_MODE local auth=127.0.0.1:{localAuth.Port} punch={localPunch.EndPoint} relay={localRelay.EndPoint}");
+        }
+        else
+        {
+            endpoints = BuildFullEndpoints(o);
+            Console.WriteLine($"CROSS_ACCOUNT_MODE remote auth={endpoints.AuthHost}:{endpoints.AuthPort} punch={endpoints.PunchEndPoint} relay={endpoints.RelayEndPoint}");
+        }
+
+        try
+        {
+            await using var auth = new AuthClient(endpoints);
+            string suffix = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+            string hostUser = "xa_host_" + suffix;
+            string guestUser = "xa_guest_" + suffix;
+            const string accountPassword = "test123456";
+            const string hostPassword = "HostPass#2026";
+            const string hostPassword2 = "HostPass#2026b";
+            const string hostPassword3 = "HostPass#2026c";
+            const string lockPassword = "LockPass#2026";
+
+            var registerHost = await auth.RegisterAsync(hostUser, accountPassword, cts.Token);
+            var registerGuest = await auth.RegisterAsync(guestUser, accountPassword, cts.Token);
+            checks.Add(("register-two-accounts", registerHost.Ok && registerGuest.Ok, registerHost.Error ?? registerGuest.Error));
+            if (!registerHost.Ok || !registerGuest.Ok)
+            {
+                return PrintResult(checks, "CROSS_ACCOUNT_RESULT");
+            }
+            var loginHost = await auth.LoginAsync(hostUser, accountPassword, cts.Token);
+            var loginGuest = await auth.LoginAsync(guestUser, accountPassword, cts.Token);
+            checks.Add(("login-two-accounts",
+                loginHost.Ok && loginGuest.Ok && loginHost.Token is not null && loginGuest.Token is not null,
+                loginHost.Error ?? loginGuest.Error));
+            if (!loginHost.Ok || !loginGuest.Ok || loginHost.Token is null || loginGuest.Token is null)
+            {
+                return PrintResult(checks, "CROSS_ACCOUNT_RESULT");
+            }
+
+            var hostDev = await auth.CreateDeviceAsync(loginHost.Token, cts.Token);
+            var hostSameAccountDev = await auth.CreateDeviceAsync(loginHost.Token, cts.Token);
+            var lockDev = await auth.CreateDeviceAsync(loginHost.Token, cts.Token);
+            var guestDev = await auth.CreateDeviceAsync(loginGuest.Token, cts.Token);
+            var guestDev2 = await auth.CreateDeviceAsync(loginGuest.Token, cts.Token);
+            bool devicesOk = hostDev.Ok && hostSameAccountDev.Ok && lockDev.Ok && guestDev.Ok && guestDev2.Ok &&
+                             hostDev.DeviceId is { Length: 9 } && guestDev.DeviceId is { Length: 9 };
+            checks.Add(("create-devices", devicesOk, hostDev.Error ?? guestDev.Error));
+            if (!devicesOk)
+            {
+                return PrintResult(checks, "CROSS_ACCOUNT_RESULT");
+            }
+            string hostId = hostDev.DeviceId!;
+            string hostSecret = hostDev.DeviceSecret!;
+            string hostSameAccountId = hostSameAccountDev.DeviceId!;
+            string hostSameAccountSecret = hostSameAccountDev.DeviceSecret!;
+            string lockId = lockDev.DeviceId!;
+            string lockSecret = lockDev.DeviceSecret!;
+            string guestId = guestDev.DeviceId!;
+            string guestSecret = guestDev.DeviceSecret!;
+            string guest2Id = guestDev2.DeviceId!;
+            string guest2Secret = guestDev2.DeviceSecret!;
+
+            // ---------- Auth：设备密码设置/更新、authorize、失败锁定 ----------
+            var shortPassword = await auth.SetDevicePasswordAsync(hostId, hostSecret, "12345", cts.Token);
+            checks.Add(("password-length-rejected",
+                !shortPassword.Ok && shortPassword.HttpStatus == 400 && shortPassword.Error?.Contains("6-128") == true,
+                shortPassword.Error ?? $"http={shortPassword.HttpStatus}"));
+
+            var badSecret = await auth.SetDevicePasswordAsync(hostId, "deadbeef", hostPassword, cts.Token);
+            checks.Add(("password-invalid-secret-rejected",
+                !badSecret.Ok && badSecret.HttpStatus == 401 && badSecret.Error?.Contains("设备凭证") == true,
+                badSecret.Error ?? $"http={badSecret.HttpStatus}"));
+
+            var setPassword = await auth.SetDevicePasswordAsync(hostId, hostSecret, hostPassword, cts.Token);
+            checks.Add(("password-set-first",
+                setPassword.Ok && !setPassword.Updated && setPassword.DeviceId == hostId,
+                setPassword.Error ?? $"updated={setPassword.Updated}"));
+
+            var updatePassword = await auth.SetDevicePasswordAsync(hostId, hostSecret, hostPassword2, cts.Token);
+            checks.Add(("password-update-overwrite",
+                updatePassword.Ok && updatePassword.Updated && updatePassword.DeviceId == hostId,
+                updatePassword.Error ?? $"updated={updatePassword.Updated}"));
+
+            var oldPassword = await auth.AuthorizeAsync(hostId, hostPassword, guestId, cts.Token);
+            checks.Add(("authorize-old-password-rejected",
+                !oldPassword.Ok && oldPassword.HttpStatus == 401 && oldPassword.Error == "设备码或密码错误",
+                oldPassword.Error ?? $"http={oldPassword.HttpStatus}"));
+
+            var wrongPassword = await auth.AuthorizeAsync(hostId, "WrongPass#2026", guestId, cts.Token);
+            checks.Add(("authorize-wrong-password-rejected",
+                !wrongPassword.Ok && wrongPassword.HttpStatus == 401 && wrongPassword.Error == "设备码或密码错误",
+                wrongPassword.Error ?? $"http={wrongPassword.HttpStatus}"));
+
+            var badRequester = await auth.AuthorizeAsync(hostId, hostPassword2, "12345", cts.Token);
+            checks.Add(("authorize-invalid-requester-rejected",
+                !badRequester.Ok && badRequester.HttpStatus == 400 && badRequester.Error?.Contains("requester_device_id") == true,
+                badRequester.Error ?? $"http={badRequester.HttpStatus}"));
+
+            var okAuthorize = await auth.AuthorizeAsync(hostId, hostPassword2, guestId, cts.Token);
+            bool ticketShape = okAuthorize.Ticket is { Length: 64 } rawTicket && rawTicket.All(Uri.IsHexDigit);
+            checks.Add(("authorize-ticket-issued",
+                okAuthorize.Ok && ticketShape && okAuthorize.ExpiresInSeconds > 0 && okAuthorize.DeviceId == hostId,
+                okAuthorize.Error ?? $"expires_in={okAuthorize.ExpiresInSeconds}"));
+
+            var setLockPassword = await auth.SetDevicePasswordAsync(lockId, lockSecret, lockPassword, cts.Token);
+            bool firstFourRejected = true;
+            for (int i = 0; i < 4; i++)
+            {
+                var attempt = await auth.AuthorizeAsync(lockId, "BadPass#2026", guestId, cts.Token);
+                if (attempt.Ok || attempt.HttpStatus != 401)
+                {
+                    firstFourRejected = false;
+                }
+            }
+            var fifthAttempt = await auth.AuthorizeAsync(lockId, "BadPass#2026", guestId, cts.Token);
+            checks.Add(("authorize-failure-lock-5th-429",
+                setLockPassword.Ok && firstFourRejected && !fifthAttempt.Ok && fifthAttempt.HttpStatus == 429 &&
+                fifthAttempt.RetryAfterSeconds is > 0 && fifthAttempt.Error?.Contains("频繁") == true,
+                $"http={fifthAttempt.HttpStatus} retry_after={fifthAttempt.RetryAfterSeconds} err={fifthAttempt.Error}"));
+            var lockedCorrect = await auth.AuthorizeAsync(lockId, lockPassword, guestId, cts.Token);
+            checks.Add(("authorize-locked-correct-429",
+                !lockedCorrect.Ok && lockedCorrect.HttpStatus == 429 && lockedCorrect.RetryAfterSeconds is > 0,
+                $"http={lockedCorrect.HttpStatus} retry_after={lockedCorrect.RetryAfterSeconds} err={lockedCorrect.Error}"));
+
+            if (local)
+            {
+                var rateState = new MockAuthState(authorizeRateMax: 1);
+                await using var rateAuthServer = new MockAuthServer(rateState);
+                await using var rateClient = new AuthClient(new ServerEndpoints
+                {
+                    AuthHost = "127.0.0.1",
+                    AuthPort = rateAuthServer.Port,
+                });
+                var firstRate = await rateClient.AuthorizeAsync("123456789", "whatever123", "987654321", cts.Token);
+                var secondRate = await rateClient.AuthorizeAsync("123456789", "whatever123", "987654321", cts.Token);
+                checks.Add(("authorize-rate-limit-429-retry-after",
+                    firstRate.HttpStatus == 401 && !secondRate.Ok && secondRate.HttpStatus == 429 &&
+                    secondRate.RetryAfterSeconds is > 0 && secondRate.Error?.Contains("频繁") == true,
+                    $"first={firstRate.HttpStatus} second={secondRate.HttpStatus} retry_after={secondRate.RetryAfterSeconds}"));
+            }
+
+            // ---------- Punch：跨账号无票/错票/绑定/重放/有效票据 + 同账号免密 ----------
+            await using var hostPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, hostId, hostSecret);
+            await using var guestPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, guestId, guestSecret);
+            await using var guest2Punch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, guest2Id, guest2Secret);
+            await using var sameOwnerPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, hostSameAccountId, hostSameAccountSecret);
+            var hostReg = await hostPunch.RegisterAsync(cts.Token);
+            var guestReg = await guestPunch.RegisterAsync(cts.Token);
+            var guest2Reg = await guest2Punch.RegisterAsync(cts.Token);
+            var sameOwnerReg = await sameOwnerPunch.RegisterAsync(cts.Token);
+            checks.Add(("punch-register-devices",
+                hostReg.Observed.Port > 0 && guestReg.Observed.Port > 0 && guest2Reg.Observed.Port > 0 && sameOwnerReg.Observed.Port > 0,
+                $"host={hostReg.Observed} guest={guestReg.Observed}"));
+
+            try
+            {
+                await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), cts.Token);
+                checks.Add(("punch-cross-account-no-ticket-rejected", false, "未收到 error"));
+            }
+            catch (PunchException ex)
+            {
+                checks.Add(("punch-cross-account-no-ticket-rejected",
+                    ex.ServerError == "跨账号连接需要设备密码授权票据", ex.ServerError));
+            }
+
+            string bogusTicket = new string('a', 64);
+            try
+            {
+                await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), bogusTicket, cts.Token);
+                checks.Add(("punch-cross-account-invalid-ticket-rejected", false, "未收到 error"));
+            }
+            catch (PunchException ex)
+            {
+                checks.Add(("punch-cross-account-invalid-ticket-rejected",
+                    ex.ServerError == "连接授权无效或已过期", ex.ServerError));
+            }
+
+            // 更新密码会撤销该设备存量票据
+            var ticketBeforeUpdate = await auth.AuthorizeAsync(hostId, hostPassword2, guestId, cts.Token);
+            var updateForRevoke = await auth.SetDevicePasswordAsync(hostId, hostSecret, hostPassword3, cts.Token);
+            bool revokedRejected = false;
+            string revokedDetail = $"update_ok={updateForRevoke.Ok}";
+            if (ticketBeforeUpdate.Ok && ticketBeforeUpdate.Ticket is not null)
+            {
+                try
+                {
+                    await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), ticketBeforeUpdate.Ticket, cts.Token);
+                    revokedDetail = "未收到 error";
+                }
+                catch (PunchException ex)
+                {
+                    revokedRejected = ex.ServerError == "连接授权无效或已过期";
+                    revokedDetail = ex.ServerError;
+                }
+            }
+            checks.Add(("punch-revoked-ticket-rejected", updateForRevoke.Ok && revokedRejected, revokedDetail));
+
+            // 票据绑定发起设备：其他设备使用被拒且不消耗票据，正确设备可用后重放被拒
+            var boundTicket = await auth.AuthorizeAsync(hostId, hostPassword3, guestId, cts.Token);
+            bool mismatchRejected = false;
+            string mismatchDetail = boundTicket.Error ?? "未签发";
+            if (boundTicket.Ok && boundTicket.Ticket is not null)
+            {
+                try
+                {
+                    await guest2Punch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), boundTicket.Ticket, cts.Token);
+                    mismatchDetail = "未收到 error";
+                }
+                catch (PunchException ex)
+                {
+                    mismatchRejected = ex.ServerError == "连接授权无效或已过期";
+                    mismatchDetail = ex.ServerError;
+                }
+            }
+            checks.Add(("punch-requester-binding-mismatch-rejected", mismatchRejected, mismatchDetail));
+
+            if (boundTicket.Ok && boundTicket.Ticket is not null)
+            {
+                try
+                {
+                    var hostWait = hostPunch.WaitPunchAsync(TimeSpan.FromSeconds(8), cts.Token);
+                    var offer = await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(8), boundTicket.Ticket, cts.Token);
+                    var incoming = await hostWait;
+                    bool validOk = !offer.SameOwner && !incoming.SameOwner && offer.IsInitiator && !incoming.IsInitiator &&
+                                   offer.Session.Length == 32 && offer.Session == incoming.Session;
+                    checks.Add(("punch-cross-account-valid-ticket-dispatches", validOk,
+                        $"session_match={offer.Session == incoming.Session} same_owner={offer.SameOwner}"));
+
+                    try
+                    {
+                        await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(5), boundTicket.Ticket, cts.Token);
+                        checks.Add(("punch-ticket-replay-rejected", false, "未收到 error"));
+                    }
+                    catch (PunchException ex)
+                    {
+                        checks.Add(("punch-ticket-replay-rejected",
+                            ex.ServerError == "连接授权无效或已过期", ex.ServerError));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    checks.Add(("punch-cross-account-valid-ticket-dispatches", false, $"{ex.GetType().Name}: {ex.Message}"));
+                }
+            }
+            else
+            {
+                checks.Add(("punch-cross-account-valid-ticket-dispatches", false, "未取得票据"));
+            }
+
+            // 同账号 connect 免密
+            try
+            {
+                var hostWait = hostPunch.WaitPunchAsync(TimeSpan.FromSeconds(8), cts.Token);
+                var offer = await sameOwnerPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(8), cts.Token);
+                var incoming = await hostWait;
+                checks.Add(("punch-same-owner-passwordless",
+                    offer.SameOwner && incoming.SameOwner && offer.Session == incoming.Session,
+                    $"same_owner={offer.SameOwner}"));
+            }
+            catch (Exception ex)
+            {
+                checks.Add(("punch-same-owner-passwordless", false, $"{ex.GetType().Name}: {ex.Message}"));
+            }
+
+            // ---------- ConnectionNegotiator：明确错误分类 + 跨账号端到端 ----------
+            try
+            {
+                var negotiator = new ConnectionNegotiator(endpoints);
+                await negotiator.ConnectAsync(guestId, guestSecret, hostId, cts.Token);
+                checks.Add(("negotiator-password-required", false, "未抛出异常"));
+            }
+            catch (ConnectionAuthorizationException ex)
+            {
+                checks.Add(("negotiator-password-required",
+                    ex.Failure == ConnectionAuthorizationFailure.PasswordRequired && ex.Message.Contains("密码"), ex.Message));
+            }
+            catch (Exception ex)
+            {
+                checks.Add(("negotiator-password-required", false, $"{ex.GetType().Name}: {ex.Message}"));
+            }
+
+            try
+            {
+                var negotiator = new ConnectionNegotiator(endpoints);
+                await negotiator.ConnectAsync(guestId, guestSecret, hostId, "WrongPass#2026", cts.Token);
+                checks.Add(("negotiator-invalid-credentials", false, "未抛出异常"));
+            }
+            catch (ConnectionAuthorizationException ex)
+            {
+                checks.Add(("negotiator-invalid-credentials",
+                    ex.Failure == ConnectionAuthorizationFailure.InvalidCredentials && ex.HttpStatus == 401, ex.Message));
+            }
+            catch (Exception ex)
+            {
+                checks.Add(("negotiator-invalid-credentials", false, $"{ex.GetType().Name}: {ex.Message}"));
+            }
+
+            try
+            {
+                var negotiator = new ConnectionNegotiator(endpoints);
+                await negotiator.ConnectAsync(guestId, guestSecret, lockId, lockPassword, cts.Token);
+                checks.Add(("negotiator-rate-limited-retry-after", false, "未抛出异常"));
+            }
+            catch (ConnectionAuthorizationException ex)
+            {
+                checks.Add(("negotiator-rate-limited-retry-after",
+                    ex.Failure == ConnectionAuthorizationFailure.RateLimited && ex.HttpStatus == 429 &&
+                    ex.RetryAfterSeconds is > 0, $"{ex.Message} retry_after={ex.RetryAfterSeconds}"));
+            }
+            catch (Exception ex)
+            {
+                checks.Add(("negotiator-rate-limited-retry-after", false, $"{ex.GetType().Name}: {ex.Message}"));
+            }
+
+            var hostNeg = await auth.CreateDeviceAsync(loginHost.Token, cts.Token);
+            var guestNeg = await auth.CreateDeviceAsync(loginGuest.Token, cts.Token);
+            var setHostNegPw = await auth.SetDevicePasswordAsync(hostNeg.DeviceId!, hostNeg.DeviceSecret!, hostPassword3, cts.Token);
+            if (setHostNegPw.Ok && hostNeg.Ok && guestNeg.Ok)
+            {
+                var hostLogs = new List<string>();
+                var guestLogs = new List<string>();
+                object logSync = new();
+                var hostReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Action<string> hostLog = msg =>
+                {
+                    lock (logSync)
+                    {
+                        hostLogs.Add(msg);
+                    }
+                    Console.WriteLine("HOST_LOG " + msg);
+                    if (msg.Contains("打洞注册成功"))
+                    {
+                        hostReady.TrySetResult();
+                    }
+                };
+                Action<string> guestLog = msg =>
+                {
+                    lock (logSync)
+                    {
+                        guestLogs.Add(msg);
+                    }
+                    Console.WriteLine("GUEST_LOG " + msg);
+                };
+                using var e2eCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                e2eCts.CancelAfter(TimeSpan.FromSeconds(25));
+                var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog);
+                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog);
+                Task<ArqConnection>? hostTask = null;
+                ArqConnection? hostConn = null;
+                ArqConnection? guestConn = null;
+                try
+                {
+                    hostTask = hostNegotiator.AcceptAsync(hostNeg.DeviceId!, hostNeg.DeviceSecret!, e2eCts.Token);
+                    await hostReady.Task.WaitAsync(TimeSpan.FromSeconds(10), e2eCts.Token);
+                    if (local && localAuthState is not null)
+                    {
+                        // 测试钩子：第一张票据立即过期，验证客户端票据被拒后自动重新取票重试
+                        localAuthState.ExpireNextTicketOnce = true;
+                    }
+                    guestConn = await guestNegotiator.ConnectAsync(
+                        guestNeg.DeviceId!, guestNeg.DeviceSecret!, hostNeg.DeviceId!, hostPassword3, e2eCts.Token);
+                    hostConn = await hostTask.WaitAsync(TimeSpan.FromSeconds(15), e2eCts.Token);
+                    var hostExchange = ExchangeAsHostAsync(hostConn.GetChannel(MuxChannelIds.Control), e2eCts.Token);
+                    var guestExchange = ExchangeAsGuestAsync(guestConn.GetChannel(MuxChannelIds.Control), e2eCts.Token);
+                    await Task.WhenAll(hostExchange, guestExchange);
+                    checks.Add(("negotiator-cross-account-e2e", true, local ? "本地桩" : "远端端点"));
+                    if (local)
+                    {
+                        bool retried;
+                        lock (logSync)
+                        {
+                            retried = guestLogs.Any(m => m.Contains("重新取票重试"));
+                        }
+                        checks.Add(("negotiator-ticket-expired-refetch-retry", retried,
+                            retried ? null : "日志未出现重新取票重试"));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    checks.Add(("negotiator-cross-account-e2e", false, $"{ex.GetType().Name}: {ex.Message}"));
+                    e2eCts.Cancel();
+                    if (hostTask is not null)
+                    {
+                        try
+                        {
+                            await hostTask.WaitAsync(TimeSpan.FromSeconds(2));
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                finally
+                {
+                    if (guestConn is not null)
+                    {
+                        await guestConn.DisposeAsync();
+                    }
+                    if (hostConn is not null)
+                    {
+                        await hostConn.DisposeAsync();
+                    }
+                }
+            }
+            else
+            {
+                checks.Add(("negotiator-cross-account-e2e", false, setHostNegPw.Error ?? "设备准备失败"));
+            }
+        }
+        finally
+        {
+            if (localPunch is not null)
+            {
+                await localPunch.DisposeAsync();
+            }
+            if (localAuth is not null)
+            {
+                await localAuth.DisposeAsync();
+            }
+            if (localRelay is not null)
+            {
+                await localRelay.DisposeAsync();
+            }
+        }
+
+        return PrintResult(checks, "CROSS_ACCOUNT_RESULT");
+    }
+
     private static async Task<int> RunPeerAsync(CliOptions o, bool initiator)
     {
         string role = initiator ? "GUEST" : "HOST";
@@ -244,6 +744,7 @@ internal static class Program
         string deviceId = o.Require("device-id");
         string deviceSecret = o.Require("device-secret");
         string? target = initiator ? o.Require("target") : null;
+        string? connectionPassword = o.TryGet("password", out string? pw) && !string.IsNullOrEmpty(pw) ? pw : null;
         bool relayOnly = o.Has("relay-only");
         int timeoutSeconds = o.GetInt("timeout", 45);
         string path = relayOnly ? "relay" : "unknown";
@@ -279,7 +780,9 @@ internal static class Program
             {
                 var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log);
                 connection = initiator
-                    ? await negotiator.ConnectAsync(deviceId, deviceSecret, target!, cts.Token)
+                    ? (connectionPassword is null
+                        ? await negotiator.ConnectAsync(deviceId, deviceSecret, target!, cts.Token)
+                        : await negotiator.ConnectAsync(deviceId, deviceSecret, target!, connectionPassword, cts.Token))
                     : await negotiator.AcceptAsync(deviceId, deviceSecret, cts.Token);
             }
             Console.WriteLine($"{role}_CONNECTED path={path}");
@@ -417,8 +920,34 @@ internal static class Program
     {
         var punch = ParseEndPoint(o.Require("punch"));
         var relay = ParseEndPoint(o.Require("relay"));
+        string authHost = ServerEndpoints.Default.AuthHost;
+        int authPort = ServerEndpoints.Default.AuthPort;
+        if (o.TryGet("auth", out string? authText) && !string.IsNullOrEmpty(authText))
+        {
+            var auth = ParseEndPoint(authText);
+            authHost = auth.Address.ToString();
+            authPort = auth.Port;
+        }
         return new ServerEndpoints
         {
+            AuthHost = authHost,
+            AuthPort = authPort,
+            PunchHost = punch.Address.ToString(),
+            PunchPort = punch.Port,
+            RelayHost = relay.Address.ToString(),
+            RelayPort = relay.Port,
+        };
+    }
+
+    private static ServerEndpoints BuildFullEndpoints(CliOptions o)
+    {
+        var auth = ParseEndPoint(o.Require("auth"));
+        var punch = ParseEndPoint(o.Require("punch"));
+        var relay = ParseEndPoint(o.Require("relay"));
+        return new ServerEndpoints
+        {
+            AuthHost = auth.Address.ToString(),
+            AuthPort = auth.Port,
             PunchHost = punch.Address.ToString(),
             PunchPort = punch.Port,
             RelayHost = relay.Address.ToString(),
