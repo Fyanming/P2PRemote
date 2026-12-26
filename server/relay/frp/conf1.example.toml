@@ -1,0 +1,39 @@
+# FRP 客户端配置示例（frpc / frpmgr）
+# 说明：真实配置保存在中继服务器 C:\p2p-relay\conf1.toml，其中的 user 令牌与隧道名称属于凭据，
+#       不入库；部署时从服务商控制台/服务器本机配置文件获取并替换下方占位符。
+serverAddr = "<FRP_SERVER_ADDR>"
+serverPort = 1210
+user = "<FRP_USER_TOKEN>"
+loginFailExit = false
+# 如被限速可尝试切换 websocket 协议（去掉下一行注释）：
+# transport.protocol = "websocket"
+
+transport.heartbeatInterval = 10
+transport.heartbeatTimeout = 60
+
+[[proxies]]
+type = "tcp"
+name = "<FRP_PROXY_NAME_SSH>"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 22266
+transport.useEncryption = true
+transport.useCompression = true
+
+[[proxies]]
+type = "tcp"
+name = "<FRP_PROXY_NAME_AUTH>"
+localIP = "127.0.0.1"
+localPort = 8080
+remotePort = 10163
+transport.useEncryption = true
+transport.useCompression = true
+
+[[proxies]]
+type = "udp"
+name = "<FRP_PROXY_NAME_RELAY>"
+localIP = "127.0.0.1"
+localPort = 3479
+remotePort = 63187
+transport.useEncryption = true
+transport.useCompression = true

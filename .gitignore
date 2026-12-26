@@ -6,3 +6,7 @@ obj/
 .idea/
 *.nupkg
 artifacts/
+server/**/data.json
+server/**/logs/
+server/**/*.bak
+server/**/*.new
