@@ -81,7 +81,35 @@ P2PRemote.App.exe --smoke-test C:\tmp\p2p-ffwait-smoke.log
 # → SMOKE_EXIT=0，SMOKE PASS（新增 FirstFrameWaitOverlay OK）
 ```
 
-## 6. 未完成 / 待后续验证
+## 6. UI 复核修复（03-ui，M1–M6 + 建议项）
+
+| 编号 | 修复内容 |
+|---|---|
+| M1 | 覆盖层保持 `ShowActivated=False` 不抢初始焦点；`RemoteWindow.PreviewKeyDown` 在等待/超时且非 Fading 时处理 `Esc`→取消、`Tab`→激活覆盖层并聚焦首按钮；覆盖层内 `Tab/Shift+Tab` 循环聚焦（等待=取消；超时=继续等待→断开重试）、`Esc` 取消；进入 `TimedOut` 自动激活覆盖层并聚焦「继续等待」；失败态聚焦「重试连接/重试」 |
+| M2 | `CancelCommand.CanExecute` 仅允许 `Connecting/WaitingFirstFrame/TimedOut`（Fading 禁用）；`CancelWaiting` 移除 `Fading` 分支，淡出中 Esc/取消不会关窗；顶栏关闭仍可关窗 |
+| M3 | 等待面板/慢网/超时三处 XAML 过渡改为 `MultiDataTrigger` 同时判断 `ReducedMotion`（`SystemParameters.ClientAreaAnimation`）：关闭动画时直接设 `Visibility=Visible/Opacity=1/Y=0`，无动画；旋转与覆盖层淡出同样遵循；壁纸淡入亦支持减少动效 |
+| M4 | 阶段文字改用 `Brush.Brand700 #0B55CC`（对 `Brand50` 5.96:1 达 AA）；旋转弧/焦点环保留 `Brush.Brand500`；已同步 `DESIGN_SPEC.md §8.2` |
+| M5 | 覆盖层订阅 `Wait.PropertyChanged`：阶段文字变化、慢网提示出现、超时面板出现时，通过 `UIElementAutomationPeer` 触发 `AutomationEvents.LiveRegionChanged`（延后至布局更新后）；耗时仍不播报；初始化时播报当前阶段 |
+| M6 | 顶栏状态点绑定状态：等待/超时/淡出=中性灰 `Brush.Text4`，`IsConnected && IsStreaming` 才为 `Brush.Online` 绿，失败=`Brush.Danger` 红，不伪造在线 |
+| S1 | 慢网副文按路径：Relay→「中继转发大帧传输可能需要更久」；LAN/WAN Direct→「大帧编码与传输可能需要更久」；Unknown→「可继续等待，或取消后重试」 |
+| S2 | 继续等待后慢网标题/副文切换为「仍在等待首帧，网络较慢…」/「已确认继续等待，本实例不再自动超时」 |
+| S3 | 新增 `Color.WarnInk`/`Brush.WarnInk #B27B00`；同步 `design/assets/css/tokens.css` `--warn-ink` 与 `DESIGN_SPEC.md §2.1`；覆盖层/渲染错误卡片/原硬编码 `#B27B00` 改用 Token |
+| S4 | 超时说明、编码器信息、失败上下文与渲染提示改 `Brush.Text2`（4.38:1→5.87:1） |
+| S5 | 壁纸改为后台异步解码（`DecodePixelWidth=1400`、`BitmapCacheOption.OnLoad`、冻结并缓存）→ 240ms 淡入；`Opacity=1`；`BitmapScalingMode=HighQuality`；不阻塞等待首屏；解码失败回退品牌渐变（45% 锚点仍为居中裁切，留待实机复核） |
+| S6 | 耗时按格式化秒数比较后再通知，200ms tick 不再产生每 200ms 绑定刷新（仅整秒触发 `ElapsedText`/`TimeoutSummaryText`） |
+| S7 | 等待/超时内容宿主 `MinHeight=250`，消除面板切换时卡片垂直居中跳动 |
+| S8 | `BeginFade` 不再立即停旋转，改为淡出完成/窗口关闭时停止；`DESIGN_SPEC.md §7` 增补等待首帧旋转规格（22px/2.5px/900ms linear/弧长≈28%） |
+| S9 | 覆盖层 `Title` 与 `AutomationProperties.Name` 随状态更新（连接中/等待首帧·设备名/等待首帧超时·设备名/连接失败/已取消） |
+| S10 | 等待覆盖、失败、渲染错误三张卡片统一 `Width=456 / CornerRadius=20 / Padding=28,26` |
+| S11 | 失败/渲染错误卡片按钮挂 `WaitFocusRing` 焦点环；失败时自动聚焦「重试连接/重试」 |
+| S12 | 未采纳：按钮颜色 160ms 过渡属 `Controls.xaml` 全局既有实现，影响所有页面，超出本次缺陷修复范围 |
+
+验证（本轮修复后重跑）：
+- Linux `dotnet build src/P2PRemote.App/P2PRemote.App.csproj -c Release -r win-x64 --nologo` → 0 警告 0 错误。
+- Linux `dotnet run --project tests/P2PRemote.SelfTest -c Release -- --quick` → 全部自测通过。
+- Windows `dotnet build P2PRemote.sln -c Release` → `BUILD_EXIT=0`；`P2PRemote.App.exe --smoke-test` → `SMOKE_EXIT=0`、`SMOKE PASS`（含 `FirstFrameWaitOverlay OK`，新增 Fading 取消禁用断言与 reduced-motion 覆盖层 920×512 布局验证）。
+
+## 7. 未完成 / 待后续验证
 
 - 交互桌面（Session 1+）真实视觉与端到端首帧验收未执行（构建机 Session 0 无 DXGI/无交互桌面）：包括真实壁纸加载、覆盖窗口跟随/最小化/全屏/多显示器不同 DPI、240ms 淡出无闪黑、8s 慢网与 15s 超时/继续等待/断开重试/取消、中继 2560×1600 大帧等待、分辨率切换不重触发等待层、输入/文件/剪贴板/端口映射回归；留待后续 UI 复核与缺陷查找/测试环节。
 - 减少动效：旋转指示与覆盖层淡出已遵循 `SystemParameters.ClientAreaAnimation`；XAML 内慢网/超时小过渡仍固定 160/240ms，后续视觉复核可统一处理。

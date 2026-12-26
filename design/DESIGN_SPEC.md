@@ -123,7 +123,8 @@
 | `--online` | `#2ED63B` | 6px 在线圆点、在线胶囊圆点；**不用于正文与大面积背景** |
 | `--online-600` | `#18B92A` | 在线图标、完成态文字 |
 | `--online-soft` | `#E8FAEB` | 完成态/在线提示底 |
-| `--warn` | `#FFB200` | 提醒、关闭显示器徽标、带宽约束 |
+| `--warn` | `#FFB200` | 提醒、关闭显示器徽标、带宽约束（**不可**用于 `WarnSoft` 底上的图标/文字描边，对比度仅 1.68:1） |
+| `--warn-ink` | `#B27B00` | `WarnSoft` 底上的警告图标/文字（如首帧等待慢网/超时、渲染错误卡片，对 `WarnSoft` 3.40:1） |
 | `--warn-soft` | `#FFF6DE` | 提醒提示底 |
 | `--danger` | `#E5484D` | 退出远控、错误描边、删除 |
 | `--danger-600` | `#CC3B40` | 危险 hover |
@@ -549,6 +550,7 @@
 | 开关滑块 | 200ms | spring | translateX 16px | 34×20 时 14px |
 | 分辨率/帧率预览联动 | 360ms | ease-out | 宽高比、scale、背景滤镜 | 设置页预览 |
 | 壁纸加载 | 240ms / 700ms | ease-out | 模糊占位 → 清晰图；卡片缩放 700ms | 不阻塞首屏 |
+| 等待首帧旋转指示 | 900ms / 圈 | linear | 22px 直径 / 2.5px 线宽 / 弧长≈28%，无限循环 | 远控等待覆盖层大号慢速指示；reduced-motion 停止并保留静态弧 |
 | 环境动效 | 8–9s loop | ease-in-out | 登录页小卡 ±7px 浮动 | 仅登录装饰；可被 reduced-motion 关闭 |
 
 `prefers-reduced-motion: reduce`：所有 transition/animation 降到 ≤1ms，登录漂浮停止，保留最终布局与状态颜色。禁止闪烁超过 3Hz。
@@ -579,6 +581,7 @@ p2premote-design/
 ### 8.2 .NET 客户端映射建议（WPF / WinUI 均可）
 
 - **Token**：`tokens.css` 中颜色 → `Color`/`SolidColorBrush` 资源；圆角 → `CornerRadius`；时长 → `Duration`；缓动 → `CubicEase` / `ExponentialEase`（`EasingMode=EaseOut`），spring 可用 `BackEase`（`Amplitude≈0.56`）；对应表可在实现时由 UI 设计师导出 `tokens.json`（如有需要）。
+- **对比度与焦点色**：远控首帧等待画面的阶段文字使用 `Brand700`（`#0B55CC`，对 `Brand50` 5.96:1，满足 AA）；旋转指示弧、焦点环仍使用 `Brand500`（`#3A7BFC`）。`WarnSoft` 底上的警告图标/文字使用 `--warn-ink` / `Brush.WarnInk`（`#B27B00`）。
 - **玻璃**：Windows 10 1809+ 可用 `AcrylicBrush` / `DesktopAcrylicBackdrop` 近似 `backdrop-filter`；若目标环境不支持，回退为 92% 不透明纯色（不得降低文字对比度）。壁纸 CTA 可用 `AcrylicBrush` 深色底 + 白色高光描边。
 - **窗口**：主窗 1280×860，最小 1000×640；自绘标题栏（`WindowChrome` / `ExtendsContentIntoTitleBar`）并保留 32px 系统拖拽热区与 Snap Layout 命中区；圆角 18 在 Win11 由 DWM 接管，Win10 可接受直角。
 - **图片**：`BitmapImage` 解码 1600×900 后按展示尺寸设置 `DecodePixelWidth`（主卡 1920 / 网格 640 / 预览 480）省显存；用 `Stretch=UniformToFill` 对应 `object-fit: cover`，`RelativeTransform`/裁剪实现 45% 锚点；WIC 编码 JPEG 用 `BitmapEncoder`（JpegBitmapEncoder，QualityLevel=80）。

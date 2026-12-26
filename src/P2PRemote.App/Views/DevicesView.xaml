@@ -902,7 +902,7 @@
                         </Border>
                         <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="10" Padding="12,10" Margin="0,14,0,0">
                             <StackPanel>
-                                <TextBlock Text="TODO：文件传输协议尚未接入" FontSize="12.5" FontWeight="SemiBold" Foreground="#B27B00"/>
+                                <TextBlock Text="TODO：文件传输协议尚未接入" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/>
                                 <TextBlock Text="需要基于 ARQ 文件流的文件分块、断点续传、校验与被控端磁盘选择器。当前抽屉仅作入口占位，不会创建传输队列或读写文件。" TextWrapping="Wrap" FontSize="12" Foreground="#7A5A10" Margin="0,4,0,0" LineHeight="19"/>
                             </StackPanel>
                         </Border>

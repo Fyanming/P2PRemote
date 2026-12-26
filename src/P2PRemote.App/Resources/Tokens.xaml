@@ -41,6 +41,7 @@
     <Color x:Key="Color.Online600">#18B92A</Color>
     <Color x:Key="Color.OnlineSoft">#E8FAEB</Color>
     <Color x:Key="Color.Warn">#FFB200</Color>
+    <Color x:Key="Color.WarnInk">#B27B00</Color>
     <Color x:Key="Color.WarnSoft">#FFF6DE</Color>
     <Color x:Key="Color.Danger">#E5484D</Color>
     <Color x:Key="Color.Danger600">#CC3B40</Color>
@@ -81,6 +82,7 @@
     <SolidColorBrush x:Key="Brush.Online600" Color="{StaticResource Color.Online600}"/>
     <SolidColorBrush x:Key="Brush.OnlineSoft" Color="{StaticResource Color.OnlineSoft}"/>
     <SolidColorBrush x:Key="Brush.Warn" Color="{StaticResource Color.Warn}"/>
+    <SolidColorBrush x:Key="Brush.WarnInk" Color="{StaticResource Color.WarnInk}"/>
     <SolidColorBrush x:Key="Brush.WarnSoft" Color="{StaticResource Color.WarnSoft}"/>
     <SolidColorBrush x:Key="Brush.Danger" Color="{StaticResource Color.Danger}"/>
     <SolidColorBrush x:Key="Brush.Danger600" Color="{StaticResource Color.Danger600}"/>

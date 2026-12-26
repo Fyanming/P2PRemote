@@ -1419,13 +1419,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
-        if (_waitMachine is { State: FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
-            or FirstFrameWaitState.TimedOut or FirstFrameWaitState.Fading })
+        // Fading（首帧已 Present、240ms 淡出中）不可取消/关窗（M2）：命令 CanExecute 与编排双重门控。
+        if (_waitMachine is not { State: FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
+            or FirstFrameWaitState.TimedOut })
         {
-            int attemptId = _attemptId;
-            _waitMachine.Cancel();
-            PublishWaitState(attemptId);
+            return;
         }
+        int attemptId = _attemptId;
+        _waitMachine.Cancel();
+        PublishWaitState(attemptId);
         HandleLog("[ui] 用户取消等待首帧，关闭远控窗口");
         RequestClose?.Invoke();
     }

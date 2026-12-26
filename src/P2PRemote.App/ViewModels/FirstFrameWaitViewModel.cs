@@ -1,3 +1,7 @@
+using System.Collections.Concurrent;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.Session;
 
@@ -9,10 +13,15 @@ namespace P2PRemote.App.ViewModels;
 /// </summary>
 public sealed class FirstFrameWaitViewModel : ObservableObject
 {
+    private static readonly ConcurrentDictionary<string, ImageSource> WallpaperCache = new(StringComparer.Ordinal);
+
     private FirstFrameWaitSnapshot _snapshot = FirstFrameWaitSnapshot.Idle;
     private int _attemptId;
     private bool _isRetrying;
     private string _hostInfoText = string.Empty;
+    private ImageSource? _wallpaperSource;
+    private bool _hasWallpaper;
+    private bool _fadeKeepsTimeoutPanel;
 
     public FirstFrameWaitViewModel(
         string deviceNameText,
@@ -22,23 +31,33 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         Action continueWaiting,
         Func<Task> retry,
         Action cancel,
-        Func<bool>? canRetry = null)
+        Func<bool>? canRetry = null,
+        bool? reducedMotion = null)
     {
         DeviceNameText = deviceNameText;
         DeviceCodeText = deviceCodeText;
         DeviceInitial = deviceInitial;
         WallpaperUri = wallpaperUri;
-        HasWallpaper = !string.IsNullOrEmpty(wallpaperUri);
+        ReducedMotion = reducedMotion ?? !SystemParameters.ClientAreaAnimation;
         ContinueWaitingCommand = new RelayCommand(continueWaiting, () => IsTimedOut && !IsRetrying);
         RetryCommand = new AsyncRelayCommand(retry, () => IsTimedOut && !IsRetrying && (canRetry?.Invoke() ?? true));
-        CancelCommand = new RelayCommand(cancel);
+        CancelCommand = new RelayCommand(cancel, () => State is FirstFrameWaitState.Connecting
+            or FirstFrameWaitState.WaitingFirstFrame
+            or FirstFrameWaitState.TimedOut);
+        BeginLoadWallpaper(wallpaperUri);
     }
 
     public string DeviceNameText { get; }
     public string DeviceCodeText { get; }
     public string DeviceInitial { get; }
     public string? WallpaperUri { get; }
-    public bool HasWallpaper { get; }
+
+    /// <summary>异步解码并冻结的壁纸源（DecodePixelWidth≈1400，不阻塞等待层首屏）。</summary>
+    public ImageSource? WallpaperSource => _wallpaperSource;
+    public bool HasWallpaper => _hasWallpaper;
+
+    /// <summary>系统关闭动画时置真：开放层/等待/慢网/超时过渡直接到最终状态。</summary>
+    public bool ReducedMotion { get; }
 
     public RelayCommand ContinueWaitingCommand { get; }
     public AsyncRelayCommand RetryCommand { get; }
@@ -53,21 +72,66 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
     public bool IsFading => State == FirstFrameWaitState.Fading;
     public bool IsStreaming => State == FirstFrameWaitState.Streaming;
     public bool IsTimedOut => State == FirstFrameWaitState.TimedOut;
-    public bool ShowWaitingPanel => IsVisible && !IsTimedOut;
+
+    /// <summary>超时面板显示条件：TimedOut，或从 TimedOut 进入 Fading 时保持淡出前最后一帧内容。</summary>
+    public bool ShowTimeoutPanel => State == FirstFrameWaitState.TimedOut
+        || (State == FirstFrameWaitState.Fading && _fadeKeepsTimeoutPanel);
+
+    public bool ShowWaitingPanel => IsVisible && !ShowTimeoutPanel;
     public bool ShowSlowHint => _snapshot.IsSlow && State is FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame;
     public bool IsRetrying => _isRetrying;
+
+    public string WindowTitle => State switch
+    {
+        FirstFrameWaitState.WaitingFirstFrame => $"等待首帧 · {DeviceNameText}",
+        FirstFrameWaitState.Fading => ShowTimeoutPanel ? $"等待首帧超时 · {DeviceNameText}" : $"等待首帧 · {DeviceNameText}",
+        FirstFrameWaitState.TimedOut => $"等待首帧超时 · {DeviceNameText}",
+        FirstFrameWaitState.Failed => $"连接失败 · {DeviceNameText}",
+        FirstFrameWaitState.Cancelled => $"已取消 · {DeviceNameText}",
+        _ => "连接中 · P2PRemote",
+    };
 
     public string StageText => "当前阶段：" + StageDisplayName(_snapshot.Stage);
     public string DetailText => _snapshot.Detail;
     public string PathText => PathDisplayText(_snapshot);
     public string ElapsedText => "已等待 " + FormatElapsed(_snapshot.Elapsed);
     public string TimeoutSummaryText => $"{StageText} · {PathText} · {ElapsedText}";
-    public string SlowHintTitle => _snapshot.Stage == ConnectionStage.WaitingFirstFrame
-        ? "网络较慢，仍在等待首帧…"
-        : "网络较慢，仍在建立连接…";
-    public string SlowHintSubtitle => _snapshot.Stage == ConnectionStage.WaitingFirstFrame
-        ? "中继/大帧传输可能需要更久"
-        : "可继续等待，或取消后重试";
+
+    public string SlowHintTitle
+    {
+        get
+        {
+            bool waiting = _snapshot.Stage == ConnectionStage.WaitingFirstFrame;
+            if (_snapshot.TimeoutAcknowledged)
+            {
+                return waiting ? "仍在等待首帧，网络较慢…" : "仍在建立连接，网络较慢…";
+            }
+            return waiting ? "网络较慢，仍在等待首帧…" : "网络较慢，仍在建立连接…";
+        }
+    }
+
+    public string SlowHintSubtitle
+    {
+        get
+        {
+            if (_snapshot.Stage != ConnectionStage.WaitingFirstFrame)
+            {
+                return "可继续等待，或取消后重试";
+            }
+            if (_snapshot.TimeoutAcknowledged)
+            {
+                return "已确认继续等待，本实例不再自动超时";
+            }
+            ConnectionPath path = _snapshot.ConfirmedPath ?? _snapshot.CandidatePath;
+            return path switch
+            {
+                ConnectionPath.Relay => "中继转发大帧传输可能需要更久",
+                ConnectionPath.LanDirect or ConnectionPath.WanDirect => "大帧编码与传输可能需要更久",
+                _ => "可继续等待，或取消后重试",
+            };
+        }
+    }
+
     public string HostInfoText => _hostInfoText;
 
     public void Apply(int attemptId, FirstFrameWaitSnapshot snapshot)
@@ -79,15 +143,28 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         bool pathChanged = previous.CandidatePath != snapshot.CandidatePath
             || previous.ConfirmedPath != snapshot.ConfirmedPath;
         bool slowChanged = previous.IsSlow != snapshot.IsSlow;
+        bool ackChanged = previous.TimeoutAcknowledged != snapshot.TimeoutAcknowledged;
         bool detailChanged = previous.Detail != snapshot.Detail;
-        bool elapsedChanged = previous.Elapsed != snapshot.Elapsed;
-        if (!attemptChanged && !stateChanged && !stageChanged && !pathChanged
-            && !slowChanged && !detailChanged && !elapsedChanged)
+        // 耗时按秒格式化后再比较：200ms tick 不触发无意义的每 200ms 绑定通知（S6）。
+        bool elapsedTextChanged = FormatElapsed(previous.Elapsed) != FormatElapsed(snapshot.Elapsed);
+        if (stateChanged)
         {
-            return;
+            if (snapshot.State == FirstFrameWaitState.Fading)
+            {
+                _fadeKeepsTimeoutPanel = previous.State == FirstFrameWaitState.TimedOut;
+            }
+            else if (snapshot.State != FirstFrameWaitState.TimedOut)
+            {
+                _fadeKeepsTimeoutPanel = false;
+            }
         }
         _attemptId = attemptId;
         _snapshot = snapshot;
+        if (!attemptChanged && !stateChanged && !stageChanged && !pathChanged
+            && !slowChanged && !ackChanged && !detailChanged && !elapsedTextChanged)
+        {
+            return;
+        }
         if (attemptChanged)
         {
             OnPropertyChanged(nameof(AttemptId));
@@ -99,7 +176,10 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
             OnPropertyChanged(nameof(IsFading));
             OnPropertyChanged(nameof(IsStreaming));
             OnPropertyChanged(nameof(IsTimedOut));
+            OnPropertyChanged(nameof(ShowTimeoutPanel));
             OnPropertyChanged(nameof(ShowWaitingPanel));
+            OnPropertyChanged(nameof(WindowTitle));
+            CancelCommand.RaiseCanExecuteChanged();
             ContinueWaitingCommand.RaiseCanExecuteChanged();
             RetryCommand.RaiseCanExecuteChanged();
         }
@@ -110,6 +190,9 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         if (stageChanged)
         {
             OnPropertyChanged(nameof(StageText));
+        }
+        if (stateChanged || stageChanged || pathChanged || ackChanged)
+        {
             OnPropertyChanged(nameof(SlowHintTitle));
             OnPropertyChanged(nameof(SlowHintSubtitle));
         }
@@ -121,11 +204,11 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         {
             OnPropertyChanged(nameof(PathText));
         }
-        if (elapsedChanged)
+        if (elapsedTextChanged)
         {
             OnPropertyChanged(nameof(ElapsedText));
         }
-        if (stateChanged || stageChanged || pathChanged || elapsedChanged)
+        if (stateChanged || stageChanged || pathChanged || elapsedTextChanged)
         {
             OnPropertyChanged(nameof(TimeoutSummaryText));
         }
@@ -185,5 +268,66 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         return totalHours > 0
             ? $"{totalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
             : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+    }
+
+    private void BeginLoadWallpaper(string? uri)
+    {
+        if (string.IsNullOrEmpty(uri))
+        {
+            return;
+        }
+        if (WallpaperCache.TryGetValue(uri, out ImageSource? cached))
+        {
+            SetWallpaperSource(cached);
+            return;
+        }
+        _ = Task.Run(() =>
+        {
+            ImageSource? loaded = null;
+            try
+            {
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.DecodePixelWidth = 1400;
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                bitmap.UriSource = new Uri(uri, UriKind.RelativeOrAbsolute);
+                bitmap.EndInit();
+                bitmap.Freeze();
+                loaded = bitmap;
+                WallpaperCache.TryAdd(uri, loaded);
+            }
+            catch
+            {
+                // 壁纸解码失败回退品牌渐变，不影响等待层与首帧。
+                loaded = null;
+            }
+            if (loaded is null)
+            {
+                return;
+            }
+            ImageSource image = loaded;
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null || dispatcher.CheckAccess())
+            {
+                SetWallpaperSource(image);
+            }
+            else
+            {
+                dispatcher.BeginInvoke(new Action(() => SetWallpaperSource(image)));
+            }
+        });
+    }
+
+    private void SetWallpaperSource(ImageSource image)
+    {
+        if (_wallpaperSource is not null)
+        {
+            return;
+        }
+        _wallpaperSource = image;
+        _hasWallpaper = true;
+        OnPropertyChanged(nameof(WallpaperSource));
+        OnPropertyChanged(nameof(HasWallpaper));
     }
 }

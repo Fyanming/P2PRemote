@@ -174,6 +174,28 @@ public partial class App : Application
                     FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay,
                     "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(16), true, false, null, null, null));
                 Measure(waitContent, 1280, 752);
+                waitVm.Apply(1, new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay,
+                    "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(17), true, false, null, null, null));
+                if (waitVm.CancelCommand.CanExecute(null))
+                {
+                    throw new InvalidOperationException("Fading 期间取消命令应禁用");
+                }
+            }
+            var reducedVm = new FirstFrameWaitViewModel(
+                "协助设备 4321", "987 654 321", "协", null,
+                () => { }, () => Task.CompletedTask, () => { }, reducedMotion: true);
+            var reducedOverlay = new FirstFrameWaitOverlayWindow { DataContext = reducedVm };
+            reducedVm.Apply(2, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(9), true, false, null, null, null));
+            if (reducedOverlay.Content is FrameworkElement reducedContent)
+            {
+                Measure(reducedContent, 920, 512);
+                reducedVm.Apply(2, new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame, ConnectionPath.WanDirect, ConnectionPath.WanDirect,
+                    "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(16), true, false, null, null, null));
+                Measure(reducedContent, 920, 512);
             }
             Step("FirstFrameWaitOverlay OK");
 

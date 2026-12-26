@@ -139,6 +139,7 @@ public partial class RemoteWindow : Window
         };
         LocationChanged += (_, _) => UpdateWaitOverlayBounds();
         StateChanged += (_, _) => OnWindowStateChanged();
+        PreviewKeyDown += OnRemotePreviewKeyDown;
         DpiChanged += (_, _) =>
         {
             UpdateVideoBounds();
@@ -266,12 +267,22 @@ public partial class RemoteWindow : Window
         {
             UpdatePopupOffsets();
         }
+        else if (e.PropertyName == nameof(RemoteViewModel.IsFailed))
+        {
+            if (_vm.IsFailed)
+            {
+                FocusFailureRetryButton();
+            }
+            if (!_vm.CanSendInput)
+            {
+                _vm.ReleaseInput();
+            }
+        }
         else if (e.PropertyName is nameof(RemoteViewModel.IsViewOnly)
                      or nameof(RemoteViewModel.IsInputPaused)
                      or nameof(RemoteViewModel.IsConnected)
                      or nameof(RemoteViewModel.IsStreaming)
-                     or nameof(RemoteViewModel.CanSendInput)
-                     or nameof(RemoteViewModel.IsFailed))
+                     or nameof(RemoteViewModel.CanSendInput))
         {
             if (_vm.CanSendInput)
             {
@@ -288,6 +299,27 @@ public partial class RemoteWindow : Window
                 _vm.ReleaseInput();
             }
         }
+    }
+
+    private void FocusFailureRetryButton()
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_vm is null || _windowClosed || !_vm.IsFailed)
+            {
+                return;
+            }
+            if (!string.IsNullOrEmpty(_vm.RenderErrorText) && RenderErrorRetryButton.IsVisible)
+            {
+                RenderErrorRetryButton.Focus();
+                Keyboard.Focus(RenderErrorRetryButton);
+            }
+            else if (FailureRetryButton.IsVisible)
+            {
+                FailureRetryButton.Focus();
+                Keyboard.Focus(FailureRetryButton);
+            }
+        }), DispatcherPriority.Input);
     }
 
     private void OnWaitPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -311,6 +343,58 @@ public partial class RemoteWindow : Window
         else if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsFading) && wait.IsFading)
         {
             StartWaitOverlayFade(wait.AttemptId);
+        }
+        else if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsTimedOut) && wait.IsTimedOut)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_vm is null || _windowClosed || !_vm.Wait.IsTimedOut || WindowState == WindowState.Minimized)
+                {
+                    return;
+                }
+                var overlay = _waitOverlay;
+                if (overlay is null || overlay.IsClosed)
+                {
+                    return;
+                }
+                // 超时态将键盘焦点交给主操作「继续等待」，便于 Enter 直接确认 / Tab 切到断开重试。
+                overlay.Activate();
+                overlay.FocusDefaultButton();
+            }), DispatcherPriority.Input);
+        }
+    }
+
+    private void OnRemotePreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (_vm is null || _windowClosed)
+        {
+            return;
+        }
+        var wait = _vm.Wait;
+        if (!wait.IsVisible || wait.IsFading)
+        {
+            return;
+        }
+        if (e.Key == Key.Escape)
+        {
+            if (wait.CancelCommand.CanExecute(null))
+            {
+                e.Handled = true;
+                wait.CancelCommand.Execute(null);
+            }
+            return;
+        }
+        if (e.Key == Key.Tab)
+        {
+            e.Handled = true;
+            ShowOrUpdateWaitOverlay();
+            var overlay = _waitOverlay;
+            if (overlay is null || overlay.IsClosed)
+            {
+                return;
+            }
+            overlay.Activate();
+            overlay.FocusDefaultButton();
         }
     }
 
