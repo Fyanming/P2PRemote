@@ -334,3 +334,70 @@ Copy-Item 'C:\p2p-punch\backup\start-punch.bat.20261226-173551.bak' 'C:\p2p-punc
 ### 7.6 `P2P_PUNCH_BIND_SOURCE=1` 日志复核（18:43–18:46）
 
 - `logs\punch.log` 自观察基线 120 行至 187 行（67 行）：`CONNECT_OK=7`、`CONNECT_SOURCE_MISMATCH=0`、`HEARTBEAT_SOURCE_MISMATCH=0`、`CONNECT_DENIED=3`（均为跨账号测试的 `ticket required`/`ticket invalid`，属预期）、`CONNECT_RATE_LIMITED=0`、`REGISTER_REJECTED_OR_LIMITED=0`、`ERROR_LINES=0`；无来源绑定相关异常。
+
+## 8. 发布缺口补齐（2026-12-26 20:00）
+
+### 8.1 Host 共置：架构结论与低风险修复
+
+**结论**：`8.163.29.60` 仅 4 逻辑核 / 8 GiB 内存（可用约 1.7 GiB）/ 15.5 GiB 磁盘余量，同时承担 Auth/Relay、桌面/GPU 验证、其他代理 `dotnet build/test` 以及 12-16 遗留的旧 relay-auth-server/WorkBuddy 等常驻进程，**不适合作为生产 Auth/Relay 主机**；18:31–18:34 事件即多个并发构建造成资源争用。`47.114.87.165` 仅 2 vCPU / 2 GiB 内存（可用约 0.36 GiB），也不具备承接迁移的余量。
+
+**已部署低风险修复（不改业务协议、不新增资源、不影响日常桌面使用）**：
+- `start-auth.bat` → `start "" /b /high /wait "C:\Program Files\nodejs\node.exe" C:\p2p-relay\auth-server.js`
+- `start-relay.bat` → 同上高优先级并追加 `>> C:\p2p-relay\logs\relay.log 2>&1`
+- 实测：Auth PID `19260`、Relay PID `16868` 均为 `PriorityClass=High`，计划任务 Running；watchdog 杀进程后 cmd 包装正常退出并可被 `Start-ScheduledTask` 拉起；`frp-watchdog -CheckOnly` 全 True。
+- 备份：`backup\start-auth.bat.20261226-200104.bak`、`backup\start-relay.bat.20261226-195924.bak`。
+- 未启用 CPU 亲和：会把 Node/scrypt/转发线程限制在少量核心，可能降低吞吐且影响需评估；当前用高优先级 + 异步化 + Relay 缓冲调优缓解。
+
+**未上线（涉及新资源/迁移，需方案与审批）**：
+- 将 Auth/Relay 迁至专用主机/独立 VM（或至少将构建/GPU 负载迁出 `8.163.29.60`）；建议禁止在 Auth/Relay 主机运行 `dotnet build/test` 与压测。
+- 迁移方案要点：保持客户端公网端点不变（新公网 IP/端口或 DNS 切换）；迁移 `data.json`、`certs/`、`keys/`、frp 映射与计划任务；双机并行验证（Auth HTTPS 指纹/旧 HTTP 兼容/Punch 回调/Relay 强制中继）；回滚为恢复旧机数据/配置并把入口切回 `8.163.29.60`。
+
+### 8.2 测试数据清理（20:01）
+
+- 备份：`backup\data.json.20261226-200104.bak`（30,419 字节）、`backup\start-auth.bat.20261226-200104.bak`、清单 `backup\cleanup-manifest-20261226-200104.txt`。
+- Dry-run：清理前 46 用户/82 设备/70 token/0 票据；**删除 44 用户/79 设备/58 token**（`prod_t*`、`pu*`、`xa_*`、`it_*`、`live_host_*`、`live_guest_*`、`host_agent_*`、`cross_agent_*`、`e2e_*`、`chainreal_*`、`r2_*`、`diagverify_*`）；**保留 2 用户/3 设备/12 token**：`acct2`、`clitest`（12-21 早期账号；`clitest` 被 `test-login.cmd` 引用）。
+- 执行：避开 watchdog 窗口短暂停 Auth → 原子替换 `data.json` → 高优先级启动 Auth（PID 19260）。
+- 清理后验证：`data.json` 2 用户/3 设备/12 token/0 票据；`clitest` 登录 200、`GET /api/device` 2 台、`POST /api/device/verify` 200；版本门控 426 触发审计 `client_version_rejected`；随后验证登录新增 1 token（共 13）；HTTP `/api/meta` 200；watchdog 全 True。
+- 回滚：停止 Auth → 恢复 `data.json.20261226-200104.bak` 与 `start-auth.bat.20261226-200104.bak` → `Start-ScheduledTask P2P-AuthServer` → 验证。
+
+### 8.3 公网强制中继复测：Relay / MTU / 带宽证据
+
+**Relay 资源与日志**：
+- Relay PID `16868`，内存约 24.8 MiB，CPU 累计约 4.19s；`logs\relay.log` 已启用，含 `listening ... recvBuf=4194304 sendBuf=1048576`、`register side=a/b ready=...`、`session ... timeout, removed`。
+- 低风险修复：`relay-server.js` 绑定后设置 UDP socket 收发缓冲 4 MiB/1 MiB（环境变量 `P2P_RELAY_RECV_BUFFER_BYTES`/`P2P_RELAY_SEND_BUFFER_BYTES` 可覆盖）；备份 `backup\relay-server.js.20261226-200242.bak`。
+
+**本地 Relay 合成测试（客户端同规格 4 MiB/1 MiB 缓冲，127.0.0.1:3479）**：
+
+| 场景 | 调优前（Relay 默认 64 KiB 缓冲） | 调优后（4 MiB/1 MiB） |
+|---|---|---|
+| 载荷 1176~60000 字节 ×10 | 全 10/10 | 全 10/10 |
+| 突发 50/100/200/400/800 包（1176B） | 0% / 21% / 39% / 57.8% / 63.6% 丢包 | **全部 0% 丢包** |
+| 持续 5/10/20/40 Mbps（3s） | 5~20 Mbps 0%，40 Mbps 0.04~0.89% | **全部 0% 丢包**，RTT p95 4~5ms |
+
+**MTU/帧上限**：
+- Relay 主机 WLAN MTU 1500；`47.114.87.165 → 8.163.29.60` 的 1472 字节 DF ping 通过（路径 MTU 1500）。
+- frp UDP 代理单包上限约 1500 字节；Relay 数据帧头 `1+2+32=35` 字节 → 单帧最大 payload **1465 字节**（实测 >1465 被截断到 1465）。
+- 客户端 ARQ 包上限 `MaxPacketSize=1200`（Relay 帧 1235 字节）< 1500 → **MTU/截断不是 2560×1600 首帧超时原因**。
+
+**公网 Relay（frp UDP 隧道）瓶颈实测（47.114.87.165 → 8.163.29.60:63187，客户端同规格缓冲）**：
+
+| 发送速率 | 丢包（首次/调优后） | 有效接收吞吐 | RTT p50/p95 |
+|---|---:|---:|---:|
+| 0.1 Mbps | 12.1% / 15.2% | ~11 KB/s | 68/71~183ms |
+| 0.25 Mbps | 12.3% / 16.0% | ~26~27 KB/s | 67~68/72~74ms |
+| 0.5 Mbps | 13.2% / 10.7% | ~53~54 KB/s | 67~68/98~123ms |
+| 1 Mbps | 47.2% / 46.2% | ~64~65 KB/s | 68~74/176~218ms |
+| 2 Mbps | 77.2% / 77.0% | ~56 KB/s | 69~75/224~249ms |
+| 3 Mbps | 89.4% / 83.8% | ~39~59 KB/s | 94~134/240~949ms |
+| 5 Mbps（仅首次） | 85.1% | ~90 KB/s | 116/308ms |
+| 40 Mbps（仅首次） | 98.5% | ~74 KB/s | 137/348ms |
+
+- 从 Relay 主机自身发往公网 `8.163.29.60:63187` 同样在 >0.5 Mbps 后丢包急剧上升（1 Mbps 43.7%、3 Mbps 74.9%），而本机直连 Relay 40 Mbps 0% 丢包 → 瓶颈在 **frp UDP 公网隧道**（frpc 日志显示单一 work connection，无报错）。
+- 真实 `ProtocolIT host/guest --relay-only` 20KB ARQ 复测：`HOST_RESULT PASS path=relay`、`GUEST_RESULT PASS path=relay`，耗时约 5s；`relay.log` 记录 `session=ff6b99df... side=a/b ready=2`。
+
+**结论**：2560×1600@60 视频全链路约 39 Mbps（≈4.9 MB/s），而当前公网 Relay 经 frp UDP 隧道有效吞吐仅约 0.5 Mbps 且 >1 Mbps 丢包 46~98%，关键帧分片必然大量丢失/重传，导致首帧超时；Relay 进程与 MTU 均非瓶颈。建议：强制中继视频不要走 frp UDP 隧道，改为独立公网 IP/UDP 直连 Relay 或更换高吞吐隧道；短期客户端可降低中继码率/分辨率（客户端策略，本次未改客户端）。
+
+### 8.4 本轮回滚与剩余风险
+
+- 回滚顺序：Auth/Relay 配置与数据备份均在 `C:\p2p-relay\backup\`（`start-auth.bat.20261226-200104.bak`、`start-relay.bat.20261226-195924.bak`、`relay-server.js.20261226-200242.bak`、`data.json.20261226-200104.bak`）；恢复后按对应任务重启并 `frp-watchdog.ps1 -CheckOnly`。
+- 剩余风险：主机共置仍存在（高优先级仅缓解，不能消除磁盘/内存争用）；frp UDP 隧道带宽/丢包是强制中继视频的硬瓶颈，需改网络/隧道或客户端策略；`relay.log` 无轮转/时间戳；`relay.log` 启动时有一行 cmd 输出“系统找不到指定的路径。”不影响运行（待后续清理启动脚本）；`clitest`/`acct2` 为保守保留的早期账号，若确认非生产可再清理。
