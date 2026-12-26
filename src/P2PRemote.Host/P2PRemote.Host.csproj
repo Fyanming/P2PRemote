@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>P2PRemote.Host</RootNamespace>
+    <AssemblyName>P2PRemote.Host</AssemblyName>
+    <Version>0.2.0</Version>
+    <Product>P2PRemote</Product>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>AnyCPU;x64</Platforms>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <StartupObject>P2PRemote.Host.Program</StartupObject>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />
+    <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
+    <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
+    <ProjectReference Include="..\P2PRemote.Media.Windows\P2PRemote.Media.Windows.csproj" />
+  </ItemGroup>
+</Project>

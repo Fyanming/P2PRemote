@@ -56,6 +56,8 @@ internal static class Program
         await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);
         await Run("输入控制端闸门/暂停释放/快捷键开关", InputTests.TestInputControllerGateAndRelease);
         await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
+        await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
+        await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
 
         Console.WriteLine();
         if (_failed == 0)

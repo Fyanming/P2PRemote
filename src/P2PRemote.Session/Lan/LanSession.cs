@@ -6,7 +6,7 @@ using P2PRemote.Transport;
 
 namespace P2PRemote.Session.Lan;
 
-public sealed record LanAcceptResult(IPEndPoint PeerEndPoint, string ControllerDeviceId, string ControllerPublicKey);
+public sealed record LanAcceptResult(IPEndPoint PeerEndPoint, string ControllerDeviceId, string ControllerPublicKey, string AuthMode);
 
 /// <summary>
 /// 被控端 LAN 监听：响应 lan.query（含公钥自签名），校验 lan.connect 的控制端 Ed25519 签名/TOFU、
@@ -252,7 +252,7 @@ public sealed class LanHostListener
         };
         await _transport.SendToAsync(LanProtocol.Serialize(accept), source, ct).ConfigureAwait(false);
         _log?.Invoke($"[lan] 接受 LAN 连接来自 {controllerId}@{source}（{connect.AuthMode}）");
-        return new LanAcceptResult(source, controllerId, connect.PublicKey);
+        return new LanAcceptResult(source, controllerId, connect.PublicKey, connect.AuthMode);
     }
 
     private bool IsReplay(string deviceId, string nonce, long nowMs)
