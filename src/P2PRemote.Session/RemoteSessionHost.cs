@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using P2PRemote.Session.Display;
+using P2PRemote.Session.Input;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 
@@ -19,7 +20,8 @@ public sealed class RemoteSessionHostOptions
 
 /// <summary>
 /// 被控端会话：等待控制端 start_video 后，循环执行
-/// 采集 → 编码（硬编优先/软编回退）→ mux 信道 1 发送，并处理关键帧请求与显示控制请求（分辨率/缩放/显示器开关/虚拟屏）。
+/// 采集 → 编码（硬编优先/软编回退）→ mux 信道 1 发送，并处理关键帧请求与显示控制请求（分辨率/缩放/显示器开关/虚拟屏）；
+/// 可选同时运行信道 2 输入注入会话（需要提供 <see cref="IInputInjector"/>）。
 /// </summary>
 public sealed class RemoteSessionHost : IAsyncDisposable
 {
@@ -34,13 +36,18 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private bool _temporaryDisplayApplied;
     private bool _monitorOffApplied;
     private bool _scaleApplied;
+    private readonly IInputInjector? _inputInjector;
+    private readonly InputHostOptions? _inputOptions;
+    private InputHostSession? _inputHost;
 
     public RemoteSessionHost(
         ArqConnection connection,
         IVideoCapture capture,
         IVideoEncoder encoder,
         Action<string>? log = null,
-        RemoteSessionHostOptions? options = null)
+        RemoteSessionHostOptions? options = null,
+        IInputInjector? inputInjector = null,
+        InputHostOptions? inputOptions = null)
     {
         _connection = connection;
         _capture = capture;
@@ -49,12 +56,23 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         _control = new ControlChannel(connection);
         _log = log;
         _options = options ?? new RemoteSessionHostOptions();
+        _inputInjector = inputInjector;
+        _inputOptions = inputOptions;
     }
+
+    /// <summary>信道 2 输入注入会话（仅在构造时提供注入器后可用）。</summary>
+    public InputHostSession? InputHost => _inputHost;
 
     public async Task<HostSessionStats> RunAsync(CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? inputTask = null;
+        if (_inputInjector is not null)
+        {
+            _inputHost = new InputHostSession(_connection, _inputInjector, _inputOptions, _log);
+            inputTask = Task.Run(() => _inputHost.RunAsync(runCts.Token), CancellationToken.None);
+        }
         Task controlTask = Task.Run(() => ControlLoopAsync(startedTcs, runCts), CancellationToken.None);
         var sw = Stopwatch.StartNew();
 
@@ -231,6 +249,16 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             catch
             {
             }
+            if (inputTask is not null)
+            {
+                try
+                {
+                    await inputTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
 
             await RestoreDisplayAsync().ConfigureAwait(false);
 
@@ -267,6 +295,16 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             }
             catch
             {
+            }
+            if (inputTask is not null)
+            {
+                try
+                {
+                    await inputTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
             }
             await RestoreDisplayAsync().ConfigureAwait(false);
             throw;

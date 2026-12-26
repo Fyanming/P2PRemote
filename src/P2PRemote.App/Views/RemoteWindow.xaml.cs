@@ -6,6 +6,8 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using P2PRemote.App.ViewModels;
+using P2PRemote.Session.Input;
+using InputMouseButton = P2PRemote.Session.Input.MouseButton;
 
 namespace P2PRemote.App.Views;
 
@@ -18,6 +20,27 @@ public partial class RemoteWindow : Window
     private const uint SwpNoActivate = 0x0010;
     private const int SwShow = 5;
     private const int SwHide = 0;
+    private const int GwlWndProc = -4;
+
+    private const uint WmKeyDown = 0x0100;
+    private const uint WmKeyUp = 0x0101;
+    private const uint WmSysKeyDown = 0x0104;
+    private const uint WmSysKeyUp = 0x0105;
+    private const uint WmKillFocus = 0x0008;
+    private const uint WmMouseMove = 0x0200;
+    private const uint WmLeftButtonDown = 0x0201;
+    private const uint WmLeftButtonUp = 0x0202;
+    private const uint WmRightButtonDown = 0x0204;
+    private const uint WmRightButtonUp = 0x0205;
+    private const uint WmMiddleButtonDown = 0x0207;
+    private const uint WmMiddleButtonUp = 0x0208;
+    private const uint WmMouseWheel = 0x020A;
+    private const uint WmXButtonDown = 0x020B;
+    private const uint WmXButtonUp = 0x020C;
+
+    private const int VkControl = 0x11;
+    private const int VkMenu = 0x12;
+    private const int VkF = 0x46;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PointStruct
@@ -25,6 +48,17 @@ public partial class RemoteWindow : Window
         public int X;
         public int Y;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RectStruct
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private delegate IntPtr ChildWndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowExW(
@@ -53,18 +87,46 @@ public partial class RemoteWindow : Window
     [DllImport("gdi32.dll")]
     private static extern bool DeleteObject(IntPtr hObject);
 
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr newLong);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CallWindowProcW(IntPtr prevWndFunc, IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hwnd, out RectStruct rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool ScreenToClient(IntPtr hwnd, ref PointStruct point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetFocus(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetCapture(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern short GetKeyState(int virtualKey);
+
     private readonly DispatcherTimer _cursorTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private RemoteViewModel? _vm;
     private IntPtr _videoHwnd;
     private bool _videoShown;
     private int _lastCursorX = int.MinValue;
     private int _lastCursorY = int.MinValue;
+    private ChildWndProcDelegate? _childWndProc;
+    private IntPtr _oldChildWndProc;
+    private bool _inputHooked;
 
     public RemoteWindow()
     {
         InitializeComponent();
         Loaded += OnLoaded;
         Closed += OnClosed;
+        Deactivated += (_, _) => _vm?.ReleaseInput();
         SizeChanged += (_, _) => UpdateLayoutDepended();
         Root.SizeChanged += (_, _) => UpdateLayoutDepended();
         VideoArea.SizeChanged += (_, _) => UpdateVideoBounds();
@@ -92,6 +154,7 @@ public partial class RemoteWindow : Window
             IntPtr.Zero);
 
         _vm.VideoHwnd = _videoHwnd;
+        InstallInputHook();
         _vm.RequestClose = Close;
         _vm.RequestMinimize = () => WindowState = WindowState.Minimized;
         _vm.RequestToggleFullscreen = fullscreen =>
@@ -120,16 +183,23 @@ public partial class RemoteWindow : Window
     private void OnClosed(object? sender, EventArgs e)
     {
         _cursorTimer.Stop();
+        _vm?.ReleaseInput();
         if (_vm is not null)
         {
             _vm.PropertyChanged -= OnVmPropertyChanged;
         }
         if (_videoHwnd != IntPtr.Zero)
         {
+            if (_inputHooked && _oldChildWndProc != IntPtr.Zero)
+            {
+                SetWindowLongPtr(_videoHwnd, GwlWndProc, _oldChildWndProc);
+                _inputHooked = false;
+            }
             ShowWindow(_videoHwnd, SwHide);
             DestroyWindow(_videoHwnd);
             _videoHwnd = IntPtr.Zero;
         }
+        _childWndProc = null;
     }
 
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -168,6 +238,29 @@ public partial class RemoteWindow : Window
         {
             UpdateVideoBounds();
         }
+        else if (e.PropertyName == nameof(RemoteViewModel.IsShortcutsOpen))
+        {
+            UpdatePopupOffsets();
+        }
+        else if (e.PropertyName is nameof(RemoteViewModel.IsViewOnly)
+                     or nameof(RemoteViewModel.IsInputPaused)
+                     or nameof(RemoteViewModel.IsConnected))
+        {
+            if (_vm.CanSendInput)
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_vm is not null && _vm.CanSendInput && _videoHwnd != IntPtr.Zero)
+                    {
+                        SetFocus(_videoHwnd);
+                    }
+                }), DispatcherPriority.Input);
+            }
+            else
+            {
+                _vm.ReleaseInput();
+            }
+        }
     }
 
     private void UpdateLayoutDepended()
@@ -190,6 +283,8 @@ public partial class RemoteWindow : Window
         SessionPopup.VerticalOffset = 60;
         PlaceholderPopup.HorizontalOffset = Math.Max(8, (width - 480) / 2);
         PlaceholderPopup.VerticalOffset = Math.Max(76, (height - 320) / 2);
+        ShortcutsPopup.HorizontalOffset = Math.Max(8, (width - 520) / 2);
+        ShortcutsPopup.VerticalOffset = Math.Max(70, (height - 430) / 2);
         FileTransferPopup.HorizontalOffset = Math.Max(8, (width - 580) / 2);
         FileTransferPopup.VerticalOffset = Math.Max(70, (height - 520) / 2);
         PortMapPopup.HorizontalOffset = Math.Max(8, (width - 620) / 2);
@@ -340,4 +435,178 @@ public partial class RemoteWindow : Window
             }
         }
     }
+
+    // ===== 原生视频子窗口输入捕获（信道 2） =====
+
+    private void InstallInputHook()
+    {
+        if (_videoHwnd == IntPtr.Zero || _inputHooked)
+        {
+            return;
+        }
+        _childWndProc = VideoChildWndProc;
+        IntPtr old = SetWindowLongPtr(_videoHwnd, GwlWndProc, Marshal.GetFunctionPointerForDelegate(_childWndProc));
+        if (old != IntPtr.Zero)
+        {
+            _oldChildWndProc = old;
+            _inputHooked = true;
+        }
+    }
+
+    private IntPtr VideoChildWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        RemoteViewModel? vm = _vm;
+        switch (msg)
+        {
+            case WmMouseMove:
+                if (vm is not null && vm.CanSendInput && TryGetNormalizedPoint(hWnd, lParam, out int moveX, out int moveY))
+                {
+                    vm.OnRemoteMouseMove(moveX, moveY);
+                    return IntPtr.Zero;
+                }
+                break;
+
+            case WmLeftButtonDown:
+            case WmRightButtonDown:
+            case WmMiddleButtonDown:
+            case WmXButtonDown:
+                SetFocus(hWnd);
+                if (vm is not null && vm.CanSendInput && TryGetNormalizedPoint(hWnd, lParam, out int downX, out int downY))
+                {
+                    InputMouseButton button = ResolveMouseButton(msg, wParam);
+                    SetCapture(hWnd);
+                    vm.OnRemoteMouseButton(button, down: true, downX, downY);
+                    return IntPtr.Zero;
+                }
+                break;
+
+            case WmLeftButtonUp:
+            case WmRightButtonUp:
+            case WmMiddleButtonUp:
+            case WmXButtonUp:
+                if (vm is not null && vm.CanSendInput && TryGetNormalizedPoint(hWnd, lParam, out int upX, out int upY))
+                {
+                    InputMouseButton button = ResolveMouseButton(msg, wParam);
+                    vm.OnRemoteMouseButton(button, down: false, upX, upY);
+                }
+                ReleaseCapture();
+                if (vm is not null && vm.CanSendInput)
+                {
+                    return IntPtr.Zero;
+                }
+                break;
+
+            case WmMouseWheel:
+                if (vm is not null && vm.CanSendInput && TryGetNormalizedWheelPoint(hWnd, lParam, out int wheelX, out int wheelY))
+                {
+                    int delta = unchecked((short)((wParam.ToInt64() >> 16) & 0xFFFF));
+                    vm.OnRemoteMouseWheel(delta, wheelX, wheelY);
+                    return IntPtr.Zero;
+                }
+                break;
+
+            case WmKeyDown:
+            case WmSysKeyDown:
+            case WmKeyUp:
+            case WmSysKeyUp:
+                if (vm is not null)
+                {
+                    bool down = msg is WmKeyDown or WmSysKeyDown;
+                    ushort vk = (ushort)(wParam.ToInt64() & 0xFFFF);
+                    // 本机全屏快捷键 Ctrl+Alt+F（不转发到被控端）。
+                    if (down && vk == VkF && IsKeyDown(VkControl) && IsKeyDown(VkMenu))
+                    {
+                        vm.ToggleFullscreenCommand.Execute(null);
+                        return IntPtr.Zero;
+                    }
+                    if (vm.CanSendInput)
+                    {
+                        long lp = lParam.ToInt64();
+                        ushort scan = (ushort)((lp >> 16) & 0xFF);
+                        bool extended = ((lp >> 24) & 1) != 0 || InputKeyMap.IsExtendedVirtualKey(vk);
+                        vm.OnRemoteKey(down, vk, scan, extended);
+                        return IntPtr.Zero;
+                    }
+                }
+                break;
+
+            case WmKillFocus:
+                vm?.ReleaseInput();
+                ReleaseCapture();
+                break;
+        }
+        return CallWindowProcW(_oldChildWndProc, hWnd, msg, wParam, lParam);
+    }
+
+    private static InputMouseButton ResolveMouseButton(uint msg, IntPtr wParam)
+    {
+        return msg switch
+        {
+            WmLeftButtonDown or WmLeftButtonUp => InputMouseButton.Left,
+            WmRightButtonDown or WmRightButtonUp => InputMouseButton.Right,
+            WmMiddleButtonDown or WmMiddleButtonUp => InputMouseButton.Middle,
+            _ => ((wParam.ToInt64() >> 16) & 0xFFFF) == 2 ? InputMouseButton.X2 : InputMouseButton.X1,
+        };
+    }
+
+    private static bool TryGetNormalizedPoint(IntPtr hwnd, IntPtr lParam, out int nx, out int ny)
+    {
+        nx = ny = 0;
+        if (!GetClientRect(hwnd, out RectStruct rect))
+        {
+            return false;
+        }
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0)
+        {
+            return false;
+        }
+        long lp = lParam.ToInt64();
+        int x = unchecked((short)(lp & 0xFFFF));
+        int y = unchecked((short)((lp >> 16) & 0xFFFF));
+        nx = NormalizeTo65535(x, width);
+        ny = NormalizeTo65535(y, height);
+        return true;
+    }
+
+    private static bool TryGetNormalizedWheelPoint(IntPtr hwnd, IntPtr lParam, out int nx, out int ny)
+    {
+        nx = ny = 0;
+        long lp = lParam.ToInt64();
+        var point = new PointStruct
+        {
+            X = unchecked((short)(lp & 0xFFFF)),
+            Y = unchecked((short)((lp >> 16) & 0xFFFF)),
+        };
+        if (!ScreenToClient(hwnd, ref point))
+        {
+            return false;
+        }
+        if (!GetClientRect(hwnd, out RectStruct rect))
+        {
+            return false;
+        }
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0)
+        {
+            return false;
+        }
+        nx = NormalizeTo65535(point.X, width);
+        ny = NormalizeTo65535(point.Y, height);
+        return true;
+    }
+
+    private static int NormalizeTo65535(int value, int size)
+    {
+        if (size <= 1)
+        {
+            return 0;
+        }
+        double clamped = Math.Clamp(value, 0, size - 1);
+        return (int)Math.Round(clamped * 65535.0 / (size - 1));
+    }
+
+    private static bool IsKeyDown(int virtualKey) => (GetKeyState(virtualKey) & 0x8000) != 0;
 }

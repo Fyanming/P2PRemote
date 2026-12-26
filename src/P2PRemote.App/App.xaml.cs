@@ -142,6 +142,11 @@ public partial class App : Application
             remoteVm.ToggleFullscreenCommand.Execute(null);
             remoteVm.SetViewModeCommand.Execute(null);
             remoteVm.SetControlModeCommand.Execute(null);
+            remoteVm.TogglePauseControlCommand.Execute(null);
+            remoteVm.ConfigureShortcutsCommand.Execute(null);
+            remoteVm.CloseShortcutsCommand.Execute(null);
+            remoteVm.SendShortcuts = false;
+            remoteVm.SendShortcuts = true;
             remoteVm.OpenTerminalCommand.Execute(null);
             remoteVm.ClosePlaceholderCommand.Execute(null);
             remoteVm.OpenPortMapCommand.Execute(null);

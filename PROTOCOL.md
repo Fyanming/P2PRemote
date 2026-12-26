@@ -1,6 +1,6 @@
 # P2PRemote 客户端 mux 信道与功能协议
 
-本文档描述 ARQ 连接上的 mux 信道分配及 3 个功能信道的应用层协议（剪贴板、文件传输、端口映射）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
+本文档描述 ARQ 连接上的 mux 信道分配及 4 个功能信道的应用层协议（剪贴板、文件传输、端口映射、输入）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
 
 底层 ARQ 提供按信道独立序号、可靠有序、自动分片/重传/去重；应用层消息大小不超过 32 MiB。同一信道上并发发送时，`ArqConnection.SendMessageAsync` 按信道串行化整条消息，避免分片交错。
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | 0 | Control（JSON 控制消息） | 已实现 |
 | 1 | Video（H.264 Annex-B / 合成帧） | 已实现 |
-| 2 | Input（输入事件） | 协议定义，注入待后续 |
+| 2 | Input（输入事件） | 已实现（InputChannel / InputController / SendInput 注入） |
 | 3 | Clipboard（剪贴板同步） | 已实现 |
 | 4 | Terminal / AgentExec | 预留（WPF 占位 TODO） |
 | 5 | FileTransfer（文件传输） | 已实现 |
@@ -121,8 +121,45 @@ magic(2)="CL" | version(1)=1 | type(1) | flags(1) | clipboardId(16, Guid bytes)
 - 流打开失败码：`mapping_not_found, mapping_disabled, stream_limit, session_stream_limit, mapping_stream_limit, protocol_error, connect_timeout, connect_failed`。
 - EOF 使用半关闭传播，错误/停用/删除主动发 `stream_close`；发送窗口由对端消费额度驱动，目标写阻塞会反压到本地 TCP 读取。
 
-## 5. 预留/未实现
+## 5. 输入协议（信道 2）
+
+实现：`P2PRemote.Session.Input`（`InputEvent`、`InputChannel`、`InputSender`、`InputController`、`InputHostSession`、`IInputInjector`）与 `P2PRemote.Media.Windows.SendInputInjector`。
+
+### 5.1 消息格式
+
+每条消息严格 **20 字节**（无额外头，ARQ 负责可靠有序分片/重组）：
+
+```
+type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel(int32 LE) | key(uint32 LE)
+```
+
+| 字段 | 说明 |
+|---|---|
+| type | 1=MouseMove、2=MouseButton、3=MouseWheel、4=KeyDown、5=KeyUp |
+| button | MouseButton 事件：1=左、2=右、3=中、4=X1、5=X2 |
+| flags | bit0=ButtonDown（MouseButton 按下，清零为抬起）、bit1=VirtualDesktop（坐标覆盖整个虚拟桌面，多显示器）、bit2=ExtendedKey（扩展扫描码）；其余位拒绝 |
+| x/y | 归一化绝对坐标 [0, 65535]；flags 含 VirtualDesktop 时覆盖虚拟桌面（多显示器），否则覆盖主屏，对应 Win32 `MOUSEEVENTF_ABSOLUTE` / `MOUSEEVENTF_VIRTUALDESK` |
+| wheel | 滚轮增量（非 0，绝对值 ≤ 12000，单位同 `WHEEL_DELTA=120`） |
+| key | 低 16 位扫描码、高 16 位虚拟键码（两者至少一个非 0）；`InputEvent.PackKey(scan, vk)` |
+
+### 5.2 边界校验与传输行为
+
+- 接收端要求消息长度恰为 20 字节且字段合法；长度/类型/按键/坐标/滚轮/标志位非法一律按 `InvalidDataException` 丢弃并计数，不中断会话。
+- 控制端 `InputSender`：非阻塞投递、单后台发送循环；连续 `MouseMove` 合并为最新位置并按约 8ms（125Hz）限速；按键/按键抬起/滚轮/鼠标按键会先刷出待发移动以保持顺序；极端背压（队列 512）丢最旧事件并计数。
+- 控制端 `InputController` 闸门：仅「控制模式 + 已连接 + 未暂停」发送事件；切到仅观看、暂停控制、焦点丢失、断开时自动释放所有已按下的键与鼠标键（发送对应 KeyUp/MouseButton up）。`AllowShortcuts` 关闭时不转发 Ctrl/Alt/Win 修饰键及其组合，Shift 与普通字符仍可输入。
+- 被控端 `InputHostSession`：支持权限开关（`Enabled`）、暂停（`Paused`）、每秒事件上限（默认 4000）；日志只记录状态与计数，不记录按键内容或坐标明细。
+
+### 5.3 被控端注入（Windows）
+
+- `SendInputInjector` 仅允许在交互式桌面会话使用：进程不在 Session 0、`Environment.UserInteractive`、窗口站可见且可打开输入桌面（`OpenInputDesktop`）；否则 `IsAvailable=false` 并拒绝注入。
+- 鼠标：绝对坐标 + `MOUSEEVENTF_MOVE|ABSOLUTE`（按标志追加 `VIRTUALDESK`）；按键/滚轮前如光标不在事件坐标先移动到该位置；左/右/中/X1/X2 与滚轮分别映射对应 `MOUSEEVENTF_*`。
+- 键盘：有扫描码时用 `KEYEVENTF_SCANCODE`（扩展键追加 `KEYEVENTF_EXTENDEDKEY`），无扫描码时用虚拟键码；KeyUp 追加 `KEYEVENTF_KEYUP`。真实被控端按当前输入法（IME）处理按键（与物理键盘一致）。
+- 权限校验失败、系统拒绝或 `SendInput` 返回失败时返回错误（仅含 Win32 错误码/消息），由主机计数并限频记录。
+- 控制端 WPF 在原生视频子窗口上捕获鼠标/键盘/滚轮并映射为归一化坐标；控制/观看切换、暂停控制、焦点丢失释放与快捷键说明已接线。
+
+## 6. 预留/未实现
 
 - 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
 - 信道 6 音频：保留编号。
 - 剪贴板/文件传输/端口映射的被控端宿主（Agent）不在 WPF 控制端内；WPF 控制端已接线三功能面板与设置策略。
+- Host Agent 当前仅提供最小入口（`P2PRemote.Client agent` / `--agent` / `--service`：承载视频与输入注入）；完整常驻 Host Agent、多信道宿主整合与双机端到端联调另行安排。
