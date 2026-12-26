@@ -1,46 +1,59 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Session.Relay;
 
 /// <summary>
-/// 中继链路：把 ARQ 的每个 UDP 数据报再包一层 20 字节中继头，发给中继服务器 8.163.29.60:63187，
-/// 由服务端按 16 字节 sessionId 转发给对端。打洞失败或超时后自动使用该链路，ARQ 语义完全不变。
+/// 中继链路（8.163.29.60 UDP 63187，内部 3479 经 frp 映射）。
 ///
-/// 注意：服务端源码未入库，中继封装格式为假设协议（magic "RL" + version + type + 16 字节 sessionId），
-/// 尚未与线上中继联调。
+/// 服务端真实协议（二进制帧，首字节区分类型）：
+/// - 注册/保活: 0x01 + JSON {"session":"...","device":"..."}
+///   服务端回 0x03 + JSON {"ok":true,"ready":1|2,"initiator":bool}（按 session 两侧登记顺序分 a/b 侧）
+/// - 数据: 0x02 + [2 字节大端 session 长度][session UTF-8][原始 payload]
+///   服务端仅在两侧都已登记时转发给对端，转发出去的是原始 payload（不带任何头）。
+/// session 由打洞服务在 punch/incoming 中生成（32 位十六进制），两侧必须一致。
 /// </summary>
 public sealed class RelayDatagramLink : IDatagramLink
 {
-    private const byte Magic0 = (byte)'R';
-    private const byte Magic1 = (byte)'L';
-    private const byte Version = 1;
-    private const byte TypeBind = 1;
-    private const byte TypeData = 2;
-    private const int HeaderSize = 20; // magic(2)+ver(1)+type(1)+sessionId(16)
+    private const byte TypeRegister = 0x01;
+    private const byte TypeData = 0x02;
+    private const byte TypeStatus = 0x03;
 
     private readonly IDatagramLink _inner;
     private readonly IPEndPoint _relayEndPoint;
-    private readonly Guid _sessionId;
+    private readonly byte[] _sessionBytes;
+    private readonly byte[] _registerPacket;
     private readonly Channel<ReceivedDatagram> _incoming = Channel.CreateUnbounded<ReceivedDatagram>(
         new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
     private readonly CancellationTokenSource _cts = new();
+    private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Task _pumpTask;
-    private readonly Task _keepAliveTask;
+    private readonly Task _registerTask;
     private readonly bool _ownsInner;
     private int _disposed;
 
-    public RelayDatagramLink(IDatagramLink inner, IPEndPoint relayEndPoint, Guid sessionId, bool ownsInner = true)
+    public RelayDatagramLink(IDatagramLink inner, IPEndPoint relayEndPoint, string sessionId, string deviceId, bool ownsInner = true)
     {
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            throw new ArgumentException("sessionId 不能为空", nameof(sessionId));
+        }
         _inner = inner;
         _relayEndPoint = relayEndPoint;
-        _sessionId = sessionId;
+        _sessionBytes = Encoding.UTF8.GetBytes(sessionId);
+        if (_sessionBytes.Length > ushort.MaxValue)
+        {
+            throw new ArgumentException("sessionId 过长", nameof(sessionId));
+        }
         _ownsInner = ownsInner;
+        _registerPacket = BuildRegisterPacket(sessionId, deviceId);
         _inner.RemoteEndPoint = relayEndPoint;
         _pumpTask = Task.Run(PumpIncomingAsync);
-        _keepAliveTask = Task.Run(KeepAliveAsync);
+        _registerTask = Task.Run(RegisterLoopAsync);
     }
 
     public EndPoint? LocalEndPoint => _inner.LocalEndPoint;
@@ -54,21 +67,53 @@ public sealed class RelayDatagramLink : IDatagramLink
 
     public ChannelReader<ReceivedDatagram> Incoming => _incoming.Reader;
 
+    /// <summary>服务端确认两侧均已登记（ready=2）后完成。</summary>
+    public Task Ready => _ready.Task;
+
+    /// <summary>服务端分配的侧别（true=a 侧/initiator）；收到状态响应前为 null。</summary>
+    public bool? IsInitiatorSide { get; private set; }
+
+    public async Task WaitReadyAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        try
+        {
+            await _ready.Task.WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("等待中继会话就绪超时");
+        }
+    }
+
     public async ValueTask SendAsync(ReadOnlyMemory<byte> datagram, CancellationToken ct = default)
     {
-        byte[] wrapped = Wrap(TypeData, datagram.Span);
+        byte[] wrapped = WrapData(datagram.Span);
         await _inner.SendAsync(wrapped, ct).ConfigureAwait(false);
     }
 
-    private byte[] Wrap(byte type, ReadOnlySpan<byte> payload)
+    private static byte[] BuildRegisterPacket(string sessionId, string deviceId)
     {
-        var packet = new byte[HeaderSize + payload.Length];
-        packet[0] = Magic0;
-        packet[1] = Magic1;
-        packet[2] = Version;
-        packet[3] = type;
-        _sessionId.TryWriteBytes(packet.AsSpan(4, 16));
-        payload.CopyTo(packet.AsSpan(HeaderSize));
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>
+        {
+            ["session"] = sessionId,
+            ["device"] = deviceId,
+        });
+        var packet = new byte[1 + json.Length];
+        packet[0] = TypeRegister;
+        json.CopyTo(packet, 1);
+        return packet;
+    }
+
+    private byte[] WrapData(ReadOnlySpan<byte> payload)
+    {
+        int packetSize = 1 + 2 + _sessionBytes.Length + payload.Length;
+        var packet = new byte[packetSize];
+        packet[0] = TypeData;
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(1, 2), (ushort)_sessionBytes.Length);
+        _sessionBytes.CopyTo(packet.AsSpan(3));
+        payload.CopyTo(packet.AsSpan(3 + _sessionBytes.Length));
         return packet;
     }
 
@@ -78,20 +123,17 @@ public sealed class RelayDatagramLink : IDatagramLink
         {
             await foreach (var dg in _inner.Incoming.ReadAllAsync(_cts.Token).ConfigureAwait(false))
             {
-                var span = dg.Data.Span;
-                if (span.Length < HeaderSize || span[0] != Magic0 || span[1] != Magic1 || span[2] != Version)
+                if (dg.Data.Length >= 2 && dg.Data.Span[0] == TypeStatus &&
+                    TryParseStatus(dg.Data[1..], out bool ok, out int ready, out bool initiator))
                 {
+                    IsInitiatorSide = initiator;
+                    if (ok && ready >= 2)
+                    {
+                        _ready.TrySetResult(true);
+                    }
                     continue;
                 }
-                if (!span.Slice(4, 16).SequenceEqual(_sessionId.ToByteArray()))
-                {
-                    continue;
-                }
-                if (span[3] != TypeData)
-                {
-                    continue;
-                }
-                byte[] payload = span[HeaderSize..].ToArray();
+                byte[] payload = dg.Data.ToArray();
                 _incoming.Writer.TryWrite(new ReceivedDatagram(payload, _relayEndPoint));
             }
         }
@@ -107,15 +149,52 @@ public sealed class RelayDatagramLink : IDatagramLink
         }
     }
 
-    private async Task KeepAliveAsync()
+    private static bool TryParseStatus(ReadOnlyMemory<byte> json, out bool ok, out int ready, out bool initiator)
     {
-        byte[] bind = Wrap(TypeBind, ReadOnlySpan<byte>.Empty);
+        ok = false;
+        ready = 0;
+        initiator = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            if (!root.TryGetProperty("ok", out var okEl) ||
+                (okEl.ValueKind != JsonValueKind.True && okEl.ValueKind != JsonValueKind.False))
+            {
+                return false;
+            }
+            ok = okEl.GetBoolean();
+            if (root.TryGetProperty("ready", out var readyEl) && readyEl.TryGetInt32(out int r))
+            {
+                ready = r;
+            }
+            if (root.TryGetProperty("initiator", out var initEl) &&
+                (initEl.ValueKind == JsonValueKind.True || initEl.ValueKind == JsonValueKind.False))
+            {
+                initiator = initEl.GetBoolean();
+            }
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private async Task RegisterLoopAsync()
+    {
         try
         {
             while (!_cts.IsCancellationRequested)
             {
-                await _inner.SendAsync(bind, _cts.Token).ConfigureAwait(false);
-                await Task.Delay(10_000, _cts.Token).ConfigureAwait(false);
+                await _inner.SendAsync(_registerPacket, _cts.Token).ConfigureAwait(false);
+                // 未就绪时快速重试，避免两侧先后登记时等待过久；就绪后每 10 秒刷新一次保活（服务端空闲超时 120 秒）。
+                int delayMs = _ready.Task.IsCompletedSuccessfully ? 10_000 : 500;
+                await Task.Delay(delayMs, _cts.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -133,25 +212,22 @@ public sealed class RelayDatagramLink : IDatagramLink
             return;
         }
         _cts.Cancel();
-        try
+        foreach (var task in new[] { _pumpTask, _registerTask })
         {
-            await _pumpTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-        }
-        catch
-        {
-        }
-        try
-        {
-            await _keepAliveTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
-        }
-        catch
-        {
+            try
+            {
+                await task.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
         }
         if (_ownsInner)
         {
             await _inner.DisposeAsync().ConfigureAwait(false);
         }
         _incoming.Writer.TryComplete();
+        _ready.TrySetCanceled();
         _cts.Dispose();
     }
 }

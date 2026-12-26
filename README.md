@@ -54,8 +54,11 @@ P2PRemote.sln
 │   └── P2PRemote.Client/           Windows 可执行程序（net10.0-windows，win-x64 自包含）
 │       └── Program.cs              probe / capture-test / vp-test / loopback 命令
 └── tests/
-    └── P2PRemote.SelfTest/         跨平台自测控制台（net10.0）
-        └── Program.cs              M1/协议/中继/丢包/合成 M2c 回环测试
+    ├── P2PRemote.SelfTest/         跨平台自测控制台（net10.0）
+    │   └── Program.cs              M1/协议/中继/丢包/合成 M2c 回环测试
+    └── P2PRemote.ProtocolIT/       服务端协议联调工具（Auth/Punch/Relay，net10.0）
+        ├── Program.cs              mock-server / auth / punch-check / host / guest 命令
+        └── MockServers.cs          与线上 Node.js 服务端行为一致的本地协议桩
 ```
 
 ### 视频管线
@@ -124,16 +127,37 @@ P2PRemote.sln
 
 ---
 
-## 3. 服务端对接（仅编译验证，协议为假设，需联调）
+## 3. 服务端协议对接（已按线上真实行为校准并完成联调）
 
-服务端源码未入库；以下客户端代码按项目档案中的端口、职责和流程实现，**消息字段是推断的假设协议，尚未与线上服务联调**：
+服务端源码未入库。本次通过 SSH 读取线上实际运行的服务端源码（8.163.29.60 的 `C:\p2p-relay\auth-server.js`、`relay-server.js`，47.114.87.165 的 `C:\p2p-punch\punch-server.js`）并直接请求公网端点校验，发现早期基于档案推断的客户端协议与实际行为存在多处出入，已全部按真实行为修正。
 
-- `AuthClient`（TCP `8.163.29.60:10163`）：一行一个 JSON 的 `register` / `login` / `devices` / `claim_device` 请求响应。
-- `PunchClient`（UDP `47.114.87.165:3478`）：`register`（返回 `observed` 与 `relay`）、`heartbeat`（10s）、`punch`（目标设备 + sessionId，返回对端地址或 `relay` 兜底）、`PPRB` 二进制探测包（8 字节会话标签）。
-- `RelayDatagramLink`（UDP `8.163.29.60:63187`）：在 ARQ 数据报外再包 20 字节头（`"RL" + ver + type + 16 字节 sessionId`），`Bind` 每 10s 保活，`Data` 由服务端按 sessionId 转发。
-- `ConnectionNegotiator`：同一 UDP socket 完成登记→打洞指令→探测→成功直连 ARQ；探测失败或服务端下发中继地址则自动套 `RelayDatagramLink` 后建立 ARQ。
+### 3.1 差异清单（早期假设 → 线上真实行为）
 
-联调时若线上字段/封装不一致，只需调整 `Auth/AuthClient.cs`、`Punch/PunchClient.cs`、`Relay/RelayDatagramLink.cs` 中对应的序列化部分。
+| 项目 | 早期假设/档案 | 线上真实行为 |
+|---|---|---|
+| 认证服务传输 | 原始 TCP 10163 上一行一个 JSON 请求/响应 | HTTP JSON API，公网 TCP 10163（frp 映射到内网 8080） |
+| 认证接口 | `type: register/login/devices/claim_device` | `POST /api/register`、`POST /api/login`、`POST /api/device`（创建并绑定新设备）、`GET /api/device`（设备列表）、`POST /api/device/verify`、`POST /api/verify` |
+| 认证字段 | `username/password/deviceName`，token 放 JSON body | `username/password`；登录后 token 放 `Authorization: Bearer <token>`；无 `deviceName` |
+| 设备申领 | `claim_device(token, deviceId, name)`，设备带 `name/online/platform/lastSeen` | 服务端生成 9 位 `device_id` + 48 位 hex `device_secret`；`device_secret` 仅创建时返回一次；无设备名/在线信息；无认领已有设备接口；登录/列表仅返回 `{device_id, created}` |
+| 设备凭证用途 | 打洞用账号 token | 打洞只校验 `device_id + device_secret`（PunchServer 回调 Auth `/api/device/verify`）；token 不用于打洞/中继 |
+| 打洞消息字段 | `deviceId/token/targetDeviceId/sessionId`，snake/camel 混用 | 全部 snake_case：`device_id/device_secret/dst_id` 等；`register` 传 `device_id/device_secret`，`heartbeat` 只传 `device_id`，连接请求是 `type:"connect", device_id, dst_id` |
+| 打洞注册响应 | `{type:"registered", observed:"ip:port"[, relay:{host,port}]}` | `{type:"registered", your_ip, your_port}`；不附带 relay |
+| 打洞连接指令 | 客户端指定 `sessionId`；`type:"punch"/"peer"` 返回对端 `address`；单独 `type:"relay"` 兜底 | 服务端生成 32 位 hex `session`；发起方收 `type:"punch"`、被控方收 `type:"incoming"`，字段均为 `session, same_owner, peer_ip, peer_port, relay_host, relay_port, initiator`；无单独 relay 兜底消息，中继地址随指令下发，由客户端探测/直连失败后自行回退；错误为 `type:"error", error` |
+| 打洞心跳 | 10s，响应被忽略 | 服务端 30s 无心跳判定离线；`heartbeat_ack` 含 `online_devices`，未知设备时带 `need_register:true`（客户端自动重注册） |
+| 打洞探测 | `PPRB + 8 字节标签` | 服务端不参与探测，该格式仅为客户端间约定；保留并补齐超时退出与双向/非对称回退 |
+| 中继帧格式 | 20 字节头 `"RL"+ver+type+16 字节二进制 sessionId`，收发都带头 | 首字节区分类型：`0x01+JSON {session,device}` 注册/保活 → `0x03+JSON {ok,ready,initiator}`；`0x02 + u16 BE session 长度 + session UTF-8 + payload` 发数据；服务端转发给对端的是**原始 payload（无任何头）**；两侧均登记（ready=2）后才转发 |
+| 中继 session | 本地 `sessionId` 哈希成 Guid | 使用打洞服务下发的 session 字符串（32 位 hex），两侧一致；服务端按登记顺序分 a/b 侧，空闲 120s 清理，靠重新 `0x01` 注册保活 |
+| 端口/ftp 映射 | 仅知公网端口 | 公网端口与档案一致：Auth TCP 10163、Punch UDP 3478、Relay UDP 63187；实际内网为 Auth 8080、Relay 3479，经 frp 映射（Punch 直连 3478） |
+
+### 3.2 客户端校准实现
+
+- `AuthClient`（`Auth/AuthClient.cs`）：`HttpClient` 实现 HTTP JSON API，Bearer token 放请求头；`CreateDeviceAsync(token)` 替代原 `ClaimDeviceAsync`；`DeviceInfo` 仅保留 `device_id/created`。
+- `PunchClient`（`Punch/PunchClient.cs`）：按真实字段/流程实现注册、心跳（含 `need_register` 自动重注册）、`connect`→`punch/incoming` 解析、服务端 session 传递、`type:error` 异常上报；修复探测超时死循环（原先 `Task.WhenAny` 未检查取消导致不可达对端时永不回退）。
+- `RelayDatagramLink`（`Relay/RelayDatagramLink.cs`）：按 `0x01/0x02/0x03` 帧协议实现；提供 `WaitReadyAsync` 等待 ready=2；按 10s 重新注册保活；转发 payload 不带额外头。
+- `ConnectionNegotiator`：
+  - 使用服务端生成的 session，不再本地计算 sessionId；
+  - 打洞探测成功后仍需在 3s 内完成直连 ARQ 握手，否则回退中继（解决跨网络实测中出现的“单向可达导致一侧直连、一侧中继”死锁）；
+  - 回退中继时改用独立的新 UDP socket，避免对端仍在重试的直连 ARQ 包打到旧 socket 上被中继链路误当 payload 接收。
 
 ---
 
@@ -169,6 +193,31 @@ dotnet run --project tests/P2PRemote.SelfTest -c Release
 8. 合成视频管线回环（无丢包 20 帧 / 3% 丢包 + 乱序 + 重复 25 帧）：`RemoteSessionHost → 信道 1 → RemoteSessionController`，逐帧校验 NV12 像素与帧头，断言解码错误 0、帧序完整。
 
 当前环境实测结果：全部 10 项 PASS（详见最后一次运行输出）。
+
+### 4.2.1 服务端协议联调工具（`tests/P2PRemote.ProtocolIT`）
+
+本地 Linux 协议级双进程联调（先启动与线上行为一致的协议桩，再分别启动 host/guest 两个进程，交换 20KB ARQ 消息并校验摘要）：
+
+```bash
+# 1) 本地协议桩（可选 --direct-fail 双方探测不可达；--asymmetric-probe 仅发起方探测不可达）
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- mock-server
+
+# 2) Auth 全流程（注册/重复注册/错误密码/登录/申请设备/设备列表）
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- auth --auth 127.0.0.1:<port>
+
+# 3) 打洞注册/心跳/离线目标错误
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- punch-check \
+  --punch 127.0.0.1:<port> --relay 127.0.0.1:<port> --device-id <id> --device-secret <secret>
+
+# 4) 双进程连接（host 为被控方/接收入口，guest 为发起方）
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- host \
+  --punch 127.0.0.1:<port> --relay 127.0.0.1:<port> --device-id <hostId> --device-secret <hostSecret> [--relay-only]
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- guest \
+  --punch 127.0.0.1:<port> --relay 127.0.0.1:<port> --device-id <guestId> --device-secret <guestSecret> \
+  --target <hostId> [--relay-only]
+```
+
+本地验证覆盖：Auth 10 项、Punch 注册/错误凭证/离线目标/心跳 4 项、打洞直连双进程、强制中继双进程、双方探测失败回退中继、非对称探测（一侧探测成功但直连握手超时）回退中继，结果见 4.6。
 
 ### 4.3 Windows 本机验证步骤（需在 Windows 交互桌面会话中执行）
 
@@ -217,7 +266,8 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 | P2PRemote.Transport（ARQ/mux/UDP/中继封装） | ✅ | ✅ SelfTest 全部通过 | ✅ SelfTest 全部通过（Windows 10.0.26200 / .NET 10.0.14） |
 | P2PRemote.Video（帧协议/AnnexB/合成编解码） | ✅ | ✅ SelfTest 全部通过 | ✅ SelfTest 全部通过 |
 | P2PRemote.Session（Host/Controller/控制/视频信道） | ✅ | ✅ 合成管线回环通过 | ✅ 真实桌面回环通过（见 4.5） |
-| P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ❌ 未运行（协议假设） | ⚠️ 未联调（本次只做本机回环验证） |
+| P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ✅ ProtocolIT 本地协议桩+双进程全部通过 | ✅ 公网端点 Auth/Punch/Relay 联调通过（见 4.6） |
+| P2PRemote.ProtocolIT（协议联调工具） | ✅ | ✅ 本地 6 类场景全部通过 | ✅ 已发布 win-x64 自包含并在两台 Windows 服务器完成公网联调（见 4.6） |
 | DXGI Desktop Duplication 抓屏 | ✅ 编译通过 | ❌ 无法运行 | ✅ 交互 Session 1：2560x1600，60 帧/1664ms ≈ 36 fps；Session 0 无输出（不可用） |
 | D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ✅ `vp-test` 合成图校验通过；真实桌面首帧 NV12 亮度均值 43.3（非黑屏） |
 | MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ Intel QSV MFT 可枚举，但运行时报 `E_UNEXPECTED (0x8000FFFF)`（DXGI 表面输入与系统内存输入均失败）→ **自动回退软件 `H264 Encoder MFT` 成功** |
@@ -245,7 +295,37 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 结论与边界：
 
 - **已验证**：交互桌面下 DXGI Desktop Duplication 可用（2560x1600，36 fps 抓屏）；GPU BGRA→NV12 与 NV12→BGRA 转换正确；真实桌面帧经 H.264 软编 → ARQ 信道 1 → H.264 软解 → D3D11 渲染窗口完整闭环，无解码错误；MFT 硬件编码/解码初始化或运行失败时自动回退软件路径工作正常；Win32 预览窗口可见并呈现实时回环画面。
-- **未验证 / 受限**：该服务器 2 核 CPU + 旧版 Intel HD 6000 驱动下 2560x1600 软件编解码仅约 **10~16 fps**（4K60 与硬编吞吐未验证）；Intel QSV 硬编 MFT 虽被枚举但运行时 `E_UNEXPECTED`，硬件 H.264 解码 MFT 不存在，因此**硬件编解码成功路径需在具备可用硬件 MFT 的 Windows 机器上复验**；SSH/服务（Session 0）无法访问 DXGI，部署为服务形态时需额外处理交互会话/驱动支持；Auth/Punch/Relay 服务端协议仍未联调。
+- **未验证 / 受限**：该服务器 2 核 CPU + 旧版 Intel HD 6000 驱动下 2560x1600 软件编解码仅约 **10~16 fps**（4K60 与硬编吞吐未验证）；Intel QSV 硬编 MFT 虽被枚举但运行时 `E_UNEXPECTED`，硬件 H.264 解码 MFT 不存在，因此**硬件编解码成功路径需在具备可用硬件 MFT 的 Windows 机器上复验**；SSH/服务（Session 0）无法访问 DXGI，部署为服务形态时需额外处理交互会话/驱动支持。
+
+### 4.6 服务端协议联调记录（2026-12-26）
+
+联调环境与限制：当前 Linux 沙箱出站 TCP 仅能经本地 HTTP CONNECT 代理访问、出站 UDP 被阻断，因此 Auth 在 Linux 侧经代理验证；Punch/Relay 在 Windows 服务器上直接访问公网端点验证（中继服务器 8.163.29.60，打洞服务器 47.114.87.165；测试临时文件已清理，测试账号/设备为本次通过 Auth API 创建的测试数据）。本地双进程使用 `ProtocolIT mock-server` 协议桩。所有消息与真实服务端源码/响应逐项核对，DXGI/编解码不在本次范围。
+
+| 联调项 | 端点/环境 | 结果 | 证据/备注 |
+|---|---|---|---|
+| Auth 注册/重复注册/错误密码/登录 token/申请设备×2/设备列表/隐私鉴权 | Linux 代理 → 8.163.29.60:10163 | ✅ 10/10 通过 | `AUTH_RESULT PASS` |
+| Auth 同一套用例 | 中继服务器直连 → 8.163.29.60:10163 | ✅ 10/10 通过 | `AUTH_RESULT PASS` |
+| Auth 同一套用例 | 打洞服务器直连 → 8.163.29.60:10163 | ✅ 10/10 通过 | `AUTH_RESULT PASS` |
+| Punch 错误凭证被拒 / 注册返回 NAT 映射 / 离线目标报错 / 心跳 `heartbeat_ack` | 中继服务器 → 47.114.87.165:3478 | ✅ 通过 | 观察到公网映射 `39.186.45.20:7504`（本地端口 61891，确认经过 NAT），`online_devices=1` |
+| Punch 注册→connect→punch/incoming→PPRB 探测→直连 ARQ 收发 20KB（同机同 NAT 双进程） | 中继服务器 → 公网 Punch | ✅ 通过 | `path=direct`，公网端点 `39.186.45.20:7530/7536` |
+| 强制中继双进程（服务端生成 session + 真实中继 UDP 63187，同机经 frp 回环） | 中继服务器（同一主机双进程） | ⚠️ 不稳定：6 次 4 通过 2 失败 | 失败现象：host 等待载荷超时（OperationCanceledException）/ guest 连接被关闭；重试即通过。初步判断：同机双进程经 frp UDP 回环/同源 NAT 映射的瞬时问题（跨网络同项 6/6 稳定通过），未定位到客户端协议字段问题，未完全根因定位 |
+| 跨网络自动路径（host 在中继服务器 NAT 39.186.45.20 ↔ guest 在打洞服务器 47.114.87.165） | 公网 Punch + 探测 + ARQ / 自动回退中继 | ✅ 通过 | 修复非对称回退后连续 8 次全部通过：5 次 `path=direct`（跨公网直连 ARQ 20KB 校验通过），3 次 `path=relay`（探测/直连失败自动回退中继并完成 ARQ） |
+| 跨网络强制中继（同上两机，session 由真实 Punch 下发，经 8.163.29.60:63187） | 公网 Punch + Relay | ✅ 6/6 通过 | 连续 6 次 `path=relay`，中继注册 ready=2、双向 ARQ 20KB 校验通过 |
+| 本地协议桩 Auth / Punch-check / 直连 / 强制中继 / 双方探测失败回退 / 非对称探测回退 | Linux 本地协议桩 + 双进程 | ✅ 全部通过 | 非对称场景：host 探测失败回退中继，guest 探测成功但 3s 直连握手超时后改新 socket 登记中继，两侧汇合成功 |
+| 跨平台 SelfTest（含按真实协议重写的假中继） | Linux | ✅ 10/10 通过 | 中继测试断言注册端点数=2、转发包数>0 |
+
+**联调中发现并修复的客户端问题**：
+
+1. 探测超时死循环：`ProbeAsync` 的 `Task.WhenAny` 在取消后未检查取消状态，对端不可达时循环空转、永不回退中继（本地 direct-fail 场景复现）。
+2. 非对称可达死锁：跨网络实测出现 host 探测失败、guest 探测成功；旧逻辑一侧直连、一侧中继导致双方各自超时。现改为探测成功后仍需 3s 内完成直连 ARQ 握手，否则回退中继；并在回退中继时改用新 UDP socket，避免对端重试的直连 ARQ 包混入中继链路被当作原始 payload。
+
+**未验证项（不写成通过）**：
+
+- 公网“打洞失败自动回退中继”仅在跨网络 8 次自动路径中由 3 次自然回退触发（且本地 mock 非对称/不可达场景覆盖），未覆盖对称型 NAT/运营商 CGNAT/移动网络等更多 NAT 类型；
+- Punch 心跳 `need_register` 触发的自动重注册逻辑已实现，但未在公网通过重启打洞服务或等待 30s 超时实测；
+- 长时保活（超过 11.5s 心跳周期、中继 120s 空闲清理）与多会话并发未实测；
+- 跨账号“设备码+密码”中的密码校验/授权不在现有服务端协议内（Punch 只返回 `same_owner`，不校验密码），本阶段未实现/未验证客户端密码层；
+- 4K60 视频流经公网 Punch/Relay 的带宽、时延与稳定性不在本次范围（仅用 20KB ARQ 消息验证链路连通与可靠性）。
 
 ---
 
@@ -256,6 +336,6 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 - **解码输出路径**：硬件解码表面目前在解码器内回读为系统内存 NV12 再上传渲染，逻辑简单但多一次 GPU↔CPU 往返；后续可改为 D3D11 纹理零拷贝直渲（跨解码/渲染设备共享纹理或同设备渲染）。
 - **关键帧强制**：`RequestKeyFrame` 通过样本属性 `MFSampleExtension_VideoEncodePictureType=IDR` 尽力而为，未接入 `ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)`；不支持的编码器会在下一个 GOP（默认 2s）恢复。
 - **抓屏细节**：全帧抓取 + 全帧转换，未利用 dirty rects/move rects 优化；未合成硬件鼠标指针（Desktop Duplication 帧默认不含指针，后续需读取 pointer shape 绘制）；已按所有 DXGI 适配器枚举输出并在拥有目标输出的适配器上创建设备（适配虚拟显示器/多显卡）；**DXGI Desktop Duplication 要求交互式桌面会话**，SSH/服务 Session 0 下枚举不到输出。
-- **中继/打洞/认证**：协议字段未与线上服务核对；中继当前为数据报封装假设，若服务端要求连接/会话建立握手需同步调整 `RelayDatagramLink`。
+- **中继/打洞/认证**：已按线上真实协议完成联调（HTTP 认证 API、Punch `connect`/`punch`/`incoming` 与服务端 session、Relay `0x01/0x02/0x03` 帧协议），但仍受限于测试覆盖：更多 NAT 类型、长时心跳/中继空闲清理、多会话并发与真实 4K 视频流经中继的吞吐未验证；同机经 frp 回环的双进程中继测试存在偶发失败（跨网络稳定），需后续复测定位。认证服务端无密码校验接口，跨账号远程的密码验证需客户端/被控端自定义权限层。
 - **传输层**：视频信道按要求采用可靠有序传输（ARQ 信道 1）；弱网高丢包下可能出现队头阻塞影响实时性，后续可增加不可靠/部分可靠模式或帧级丢弃策略（当前由发送端背压自然降帧）。
 - **测试**：跨平台自测为控制台断言程序（无 xUnit 依赖），覆盖点见 4.2，已在 Linux 与 Windows 通过；Windows 媒体链路目前用 `probe` / `vp-test` / `capture-test` / `loopback` 做实测验证，尚未固化为自动化断言测试。

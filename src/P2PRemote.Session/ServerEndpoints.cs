@@ -2,7 +2,9 @@ using System.Net;
 
 namespace P2PRemote.Session;
 
-/// <summary>服务端地址（来自项目档案：8.163.29.60 认证/中继，47.114.87.165 打洞协调）。</summary>
+/// <summary>
+/// 服务端地址（与线上一致：8.163.29.60 提供 HTTP 认证 TCP 10163 与中继 UDP 63187，47.114.87.165 提供打洞协调 UDP 3478）。
+/// </summary>
 public sealed class ServerEndpoints
 {
     public string AuthHost { get; init; } = "8.163.29.60";

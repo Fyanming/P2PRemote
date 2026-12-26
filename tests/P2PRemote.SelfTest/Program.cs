@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 using P2PRemote.Session;
 using P2PRemote.Session.Relay;
@@ -332,13 +333,17 @@ internal static class Program
     private static async Task TestRelayLoopback()
     {
         await using var relay = new FakeRelayServer();
-        var sessionId = Guid.NewGuid();
+        string session = "selftest-" + Guid.NewGuid().ToString("N");
         await using var clientInner = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
         await using var serverInner = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
-        await using var clientLink = new RelayDatagramLink(clientInner, relay.EndPoint, sessionId);
-        await using var serverLink = new RelayDatagramLink(serverInner, relay.EndPoint, sessionId);
+        await using var clientLink = new RelayDatagramLink(clientInner, relay.EndPoint, session, "111111111");
+        await using var serverLink = new RelayDatagramLink(serverInner, relay.EndPoint, session, "222222222");
 
+        var readyTask = Task.WhenAll(
+            clientLink.WaitReadyAsync(TimeSpan.FromSeconds(5)),
+            serverLink.WaitReadyAsync(TimeSpan.FromSeconds(5)));
         var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await readyTask;
         // 中继链路两侧都不知道对端地址，ARQ 通过中继收到握手包即可建立连接。
         await using var client = await ArqConnection.ConnectAsync(clientLink);
         await using var server = await acceptTask;
@@ -347,7 +352,8 @@ internal static class Program
         await client.SendMessageAsync(MuxChannelIds.Video, payload);
         byte[]? received = await server.ReceiveMessageAsync(MuxChannelIds.Video).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert(received is not null && received.SequenceEqual(payload), "中继链路消息不一致");
-        Console.WriteLine($"       假中继转发计数: {relay.ForwardedPackets}");
+        Assert(relay.ForwardedPackets > 0, "假中继未转发任何数据");
+        Console.WriteLine($"       假中继注册端点数={relay.RegisteredEndpoints} 转发包数={relay.ForwardedPackets}");
     }
 
     private static async Task TestSyntheticPipeline(double lossRate, int frames)
@@ -544,14 +550,21 @@ internal static class Program
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
-    /// <summary>测试用假中继：按 16 字节 sessionId 把 Data 包转发给另一个已登记端点。</summary>
+    /// <summary>测试用假中继：按线上协议（0x01 注册 / 0x02 数据 / 0x03 状态）转发原始 payload。</summary>
     private sealed class FakeRelayServer : IAsyncDisposable
     {
+        private sealed class SessionState
+        {
+            public IPEndPoint? A;
+            public IPEndPoint? B;
+        }
+
         private readonly Socket _socket;
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _loop;
-        private readonly Dictionary<Guid, List<IPEndPoint>> _sessions = new();
+        private readonly Dictionary<string, SessionState> _sessions = new();
         public long ForwardedPackets;
+        public int RegisteredEndpoints;
 
         public FakeRelayServer()
         {
@@ -572,38 +585,18 @@ internal static class Program
                 {
                     var result = await _socket.ReceiveFromAsync(buffer, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), _cts.Token).ConfigureAwait(false);
                     var span = buffer.AsSpan(0, result.ReceivedBytes);
-                    if (span.Length < 20 || span[0] != (byte)'R' || span[1] != (byte)'L')
+                    if (span.Length == 0)
                     {
                         continue;
                     }
-                    var session = new Guid(span.Slice(4, 16));
                     var source = (IPEndPoint)result.RemoteEndPoint;
-                    List<IPEndPoint> peers;
-                    lock (_sessions)
+                    if (span[0] == 1)
                     {
-                        if (!_sessions.TryGetValue(session, out peers!))
-                        {
-                            peers = new List<IPEndPoint>();
-                            _sessions[session] = peers;
-                        }
-                        if (!peers.Contains(source))
-                        {
-                            peers.Add(source);
-                        }
+                        Register(span[1..], source);
                     }
-                    if (span[3] == 2) // Data
+                    else if (span[0] == 2)
                     {
-                        lock (_sessions)
-                        {
-                            foreach (var peer in peers)
-                            {
-                                if (!peer.Equals(source))
-                                {
-                                    _socket.SendTo(buffer, 0, result.ReceivedBytes, SocketFlags.None, peer);
-                                    Interlocked.Increment(ref ForwardedPackets);
-                                }
-                            }
-                        }
+                        Forward(span, source);
                     }
                 }
                 catch (OperationCanceledException)
@@ -612,6 +605,102 @@ internal static class Program
                 }
                 catch (SocketException)
                 {
+                }
+            }
+        }
+
+        private void Register(ReadOnlySpan<byte> jsonSpan, IPEndPoint source)
+        {
+            string? session;
+            try
+            {
+                using var doc = JsonDocument.Parse(jsonSpan.ToArray());
+                session = doc.RootElement.TryGetProperty("session", out var s) ? s.GetString() : null;
+            }
+            catch (JsonException)
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(session))
+            {
+                return;
+            }
+
+            SessionState state;
+            bool initiator;
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(session, out state!))
+                {
+                    state = new SessionState();
+                    _sessions[session] = state;
+                }
+                if (state.A is not null && state.A.Equals(source))
+                {
+                    initiator = true;
+                }
+                else if (state.B is not null && state.B.Equals(source))
+                {
+                    initiator = false;
+                }
+                else if (state.A is null)
+                {
+                    state.A = source;
+                    initiator = true;
+                    RegisteredEndpoints++;
+                }
+                else
+                {
+                    state.B = source;
+                    initiator = false;
+                    RegisteredEndpoints++;
+                }
+                int ready = (state.A is null ? 0 : 1) + (state.B is null ? 0 : 1);
+                byte[] replyJson = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    ok = true,
+                    ready,
+                    initiator,
+                });
+                byte[] reply = new byte[1 + replyJson.Length];
+                reply[0] = 3;
+                replyJson.CopyTo(reply, 1);
+                _socket.SendTo(reply, SocketFlags.None, source);
+            }
+        }
+
+        private void Forward(ReadOnlySpan<byte> span, IPEndPoint source)
+        {
+            if (span.Length < 3)
+            {
+                return;
+            }
+            int sLen = BinaryPrimitives.ReadUInt16BigEndian(span.Slice(1, 2));
+            if (span.Length < 3 + sLen)
+            {
+                return;
+            }
+            string session = Encoding.UTF8.GetString(span.Slice(3, sLen));
+            byte[] payload = span[(3 + sLen)..].ToArray();
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(session, out var state) || state.A is null || state.B is null)
+                {
+                    return;
+                }
+                IPEndPoint? target = null;
+                if (state.A.Equals(source))
+                {
+                    target = state.B;
+                }
+                else if (state.B.Equals(source))
+                {
+                    target = state.A;
+                }
+                if (target is not null)
+                {
+                    _socket.SendTo(payload, SocketFlags.None, target);
+                    Interlocked.Increment(ref ForwardedPackets);
                 }
             }
         }

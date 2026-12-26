@@ -1,15 +1,13 @@
-using System.Net.Sockets;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace P2PRemote.Session.Auth;
 
+/// <summary>认证服务 JSON 响应（字段名以线上服务端实际返回为准）。</summary>
 public sealed class AuthModels
 {
-    [JsonPropertyName("type")]
-    public string? Type { get; set; }
-
     [JsonPropertyName("ok")]
     public bool Ok { get; set; }
 
@@ -19,8 +17,11 @@ public sealed class AuthModels
     [JsonPropertyName("token")]
     public string? Token { get; set; }
 
-    [JsonPropertyName("deviceId")]
+    [JsonPropertyName("device_id")]
     public string? DeviceId { get; set; }
+
+    [JsonPropertyName("device_secret")]
+    public string? DeviceSecret { get; set; }
 
     [JsonPropertyName("devices")]
     public List<DeviceInfo>? Devices { get; set; }
@@ -28,20 +29,12 @@ public sealed class AuthModels
 
 public sealed class DeviceInfo
 {
-    [JsonPropertyName("deviceId")]
+    [JsonPropertyName("device_id")]
     public string DeviceId { get; set; } = string.Empty;
 
-    [JsonPropertyName("name")]
-    public string Name { get; set; } = string.Empty;
-
-    [JsonPropertyName("online")]
-    public bool Online { get; set; }
-
-    [JsonPropertyName("platform")]
-    public string? Platform { get; set; }
-
-    [JsonPropertyName("lastSeen")]
-    public long? LastSeen { get; set; }
+    /// <summary>设备创建时间（Unix 毫秒）。</summary>
+    [JsonPropertyName("created")]
+    public long Created { get; set; }
 }
 
 public sealed class AuthResult
@@ -50,6 +43,7 @@ public sealed class AuthResult
     public string? Error { get; init; }
     public string? Token { get; init; }
     public string? DeviceId { get; init; }
+    public string? DeviceSecret { get; init; }
 }
 
 public sealed class LoginResult
@@ -61,11 +55,9 @@ public sealed class LoginResult
 }
 
 /// <summary>
-/// 登录/注册服务客户端：8.163.29.60 TCP 10163，按“一行一个 JSON 请求/响应”实现。
-///
-/// 注意：服务端源码未入库，以下消息字段是依据项目档案（注册/登录/设备申领/设备列表、
-/// scrypt 密码哈希、9 位设备码、30 天 token）推断的假设协议，尚未与线上服务联调验证。
-/// 联调时若字段不一致，只需调整本文件与 <see cref="AuthModels"/>。
+/// 登录/注册服务客户端：8.163.29.60 TCP 10163（服务端内部 8080，经 frp 映射），HTTP JSON API：
+/// POST /api/register、POST /api/login、POST /api/device（申请并绑定设备，需 Bearer token）、
+/// GET /api/device（设备列表，需 Bearer token）。
 /// </summary>
 public sealed class AuthClient : IAsyncDisposable
 {
@@ -75,30 +67,36 @@ public sealed class AuthClient : IAsyncDisposable
     };
 
     private readonly ServerEndpoints _endpoints;
+    private readonly HttpClient _http;
 
-    public AuthClient(ServerEndpoints? endpoints = null)
+    public AuthClient(ServerEndpoints? endpoints = null, HttpMessageHandler? handler = null)
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
+        _http = handler is null ? new HttpClient() : new HttpClient(handler);
+        _http.BaseAddress = new Uri($"http://{_endpoints.AuthHost}:{_endpoints.AuthPort}/");
+        _http.Timeout = TimeSpan.FromSeconds(15);
     }
 
-    public Task<AuthResult> RegisterAsync(string username, string password, string deviceName, CancellationToken ct = default) =>
-        SendExpectAuthAsync(new Dictionary<string, object?>
+    /// <summary>注册用户（POST /api/register，服务端仅接受 username/password）。</summary>
+    public async Task<AuthResult> RegisterAsync(string username, string password, CancellationToken ct = default)
+    {
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/register", new Dictionary<string, object?>
         {
-            ["type"] = "register",
             ["username"] = username,
             ["password"] = password,
-            ["deviceName"] = deviceName,
-        }, ct);
+        });
+        return ToAuthResult(await SendAsync(request, ct).ConfigureAwait(false));
+    }
 
+    /// <summary>登录并获取 token 与已有设备列表（POST /api/login）。</summary>
     public async Task<LoginResult> LoginAsync(string username, string password, CancellationToken ct = default)
     {
-        var response = await SendAsync(new Dictionary<string, object?>
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/login", new Dictionary<string, object?>
         {
-            ["type"] = "login",
             ["username"] = username,
             ["password"] = password,
-        }, ct).ConfigureAwait(false);
-
+        });
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
         return new LoginResult
         {
             Ok = response.Ok,
@@ -108,13 +106,20 @@ public sealed class AuthClient : IAsyncDisposable
         };
     }
 
+    /// <summary>申请并绑定一台新设备（POST /api/device）：服务端生成 9 位 device_id 与 device_secret。</summary>
+    public async Task<AuthResult> CreateDeviceAsync(string token, CancellationToken ct = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "api/device");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return ToAuthResult(await SendAsync(request, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>查询当前用户名下的设备列表（GET /api/device）。</summary>
     public async Task<IReadOnlyList<DeviceInfo>> GetDevicesAsync(string token, CancellationToken ct = default)
     {
-        var response = await SendAsync(new Dictionary<string, object?>
-        {
-            ["type"] = "devices",
-            ["token"] = token,
-        }, ct).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "api/device");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
         if (!response.Ok)
         {
             throw new InvalidOperationException($"获取设备列表失败: {response.Error}");
@@ -122,40 +127,56 @@ public sealed class AuthClient : IAsyncDisposable
         return response.Devices ?? new List<DeviceInfo>();
     }
 
-    public Task<AuthResult> ClaimDeviceAsync(string token, string deviceId, string name, CancellationToken ct = default) =>
-        SendExpectAuthAsync(new Dictionary<string, object?>
-        {
-            ["type"] = "claim_device",
-            ["token"] = token,
-            ["deviceId"] = deviceId,
-            ["name"] = name,
-        }, ct);
-
-    private async Task<AuthResult> SendExpectAuthAsync(Dictionary<string, object?> request, CancellationToken ct)
+    private static HttpRequestMessage BuildJsonRequest(HttpMethod method, string path, object body)
     {
-        var response = await SendAsync(request, ct).ConfigureAwait(false);
-        return new AuthResult { Ok = response.Ok, Error = response.Error, Token = response.Token, DeviceId = response.DeviceId };
+        string json = JsonSerializer.Serialize(body, JsonOptions);
+        return new HttpRequestMessage(method, path)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json"),
+        };
     }
 
-    private async Task<AuthModels> SendAsync(Dictionary<string, object?> request, CancellationToken ct)
+    private static AuthResult ToAuthResult(AuthModels response) => new()
     {
-        using var client = new TcpClient();
-        await client.ConnectAsync(_endpoints.AuthHost, _endpoints.AuthPort, ct).ConfigureAwait(false);
-        using var stream = client.GetStream();
-        using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
-        using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
+        Ok = response.Ok,
+        Error = response.Error,
+        Token = response.Token,
+        DeviceId = response.DeviceId,
+        DeviceSecret = response.DeviceSecret,
+    };
 
-        string json = JsonSerializer.Serialize(request, JsonOptions);
-        await writer.WriteLineAsync(json.AsMemory(), ct).ConfigureAwait(false);
-
-        string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(line))
+    private async Task<AuthModels> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(body))
         {
-            throw new IOException("认证服务返回空响应（可能服务端或隧道异常）");
+            return new AuthModels { Ok = false, Error = $"认证服务返回空响应 (HTTP {(int)response.StatusCode})" };
         }
-        return JsonSerializer.Deserialize<AuthModels>(line, JsonOptions)
-               ?? throw new InvalidDataException("认证服务响应无法解析");
+
+        AuthModels? model;
+        try
+        {
+            model = JsonSerializer.Deserialize<AuthModels>(body, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return new AuthModels { Ok = false, Error = $"认证服务响应无法解析 (HTTP {(int)response.StatusCode})" };
+        }
+        if (model is null)
+        {
+            return new AuthModels { Ok = false, Error = $"认证服务响应为空 (HTTP {(int)response.StatusCode})" };
+        }
+        if (!model.Ok && string.IsNullOrEmpty(model.Error) && !response.IsSuccessStatusCode)
+        {
+            model.Error = $"HTTP {(int)response.StatusCode}";
+        }
+        return model;
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        _http.Dispose();
+        return ValueTask.CompletedTask;
+    }
 }

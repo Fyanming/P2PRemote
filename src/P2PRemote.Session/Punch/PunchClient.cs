@@ -1,5 +1,4 @@
 using System.Net;
-using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using P2PRemote.Transport;
@@ -8,24 +7,38 @@ namespace P2PRemote.Session.Punch;
 
 public sealed record PunchRegistration(IPEndPoint Observed, IPEndPoint Relay);
 
-public sealed record PunchOffer(bool Direct, IPEndPoint? PeerEndPoint, IPEndPoint RelayEndPoint, bool FromPeerMessage = false);
+public sealed record PunchOffer(
+    string Session,
+    IPEndPoint? PeerEndPoint,
+    IPEndPoint RelayEndPoint,
+    bool IsInitiator,
+    bool SameOwner)
+{
+    public bool Direct => PeerEndPoint is not null;
+}
 
 /// <summary>
 /// 打洞协调客户端（47.114.87.165 UDP 3478）。使用与应用共享的 <see cref="IDatagramLink"/>，
 /// 这样服务端观察到的 NAT 映射就是后续 ARQ 使用的同一端口。
 ///
-/// 注意：服务端源码未入库，以下 JSON 消息与字段为假设协议（archive 记录：上线登记、NAT 映射上报、
-/// 两端互发打洞指令、失败下发中继地址、每 10 秒心跳），尚未与线上服务联调。
+/// 服务端真实协议（每包一条 JSON，字段 snake_case）：
+/// - 注册: {type:"register", device_id, device_secret} -> {type:"registered", your_ip, your_port} / {type:"error", error}
+/// - 心跳: {type:"heartbeat", device_id} -> {type:"heartbeat_ack", online_devices[, need_register]}
+/// - 发起: {type:"connect", device_id, dst_id} -> 发起方收 {type:"punch", session, same_owner, peer_ip, peer_port,
+///         relay_host, relay_port, initiator:true}；被控方收 {type:"incoming", ... initiator:false}。
+///   session 由服务端生成（32 位十六进制），中继与探测标签都使用该 session。
+///   服务端不单独下发“打洞失败转中继”消息，relay_host/relay_port 随 punch/incoming 一并返回，由客户端探测失败后回退。
 /// </summary>
 public sealed class PunchClient : IAsyncDisposable
 {
     private static byte[] ProbeMagic => "PPRB"u8.ToArray();
     private const int ProbeTagLength = 8;
+    private const int RegisterRetryMs = 500;
 
     private readonly IDatagramLink _link;
     private readonly ServerEndpoints _endpoints;
     private readonly string _deviceId;
-    private readonly string _token;
+    private readonly string _deviceSecret;
     private readonly Channel<JsonDocument> _messages = Channel.CreateUnbounded<JsonDocument>(
         new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
     private readonly CancellationTokenSource _cts = new();
@@ -33,167 +46,182 @@ public sealed class PunchClient : IAsyncDisposable
     private readonly Task _heartbeatTask;
     private readonly TaskCompletionSource<bool> _probeSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private byte[]? _probeTag;
+    private IPEndPoint? _serverRelayEndPoint;
     private volatile bool _heartbeatEnabled = true;
+    private int _onlineDevices = -1;
     private bool _detached;
     private int _disposed;
 
-    public PunchClient(IDatagramLink link, ServerEndpoints endpoints, string deviceId, string token)
+    public PunchClient(IDatagramLink link, ServerEndpoints endpoints, string deviceId, string deviceSecret)
     {
         _link = link;
         _endpoints = endpoints;
         _deviceId = deviceId;
-        _token = token;
+        _deviceSecret = deviceSecret;
         _link.RemoteEndPoint = endpoints.PunchEndPoint;
         _readTask = Task.Run(ReadLoopAsync);
         _heartbeatTask = Task.Run(HeartbeatLoopAsync);
     }
 
     public IPEndPoint? ObservedEndPoint { get; private set; }
-    public IPEndPoint? RelayEndPoint { get; private set; }
+
+    /// <summary>服务端在 punch/incoming 中下发的中继地址；尚未收到时为配置默认值。</summary>
+    public IPEndPoint RelayEndPoint => _serverRelayEndPoint ?? _endpoints.RelayEndPoint;
+
+    /// <summary>最近一次 heartbeat_ack 中的在线设备数；-1 表示尚未收到。</summary>
+    public int OnlineDevices => Volatile.Read(ref _onlineDevices);
 
     public async Task<PunchRegistration> RegisterAsync(CancellationToken ct = default)
     {
-        await SendJsonAsync(new Dictionary<string, object?>
-        {
-            ["type"] = "register",
-            ["deviceId"] = _deviceId,
-            ["token"] = _token,
-        }, ct).ConfigureAwait(false);
-
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        while (true)
+        try
         {
-            JsonDocument doc = await _messages.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
-            using (doc)
+            while (true)
             {
-                var root = doc.RootElement;
-                if (GetType(root) == "registered")
+                await SendRegisterAsync(timeout.Token).ConfigureAwait(false);
+                JsonDocument? doc = await TryReadMessageAsync(RegisterRetryMs, timeout.Token).ConfigureAwait(false);
+                if (doc is null)
                 {
-                    var observed = ParseEndPoint(GetString(root, "observed")) ?? throw new InvalidDataException("注册响应缺少 observed");
-                    IPEndPoint relay = _endpoints.RelayEndPoint;
-                    if (root.TryGetProperty("relay", out var relayEl) && relayEl.ValueKind == JsonValueKind.Object)
+                    continue;
+                }
+                using (doc)
+                {
+                    var root = doc.RootElement;
+                    string type = GetType(root);
+                    if (type == "registered")
                     {
-                        string? host = GetString(relayEl, "host");
-                        int? port = GetInt(relayEl, "port");
-                        if (host is not null && port is int p)
+                        string? host = GetString(root, "your_ip");
+                        int? port = GetInt(root, "your_port");
+                        if (host is null || port is null || !IPAddress.TryParse(host, out var ip))
                         {
-                            relay = new IPEndPoint(IPAddress.Parse(host), p);
+                            throw new InvalidDataException("注册响应缺少有效 your_ip/your_port");
                         }
+                        var observed = new IPEndPoint(ip, port.Value);
+                        ObservedEndPoint = observed;
+                        return new PunchRegistration(observed, RelayEndPoint);
                     }
-                    ObservedEndPoint = observed;
-                    RelayEndPoint = relay;
-                    return new PunchRegistration(observed, relay);
+                    if (type == "error")
+                    {
+                        throw new InvalidOperationException($"打洞注册失败: {GetString(root, "error") ?? "未知错误"}");
+                    }
                 }
             }
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("等待打洞服务 registered 响应超时");
+        }
     }
 
-    /// <summary>主动发起方：请求与目标设备打洞，等待服务端下发对端地址或中继兜底地址。</summary>
-    public async Task<PunchOffer> RequestPunchAsync(string targetDeviceId, string sessionId, TimeSpan timeout, CancellationToken ct = default)
+    /// <summary>主动发起方：请求与目标设备打洞，等待服务端下发的 session 与对端/中继地址。</summary>
+    public async Task<PunchOffer> RequestPunchAsync(string targetDeviceId, TimeSpan timeout, CancellationToken ct = default)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
         var request = new Dictionary<string, object?>
         {
-            ["type"] = "punch",
-            ["deviceId"] = _deviceId,
-            ["token"] = _token,
-            ["targetDeviceId"] = targetDeviceId,
-            ["sessionId"] = sessionId,
+            ["type"] = "connect",
+            ["device_id"] = _deviceId,
+            ["dst_id"] = targetDeviceId,
         };
+        // 注意：服务端每次 connect 都会生成新 session 并通知双方，丢包时不自动重发，避免产生多个会话。
+        await SendJsonAsync(request, ct).ConfigureAwait(false);
 
         try
         {
-            while (!timeoutCts.IsCancellationRequested)
+            while (true)
             {
-                await SendJsonAsync(request, timeoutCts.Token).ConfigureAwait(false);
-                if (await WaitForOfferAsync(sessionId, targetDeviceId, 500, timeoutCts.Token).ConfigureAwait(false) is { } offer)
+                var doc = await _messages.Reader.ReadAsync(timeoutCts.Token).ConfigureAwait(false);
+                using (doc)
                 {
-                    return offer;
+                    var root = doc.RootElement;
+                    string type = GetType(root);
+                    if (type == "punch")
+                    {
+                        return ParseOffer(root, fallbackInitiator: true);
+                    }
+                    if (type == "error")
+                    {
+                        throw new InvalidOperationException($"打洞协调失败: {GetString(root, "error") ?? "未知错误"}");
+                    }
                 }
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            throw new TimeoutException("等待打洞服务 punch 响应超时");
         }
-        return new PunchOffer(false, null, RelayEndPoint ?? _endpoints.RelayEndPoint);
     }
 
-    /// <summary>被控方：等待服务端下发对端打洞地址（对端主动发起后由打洞服务推送）。</summary>
-    public async Task<PunchOffer> WaitPunchAsync(string sessionId, TimeSpan timeout, CancellationToken ct = default)
+    /// <summary>被控方：等待服务端下发 incoming 打洞指令（对端主动发起后推送）。</summary>
+    public async Task<PunchOffer> WaitPunchAsync(TimeSpan timeout, CancellationToken ct = default)
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
         try
         {
-            while (!timeoutCts.IsCancellationRequested)
+            while (true)
             {
-                if (await WaitForOfferAsync(sessionId, null, 1000, timeoutCts.Token).ConfigureAwait(false) is { } offer)
+                var doc = await _messages.Reader.ReadAsync(timeoutCts.Token).ConfigureAwait(false);
+                using (doc)
                 {
-                    return offer;
+                    var root = doc.RootElement;
+                    string type = GetType(root);
+                    if (type is "incoming" or "punch")
+                    {
+                        return ParseOffer(root, fallbackInitiator: false);
+                    }
+                    if (type == "error")
+                    {
+                        throw new InvalidOperationException($"打洞协调失败: {GetString(root, "error") ?? "未知错误"}");
+                    }
                 }
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            throw new TimeoutException("等待对端 incoming 打洞指令超时");
         }
-        return new PunchOffer(false, null, RelayEndPoint ?? _endpoints.RelayEndPoint);
     }
 
-    private async Task<PunchOffer?> WaitForOfferAsync(string sessionId, string? targetDeviceId, int pollMs, CancellationToken ct)
+    private PunchOffer ParseOffer(JsonElement root, bool fallbackInitiator)
     {
-        using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        pollCts.CancelAfter(pollMs);
-        while (!pollCts.IsCancellationRequested)
+        string? session = GetString(root, "session");
+        if (string.IsNullOrEmpty(session))
         {
-            JsonDocument doc;
-            try
-            {
-                doc = await _messages.Reader.ReadAsync(pollCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return null;
-            }
-            using (doc)
-            {
-                var root = doc.RootElement;
-                string type = GetType(root);
-                string? msgSession = GetString(root, "sessionId");
-                if (msgSession is not null && msgSession != sessionId)
-                {
-                    continue;
-                }
-                if (type is "punch" or "peer")
-                {
-                    if (targetDeviceId is not null && GetString(root, "fromDeviceId") is { } from && from != targetDeviceId)
-                    {
-                        continue;
-                    }
-                    var address = ParseEndPoint(GetString(root, "address") ?? GetString(root, "peer"));
-                    if (address is not null)
-                    {
-                        return new PunchOffer(true, address, RelayEndPoint ?? _endpoints.RelayEndPoint, FromPeerMessage: true);
-                    }
-                }
-                else if (type == "relay")
-                {
-                    string? host = GetString(root, "host");
-                    int? port = GetInt(root, "port");
-                    var relay = host is not null && port is int p
-                        ? new IPEndPoint(IPAddress.Parse(host), p)
-                        : RelayEndPoint ?? _endpoints.RelayEndPoint;
-                    return new PunchOffer(false, null, relay);
-                }
-            }
+            throw new InvalidDataException("打洞响应缺少 session");
         }
-        return null;
+        string? peerIpText = GetString(root, "peer_ip");
+        int? peerPort = GetInt(root, "peer_port");
+        if (peerIpText is null || peerPort is null || !IPAddress.TryParse(peerIpText, out var peerIp))
+        {
+            throw new InvalidDataException("打洞响应缺少有效 peer_ip/peer_port");
+        }
+        var peer = new IPEndPoint(peerIp, peerPort.Value);
+
+        IPEndPoint relay = _endpoints.RelayEndPoint;
+        string? relayHost = GetString(root, "relay_host");
+        int? relayPort = GetInt(root, "relay_port");
+        if (relayHost is not null && relayPort is int rp && IPAddress.TryParse(relayHost, out var relayIp))
+        {
+            relay = new IPEndPoint(relayIp, rp);
+        }
+        _serverRelayEndPoint = relay;
+
+        bool sameOwner = root.TryGetProperty("same_owner", out var so) && so.ValueKind == JsonValueKind.True;
+        bool isInitiator = fallbackInitiator;
+        if (root.TryGetProperty("initiator", out var ini) &&
+            (ini.ValueKind == JsonValueKind.True || ini.ValueKind == JsonValueKind.False))
+        {
+            isInitiator = ini.GetBoolean();
+        }
+        return new PunchOffer(session, peer, relay, isInitiator, sameOwner);
     }
 
     /// <summary>
     /// 在共享链路上向对端地址发送打洞探测包（PPRB + 8 字节会话标签），
-    /// 收到对端同标签探测包即认为 NAT 穿透成功。
+    /// 收到对端同标签探测包即认为 NAT 穿透成功。该探测格式为客户端之间约定，服务端不参与。
     /// </summary>
     public async Task<bool> ProbeAsync(IPEndPoint peer, byte[] sessionTag, TimeSpan timeout, CancellationToken ct = default)
     {
@@ -213,12 +241,16 @@ public sealed class PunchClient : IAsyncDisposable
         timeoutCts.CancelAfter(timeout);
         try
         {
-            while (!_probeSeen.Task.IsCompleted)
+            while (!_probeSeen.Task.IsCompleted && !timeoutCts.IsCancellationRequested)
             {
                 await _link.SendAsync(probe, timeoutCts.Token).ConfigureAwait(false);
                 var delay = Task.Delay(80, timeoutCts.Token);
                 var winner = await Task.WhenAny(_probeSeen.Task, delay).ConfigureAwait(false);
                 if (winner == _probeSeen.Task)
+                {
+                    break;
+                }
+                if (timeoutCts.IsCancellationRequested)
                 {
                     break;
                 }
@@ -230,7 +262,7 @@ public sealed class PunchClient : IAsyncDisposable
         return _probeSeen.Task.IsCompletedSuccessfully;
     }
 
-    /// <summary>移交底层链路给 ARQ 层：停止打洞收发循环与心跳，不释放链路。</summary>
+    /// <summary>移交底层链路给 ARQ/中继层：停止打洞收发循环与心跳，不释放链路。</summary>
     public async Task DetachLinkAsync()
     {
         if (_detached)
@@ -252,10 +284,31 @@ public sealed class PunchClient : IAsyncDisposable
         }
     }
 
+    private Task SendRegisterAsync(CancellationToken ct) => SendJsonAsync(new Dictionary<string, object?>
+    {
+        ["type"] = "register",
+        ["device_id"] = _deviceId,
+        ["device_secret"] = _deviceSecret,
+    }, ct);
+
     private async Task SendJsonAsync(Dictionary<string, object?> message, CancellationToken ct)
     {
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(message);
         await _link.SendAsync(payload, ct).ConfigureAwait(false);
+    }
+
+    private async Task<JsonDocument?> TryReadMessageAsync(int timeoutMs, CancellationToken ct)
+    {
+        using var pollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        pollCts.CancelAfter(timeoutMs);
+        try
+        {
+            return await _messages.Reader.ReadAsync(pollCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
     }
 
     private async Task HeartbeatLoopAsync()
@@ -272,10 +325,27 @@ public sealed class PunchClient : IAsyncDisposable
                 await SendJsonAsync(new Dictionary<string, object?>
                 {
                     ["type"] = "heartbeat",
-                    ["deviceId"] = _deviceId,
-                    ["token"] = _token,
+                    ["device_id"] = _deviceId,
                 }, _cts.Token).ConfigureAwait(false);
             }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task ReRegisterAfterNeedRegisterAsync()
+    {
+        if (_detached || !_heartbeatEnabled)
+        {
+            return;
+        }
+        try
+        {
+            await SendRegisterAsync(_cts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -305,13 +375,37 @@ public sealed class PunchClient : IAsyncDisposable
                 {
                     continue;
                 }
+                JsonDocument doc;
                 try
                 {
-                    var doc = JsonDocument.Parse(dg.Data);
-                    _messages.Writer.TryWrite(doc);
+                    doc = JsonDocument.Parse(dg.Data);
                 }
                 catch (JsonException)
                 {
+                    continue;
+                }
+
+                var root = doc.RootElement;
+                string type = GetType(root);
+                if (type == "heartbeat_ack")
+                {
+                    using (doc)
+                    {
+                        if (root.TryGetProperty("online_devices", out var onlineEl) && onlineEl.TryGetInt32(out int online))
+                        {
+                            Volatile.Write(ref _onlineDevices, online);
+                        }
+                        bool needRegister = root.TryGetProperty("need_register", out var nr) && nr.ValueKind == JsonValueKind.True;
+                        if (needRegister)
+                        {
+                            _ = Task.Run(ReRegisterAfterNeedRegisterAsync);
+                        }
+                    }
+                    continue;
+                }
+                if (!_messages.Writer.TryWrite(doc))
+                {
+                    doc.Dispose();
                 }
             }
         }
@@ -335,15 +429,6 @@ public sealed class PunchClient : IAsyncDisposable
 
     private static int? GetInt(JsonElement el, string name) =>
         el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int i) ? i : null;
-
-    private static IPEndPoint? ParseEndPoint(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return null;
-        }
-        return IPEndPoint.TryParse(text, out var ep) ? ep : null;
-    }
 
     public async ValueTask DisposeAsync()
     {
