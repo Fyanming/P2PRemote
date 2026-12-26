@@ -1,30 +1,31 @@
 # P2PRemote 服务端协议说明
 
-本文档描述三套服务端的实际协议：认证服务（HTTP JSON API）、打洞协调服务（UDP JSON）、中继服务（UDP 二进制帧）。
+本文档描述三套服务端的实际协议：认证服务（HTTPS/HTTP 双栈 JSON API）、打洞协调服务（UDP JSON）、中继服务（UDP 二进制帧）。
 源码与部署方式见 [README.md](README.md)。
 
 ## 1. 拓扑与端口
 
 | 服务 | 部署主机 | 对外端口 | 内网端口 | 说明 |
 |---|---|---|---|---|
-| AuthServer（注册/登录/设备/授权） | 8.163.29.60 | TCP 10163 | TCP 8080 | 经 frp TCP 映射（10163 → 127.0.0.1:8080） |
+| AuthServer（注册/登录/设备/授权/设备身份公钥） | 8.163.29.60 | TCP 10163 | TCP 8080 | 经 frp TCP 映射（10163 → 127.0.0.1:8080）；同端口 HTTPS/HTTP 双栈 |
 | RelayServer（中继兜底） | 8.163.29.60 | UDP 63187 | UDP 3479 | 经 frp UDP 映射（63187 → 127.0.0.1:3479） |
 | PunchServer（打洞协调） | 47.114.87.165 | UDP 3478 | UDP 3478 | 直连对外，无 frp |
 | SSH 管理 | 8.163.29.60 | TCP 22266 | TCP 22 | 经 frp TCP 映射 |
 
 所有源码仅依赖 Node.js 标准库，零第三方依赖。
 
-## 2. AuthServer：HTTP JSON API
+## 2. AuthServer：HTTPS/HTTP 双栈 JSON API
 
-基础地址：`http://8.163.29.60:10163`（本机 `http://127.0.0.1:8080`）。
+基础地址：`https://8.163.29.60:10163`（本机 `https://127.0.0.1:8080`）。为兼容旧客户端，同一端口在兼容期同时接受明文 `http://8.163.29.60:10163`（由 `P2P_AUTH_ALLOW_HTTP=1` 控制，默认开启；设为 `0` 后明文连接直接断开）。新客户端应使用 HTTPS 并固定服务器证书 DER 的 SHA-256 指纹（`GET /api/meta` 的 `auth_tls.cert_sha256` 便于部署核对）。
 
 通用约定：
 
-- 请求与响应均为 `Content-Type: application/json; charset=utf-8`，请求体上限 64 KB。
+- 请求与响应均为 `Content-Type: application/json; charset=utf-8`，请求体上限 64 KiB（超限 `413 {"ok":false,"error":"请求体过大"}`）。
 - 成功响应至少包含 `"ok": true`；失败响应为 `{"ok":false,"error":"..."}`，并配合 HTTP 状态码。
 - 账号级接口使用 `Authorization: Bearer <token>` 鉴权（登录返回的 30 天 token）。
 - 设备级接口使用创建设备时返回的 `device_id` + `device_secret` 认证。
-- 服务端日志与审计不记录密码明文、设备密钥明文、token 或票据明文。
+- 新客户端每个 Auth 请求携带 `X-P2P-Client-Version: <major.minor.patch>` 与 `X-P2P-Client-Protocol: 2`；旧客户端不携带时按 legacy 处理（`P2P_MIN_CLIENT_VERSION` 默认空，不强制升级）。
+- 服务端日志与审计不记录密码明文、设备密钥明文、token、票据明文或设备身份公钥。
 
 ### 2.1 既有接口（行为保持不变）
 
@@ -73,12 +74,12 @@
 
 #### POST /api/device/verify
 
-设备凭证校验（供打洞服务内部调用）。
+设备凭证校验（供打洞服务内部调用；不受版本门控影响）。
 
 请求：`{"device_id":"123456789","device_secret":"<48位hex>"}`
 
-- 成功匹配：`200 {"ok":true,"owner":"alice_01"}`。
-- 不匹配或设备不存在：`200 {"ok":false,...}`。
+- 成功匹配：`200 {"ok":true,"owner":"alice_01","identity_pub":"<base64url>|null"}`（`identity_pub` 为新增追加字段，旧调用方忽略）。
+- 不匹配：`200 {"ok":false}`；设备不存在：`200 {"ok":false,"error":"设备不存在"}`。
 - 缺少参数：`400`。
 
 #### POST /api/verify
@@ -191,30 +192,102 @@
 | `{"ok":false,"error":"票据与发起设备不匹配"}` | 发起设备与票据绑定值不一致 |
 | `400 {"ok":false,"error":"需要 ticket 和 device_id"}` | 缺少参数 |
 
-### 2.3 AuthServer 审计日志
+### 2.3 E2E 扩展接口与版本门控（架构文档 §9.1）
+
+#### GET /api/meta（无鉴权）
+
+新客户端启动/登录后调用，用于读取版本门控、功能开关与当前证书指纹。不受版本门控影响。
+
+```json
+{
+  "ok": true,
+  "protocol": 2,
+  "min_client_version": null,
+  "e2e_min_client_version": "0.3.0",
+  "features": { "e2e": true, "device_identity": true, "ticket": true, "password": true },
+  "auth_tls": { "https": true, "cert_sha256": "<64位小写hex>" }
+}
+```
+
+- `min_client_version` 为硬性下限（`P2P_MIN_CLIENT_VERSION`，空时为 `null`）。
+- `auth_tls.https` 表示是否已加载 TLS 证书并启用 HTTPS；`cert_sha256` 为证书 DER 的 SHA-256（小写 hex），证书不可用时为 `null`。
+
+#### POST /api/device/identity —— 登记/轮换设备身份公钥
+
+设备凭证放 body（不要求账号 token）。请求头需带 `X-P2P-Client-Version`（≥ `P2P_E2E_MIN_CLIENT_VERSION`，默认 `0.3.0`）与 `X-P2P-Client-Protocol: 2`。
+
+请求：
+
+```json
+{
+  "device_id": "123456789",
+  "device_secret": "<48位hex>",
+  "identity_pub": "<base64url(32字节 Ed25519 公钥，无填充)>",
+  "alg": "ed25519"
+}
+```
+
+校验顺序与响应：
+
+| 情况 | 响应 |
+|---|---|
+| 缺 `device_id`/`device_secret`/`identity_pub` | `400 {"ok":false,"error":"需要 device_id、device_secret 和 identity_pub"}` |
+| `alg` 非 `ed25519`（缺省按 ed25519） | `400 {"ok":false,"error":"不支持的算法"}` |
+| `identity_pub` 非 base64url 或解码后非 32 字节 | `400 {"ok":false,"error":"identity_pub 必须为 32 字节 Ed25519 公钥"}` |
+| 客户端版本低于 `P2P_E2E_MIN_CLIENT_VERSION` 或缺失 | `426 {"ok":false,"code":"E2E_CLIENT_VERSION_REQUIRED","error":"当前客户端版本不支持端到端认证，请升级","e2e_min_client_version":"0.3.0"}` |
+| 设备不存在或 `device_secret` 不匹配 | `401 {"ok":false,"error":"设备凭证无效"}` |
+| 来源限速（每来源 60 次/分） | `429 {"ok":false,"error":"请求过于频繁，请稍后再试"}` |
+| 首次登记 / 公钥相同（幂等） | `200 {"ok":true,"device_id":"...","identity_pub":"...","updated":false}` |
+| 公钥不同（轮换覆盖，旧公钥立即失效） | `200 {"ok":true,"device_id":"...","identity_pub":"...","updated":true}` |
+| 请求体 > 64 KiB | `413 {"ok":false,"error":"请求体过大"}` |
+
+- 存储：`devices[id].identity_pub`、`devices[id].identity_updated`（Unix 毫秒），原子写入。
+- 每次成功调用写审计 `device_identity_set`；不记录 `device_secret` 与公钥。
+
+#### GET /api/device/identity?device_id=<9位>
+
+供打洞服务在 `connect` 时查询公钥；无鉴权，不受版本门控影响，只返回公钥。
+
+| 情况 | 响应 |
+|---|---|
+| 设备存在且已登记 | `200 {"ok":true,"device_id":"123456789","identity_pub":"<base64url>","updated":1798300000000}` |
+| 设备存在但未登记 | `200 {"ok":true,"device_id":"123456789","identity_pub":null}` |
+| 设备不存在 | `200 {"ok":false,"error":"设备不存在"}` |
+| `device_id` 缺失或非 9 位数字 | `400 {"ok":false,"error":"需要 9 位 device_id"}` |
+
+#### 版本门控（D11，不强制升级）
+
+- **硬性下限** `P2P_MIN_CLIENT_VERSION`（默认空=禁用）：设置后，除 `/api/meta`、`POST /api/device/verify`、`POST /api/ticket/verify`、`GET /api/device/identity` 外的所有 `/api/*`，版本头缺失/无法解析/低于下限 → `426 {"ok":false,"code":"CLIENT_VERSION_TOO_OLD","error":"客户端版本过低，请升级","min_client_version":"..."}`。
+- **E2E 功能门控** `P2P_E2E_MIN_CLIENT_VERSION`（默认 `0.3.0`）：旧接口按 legacy 正常服务；仅 `POST /api/device/identity` 在版本缺失/低于该版本时返回 `426 E2E_CLIENT_VERSION_REQUIRED`。
+- 版本比较为 `major.minor.patch` 逐段数字比较；无法解析视为低于已配置门控。
+- 被拒绝时写审计 `client_version_rejected`（`source, path, client_version, reason`），不记录请求体。
+
+### 2.4 AuthServer 审计日志
 
 默认写入 `C:\p2p-relay\logs\auth-audit.log`（环境变量 `P2P_AUTH_AUDIT` 可覆盖），每行一条 JSON，只含事件与元数据，不含密码、设备密钥、token、票据明文或其摘要。事件类型：
 
 | event | 字段 | 触发 |
 |---|---|---|
 | `device_password_set` | `device_id, owner, updated, source` | 设置/更新连接密码成功 |
+| `device_identity_set` | `device_id, owner, updated, source` | 设备身份公钥首次登记/幂等/轮换成功 |
+| `client_version_rejected` | `source, path, client_version, reason` | 硬性下限拒绝（`reason=min_client_version`）或 E2E 门控拒绝（`reason=e2e_min_client_version`） |
 | `authorize_ok` | `device_id, requester_device_id, source` | 签发授权票据 |
 | `authorize_fail` | `device_id, requester_device_id, source, reason, failures?, locked?` | 密码错误/未设密码/未知设备/锁定中/来源限速；`reason` 取 `bad_password`、`no_password`、`unknown_device`、`locked`、`rate_limited` |
 | `ticket_verify_ok` | `device_id, requester_device_id` | 票据校验通过并销毁 |
 | `ticket_verify_fail` | `device_id, requester_device_id?, reason` | `not_found`、`expired`、`target_mismatch`、`requester_mismatch` |
 
-### 2.4 AuthServer 数据存储
+### 2.5 AuthServer 数据存储
 
 `data.json`（默认同目录，`P2P_AUTH_DATA` 可覆盖）为单文件 JSON，原子写入（写 `.tmp` 后 rename）：
 
 ```text
 users[username]        = { salt, hash, created }                 # 账号密码 scrypt
 tokens[token]          = { user, expire }                        # 账号 token（30 天）
-devices[device_id]     = { secret, owner, created, password? }   # password={salt,hash,updated}
+devices[device_id]     = { secret, owner, created, password?, identity_pub?, identity_updated? }
 connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expires }
 ```
 
-旧版本服务端读取同一 `data.json` 时会忽略新增的 `password` / `connectTickets` 字段，数据向后兼容。
+旧版本服务端读取同一 `data.json` 时会忽略新增的 `password` / `connectTickets` / `identity_pub` / `identity_updated` 字段，数据向后兼容；回滚无需改数据文件。
 
 ## 3. PunchServer：UDP JSON 协议（47.114.87.165:3478）
 
@@ -224,37 +297,107 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `register` | `device_id, device_secret` | 上线登记，服务端回调 Auth `/api/device/verify` 校验并记录公网端点 |
-| `heartbeat` | `device_id` | 心跳保活；服务端 30 秒无心跳判离线 |
+| `register` | `device_id, device_secret[, client_version, caps]` | 上线登记，服务端回调 Auth `/api/device/verify` 校验并记录公网端点；`client_version` 为 semver，`caps` 为能力字符串数组（已知值仅保留 `e2e`，去重，≤16 项、每项 ≤32 字符） |
+| `heartbeat` | `device_id` | 心跳保活；服务端 30 秒无心跳判离线；保留注册时的 `clientVersion/caps/identityPub` |
 | `connect` | `device_id, dst_id[, ticket]` | 发起连接；**跨账号必须携带 `ticket`**，同账号可省略 |
 
 ### 3.2 服务端 → 客户端
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `registered` | `your_ip, your_port` | 注册成功，返回观察到的 NAT 公网端点 |
+| `registered` | `your_ip, your_port, server_protocol:2, e2e_available:true, e2e_min_client_version:"0.3.0"` | 注册成功，返回观察到的 NAT 公网端点；后三个字段为追加字段，旧客户端忽略 |
 | `heartbeat_ack` | `online_devices[, need_register:true]` | 心跳响应；未知设备时带 `need_register:true` |
-| `punch` | `session, same_owner, peer_ip, peer_port, relay_host, relay_port, initiator:true` | 发给发起方 |
-| `incoming` | `session, same_owner, peer_ip, peer_port, relay_host, relay_port, initiator:false` | 发给被控方 |
-| `error` | `error` | 失败原因 |
+| `punch` | `session, same_owner, peer_ip, peer_port, relay_host, relay_port, initiator:true, e2e[, e2e 字段]` | 发给发起方；`e2e:false` 时不含任何身份字段 |
+| `incoming` | `session, same_owner, peer_ip, peer_port, relay_host, relay_port, initiator:false, e2e[, e2e 字段]` | 发给被控方；字段同上，按被控方视角 |
+| `error` | `error[, code][, min_client_version]` | 失败原因；新增错误码见 3.5 |
+
+`e2e:true` 时追加字段：
+
+| 字段 | 说明 |
+|---|---|
+| `e2e` | `true` |
+| `peer_device_id` | 对端设备 ID（`punch` 为目标设备，`incoming` 为发起设备） |
+| `peer_identity` | 对端设备 Ed25519 公钥（base64url 无填充，32 字节） |
+| `expires` | 消息过期时间（Unix 毫秒，`now + 120000`） |
+| `sig_alg` | 固定 `"ed25519"` |
+| `sig_key_id` | 服务器签名密钥 ID（默认 `"k1"`，支持轮换） |
+| `server_sig` | Punch 服务器 Ed25519 签名（base64url 无填充，64 字节） |
 
 ### 3.3 connect 授权校验流程
 
 1. 先做限速：每来源 IP 每分钟 60 次、每发起设备每分钟 30 次（默认值，内存滑动窗口，超出返回 `{"type":"error","error":"请求过于频繁，请稍后再试"}`）。
 2. 校验发起方与目标设备均已注册且在线。
 3. 计算 `same_owner = src.owner && src.owner === dst.owner`。
-4. **同账号**：免密，直接进入打洞协调（保持原有行为）。
+4. **同账号**：免密，直接进入下一步（保持原有行为）。
 5. **跨账号**：
    - 未携带 `ticket`：返回 `{"type":"error","error":"跨账号连接需要设备密码授权票据"}`。
-   - 携带 `ticket`：同步调用 Auth `POST /api/ticket/verify`，传 `{ticket, device_id:dst_id, requester_device_id:src_id}`。
+   - 携带 `ticket`：同步调用 Auth `POST /api/ticket/verify`（HTTPS + 证书指纹固定），传 `{ticket, device_id:dst_id, requester_device_id:src_id}`。
      - 校验失败：返回 `{"type":"error","error":"连接授权无效或已过期"}`。
-     - Auth 不可达/超时（3 秒）：返回 `{"type":"error","error":"授权服务暂不可用"}`。
-     - 校验通过：生成 32 位 hex `session`，分别下发 `punch` 与 `incoming`（字段与原协议一致）。
-6. 跨账号连接的无票据/错误票据拒绝不消耗票据；合法票据在校验成功后即作废，重放会被拒绝。
+     - Auth 不可达/超时（3 秒）/TLS 指纹不符：返回 `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`（保留原错误文本）。
+     - 校验通过：继续下一步。
+6. **E2E 判定**：仅当双方均满足 `caps` 含 `"e2e"`、`client_version >= P2P_E2E_MIN_CLIENT_VERSION` 时才作为候选；候选时若本地在线记录缺少 `identity_pub`，调用 Auth `GET /api/device/identity?device_id=`（HTTPS，超时 2 秒）获取双方公钥：
+   - 查询失败（超时/5xx/TLS 指纹不符）→ `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`。
+   - 旧 Auth 返回 404（回滚场景）或设备未登记公钥（`identity_pub:null`）→ 视为公钥为空，`e2e=false`。
+   - 双方公钥均非空 → `e2e=true`；否则 `e2e=false`（走 legacy 消息）。
+   - 任一方不满足能力/版本（旧客户端）时直接 `e2e=false`，**不调用身份查询**，legacy 链路不受 Auth 状态影响。
+7. 生成 `session`（16 字节随机 hex，32 位）。
+8. 若 `e2e=true`：使用 Punch Ed25519 私钥按 3.4 规范分别签发 `punch`（发起方视角）与 `incoming`（被控方视角）；私钥不可用/签名失败 → `{"type":"error","code":"E2E_SIGNING_UNAVAILABLE","error":"端到端认证服务暂不可用"}`（fail-closed，不降级、不下发任何 offer）。
+9. 分别向双方下发 `punch` / `incoming`；`e2e=false` 时为原字段 + `"e2e": false`，不含 `peer_device_id/peer_identity/expires/sig_alg/sig_key_id/server_sig`。
+
+跨账号连接的无票据/错误票据拒绝不消耗票据；合法票据在校验成功后即作废，重放会被拒绝。
 
 > 兼容性影响：跨账号连接从“无校验”变为“必须提供有效票据”。同账号连接、注册、心跳、打洞/中继地址下发均不变。客户端需按本协议先调用 `/api/device/authorize` 获取票据并在 `connect` 中携带 `ticket`（客户端已对接，见第 7 节）。
 
+### 3.4 E2E 签名规范（逐字节）
+
+- 算法：Ed25519（Node：`crypto.sign(null, Buffer.from(canonical, 'utf8'), privateKey)`），签名 64 字节，base64url 无填充。
+- 规范化签名串（UTF-8，`|` 分隔）：
+
+```text
+PPE1|v1|<type>|<session>|<initiator_device_id>|<responder_device_id>|<initiator_identity>|<responder_identity>|<same_owner>|<peer_device_id>|<peer_identity>|<peer_ip>|<peer_port>|<relay_host>|<relay_port>|<initiator>|<e2e>|<expires>
+```
+
+| 占位 | 取值 |
+|---|---|
+| `<type>` | `punch` 或 `incoming`（收件方视角的消息类型） |
+| `<session>` | 32 位小写 hex |
+| `<initiator_device_id>` / `<responder_device_id>` | 发起方 `src_id` / 被控方 `dst_id` |
+| `<initiator_identity>` / `<responder_identity>` | 发起方 / 被控方 Ed25519 公钥 base64url |
+| `<same_owner>` | `1` / `0` |
+| `<peer_device_id>` / `<peer_identity>` | 该收件方消息中的对端设备 ID / 公钥（`punch` 为 dst，`incoming` 为 src） |
+| `<peer_ip>` / `<peer_port>` | 该收件方消息中 `peer_ip` / `peer_port` 的原样字符串 |
+| `<relay_host>` / `<relay_port>` | 下发的中继地址原样字符串 |
+| `<initiator>` | `true` / `false` |
+| `<e2e>` | `true` |
+| `<expires>` | Unix 毫秒，`now + 120000` |
+
+客户端验签顺序：① 按 `sig_key_id` 查内置 Punch 公钥（未知 key → 拒绝）→ ② 按上表用收到的字段重算签名串并验签 → ③ 校验 `session` 为 32 位 hex、`peer_device_id` 为 9 位数字且非本机、`peer_identity` 解码 32 字节、`initiator` 与本机角色一致、`same_owner` 与本机账号关系一致（同账号必须 true）、`expires >= now - 5 分钟`（时钟偏差容限可配置）。任一失败 → `PEER_AUTH_FAILED`，不探测、不建 ARQ。
+
+### 3.5 失败处理、错误码与兼容矩阵
+
+| 场景 | Punch 响应 | 客户端行为 |
+|---|---|---|
+| 硬性版本过低（register） | `{"type":"error","code":"CLIENT_VERSION_TOO_OLD","error":"客户端版本过低，请升级","min_client_version":"..."}` | 新客户端提示升级并中止；旧客户端显示错误文本 |
+| 对端 legacy（任一方无 `e2e` 能力/版本不足/未登记公钥） | 正常下发 `e2e:false` | 旧客户端继续；新客户端 `PEER_E2E_UNAVAILABLE` 中止（fail-closed） |
+| 签名密钥不可用 | `{"type":"error","code":"E2E_SIGNING_UNAVAILABLE","error":"端到端认证服务暂不可用"}` | 中止并提示服务端异常 |
+| Auth 不可达/超时/指纹不符 | `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`（跨账号票据校验与身份查询失败均适用） | 按现有 `AuthUnavailable` 分类 |
+| 客户端验签失败 | — | `PEER_AUTH_FAILED`，不重试同一消息；可重新 `connect` 取新 session |
+
+新旧版本兼容矩阵（D11，不强制升级）：
+
+| 控制端 | 被控端 | 服务端下发 | 结果 |
+|---|---|---|---|
+| 旧 | 旧 | `e2e:false`（旧端忽略） | legacy 明文链路，普通远控可用；无 Agent |
+| 新 | 新 | `e2e:true` + 签名身份 | HTTPS + PPE1 加密；Agent 可用（受被控端策略/逐条确认约束） |
+| 新 | 旧 | `e2e:false` | 新端 fail-closed：`PEER_E2E_UNAVAILABLE`，不降级明文；Agent 不可用 |
+| 旧 | 新 | 新 Host 要求 PPE1，旧端无握手 | 连接失败/超时；新 Host 不降级明文 |
+| 新（低于 `e2e_min`） | 新 | 不判定为 e2e（`e2e:false`） | 新端按 legacy/fail-closed 处理并提示升级 |
+
+- 旧客户端（无版本/能力）在 Auth（HTTP 双栈）、Punch（legacy 字段 + `e2e:false`）、Relay（协议不变）三条链路保持可用。
+
 ## 4. RelayServer：UDP 二进制帧（8.163.29.60:63187 → 127.0.0.1:3479）
+
+**E2E 扩展后 Relay 无代码改动**：`0x02` 帧携带的 `payload` 为客户端 `EncryptedDatagramLink` 产出的密文帧（PPE1 握手与 AEAD 加密数据），中继只按 session 透传原始 payload，不解析内容；`0x01/0x02/0x03` 与 120 秒空闲清理保持不变。
 
 协议未改动：
 
@@ -271,12 +414,12 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 
 ## 5. 端到端调用顺序（跨账号控制）
 
-1. 被控端注册设备，启动时 `register` 到 Punch；用户设置连接密码：`POST /api/device/password`。
+1. 被控端注册设备，启动时 `register` 到 Punch（新客户端附带 `client_version`/`caps`）；用户设置连接密码：`POST /api/device/password`；新客户端另需登记设备身份公钥：`POST /api/device/identity`。
 2. 控制端注册设备，启动时 `register` 到 Punch。
 3. 控制端提示输入被控端设备码与连接密码，调用 `POST /api/device/authorize`（建议带 `requester_device_id`）换取 `ticket`。
 4. 控制端发送 Punch `{"type":"connect","device_id":<自己>,"dst_id":<被控端>,"ticket":"..."}`。
-5. Punch 回调 `/api/ticket/verify` 通过后，向双方下发 `punch`/`incoming`（`same_owner:false`，含 `session` 与中继地址）。
-6. 双方按原有流程打洞直连；失败则使用 `session` 经 Relay 兜底。
+5. Punch 回调 `/api/ticket/verify` 通过后，按 3.3 进行 E2E 判定与签名，向双方下发 `punch`/`incoming`（`same_owner:false`，含 `session` 与中继地址；双方均为新客户端且已登记身份时 `e2e:true` 并附签名身份字段）。
+6. 新客户端先校验 `server_sig` 与对端身份，再按原有流程打洞直连并执行 PPE1 握手；失败则使用 `session` 经 Relay 兜底（Relay 仅转发密文）。
 7. 票据 120 秒过期或使用一次即失效；连接建立后链路由 `session` 维持，不依赖票据。
 
 ## 6. 错误与边界说明
@@ -298,5 +441,10 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 | 跨账号一键连接 | `ConnectionNegotiator.ConnectAsync(deviceId, deviceSecret, targetDeviceId, connectionPassword, ct)` | 自动调用 `authorize`（带本机 `requester_device_id`）取票并携带 `ticket`；Punch 返回“连接授权无效或已过期”时自动重新取票重试一次；授权失败抛 `ConnectionAuthorizationException`，含 `Failure`（`PasswordRequired/InvalidCredentials/RateLimited/Rejected/AuthUnavailable`）、`HttpStatus`、`RetryAfterSeconds`、`ServerError` |
 | 被控端接收 | `ConnectionNegotiator.AcceptAsync(deviceId, deviceSecret, ct)` | 无需改动：Punch 校验票据后才下发 `incoming`，沿用 `same_owner` 字段 |
 | `POST /api/ticket/verify` | 客户端不直接调用 | 仅由 PunchServer 在 `connect` 时同步调用 |
+| `GET /api/meta` | 新客户端启动/登录后 | HTTPS + 证书指纹固定；读取 `min_client_version`/`e2e_min_client_version`/`features.e2e`/`auth_tls.cert_sha256`（客户端开发中） |
+| `POST /api/device/identity` | 设备首次生成身份密钥后及每次启动 | 带 `X-P2P-Client-Version`/`X-P2P-Client-Protocol: 2`；幂等 `updated:false`、轮换 `updated:true`；426 提示升级（客户端开发中） |
+| `GET /api/device/identity` | 客户端不直接调用 | 仅由 PunchServer 在 `connect` 判定 E2E 时查询 |
+| Punch `register.client_version/caps` | 新客户端上线/重注册 | 追加 `client_version` 与 `caps:["e2e"]`；旧客户端不传仍按 legacy 处理（客户端开发中） |
+| Punch `punch/incoming` E2E 字段 | 新客户端连接/接收 | 校验 `e2e/peer_device_id/peer_identity/expires/sig_alg/sig_key_id/server_sig`；`e2e:false` → `PEER_E2E_UNAVAILABLE`，验签失败 → `PEER_AUTH_FAILED`（客户端开发中） |
 
 客户端协议联调工具 `ProtocolIT cross-account` 覆盖：Auth 密码设置/覆盖与 authorize 取票、5 次失败锁定与来源限速 429 `Retry-After`、Punch 无票/错票/改密撤销票据/发起设备绑定不匹配（不消耗票据）/有效票据下发 `punch`+`incoming`/重放拒绝、同账号免密，以及 `ConnectionNegotiator` 跨账号端到端（本地桩另含票据过期自动重取重试）。公网联调结果见仓库根目录 `README.md` 4.6 节。

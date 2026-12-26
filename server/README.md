@@ -2,8 +2,8 @@
 
 服务端为纯 Node.js 标准库实现、零第三方依赖。两台 Windows 服务器分工：
 
-- **8.163.29.60（中继服务器）**：AuthServer（注册/登录/设备/跨账号密码授权）+ RelayServer（UDP 中继兜底）
-- **47.114.87.165（打洞服务器）**：PunchServer（UDP 打洞协调）
+- **8.163.29.60（中继服务器）**：AuthServer（注册/登录/设备/跨账号密码授权/设备身份公钥；HTTPS/HTTP 双栈）+ RelayServer（UDP 中继兜底，透传客户端密文）
+- **47.114.87.165（打洞服务器）**：PunchServer（UDP 打洞协调；E2E 身份签名下发）
 
 协议细节见 [PROTOCOL.md](PROTOCOL.md)。仓库中不包含任何密码、令牌、私钥或真实 frp 配置。
 
@@ -14,36 +14,39 @@ server/
 ├── README.md                         本文件：部署、计划任务、frp 映射、巡检、回滚
 ├── PROTOCOL.md                       服务端协议（Auth HTTP / Punch UDP / Relay UDP）
 ├── auth/
-│   ├── auth-server.js                AuthServer 源码（含设备连接密码/票据/限速/审计）
+│   ├── auth-server.js                AuthServer 源码（HTTPS/HTTP 双栈、设备身份公钥、版本门控、审计）
 │   └── start-auth.bat                计划任务 P2P-AuthServer 启动脚本
 ├── relay/
-│   ├── relay-server.js               RelayServer 源码
+│   ├── relay-server.js               RelayServer 源码（E2E 后无代码改动）
 │   ├── start-relay.bat               计划任务 P2P-RelayServer 启动脚本
 │   ├── frp/
 │   │   └── conf1.example.toml        frp 客户端配置示例（令牌/隧道名均为占位符）
 │   └── watchdog/
-│       ├── frp-watchdog.ps1          中继主机巡检与自愈（Auth/Relay/frp 隧道）
+│       ├── frp-watchdog.ps1          中继主机巡检与自愈（Auth HTTP/HTTPS/Relay/frp 隧道）
 │       └── install-relay-hardening.ps1  计划任务加固 + 安装巡检任务（幂等）
-└── punch/
-    ├── punch-server.js               PunchServer 源码（含 connect 票据校验/限速）
-    ├── start-punch.bat               计划任务 P2P-PunchServer 启动脚本
-    └── watchdog/
-        ├── punch-watchdog.ps1        打洞主机巡检与自愈（UDP 3478）
-        └── install-punch-hardening.ps1  计划任务加固 + 安装巡检任务（幂等）
+├── punch/
+│   ├── punch-server.js               PunchServer 源码（HTTPS 回调、Ed25519 签名、E2E 判定/兼容）
+│   ├── start-punch.bat               计划任务 P2P-PunchServer 启动脚本
+│   └── watchdog/
+│       ├── punch-watchdog.ps1        打洞主机巡检与自愈（UDP 3478）
+│       └── install-punch-hardening.ps1  计划任务加固 + 安装巡检任务（幂等）
+└── tests/
+    ├── e2e.test.js                   Node 标准库测试（identity/HTTPS 指纹/版本门控/签名/兼容矩阵）
+    └── fixtures/                     仅测试用自签证书与私钥（auth-test-cert.pem / auth-test-key.pem）
 ```
 
 两台服务器上的运行时文件、数据与真实配置**不随仓库分发**：
 
 | 主机 | 服务器目录 | 运行时文件（不入库） |
 |---|---|---|
-| 8.163.29.60 | `C:\p2p-relay\` | `data.json`（账号/设备/密码哈希/票据摘要）、`conf1.toml`（真实 frp 配置，含令牌）、`logs\`、`backup\` |
-| 47.114.87.165 | `C:\p2p-punch\` | `logs\`、`backup\` |
+| 8.163.29.60 | `C:\p2p-relay\` | `data.json`（账号/设备/密码哈希/票据摘要/设备身份公钥）、`certs\auth-cert.pem`、`certs\auth-key.pem`、`conf1.toml`（真实 frp 配置，含令牌）、`logs\`、`backup\` |
+| 47.114.87.165 | `C:\p2p-punch\` | `keys\punch-signing-key.pem`（Ed25519 签名私钥）、`start-punch.bat` 中的 `P2P_AUTH_TLS_PIN_SHA256` 注入、`logs\`、`backup\` |
 
 ## 2. 端口、映射与防火墙
 
 | 服务 | 主机 | 对外 | 监听（内网） | 说明 |
 |---|---|---|---|---|
-| AuthServer | 8.163.29.60 | TCP 10163 | 0.0.0.0:8080 | HTTP JSON API；经 frp TCP 10163 → 127.0.0.1:8080 |
+| AuthServer | 8.163.29.60 | TCP 10163 | 0.0.0.0:8080 | HTTPS/HTTP 双栈 JSON API；经 frp TCP 10163 → 127.0.0.1:8080（映射不变） |
 | RelayServer | 8.163.29.60 | UDP 63187 | 0.0.0.0:3479 | 中继兜底；经 frp UDP 63187 → 127.0.0.1:3479 |
 | SSH（中继） | 8.163.29.60 | TCP 22266 | 127.0.0.1:22 | 经 frp TCP 映射 |
 | PunchServer | 47.114.87.165 | UDP 3478 | 0.0.0.0:3478 | 直连，无 frp |
@@ -72,20 +75,38 @@ server/
 | `P2P_PASSWORD_FAILURE_WINDOW_MS` | `600000` | 失败计数窗口（10 分钟） |
 | `P2P_PASSWORD_LOCK_MS` | `300000` | 锁定时长（5 分钟） |
 | `P2P_AUTHORIZE_RATE_MAX` | `120` | 每来源每分钟 `POST /api/device/authorize` 上限 |
+| `P2P_IDENTITY_RATE_MAX` | `60` | 每来源每分钟 `POST /api/device/identity` 上限 |
+| `P2P_AUTH_TLS_CERT` | `<脚本目录>\certs\auth-cert.pem` | 服务器证书 PEM（自签，SAN 含 IP） |
+| `P2P_AUTH_TLS_KEY` | `<脚本目录>\certs\auth-key.pem` | 私钥 PEM（PKCS#8），ACL 仅 SYSTEM/Administrators 可读 |
+| `P2P_AUTH_ALLOW_HTTP` | `1` | `1`=同端口同时接受明文 HTTP（兼容旧客户端）；`0`=仅 HTTPS（明文连接直接断开） |
+| `P2P_AUTH_TLS_MIN_VERSION` | `TLSv1.2` | 最低 TLS 版本 |
+| `P2P_MIN_CLIENT_VERSION` | 空（禁用） | 硬性最低客户端版本；空=不拒绝旧客户端（D11 不强制升级） |
+| `P2P_E2E_MIN_CLIENT_VERSION` | `0.3.0` | E2E 功能门控版本（`POST /api/device/identity` 与 Punch E2E 判定） |
+
+> 证书缺失时：`P2P_AUTH_ALLOW_HTTP=1` 仅告警并退回 HTTP-only；`P2P_AUTH_ALLOW_HTTP=0` 则启动失败（拒绝启动）。
 
 ### PunchServer
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `P2P_PUNCH_PORT` | `3478` | UDP 监听端口 |
-| `P2P_AUTH_PUBLIC_HOST` | `8.163.29.60` | AuthServer 地址（回调 `/api/device/verify`、`/api/ticket/verify`） |
+| `P2P_AUTH_PUBLIC_HOST` | `8.163.29.60` | AuthServer 地址（回调 `/api/device/verify`、`/api/ticket/verify`、`/api/device/identity`） |
 | `P2P_AUTH_PUBLIC_PORT` | `10163` | AuthServer 对外端口 |
 | `P2P_RELAY_PUBLIC_HOST` | `8.163.29.60` | 下发给客户端的中继地址 |
 | `P2P_RELAY_PUBLIC_PORT` | `63187` | 下发给客户端的中继端口 |
 | `P2P_CONNECT_RATE_MAX_IP` | `60` | 每来源 IP 每分钟 `connect` 上限 |
 | `P2P_CONNECT_RATE_MAX_DEVICE` | `30` | 每发起设备每分钟 `connect` 上限 |
+| `P2P_AUTH_USE_TLS` | `1` | Punch 回调 Auth 使用 HTTPS |
+| `P2P_AUTH_TLS_PIN_SHA256` | 空 | Auth 证书 DER SHA-256 固定指纹（64 位小写 hex）；自签时必填（与 `P2P_AUTH_TLS_CA` 二选一） |
+| `P2P_AUTH_TLS_CA` | 空 | 备选：Auth 证书 PEM 路径（需 IP SAN）；与固定指纹二选一 |
+| `P2P_PUNCH_SIGNING_KEY` | `<脚本目录>\keys\punch-signing-key.pem` | Punch Ed25519 签名私钥（PKCS#8 PEM），ACL 仅 SYSTEM/Administrators |
+| `P2P_PUNCH_SIGNING_KEY_ID` | `k1` | 签名密钥 ID，随 `punch/incoming` 下发；客户端固定 `key_id → 公钥` |
+| `P2P_MIN_CLIENT_VERSION` | 空（禁用） | 硬性最低客户端版本（与 Auth 保持一致） |
+| `P2P_E2E_MIN_CLIENT_VERSION` | `0.3.0` | E2E 能力所需最低版本（与 Auth 保持一致） |
 
-RelayServer 端口/空闲超时为源码常量：监听 UDP 3479，session 空闲 120 秒清理。
+> 回调 TLS 校验失败或未配置指纹/CA 时按不可用 fail-closed 处理（`verifyDevice` 失败、`verifyTicket`/`getIdentity` 返回不可用）；签名私钥缺失仅告警，e2e 连接返回 `E2E_SIGNING_UNAVAILABLE`。Punch 的 `start-punch.bat` 默认不注入环境变量，部署时需在服务器本机该 bat 中设置 `P2P_AUTH_TLS_PIN_SHA256`（见 4.2）。
+
+RelayServer 端口/空闲超时为源码常量：监听 UDP 3479，session 空闲 120 秒清理。E2E 后 Relay 无代码改动，仅透传客户端密文 payload。
 
 ## 4. 部署流程（可重复）
 
@@ -149,7 +170,101 @@ PunchServer 同理：备份 `C:\p2p-punch\punch-server.js`，语法检查，切�
 - 不要重启 `frpmgr` 服务或 `frpmgr.exe` 进程，不要修改云安全组。
 - `data.json` 向后兼容：新增 `devices[id].password`、`connectTickets` 字段，旧版服务端读取时会忽略。
 
-### 4.2 计划任务与服务
+### 4.2 E2E 扩展部署（证书、签名密钥与顺序）
+
+> 原则：证书与签名私钥不入库、不写日志；仅存服务器受保护目录（ACL 仅 SYSTEM/Administrators）；不重启 frpmgr、不改云安全组、不改 frp 映射（10163→8080、63187→3479、22266→22 均不变）。本地/CI 可先跑测试：
+>
+> ```bash
+> node --test server/tests/e2e.test.js
+> ```
+
+**步骤 1：在服务器生成证书与签名密钥（或本地生成后经 SSH 上传）**
+
+Auth 自签证书（ECDSA P-256 / SHA256，SAN 含公网 IP 与 127.0.0.1，10 年；服务器无 openssl 时可在本地生成后上传）：
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout auth-key.pem -out auth-cert.pem -days 3650 \
+  -subj "/CN=P2PRemote Auth" \
+  -addext "subjectAltName=IP:8.163.29.60,IP:127.0.0.1" \
+  -addext "keyUsage=digitalSignature,keyEncipherment" \
+  -addext "extendedKeyUsage=serverAuth"
+# 证书 DER SHA-256（64 位小写 hex），即客户端固定指纹与 /api/meta auth_tls.cert_sha256
+openssl x509 -in auth-cert.pem -outform DER | sha256sum
+```
+
+Punch 签名密钥（Ed25519，PKCS#8 PEM）：
+
+```bash
+openssl genpkey -algorithm ED25519 -out punch-signing-key.pem
+# 导出原始 32 字节公钥 base64url（无填充）随客户端发布内置，key_id 默认 k1
+node -e "const fs=require('fs'),c=require('crypto');const k=c.createPrivateKey(fs.readFileSync('punch-signing-key.pem'));const p=c.createPublicKey(k).export({type:'spki',format:'der'});console.log(p.subarray(-32).toString('base64url'))"
+```
+
+**步骤 2：上传、备份与 ACL**
+
+```powershell
+# Auth 主机 8.163.29.60
+$root = 'C:\p2p-relay'; $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+New-Item -ItemType Directory -Path "$root\backup","$root\certs" -Force | Out-Null
+Copy-Item "$root\auth-server.js" "$root\backup\auth-server.js.$ts.bak" -Force
+Copy-Item "$root\data.json" "$root\backup\data.json.$ts.bak" -Force
+Copy-Item "$root\watchdog\frp-watchdog.ps1" "$root\backup\frp-watchdog.ps1.$ts.bak" -Force
+# 上传新文件：auth-server.js.new、certs\auth-cert.pem、certs\auth-key.pem、watchdog\frp-watchdog.ps1.new
+icacls "$root\certs" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+icacls "$root\backup" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+
+# Punch 主机 47.114.87.165
+$root = 'C:\p2p-punch'; $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+New-Item -ItemType Directory -Path "$root\backup","$root\keys" -Force | Out-Null
+Copy-Item "$root\punch-server.js" "$root\backup\punch-server.js.$ts.bak" -Force
+Copy-Item "$root\start-punch.bat" "$root\backup\start-punch.bat.$ts.bak" -Force
+# 上传新文件：punch-server.js.new、keys\punch-signing-key.pem
+icacls "$root\keys" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+icacls "$root\backup" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+```
+
+**步骤 3：先升级 AuthServer，再验证**
+
+按 4.1 流程做语法检查、切换 `auth-server.js` 并仅重启 `P2P-AuthServer`；同时更新 `watchdog\frp-watchdog.ps1`。验证：
+
+```powershell
+# 本机：HTTP 与 HTTPS 均存活；/api/meta 返回证书指纹与版本门控
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/api/meta
+# 自签证书跳过校验仅用于本地巡检（客户端必须固定指纹校验）
+[System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+(Invoke-WebRequest -UseBasicParsing https://127.0.0.1:8080/api/meta).Content
+```
+
+```bash
+# 任意外部主机（经公网 frp）
+curl -k https://8.163.29.60:10163/api/meta
+curl --cacert auth-cert.pem https://8.163.29.60:10163/api/meta      # SAN 含 8.163.29.60，可校验证书链
+# 如需公钥 pin：openssl x509 -in auth-cert.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl enc -base64
+# curl --pinnedpubkey "sha256//<上述base64>" https://8.163.29.60:10163/api/meta
+curl -i http://8.163.29.60:10163/                                   # 旧 HTTP 客户端兼容（期望 404 JSON）
+```
+
+**步骤 4：再升级 PunchServer（注入证书指纹）**
+
+在 `C:\p2p-punch\start-punch.bat` 顶部加入（替换为实际 64 位小写 hex；该文件含运行时配置，不随仓库分发）：
+
+```bat
+@echo off
+set P2P_AUTH_TLS_PIN_SHA256=<64位小写hex>
+"C:\Program Files\nodejs\node.exe" C:\p2p-punch\punch-server.js
+```
+
+按 4.1 流程做语法检查、切换 `punch-server.js` 并仅重启 `P2P-PunchServer`。验证：本机/公网 `punch-watchdog.ps1 -CheckOnly` 显示 `udp3478=True`；用测试设备（或旧客户端）`register` 成功，且 `registered` 返回 `server_protocol:2/e2e_available:true`；新客户端 `punch/incoming` 含 `e2e:true` 与可验签的 `server_sig`，旧客户端收到 `e2e:false` 且无身份字段。完成后可在中继主机执行 `frp-watchdog.ps1 -CheckOnly`，确认状态行新增 `authHttps=True publicHttps=True`。
+
+**证书/密钥轮换**
+
+- Auth 证书：客户端同时内置新旧两个指纹 → 服务器切换新证书 → 旧指纹在下个客户端版本移除；`/api/meta` 的 `cert_sha256` 用于部署核对。保留旧证书备份。
+- Punch 签名密钥：生成新密钥并分配新 `sig_key_id`（客户端内置 `key_id → 公钥`，支持 1~2 个）；轮换窗口内客户端需同时信任新旧公钥。私钥泄露需立即轮换并更新客户端。
+- `P2P_AUTH_ALLOW_HTTP` 仅在旧客户端存在期间保持 `1`；关闭时机交用户确认（关闭后旧 HTTP 客户端不可用，Punch 回调仍走 HTTPS）。
+
+### 4.3 计划任务与服务
 
 | 任务名 | 主机 | 运行账户 | 触发 | 动作 | 关键设置 |
 |---|---|---|---|---|---|
@@ -171,16 +286,17 @@ PunchServer 同理：备份 `C:\p2p-punch\punch-server.js`，语法检查，切�
 1. `frpmgr_6e73acdbedc1054aaf63e94897ec04ac` 服务是否 Running；
 2. 是否存在 `frpmgr.exe` 到 `8.163.29.60:1210` 的 Established 连接；
 3. 本机 Auth `http://127.0.0.1:8080/` 是否有 HTTP 响应（2xx–4xx 视为存活）；
-4. 本机 Relay UDP 3479 登记是否返回 `0x03`；
-5. 公网 `http://8.163.29.60:10163/` 是否可响应（判断 frp 隧道端到端）。
+4. 本机 Auth `https://127.0.0.1:8080/` 是否有 HTTPS 响应（巡检进程跳过自签证书校验，仅判存活）；
+5. 本机 Relay UDP 3479 登记是否返回 `0x03`；
+6. 公网 `http://8.163.29.60:10163/` 与 `https://8.163.29.60:10163/` 是否可响应（判断 frp 隧道端到端，双栈期两者均应通过）。
 
-自愈动作：
+自愈动作（与既有逻辑一致，未改变触发条件）：
 
-- 本机 Auth 不健康 → 杀 `auth-server.js` 进程并 `Start-ScheduledTask P2P-AuthServer`；
+- 本机 Auth 不健康（HTTP 检查失败）→ 杀 `auth-server.js` 进程并 `Start-ScheduledTask P2P-AuthServer`；
 - 本机 Relay 不健康 → 杀 `relay-server.js` 进程并 `Start-ScheduledTask P2P-RelayServer`；
 - 隧道不健康（连续 2 次检查失败，且距上次重启 ≥ 5 分钟）→ `Restart-Service frpmgr_...`，并记录 `ACTION restarted service`。
 
-日志行示例：`CHECK svc=True frpConn=True auth8080=True relay3479=True public10163=True tunnel=True failCount=0`。
+日志行示例：`CHECK svc=True frpConn=True auth8080=True relay3479=True public10163=True tunnel=True failCount=0 authHttps=True publicHttps=True`（`authHttps`/`publicHttps` 为追加字段，既有字段顺序与解析不变）。
 
 只读检查（不触发修复）：`powershell -NoProfile -ExecutionPolicy Bypass -File C:\p2p-relay\watchdog\frp-watchdog.ps1 -CheckOnly`。
 
@@ -199,8 +315,10 @@ Get-Content C:\p2p-relay\logs\frp-watchdog.log -Tail 5
 Get-Content C:\p2p-relay\logs\auth-audit.log -Tail 20
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Select ProcessId,CommandLine
 # 公网验证（任意外部主机）
-curl -i http://8.163.29.60:10163/                  # 期望 404 JSON，说明隧道与服务存活
+curl -i http://8.163.29.60:10163/                  # 期望 404 JSON，说明隧道与服务存活（旧 HTTP 兼容）
 curl -i -X POST http://8.163.29.60:10163/api/verify  # 期望 401 JSON
+curl -k https://8.163.29.60:10163/api/meta         # 期望 200 JSON，含 cert_sha256 与版本门控
+curl -k https://8.163.29.60:10163/                 # 期望 404 JSON（HTTPS 双栈存活）
 ```
 
 ```powershell
@@ -221,9 +339,10 @@ Get-Content C:\p2p-punch\logs\watchdog.log -Tail 5
 
 ## 6. 数据、审计与备份
 
-- `C:\p2p-relay\data.json`：账号（scrypt 加盐哈希）、30 天 token、设备（`secret`、`owner`、`created`、可选 `password={salt,hash,updated}`）、连接授权票据摘要（`connectTickets`，key 为票据 SHA-256，含过期时间）。写入采用临时文件 + rename 原子替换。
-- 审计：`C:\p2p-relay\logs\auth-audit.log`（JSON Lines），事件见 PROTOCOL.md 2.3。只记录事件、设备 ID、来源与原因，不记录密码明文、设备密钥、token、票据明文。日志按需归档/轮转，避免无限增长。
-- 部署备份：`C:\p2p-relay\backup\`（`auth-server.js.<时间戳>.bak`、`data.json.<时间戳>.bak`）、`C:\p2p-punch\backup\`（`punch-server.js.<时间戳>.bak` 及早期任务 XML）。
+- `C:\p2p-relay\data.json`：账号（scrypt 加盐哈希）、30 天 token、设备（`secret`、`owner`、`created`、可选 `password={salt,hash,updated}`、可选 `identity_pub`、`identity_updated`）、连接授权票据摘要（`connectTickets`，key 为票据 SHA-256，含过期时间）。写入采用临时文件 + rename 原子替换；旧版服务端忽略新增字段，回滚无需改数据。
+- 审计：`C:\p2p-relay\logs\auth-audit.log`（JSON Lines），事件见 PROTOCOL.md 2.4。只记录事件、设备 ID、来源与原因，不记录密码明文、设备密钥、token、票据明文、设备身份公钥。日志按需归档/轮转，避免无限增长。
+- 证书与密钥（不入库）：`C:\p2p-relay\certs\auth-cert.pem`、`auth-key.pem`；`C:\p2p-punch\keys\punch-signing-key.pem`。目录 ACL 仅 SYSTEM/Administrators；备份目录同样限制访问；不写日志。
+- 部署备份：`C:\p2p-relay\backup\`（`auth-server.js.<时间戳>.bak`、`data.json.<时间戳>.bak`、`frp-watchdog.ps1.<时间戳>.bak`）、`C:\p2p-punch\backup\`（`punch-server.js.<时间戳>.bak`、`start-punch.bat.<时间戳>.bak` 及早期任务 XML）。
 - 仓库 `.gitignore` 已排除 `server/**/data.json`、`server/**/logs/`、`server/**/*.bak`，防止运行时敏感数据误提交。
 
 ## 7. 回滚步骤
@@ -260,9 +379,19 @@ Start-Sleep -Seconds 3
 powershell -NoProfile -ExecutionPolicy Bypass -File "$root\watchdog\frp-watchdog.ps1" -CheckOnly
 ```
 
-- 旧 Auth 代码会忽略 `data.json` 中的 `password` / `connectTickets` 字段，回滚不需要改数据文件。
+- 旧 Auth 代码会忽略 `data.json` 中的 `password` / `connectTickets` / `identity_pub` / `identity_updated` 字段，回滚不需要改数据文件。
 - 仅当数据损坏时才从 `backup\data.json.<ts>.bak` 恢复：先停止 `P2P-AuthServer`，替换 `data.json`，再启动任务。恢复备份会丢失备份时间点之后的账号/设备/密码变更，需先评估影响面。
 - 不要通过回滚/重启 `frpmgr` 或改云安全组来处理业务回滚。
+
+### 7.3 E2E 扩展回滚与兼容注意
+
+回滚顺序仍为**先 Punch 后 Auth**（保留旧证书与签名密钥备份）：
+
+1. 回滚 Punch：恢复 `punch-server.js.<ts>.bak` 与 `start-punch.bat.<ts>.bak`（去掉新增 pin 环境变量），仅重启 `P2P-PunchServer`。新客户端收不到 `e2e` 签名身份（按 legacy 处理）→ 新↔新被新端 fail-closed 拒绝；旧↔旧正常。**回滚窗口内新客户端不可用，需提前知会。**
+2. 回滚 Auth：恢复 `auth-server.js.<ts>.bak`（与可选 `frp-watchdog.ps1.<ts>.bak`），仅重启 `P2P-AuthServer`。若只回滚 Auth 而保留新 Punch：`/api/device/identity` 返回 404 → Punch 视 `identity_pub=null` → `e2e=false` → 新端 fail-closed，旧端正常；跨账号票据校验接口仍存在，普通远控不受影响。
+3. 证书/私钥回滚：保留旧证书与指纹，客户端双指纹可平滑；私钥泄露需立即轮换并更新客户端指纹。证书文件可留在 `certs/`（旧 Auth 忽略），回滚后如需恢复 HTTP-only 行为，旧代码本来只监听 HTTP，`certs/` 不影响。
+4. 数据：`data.json` 中 `identity_pub`/`identity_updated` 可保留；重新升级后客户端幂等重登记（`updated:false` 或轮换 `updated:true`）。
+5. 兼容矩阵见 PROTOCOL.md 3.5：旧客户端在 Auth（HTTP 双栈）、Punch（legacy 字段 + `e2e:false`）、Relay（协议不变）三条链路保持可用；`P2P_MIN_CLIENT_VERSION` 默认空确保不强制升级。
 
 ## 8. 验证清单（2026-12-26 已执行）
 
@@ -298,9 +427,29 @@ curl -sS -X POST http://8.163.29.60:10163/api/ticket/verify \
   -d '{"ticket":"<票据>","device_id":"<被控端设备码>","requester_device_id":"<控制端设备码>"}'
 ```
 
+### 8.1 E2E 扩展部署验证（2026-12-26）
+
+部署顺序：先生成证书/签名密钥并备份 → 升级 AuthServer（含 watchdog）→ 验证 → 升级 PunchServer（注入指纹）→ 验证。
+
+| 项目 | 端点/方式 | 结果 |
+|---|---|---|
+| 本地自动化测试 | `node --test server/tests/e2e.test.js` | 12/12 通过（identity 幂等/轮换/426/429/413、HTTPS 双栈与指纹、版本门控豁免、签名串与独立验签、新旧兼容矩阵、签名密钥缺失、Auth 不可达/指纹不符、旧 Auth 404 回滚兼容） |
+| Auth 部署 | 备份 `auth-server.js.20261226-163240.bak`、`data.json.20261226-163240.bak`、`frp-watchdog.ps1.20261226-163240.bak` | 已备份并 ACL 仅 SYSTEM/Administrators；`certs\auth-cert.pem`/`auth-key.pem` 已放置 |
+| Auth HTTPS/HTTP 双栈 | 公网 `https://8.163.29.60:10163/api/meta`（`--cacert` 与固定指纹）、`http://.../api/meta` | 均 200；`cert_sha256=08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c`；旧 HTTP `/api/verify` 仍 401 正常 |
+| 设备身份公钥 | 公网/本机 `POST/GET /api/device/identity`、`POST /api/device/verify` | 首次 `updated:false`、幂等 `updated:false`、轮换 `updated:true`、旧公钥立即失效；无版本 426 `E2E_CLIENT_VERSION_REQUIRED`；重启 Auth 后仍持久化；verify 附带 `identity_pub`；审计 `device_identity_set`/`client_version_rejected` 落盘且不含密钥/公钥 |
+| Punch 部署 | 备份 `punch-server.js.20261226-163352.bak`、`start-punch.bat.20261226-163352.bak`；`keys\punch-signing-key.pem`；`start-punch.bat` 注入 `P2P_AUTH_TLS_PIN_SHA256` | 已部署并仅重启 `P2P-PunchServer`；签名密钥 `sig_key_id=k1`，公钥 `X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ`（base64url 32 字节） |
+| Punch 真实 E2E 签名 | 真实 UDP 3478 `register/connect`，独立脚本用上述公钥重算签名串验签 | 新↔新 `e2e:true`，`punch`/`incoming` 字段齐全且签名验证通过；心跳后字段保留；新↔旧 `e2e:false` 且无身份字段；跨账号票据 + E2E 签名通过，重放拒绝；Punch 回调 Auth 的 HTTPS 指纹校验生效 |
+| 既有回归 | Auth 旧 HTTP 登录/设备/密码/authorize/票据；Punch legacy register/heartbeat/connect；Relay 无代码改动 | 全部通过；`frpmgr` 进程 PID 7832/9480 启动时间未变（未重启） |
+| 巡检 | `frp-watchdog.ps1 -CheckOnly`、`punch-watchdog.ps1 -CheckOnly` | 状态行 `authHttps=True publicHttps=True`，`udp3478=True nodeProcs=1 task=Running`；任务 P2P-AuthServer/P2P-RelayServer/P2P-PunchServer Running |
+| 数据完整性 | 对比部署前 `data.json.20261226-163240.bak` | 原 21 用户/39 设备/35 token 全部保留、设备密钥未变；新增验证测试账号 4 个（`e2e_srv_45yv3z24`、`e2e_srv2_45yv3z24`、`e2e_srv_462mb6975`、`e2e_srv2_462mb6975`）及 8 台设备待清理（与既有测试账号处理方式一致） |
+
+客户端接入配置（公开信息，非密钥）：Auth 固定指纹 `08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c`；Punch `sig_key_id=k1` 对应公钥 `X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ`；`e2e_min_client_version=0.3.0`。
+
 ## 9. 安全约定
 
 - 仓库与脚本中不出现 SSH 密码、账号密码、frp 用户令牌、隧道名称或私钥；`conf1.example.toml` 仅保留占位符。
 - 账号密码与设备连接密码均使用 scrypt + 独立随机盐；密码校验使用定时安全比较；授权失败路径对未知设备执行等时 scrypt。
 - 授权票据为 32 字节随机值，服务端仅存 SHA-256 摘要，默认 120 秒过期、一次性使用、绑定目标设备及（可选）发起设备；更新设备密码会撤销该设备存量票据。
-- 审计与日志不写入密码、设备密钥、token、票据明文；排查问题时只记录设备 ID、来源与原因。
+- 审计与日志不写入密码、设备密钥、token、票据明文、设备身份公钥；排查问题时只记录设备 ID、来源与原因。
+- Auth 证书私钥（`certs\auth-key.pem`）与 Punch 签名私钥（`keys\punch-signing-key.pem`）仅存服务器受保护目录，ACL 仅 SYSTEM/Administrators；不入库、不写日志；Punch 回调 Auth 必须固定证书指纹（或 CA）校验，失败 fail-closed。
+- 设备身份公钥非机密，可经 `GET /api/device/identity` 查询；`POST /api/device/identity` 用 `device_id + device_secret` 认证并受来源限速（60 次/分）。`P2P_AUTH_ALLOW_HTTP=1` 仅为兼容旧客户端，关闭时机交用户确认。

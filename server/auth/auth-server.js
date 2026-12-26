@@ -1,8 +1,10 @@
 // 注册/登录服务器 (AuthServer)
-// 运行在中继服务器上，TCP 8080，HTTP JSON API
+// 运行在中继服务器上，TCP 8080，HTTP/HTTPS 双栈 JSON API
 // 数据存储：JSON 文件（默认同目录 data.json，可用环境变量 P2P_AUTH_DATA 覆盖）
 // 依赖：仅 Node.js 标准库
 const http = require('http');
+const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -21,10 +23,20 @@ const FAILURE_WINDOW_MS = Number(process.env.P2P_PASSWORD_FAILURE_WINDOW_MS || 1
 const LOCK_MS = Number(process.env.P2P_PASSWORD_LOCK_MS || 5 * 60 * 1000); // 锁定时长
 const AUTHORIZE_RATE_WINDOW_MS = 60 * 1000;
 const AUTHORIZE_RATE_MAX = Number(process.env.P2P_AUTHORIZE_RATE_MAX || 120); // 每来源每分钟授权请求上限
+const IDENTITY_RATE_WINDOW_MS = 60 * 1000;
+const IDENTITY_RATE_MAX = Number(process.env.P2P_IDENTITY_RATE_MAX || 60); // 每来源每分钟公钥登记上限
 const DUMMY_SALT = '00000000000000000000000000000000';
 
+// ---------- E2E / HTTPS 配置（架构文档 §9.1） ----------
+const TLS_CERT_PATH = process.env.P2P_AUTH_TLS_CERT || path.join(__dirname, 'certs', 'auth-cert.pem');
+const TLS_KEY_PATH = process.env.P2P_AUTH_TLS_KEY || path.join(__dirname, 'certs', 'auth-key.pem');
+const ALLOW_HTTP = process.env.P2P_AUTH_ALLOW_HTTP !== '0';
+const TLS_MIN_VERSION = process.env.P2P_AUTH_TLS_MIN_VERSION || 'TLSv1.2';
+const MIN_CLIENT_VERSION = (process.env.P2P_MIN_CLIENT_VERSION || '').trim(); // 空=不强制升级
+const E2E_MIN_CLIENT_VERSION = (process.env.P2P_E2E_MIN_CLIENT_VERSION || '0.3.0').trim();
+
 // ---------- 存储层 ----------
-let db = { users: {}, tokens: {}, devices: {} }; // users: name->{salt,hash,created}; tokens: token->{user,expire}; devices: id->{secret,owner,created,password?}
+let db = { users: {}, tokens: {}, devices: {} }; // users: name->{salt,hash,created}; tokens: token->{user,expire}; devices: id->{secret,owner,created,password?,identity_pub?,identity_updated?}
 try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) {}
 db.users = db.users || {};
 db.tokens = db.tokens || {};
@@ -40,6 +52,7 @@ function saveDb() {
 // ---------- 内存安全状态（限速/失败锁定；重启后重置，票据仍持久化） ----------
 const passwordFailures = new Map(); // device_id -> { failures:[ts], lockedUntil }
 const authorizeRate = new Map();    // source -> [ts]
+const identityRate = new Map();     // source -> [ts]
 
 // ---------- 工具 ----------
 function scryptHash(password, salt) {
@@ -60,6 +73,39 @@ function safeEqualHex(aHex, bHex) {
   }
 }
 
+// semver 逐段数字比较；无法解析返回 null（视为低于已配置门控）
+function parseVersion(v) {
+  if (typeof v !== 'string') return null;
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v.trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareVersion(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function versionBelow(version, min) {
+  if (!min) return false;
+  const c = compareVersion(version, min);
+  return c === null || c < 0;
+}
+
+function isValidIdentityPub(s) {
+  if (typeof s !== 'string') return false;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(s)) return false;
+  let buf;
+  try { buf = Buffer.from(s, 'base64url'); } catch (e) { return false; }
+  if (buf.length !== 32) return false;
+  return buf.toString('base64url') === s;
+}
+
 function json(res, code, obj, headers) {
   const body = JSON.stringify(obj);
   const h = { 'Content-Type': 'application/json; charset=utf-8' };
@@ -72,12 +118,22 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     let chunks = [];
     let size = 0;
+    let tooLarge = false;
     req.on('data', c => {
+      if (tooLarge) return;
       size += c.length;
-      if (size > 64 * 1024) { reject(new Error('body too large')); req.destroy(); return; }
+      if (size > 64 * 1024) {
+        tooLarge = true;
+        chunks = [];
+        const err = new Error('body too large');
+        err.code = 'BODY_TOO_LARGE';
+        reject(err);
+        return;
+      }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (tooLarge) return;
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
       catch (e) { resolve(null); }
     });
@@ -107,7 +163,7 @@ function clientSource(req) {
   return req.socket.remoteAddress || 'unknown';
 }
 
-// ---------- 审计（只记录事件与元数据，绝不记录密码/票据明文） ----------
+// ---------- 审计（只记录事件与元数据，绝不记录密码/票据/公钥明文） ----------
 function audit(event, fields) {
   try {
     fs.mkdirSync(path.dirname(AUDIT_FILE), { recursive: true });
@@ -127,6 +183,19 @@ function checkAuthorizeRate(source, now) {
   }
   arr.push(now);
   authorizeRate.set(source, arr);
+  return { ok: true, retryAfter: 0 };
+}
+
+function checkIdentityRate(source, now) {
+  const winStart = now - IDENTITY_RATE_WINDOW_MS;
+  let arr = identityRate.get(source) || [];
+  arr = arr.filter(t => t > winStart);
+  if (arr.length >= IDENTITY_RATE_MAX) {
+    identityRate.set(source, arr);
+    return { ok: false, retryAfter: Math.ceil((arr[0] + IDENTITY_RATE_WINDOW_MS - now) / 1000) };
+  }
+  arr.push(now);
+  identityRate.set(source, arr);
   return { ok: true, retryAfter: 0 };
 }
 
@@ -175,6 +244,23 @@ function revokeTicketsForDevice(deviceId) {
   return changed;
 }
 
+// ---------- HTTPS 证书加载 ----------
+let tlsOptions = null;
+let certSha256 = null;
+try {
+  const certPem = fs.readFileSync(TLS_CERT_PATH);
+  const keyPem = fs.readFileSync(TLS_KEY_PATH);
+  const x509 = new crypto.X509Certificate(certPem);
+  certSha256 = crypto.createHash('sha256').update(x509.raw).digest('hex');
+  tlsOptions = { cert: certPem, key: keyPem, minVersion: TLS_MIN_VERSION };
+} catch (e) {
+  if (!ALLOW_HTTP) {
+    console.error('[AuthServer] TLS 证书/私钥不可用且 P2P_AUTH_ALLOW_HTTP=0，拒绝启动: ' + e.message);
+    process.exit(1);
+  }
+  console.warn('[AuthServer] TLS 证书/私钥不可用，仅以 HTTP 运行: ' + e.message);
+}
+
 // 定期清理过期 token 并落盘
 setInterval(() => {
   let changed = false;
@@ -193,18 +279,61 @@ setInterval(() => {
     const kept = arr.filter(t => t > now - AUTHORIZE_RATE_WINDOW_MS);
     if (kept.length) authorizeRate.set(source, kept); else authorizeRate.delete(source);
   }
+  for (const [source, arr] of identityRate) {
+    const kept = arr.filter(t => t > now - IDENTITY_RATE_WINDOW_MS);
+    if (kept.length) identityRate.set(source, kept); else identityRate.delete(source);
+  }
   for (const [deviceId, g] of passwordFailures) {
     const active = (g.lockedUntil && g.lockedUntil > now) || g.failures.some(t => t > now - FAILURE_WINDOW_MS);
     if (!active) passwordFailures.delete(deviceId);
   }
 }, 60 * 1000);
 
+// ---------- 版本门控辅助 ----------
+function isMinVersionExempt(method, pathname) {
+  if (pathname === '/api/meta' && method === 'GET') return true;
+  if (pathname === '/api/device/verify' && method === 'POST') return true;
+  if (pathname === '/api/ticket/verify' && method === 'POST') return true;
+  if (pathname === '/api/device/identity' && method === 'GET') return true;
+  return false;
+}
+
 // ---------- 路由 ----------
-const server = http.createServer(async (req, res) => {
-  const url = req.url.split('?')[0];
+async function handleRequest(req, res) {
+  let pathname;
+  try { pathname = new URL(req.url, 'http://localhost').pathname; }
+  catch (e) { pathname = req.url.split('?')[0]; }
+  const clientVersion = typeof req.headers['x-p2p-client-version'] === 'string'
+    ? req.headers['x-p2p-client-version'].trim() : null;
+  const source = clientSource(req);
   try {
+    // 硬性最低版本门控（P2P_MIN_CLIENT_VERSION 为空时禁用）
+    if (MIN_CLIENT_VERSION && pathname.startsWith('/api/') && !isMinVersionExempt(req.method, pathname)) {
+      if (versionBelow(clientVersion, MIN_CLIENT_VERSION)) {
+        audit('client_version_rejected', {
+          source, path: pathname, client_version: clientVersion, reason: 'min_client_version'
+        });
+        return json(res, 426, {
+          ok: false, code: 'CLIENT_VERSION_TOO_OLD', error: '客户端版本过低，请升级',
+          min_client_version: MIN_CLIENT_VERSION
+        });
+      }
+    }
+
+    // 元数据（无鉴权，不受版本门控影响）
+    if (req.method === 'GET' && pathname === '/api/meta') {
+      return json(res, 200, {
+        ok: true,
+        protocol: 2,
+        min_client_version: MIN_CLIENT_VERSION || null,
+        e2e_min_client_version: E2E_MIN_CLIENT_VERSION || null,
+        features: { e2e: true, device_identity: true, ticket: true, password: true },
+        auth_tls: { https: !!tlsOptions, cert_sha256: certSha256 }
+      });
+    }
+
     // 用户注册
-    if (req.method === 'POST' && url === '/api/register') {
+    if (req.method === 'POST' && pathname === '/api/register') {
       const body = await readBody(req);
       if (!body || !body.username || !body.password)
         return json(res, 400, { ok: false, error: '需要 username 和 password' });
@@ -221,7 +350,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 用户登录
-    if (req.method === 'POST' && url === '/api/login') {
+    if (req.method === 'POST' && pathname === '/api/login') {
       const body = await readBody(req);
       if (!body || !body.username || !body.password)
         return json(res, 400, { ok: false, error: '需要 username 和 password' });
@@ -240,7 +369,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 申请/绑定设备（需登录 token）
-    if (req.method === 'POST' && url === '/api/device') {
+    if (req.method === 'POST' && pathname === '/api/device') {
       const token = getAuth(req);
       const user = checkToken(token);
       if (!user) return json(res, 401, { ok: false, error: 'token 无效或过期' });
@@ -255,7 +384,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 查询自己的设备列表（需登录 token）
-    if (req.method === 'GET' && url === '/api/device') {
+    if (req.method === 'GET' && pathname === '/api/device') {
       const token = getAuth(req);
       const user = checkToken(token);
       if (!user) return json(res, 401, { ok: false, error: 'token 无效或过期' });
@@ -266,18 +395,85 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 设备凭证校验（供打洞服务器调用）
-    if (req.method === 'POST' && url === '/api/device/verify') {
+    if (req.method === 'POST' && pathname === '/api/device/verify') {
       const body = await readBody(req);
       if (!body || !body.device_id || !body.device_secret)
         return json(res, 400, { ok: false, error: '需要 device_id 和 device_secret' });
       const d = db.devices[String(body.device_id)];
       if (!d) return json(res, 200, { ok: false, error: '设备不存在' });
       const ok = safeEqualHex(d.secret, body.device_secret);
-      return json(res, 200, { ok, owner: ok ? d.owner : undefined });
+      if (!ok) return json(res, 200, { ok: false });
+      return json(res, 200, {
+        ok: true,
+        owner: d.owner,
+        identity_pub: (typeof d.identity_pub === 'string' && d.identity_pub) ? d.identity_pub : null
+      });
+    }
+
+    // 设备身份公钥登记/轮换（设备凭证放 body；需 E2E 版本门控）
+    if (req.method === 'POST' && pathname === '/api/device/identity') {
+      const body = await readBody(req);
+      if (!body || !body.device_id || !body.device_secret || !body.identity_pub)
+        return json(res, 400, { ok: false, error: '需要 device_id、device_secret 和 identity_pub' });
+      const alg = (body.alg === undefined || body.alg === null || body.alg === '')
+        ? 'ed25519' : String(body.alg);
+      if (alg !== 'ed25519')
+        return json(res, 400, { ok: false, error: '不支持的算法' });
+      if (!isValidIdentityPub(body.identity_pub))
+        return json(res, 400, { ok: false, error: 'identity_pub 必须为 32 字节 Ed25519 公钥' });
+      if (versionBelow(clientVersion, E2E_MIN_CLIENT_VERSION)) {
+        audit('client_version_rejected', {
+          source, path: pathname, client_version: clientVersion, reason: 'e2e_min_client_version'
+        });
+        return json(res, 426, {
+          ok: false, code: 'E2E_CLIENT_VERSION_REQUIRED',
+          error: '当前客户端版本不支持端到端认证，请升级',
+          e2e_min_client_version: E2E_MIN_CLIENT_VERSION
+        });
+      }
+      const deviceId = String(body.device_id);
+      const d = db.devices[deviceId];
+      if (!d || !safeEqualHex(d.secret, body.device_secret))
+        return json(res, 401, { ok: false, error: '设备凭证无效' });
+      const now = Date.now();
+      const rate = checkIdentityRate(source, now);
+      if (!rate.ok)
+        return json(res, 429, { ok: false, error: '请求过于频繁，请稍后再试' });
+      const hadPub = typeof d.identity_pub === 'string' && d.identity_pub.length > 0;
+      const updated = hadPub && d.identity_pub !== body.identity_pub;
+      if (!hadPub || updated) {
+        d.identity_pub = body.identity_pub;
+        d.identity_updated = now;
+        saveDb();
+      }
+      audit('device_identity_set', {
+        device_id: deviceId, owner: d.owner, updated, source
+      });
+      return json(res, 200, {
+        ok: true, device_id: deviceId, identity_pub: body.identity_pub, updated
+      });
+    }
+
+    // 设备身份公钥查询（供打洞服务器调用；只返回公钥）
+    if (req.method === 'GET' && pathname === '/api/device/identity') {
+      let deviceId = '';
+      try { deviceId = new URL(req.url, 'http://localhost').searchParams.get('device_id') || ''; }
+      catch (e) { deviceId = ''; }
+      if (!/^[0-9]{9}$/.test(deviceId))
+        return json(res, 400, { ok: false, error: '需要 9 位 device_id' });
+      const d = db.devices[deviceId];
+      if (!d) return json(res, 200, { ok: false, error: '设备不存在' });
+      if (typeof d.identity_pub === 'string' && d.identity_pub) {
+        return json(res, 200, {
+          ok: true, device_id: deviceId, identity_pub: d.identity_pub,
+          updated: d.identity_updated || null
+        });
+      }
+      return json(res, 200, { ok: true, device_id: deviceId, identity_pub: null });
     }
 
     // 设置/更新设备连接密码（被控端用 device_id + device_secret 认证）
-    if (req.method === 'POST' && url === '/api/device/password') {
+    if (req.method === 'POST' && pathname === '/api/device/password') {
       const body = await readBody(req);
       if (!body || !body.device_id || !body.device_secret)
         return json(res, 400, { ok: false, error: '需要 device_id 和 device_secret' });
@@ -295,15 +491,14 @@ const server = http.createServer(async (req, res) => {
       saveDb();
       clearPasswordFailures(deviceId);
       audit('device_password_set', {
-        device_id: deviceId, owner: d.owner, updated: hadPassword, source: clientSource(req)
+        device_id: deviceId, owner: d.owner, updated: hadPassword, source
       });
       return json(res, 200, { ok: true, device_id: deviceId, updated: hadPassword });
     }
 
     // 控制端凭设备码 + 连接密码申请短时授权票据
-    if (req.method === 'POST' && url === '/api/device/authorize') {
+    if (req.method === 'POST' && pathname === '/api/device/authorize') {
       const now = Date.now();
-      const source = clientSource(req);
       const rate = checkAuthorizeRate(source, now);
       if (!rate.ok) {
         audit('authorize_fail', { device_id: null, source, reason: 'rate_limited' });
@@ -362,7 +557,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 授权票据校验（供打洞服务器调用；一次性，校验成功即销毁）
-    if (req.method === 'POST' && url === '/api/ticket/verify') {
+    if (req.method === 'POST' && pathname === '/api/ticket/verify') {
       const body = await readBody(req);
       if (!body || !body.ticket || !body.device_id)
         return json(res, 400, { ok: false, error: '需要 ticket 和 device_id' });
@@ -395,7 +590,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // token 校验（供其他服务调用）
-    if (req.method === 'POST' && url === '/api/verify') {
+    if (req.method === 'POST' && pathname === '/api/verify') {
       const user = checkToken(getAuth(req));
       if (!user) return json(res, 401, { ok: false, error: 'token 无效或过期' });
       return json(res, 200, { ok: true, user });
@@ -403,10 +598,45 @@ const server = http.createServer(async (req, res) => {
 
     return json(res, 404, { ok: false, error: '未知接口' });
   } catch (e) {
+    if (e && e.code === 'BODY_TOO_LARGE')
+      return json(res, 413, { ok: false, error: '请求体过大' });
     return json(res, 500, { ok: false, error: '服务器内部错误' });
   }
+}
+
+// ---------- 双栈监听：同端口按首字节分流 TLS(0x16) 与明文 HTTP ----------
+const httpServer = http.createServer(handleRequest);
+let httpsServer = null;
+if (tlsOptions) httpsServer = https.createServer(tlsOptions, handleRequest);
+
+const tcpServer = net.createServer({ pauseOnConnect: true }, socket => {
+  socket.on('error', () => {});
+  socket.once('readable', () => {
+    let first;
+    try { first = socket.read(1); } catch (e) { socket.destroy(); return; }
+    if (!first) {
+      if (socket.readableEnded) socket.destroy();
+      return;
+    }
+    socket.unshift(first);
+    try {
+      if (first[0] === 0x16 && httpsServer) {
+        httpsServer.emit('connection', socket);
+      } else if (ALLOW_HTTP) {
+        httpServer.emit('connection', socket);
+      } else {
+        socket.destroy();
+        return;
+      }
+      socket.resume();
+    } catch (e) {
+      socket.destroy();
+    }
+  });
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[AuthServer] listening on 0.0.0.0:${PORT}`);
+tcpServer.on('error', e => console.error('[AuthServer] server error:', e.message));
+tcpServer.listen(PORT, '0.0.0.0', () => {
+  console.log(`[AuthServer] listening on 0.0.0.0:${PORT} (https=${!!httpsServer}, http=${ALLOW_HTTP})`);
+  if (certSha256) console.log(`[AuthServer] cert_sha256=${certSha256}`);
 });

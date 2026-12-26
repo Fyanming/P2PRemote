@@ -1,4 +1,4 @@
-# P2P relay host watchdog: local auth/relay services + FRP tunnel + public 10163
+# P2P relay host watchdog: local auth/relay services + FRP tunnel + public 10163 (HTTP + HTTPS)
 # Runs as SYSTEM via scheduled task P2P-FrpWatchdog (every 2 minutes).
 # Read-only checks; restarts only the unhealthy component. Logs to C:\p2p-relay\logs\frp-watchdog.log
 param([switch]$CheckOnly)
@@ -11,6 +11,7 @@ $FrpSvc = 'frpmgr_6e73acdbedc1054aaf63e94897ec04ac'
 $FrpHost = '8.163.29.60'
 $FrpPort = 1210
 $PublicAuth = 'http://8.163.29.60:10163/'
+$PublicAuthHttps = 'https://8.163.29.60:10163/'
 
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
 
@@ -24,6 +25,11 @@ function Write-Log([string]$msg) {
 
 function Test-Http([string]$url, [int]$timeoutSec = 4) {
     try {
+        # Local/public health check only tests liveness; skip self-signed cert validation (clients pin TLS fingerprint)
+        if ($url -like 'https://*') {
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+        }
         $req = [System.Net.HttpWebRequest]::Create($url)
         $req.Timeout = $timeoutSec * 1000
         $req.ReadWriteTimeout = $timeoutSec * 1000
@@ -89,8 +95,10 @@ function Restart-NodeTask([string]$scriptName, [string]$taskName) {
 $svcOk = ((Get-Service -Name $FrpSvc -ErrorAction SilentlyContinue).Status -eq 'Running')
 $connOk = Get-FrpcConnection
 $authLocalOk = Test-Http 'http://127.0.0.1:8080/' 4
+$authHttpsLocalOk = Test-Http 'https://127.0.0.1:8080/' 4
 $relayLocalOk = Test-RelayUdp 2000
 $publicOk = Test-Http $PublicAuth 5
+$publicHttpsOk = Test-Http $PublicAuthHttps 5
 
 $tunnelOk = ($svcOk -and $connOk -and $publicOk)
 
@@ -103,7 +111,7 @@ if (Test-Path $StateFile) {
     if ($st.lastRestart) { $lastRestart = [datetime]$st.lastRestart }
 }
 
-$status = 'svc={0} frpConn={1} auth8080={2} relay3479={3} public10163={4} tunnel={5} failCount={6}' -f $svcOk, $connOk, $authLocalOk, $relayLocalOk, $publicOk, $tunnelOk, $failCount
+$status = 'svc={0} frpConn={1} auth8080={2} relay3479={3} public10163={4} tunnel={5} failCount={6} authHttps={7} publicHttps={8}' -f $svcOk, $connOk, $authLocalOk, $relayLocalOk, $publicOk, $tunnelOk, $failCount, $authHttpsLocalOk, $publicHttpsOk
 Write-Log ("CHECK " + $status)
 
 if ($CheckOnly) { exit 0 }
