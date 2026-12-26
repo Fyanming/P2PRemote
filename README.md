@@ -681,7 +681,7 @@ dotnet run --project tests/P2PRemote.AgentIT -c Release -- harness \
 #    远程 CLI 覆盖服务端地址：--auth host:port --punch host:port --relay host:port
 ```
 
-Linux 实测结果（2026-12-26 验收修复后，合并 origin/main 2f7d1f8）：解决方案（含 WPF App 交叉编译）Release 构建 0 警告 0 错误；SelfTest 34/34 PASS；ProtocolIT `e2e` 33/33 PASS；`cross-account` 28/28 PASS；`AgentIT` 158/158 PASS（含 DEF 回归、NEW-01~05 回归、生产全链路 E2E 直连+强制中继 16 项）；Node 契约脚本 36/36 PASS。
+Linux 实测结果（2026-12-26 验收修复后，合并 origin/main 2f7d1f8）：解决方案（含 WPF App 交叉编译）Release 构建 0 警告 0 错误；SelfTest 34/34 PASS；ProtocolIT `e2e` 33/33 PASS；`cross-account` 28/28 PASS；`AgentIT` 158/158 PASS（含 DEF 回归、NEW-01~05 回归、生产全链路 E2E 直连+强制中继 12 项（每场景 6 项））；Node 契约脚本 36/36 PASS。
 
 Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建产物运行，不编译）：`AgentIT winsmoke` 20/20 PASS；生产 CLI 真实公网全链路两实例（`AgentCli host` + `AgentCli controller` + `AgentCli run`，Auth `8.163.29.60:10163` / Punch `47.114.87.165:3478`，同账号）通过：`PPE1 握手成功（直连）`（双端）、Host/Controller 两实例、危险命令（因命令含 `' + '` 命中危险规则）**两步确认**（需 `y` + `CONFIRM`）→ 执行成功 `HARNESS_RESULT PASS state=exited exitCode=0`、输出 `full-chain-real-ok`、Host 审计含逻辑 `sessionId`/`scope=logical`/`exec_finished`、双端审计无口令/无输出全文；测试后已清理 Windows 临时目录与进程。
 
