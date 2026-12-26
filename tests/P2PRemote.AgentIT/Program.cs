@@ -47,6 +47,10 @@ internal static class Program
         {
             return await ServeDemoAsync(CliOptions.Parse(args.Skip(1))).ConfigureAwait(false);
         }
+        if (args.Length > 0 && args[0] == "winsmoke")
+        {
+            return await WindowsSmoke.RunAsync().ConfigureAwait(false);
+        }
 
         _contracts = LoadContracts();
         Console.WriteLine("=== P2PRemote Agent 操作客户端集成测试（最小垂直切片） ===");

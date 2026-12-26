@@ -33,6 +33,7 @@ internal static class Program
                 "punch-check" => await RunPunchCheckAsync(options),
                 "cross-account" => await RunCrossAccountAsync(options),
                 "e2e" => await E2eContractTests.RunAsync(options),
+                "live" => await LiveE2eTests.RunAsync(options),
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
@@ -70,6 +71,11 @@ internal static class Program
                   本地 mock 契约测试：Auth HTTPS 自签证书指纹固定（匹配/不匹配不回退）、/api/meta、设备公钥登记/幂等/轮换、
                   426 版本门控、Punch 身份签名下发与篡改/过期/未知 key/签名不可用/legacy fail-closed、
                   PPE1 握手（直连/中继/强制）与 tests/contracts 夹具逐字节比对。
+
+              ProtocolIT live [--auth host:port] [--punch host:port] [--relay host:port] [--auth-only] [--timeout 180]
+                  真实环境联调（默认使用内置线上端点/指纹/Punch 公钥）：Auth HTTPS 指纹固定与 HTTP 双栈、/api/meta、
+                  设备公钥登记/幂等/轮换/查询、Punch 签名下发校验、新↔旧 fail-closed、跨账号票据回归、
+                  同账号/跨账号 PPE1（直连/强制中继）20KB 校验。--auth-only 仅跑 TCP Auth 部分（无 UDP 环境）。
 
               ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40] [--punch-pubkey KEY] [--punch-key-id ID]
                   被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ PPE1（给定 --punch-pubkey 时强制 E2E）→ ARQ 收发校验。
@@ -112,7 +118,21 @@ internal static class Program
     private static async Task<int> RunAuthAsync(CliOptions o)
     {
         var authEndPoint = ParseEndPoint(o.Require("auth"));
-        var endpoints = new ServerEndpoints { AuthHost = authEndPoint.Address.ToString(), AuthPort = authEndPoint.Port, AuthUseTls = false };
+        bool useTls = o.Has("auth-tls");
+        IReadOnlyList<string> pins = Array.Empty<string>();
+        if (useTls)
+        {
+            pins = o.TryGet("auth-pin", out string? pinText) && !string.IsNullOrEmpty(pinText)
+                ? pinText.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                : [ServerEndpoints.RealAuthCertSha256Pin];
+        }
+        var endpoints = new ServerEndpoints
+        {
+            AuthHost = authEndPoint.Address.ToString(),
+            AuthPort = authEndPoint.Port,
+            AuthUseTls = useTls,
+            AuthCertSha256Pins = pins,
+        };
         var checks = new List<(string Name, bool Ok, string? Detail)>();
 
         await using var auth = new AuthClient(endpoints);

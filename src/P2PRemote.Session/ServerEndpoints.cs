@@ -31,14 +31,22 @@ public sealed class ServerEndpoints
     public string RelayHost { get; init; } = "8.163.29.60";
     public int RelayPort { get; init; } = 63187;
 
+    /// <summary>线上 Auth 自签证书 SHA-256 指纹（2026-12-26 服务端 feat/e2e-server 部署，支持 1~2 个轮换）。</summary>
+    public const string RealAuthCertSha256Pin = "08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c";
+
+    /// <summary>线上 Punch 签名密钥 ID 与 Ed25519 公钥（base64url 无填充，支持 key_id 轮换）。</summary>
+    public const string RealPunchSigningKeyId = "k1";
+    public const string RealPunchSigningPublicKey = "X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ";
+
     /// <summary>Auth 使用 HTTPS（自签证书 + 指纹固定）。指纹不匹配或缺失时硬失败，不回退 HTTP。</summary>
     public bool AuthUseTls { get; init; } = true;
 
-    /// <summary>可信的 Auth 自签证书 DER SHA-256 指纹（64 位小写 hex，支持 1~2 个轮换）。</summary>
-    public IReadOnlyList<string> AuthCertSha256Pins { get; init; } = Array.Empty<string>();
+    /// <summary>可信的 Auth 自签证书 DER SHA-256 指纹（64 位小写 hex，默认内置线上指纹，支持 1~2 个轮换）。</summary>
+    public IReadOnlyList<string> AuthCertSha256Pins { get; init; } = [RealAuthCertSha256Pin];
 
-    /// <summary>内置 Punch Ed25519 验签公钥表：sig_key_id → base64url(32 字节公钥)（支持轮换）。</summary>
-    public IReadOnlyDictionary<string, string> PunchSigningPublicKeys { get; init; } = new Dictionary<string, string>();
+    /// <summary>内置 Punch Ed25519 验签公钥表：sig_key_id → base64url(32 字节公钥)（默认内置线上 k1，支持轮换）。</summary>
+    public IReadOnlyDictionary<string, string> PunchSigningPublicKeys { get; init; } =
+        new Dictionary<string, string> { [RealPunchSigningKeyId] = RealPunchSigningPublicKey };
 
     /// <summary>
     /// 是否要求 E2E（默认 true）：新端对 legacy 对端（e2e:false）fail-closed 返回 PEER_E2E_UNAVAILABLE。

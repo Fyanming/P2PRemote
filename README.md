@@ -494,7 +494,7 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 | 范围 | 实现位置 | 说明 |
 |---|---|---|
 | 信道表冻结（D4/D12） | `TransportConstants.MuxChannelIds`、README、`server/PROTOCOL.md` | `3 剪贴板 / 4 Terminal-AgentExec / 5 文件传输 / 6 音频 / 7 端口映射`（`AgentExec=Terminal=4`，`PortMapping=7`） |
-| E2E 与对端认证（PPE1） | `src/P2PRemote.Crypto/`、`AuthClient`、`PunchClient`、`ConnectionNegotiator`、`DeviceIdentityRegistrar` | Ed25519 设备身份（DPAPI 存取）、X25519 临时密钥、HKDF-SHA256 + AES-256-GCM、128 位重放窗口；Auth HTTPS 自签证书 SHA-256 指纹固定（不匹配 `AUTH_TLS_PIN_MISMATCH`，**不回退 HTTP**）、`/api/meta`、`/api/device/identity` 登记/查询、请求头 `X-P2P-Client-Version: 0.3.0` / `X-P2P-Client-Protocol: 2` 与 426 处理；Punch `register` 带 `client_version/caps`，`punch/incoming` 校验 `server_sig/peer_device_id/peer_identity/expires/session/initiator`（按 §9.2.4 规范化串，校验内置公钥表），伪造/篡改/过期/未知 `sig_key_id` → `PEER_AUTH_FAILED`，`e2e:false` → `PEER_E2E_UNAVAILABLE`（新↔新加密；新↔旧 fail-closed）；直连/中继均先 PPE1 后 ARQ，直连失败/超时回退中继重试一次。 |
+| E2E 与对端认证（PPE1） | `src/P2PRemote.Crypto/`、`AuthClient`、`PunchClient`、`ConnectionNegotiator`、`DeviceIdentityRegistrar` | Ed25519 设备身份（DPAPI 存取）、X25519 临时密钥、HKDF-SHA256 + AES-256-GCM、128 位重放窗口；Auth HTTPS 自签证书 SHA-256 指纹固定（**默认内置线上指纹 `08a92066…c392c9c`**；不匹配 `AUTH_TLS_PIN_MISMATCH`，**不回退 HTTP**）、`/api/meta`、`/api/device/identity` 登记/查询、请求头 `X-P2P-Client-Version: 0.3.0` / `X-P2P-Client-Protocol: 2` 与 426 处理；Punch `register` 带 `client_version/caps`，`punch/incoming` 校验 `server_sig/peer_device_id/peer_identity/expires/session/initiator`（按 §9.2.4 规范化串，**默认内置线上 `sig_key_id=k1` 公钥 `X4iVGYl6…ZxTxQ`**），伪造/篡改/过期/未知 `sig_key_id` → `PEER_AUTH_FAILED`，`e2e:false` → `PEER_E2E_UNAVAILABLE`（新↔新加密；新↔旧 fail-closed）；直连/中继均先 PPE1 后 ARQ，直连失败/超时回退中继重试一次。 |
 | 本机接口 | `src/P2PRemote.Agent/AgentApiServer.cs` 等 | `127.0.0.1:47821` HTTP + WebSocket `/v1/events`；仅回环绑定、`Host` 头校验、无 CORS 通配；Bearer token（32 字节 hex、DPAPI 保护、可轮换、常量时间比较、禁止 query）；`GET /v1/health`、`/v1/devices`、`/v1/sessions`（POST/GET/GET id/DELETE）、`/v1/sessions/{id}/exec`、`/v1/jobs/{id}`、`/v1/jobs/{id}/cancel`、`/v1/jobs/{id}/output?afterSeq=`、`/v1/audit`、`/v1/settings`（GET/PATCH 仅允许字段）、`/v1/devices/{deviceId}/policy`、`/v1/sessions/{id}/admin-request`；WS 头鉴权或首帧 `auth`（5s 超时 4001）、`subscribe`、`ping/pong`、慢消费缓冲上限断开（1013）、`job.*`/`session.*` 事件；限流 120 req/min；错误码按 §4.5。 |
 | 信道 4 | `src/P2PRemote.Session/Channel4/` | `agent_hello / exec_request / exec_waiting_confirm / exec_accepted / exec_output / exec_exit / exec_denied / exec_cancel / job_status_query / job_status / admin_mode_request / admin_mode_result / agent_error`；`pty_*` 仅预留常量；单消息 ≤64KiB、输出块 ≤32KiB、UTF-8/base64 编码字段。 |
 | 被控端执行器 | `src/P2PRemote.Host/` | 逐条本机确认（默认拒绝、超时拒绝、关闭/EOF 拒绝）、危险命令规则（破坏性/递归强删/下载执行/凭据读取 → `dangerous`；服务/注册表/账户/关机等 → `admin`）、默认非提权、管理员需 `HostSettings.AdminAllowed=true` **且**当前会话 `admin_mode` 已由本机确认开启（会话结束失效）、仍逐条确认；并发上限/超时/输出上限由 Host 裁剪；取消先优雅（Ctrl+C/SIGINT，宽限 3s 默认）后强杀进程树；断线终止运行作业并杀进程树；`job_status_query`/幂等键去重（同 jobId/idempotencyKey 重发既有回执不重复执行）；常驻可见指示器抽象 + 控制台实现 + 一键停止令牌（WPF 后续）；本机 JSONL 审计（`%ProgramData%\P2PRemote\audit\agent-host-YYYYMM.jsonl`，命令脱敏 + SHA-256，默认不存输出全文，90 天清理）。 |
@@ -522,13 +522,34 @@ dotnet run --project tests/P2PRemote.AgentIT -c Release
 # 5) 契约夹具脚本（Node 标准库，无依赖）
 node tests/contracts/verify-contracts.mjs
 
-# 6) 手动演示（启动本机 API + 回环 Host 真实执行路径，打印 token；另开终端用 curl 或 harness CLI 调用）
+# 6) 真实环境联调（默认使用内置线上端点/证书指纹/Punch k1 公钥；--auth-only 仅跑 TCP Auth，适合无 UDP 环境）
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- live --auth-only
+dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- live --timeout 180
+
+# 7) Windows 实机验证（真实 PowerShell/cmd 执行器、DPAPI、逐条确认、可见性、审计、Harness；仅 Windows 可跑）
+dotnet run --project tests/P2PRemote.AgentIT -c Release -- winsmoke
+
+# 8) 手动演示（启动本机 API + 回环 Host 真实执行路径，打印 token；另开终端用 curl 或 harness CLI 调用）
 dotnet run --project tests/P2PRemote.AgentIT -c Release -- serve-demo --port 47821
 dotnet run --project tests/P2PRemote.AgentIT -c Release -- harness \
   --url http://127.0.0.1:47821 --token <token> --device 222222222 --command "echo hello"
 ```
 
-Linux 实测结果（2026-12-26）：SelfTest 14/14 PASS；ProtocolIT `e2e` 29/29 PASS；`cross-account` 30/30 PASS；`auth` PASS；AgentIT 103/103 PASS；Node 契约脚本 PASS。
+Linux 实测结果（2026-12-26）：SelfTest 14/14 PASS；ProtocolIT `e2e` 29/29 PASS；`cross-account` 30/30 PASS；`auth` PASS；`AgentIT` 103/103 PASS；Node 契约脚本 PASS；真实环境 `live --auth-only` 16/16 PASS。
+
+真实环境与 Windows 实机实测结果（2026-12-26，服务端 `feat/e2e-server` 0df26ea/00e8af3 已部署）：
+
+| 验证项 | 环境 | 结果 | 备注 |
+|---|---|---|---|
+| Auth HTTPS 指纹固定 / `/api/meta` / HTTP 双栈 | Linux 沙箱（经 HTTP CONNECT 代理）与 Windows GPU 机（`8.163.29.60:32322`，Windows NT 10.0.26300，.NET SDK 10.0.405） | ✅ 16/16 PASS | 指纹 `08a92066…c392c9c` 匹配；错误/缺失指纹 → `AUTH_TLS_PIN_MISMATCH` 不回退 HTTP；同端口 HTTP 双栈 `/api/meta`/`login`/`/api/device` 仍可用；`e2e_min_client_version=0.3.0` |
+| 设备身份登记 / 幂等 / 轮换 / 查询 / 400 / 401 | 同上 | ✅ PASS | 首次/幂等 `updated:false`、轮换 `updated:true` 且 GET 查询一致、错误公钥 400、错误密钥 401 |
+| Punch `register`（版本/caps）/ `connect` 签名下发校验 | Windows GPU 机直连公网 UDP（公网映射 `39.186.45.20:*`） | ✅ PASS | 同账号 `punch`/`incoming` 双端 `e2e:true`、`peer_identity` 与登记公钥一致、`sig_key_id=k1` 验签通过；跨账号签发 `same_owner:false` 且双端 `e2e:true` |
+| 新 ↔ 旧 fail-closed | Windows GPU 机 | ✅ PASS | 未登记身份公钥的旧设备 → Punch 下发 `e2e:false` → 客户端 `PEER_E2E_UNAVAILABLE` 中止 |
+| 跨账号票据回归 | Windows GPU 机 | ✅ PASS | 无票/错票/重放拒绝文本一致；authorize（120s）、错密码 401、票据绑定发起设备、有效票据下发签名 offer 全部通过 |
+| PPE1 直连（同账号 + 跨账号） | Windows GPU 机（同机双进程经公网映射） | ✅ PASS | 双方 `PPE1 握手成功（直连）` + ARQ 白名单 20KB 校验；跨账号自动取票 + PPE1 + ARQ 通过 |
+| PPE1 强制中继（真实 Relay 63187） | Windows GPU 机 | ✅ 通过（2 次连续全绿；另 1 次运行中继数据阶段 20s 超时，见剩余风险） | 双方 `PPE1 握手成功（中继）` + 20KB 校验；中继只透传 PPE1 密文帧 |
+| 真实环境 `ProtocolIT live` 总计 | Windows GPU 机 | ✅ 29/29 PASS（连续 2 次；首次运行 27/29，2 项中继数据超时） | 期间 Auth 公网端点出现一次约 10~15s 瞬时不可达后自行恢复（非客户端问题） |
+| Windows 实机 PowerShell/cmd 执行、DPAPI、确认、审计、Harness | Windows GPU 机 SSH（用户 `root`，Session 0） | ✅ `AgentIT winsmoke` 16/16 PASS | 真实 `powershell.exe`/`cmd.exe`：stdout/stderr 流式回传、退出码 0/7、确认拒绝 `USER_REJECTED`、管理员策略 `ADMIN_REQUIRED`、取消进程树无残留（`leftover=0`）、超时 520ms、输出截断 1024B；DPAPI CurrentUser 保护设备身份与 API token（重载/轮换/清除、文件无明文）；控制台确认默认拒绝（n/空/EOF 拒绝，y 允许）；审计字段完整/口令脱敏/不存输出全文/90 天清理；可见性常驻与清除；Harness CLI PowerShell 端到端通过 |
 
 ### 6.3 契约歧义澄清（实现约定）与未验证项
 
@@ -539,13 +560,15 @@ Linux 实测结果（2026-12-26）：SelfTest 14/14 PASS；ProtocolIT `e2e` 29/2
 - **重连后状态未知**：`job.state` 使用 `unknown`（文档 §5.5 语义）并附 `error {code:"JOB_STATUS_UNKNOWN"}`，不自动重跑。
 - **WS 首帧鉴权成功**：服务端额外回 `{"type":"auth_ok"}`（文档未规定确认帧，属追加消息，Harness 可忽略）。
 - **`PATCH /v1/settings` 只读/未知字段**：出现即 `400 VALIDATION_ERROR`（不静默忽略）；`allowAdminRequest` 仅设置页/进程内可改。
-- **版本/配置默认值**：`P2PClientInfo.ClientVersion = "0.3.0"`、`Protocol = 2`；`ServerEndpoints.AuthUseTls=true`、`RequireE2E=true` 默认（真实 Auth 证书指纹与 Punch 公钥需部署后填入 `AuthCertSha256Pins` / `PunchSigningPublicKeys`，未配置时 fail-closed）；本地 mock/旧服务端调试需显式设置 `AuthUseTls=false` / `RequireE2E=false`（`ProtocolIT` 的 `--legacy`、`--punch-pubkey`、`--auth-pin` 选项）。
+- **版本/配置默认值**：`P2PClientInfo.ClientVersion = "0.3.0"`、`Protocol = 2`；`ServerEndpoints` 默认已内置线上配置：`AuthUseTls=true`、`AuthCertSha256Pins=[08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c]`、`PunchSigningPublicKeys={"k1":"X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ"}`、`RequireE2E=true`（指纹不匹配/未配置公钥时 fail-closed）；本地 mock 测试显式覆盖指纹/公钥；旧服务端调试需显式 `AuthUseTls=false` / `RequireE2E=false`（`ProtocolIT` 的 `--legacy`、`--punch-pubkey`、`--auth-pin` 选项）。
 - **管理员命令分类**：协议 `exec_request` 无 `admin` 字段；Host 以命令文本规则判定管理员级（服务/注册表/账户权限/网络/电源等），`exec_waiting_confirm.riskLevel="admin"`；`adminAllowed=false` 或会话未开启 `admin_mode` 时直接 `exec_denied(ADMIN_REQUIRED)`。执行器不做 UAC 自动提权（默认继承 Host 进程令牌，属非提权；管理员模式仅做策略门控）。
 - **Host 确认/可见性 UI**：未实现 WPF（按任务要求后续 UI 设计师给方案再落地）；MVP 提供控制台 `HostConfirmPrompt` / `ConsoleHostVisibility` 与可注入接口。
 
-**未验证项（不写成通过）**：
+**未验证项与剩余风险（不写成通过）**：
 
-- **Windows 实机尚未验证**：`SystemProcessExecutor` 的 PowerShell/cmd 启动与进程树终止、Ctrl+Break 优雅停止、DPAPI 读写（设备身份/API token）、Service 会话/交互桌面下的确认与常驻指向器均只在 Linux 上以 `/bin/sh` 注入 + 直通保护器验证逻辑；需在 Windows 实机回归（`ProtocolIT e2e`、`AgentIT`、以及真实 PowerShell/cmd 命令）。
-- **服务端未部署**：Auth HTTPS/`/api/meta`/`/api/device/identity`、Punch 签名下发均基于 mock；真实证书指纹、Punch 公钥、版本门控需服务端实施后联调；公网 `ProtocolIT cross-account` 远端模式在旧服务端上需 `--legacy`。
-- **客户端启动编排/UI 未接线**：`/api/meta` 启动检查与 identity 登记退避循环、设置页开关/token 显示/复制/轮换/审计查看、被控端 WPF 确认弹窗与托盘/悬浮条尚未接入（相关 API/类已提供）。
-- **长时/并发压测**：断线重连仅验证 1 次/2 次退避与终态/unknown 两种对账；多会话并发上限、长时间运行、大输出与 WS 慢消费仅在单测级验证；PPE1 在真实限速/丢包链路上的握手重传（ClientAuth 仅 3 次连发，无独立确认帧）未在弱网下验证。
+- **Windows 交互桌面/WPF 未验证**：Windows 实机验证在 SSH 用户 `root`、Session 0 下完成（PowerShell/cmd 执行、进程树终止、DPAPI CurrentUser、控制台确认语义、审计均通过）；未在交互桌面会话（用户 LaoFei，Session 8）验证 WPF 确认弹窗/托盘悬浮条/一键停止按钮，DPAPI 密钥落在 `root` 用户配置而非 LaoFei 配置；Ctrl+Break 优雅停止为 best-effort，实际取消路径以宽限后强杀进程树验证（`leftover=0`）。
+- **中继回环偶发超时**：Windows GPU 机（同时是 Relay 宿主机）经公网中转的 3 次 `live` 运行中 1 次出现 PPE1 握手成功后中继数据阶段 20s 超时（2 个中继用例同时失败），其余 2 次 29/29 全绿；与团队档案记录的「同机 frp 回环强制中继偶发超时」现象一致，未根因（跨网络中继待复测）。另观察到 Auth 公网端点一次约 10~15s 瞬时不可达后自恢复。
+- **非 ASCII 输出编码**：Windows 实机只用 ASCII 验证了 PowerShell/cmd 的 stdout/stderr 流式回传与 UTF-8 解码；中文/非 UTF-8（GBK/UTF-16）控制台输出可能出现替换字符，需后续按编码探测或 base64 回传处理。
+- **客户端启动编排/UI 未接线**：`/api/meta` 启动检查与 identity 登记退避循环、设置页 API 开关/token 显示/复制/轮换/允许设备/审计查看、被控端 WPF 确认弹窗与托盘/悬浮条尚未接入（相关 API/类已提供）；不提供 AI 面板/内置模型（D1）。
+- **长时/并发压测**：断线重连仅验证终态/unknown 两种对账与 1~2 次退避；多会话并发上限、长时间运行、大输出与 WS 慢消费仅在单测级验证；PPE1 在真实弱网丢包/限速链路上的握手重传（ClientAuth 仅 3 次连发，无独立确认帧）未验证。
+- **测试数据**：真实联调在线上创建了 `live_host_*` / `live_guest_*` 测试账号与对应设备（无删除接口），需按既有测试数据清理流程处理。

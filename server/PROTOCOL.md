@@ -305,11 +305,11 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 
 客户端协议联调工具 `ProtocolIT cross-account` 覆盖：Auth 密码设置/覆盖与 authorize 取票、5 次失败锁定与来源限速 429 `Retry-After`、Punch 无票/错票/改密撤销票据/发起设备绑定不匹配（不消耗票据）/有效票据下发 `punch`+`incoming`/重放拒绝、同账号免密，以及 `ConnectionNegotiator` 跨账号端到端（本地桩另含票据过期自动重取重试）。公网联调结果见仓库根目录 `README.md` 4.6 节。
 
-## 8. 客户端 Agent 操作与信道 4（客户端先行，服务端扩展未实施）
+## 8. 客户端 Agent 操作与信道 4（服务端 E2E 扩展已部署：`feat/e2e-server` 0df26ea/00e8af3）
 
-> 本节仅说明客户端已实现的协议引用关系；服务端扩展契约见 `AGENT_OPERATION_ARCH.md` §9（本仓库 `server/` 尚未实施，客户端先用 `tests/P2PRemote.ProtocolIT` mock 与 `tests/contracts/` 契约测试验证）。
+> 本节说明客户端实现的协议引用关系；服务端扩展契约见 `AGENT_OPERATION_ARCH.md` §9。真实环境参数（2026-12-26 部署验证）：Auth `8.163.29.60:10163`（HTTPS/HTTP 同端口，自签证书 SHA-256 指纹 `08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c`）、Punch `47.114.87.165:3478`（`sig_key_id=k1`，Ed25519 公钥 `X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ`，`e2e_min_client_version=0.3.0`）；客户端 `ServerEndpoints` 默认已内置上述指纹与公钥。
 
 - **mux 信道表冻结（D4/D12）**：`0 控制 / 1 视频 / 2 输入 / 3 剪贴板 / 4 Terminal-AgentExec / 5 文件传输 / 6 音频 / 7 端口映射`。远程终端与 Agent 操作共用信道 4；控制信道 0 仅沿用 `hello/start_video/request_keyframe/bye/error/input`，不承载 Agent 消息。
 - **信道 4 消息**：每条 mux 消息为一个 UTF-8 JSON 对象（`protocolVersion=1`，camelCase），定义于 `src/P2PRemote.Session/Channel4/Channel4Protocol.cs`：`agent_hello / exec_request / exec_waiting_confirm / exec_accepted / exec_output / exec_exit / exec_denied / exec_cancel / job_status_query / job_status / admin_mode_request / admin_mode_result / agent_error`；`pty_*` 为预留常量（MVP 不实现）。单消息 ≤ 64 KiB，输出分块 ≤ 32 KiB。
 - **PPE1 E2E 数据面**：`EncryptedDatagramLink` 装饰在 `IDatagramLink` 层（直连：Udp→Encrypted→ARQ；中继：Udp→Relay→Encrypted→ARQ），Relay 仅看到 `0x02 + session + 密文`，服务端协议无改动；握手/密钥/帧格式见 `src/P2PRemote.Crypto/Ppe1.cs` 与 README §6.3（含 counter 放置等实现约定）。
-- **本机接口**：控制端 `127.0.0.1:47821` HTTP + WebSocket `/v1/events`（Bearer token），不改变本文档描述的三套服务端协议；Auth `/api/meta`、`/api/device/identity`、Punch `client_version/caps` 与 `server_sig` 字段为客户端按 §9 契约先行实现，真实服务端尚未上线。
+- **本机接口**：控制端 `127.0.0.1:47821` HTTP + WebSocket `/v1/events`（Bearer token），不改变本文档描述的三套服务端协议；Auth `/api/meta`、`/api/device/identity`、Punch `client_version/caps` 与 `server_sig` 字段已按 §9 契约在真实服务端联调通过（见 README §6.2 实测记录：`ProtocolIT live` 29/29）。
