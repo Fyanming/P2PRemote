@@ -163,3 +163,45 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 信道 6 音频：保留编号。
 - 剪贴板/文件传输/端口映射的被控端宿主（Agent）不在 WPF 控制端内；WPF 控制端已接线三功能面板与设置策略。
 - Host Agent 当前仅提供最小入口（`P2PRemote.Client agent` / `--agent` / `--service`：承载视频与输入注入）；完整常驻 Host Agent、多信道宿主整合与双机端到端联调另行安排。
+
+
+## 7. 控制信道 0：视频路径策略与中继自适应（2026-12-26）
+
+信道 0 仍为 UTF-8 JSON 控制消息，新增字段均可选、向后兼容。实现：`P2PRemote.Session.VideoStreamPolicy`、
+`RelayAdaptiveBitrateController`、`RemoteSessionHost`、`RemoteSessionController`、`App/ViewModels/RemoteViewModel`。
+
+### 7.1 消息字段
+
+| 消息 | 新增/相关字段 | 语义 |
+|---|---|---|
+| `start_video`（控制端→被控端） | `path`: `relay`/`direct`/`lan`；`width`,`height`,`fps`（请求目标） | 控制端告知协商路径与期望分辨率/帧率；被控端以自身协商路径为准（`HostSessionOptions.Path`，未知时回退提示） |
+| `hello`（被控端→控制端） | `path`,`width`,`height`,`fps`,`bitrateKbps`,`degraded`,`message`,`maxWidth`,`maxHeight`,`maxFps` | `width/height/fps` 为应用路径策略后的**实际输出**；`degraded=true` 表示已显式降级；`message` 为可读降级/策略提示 |
+| `video.policy`（被控端→控制端，新增类型） | 同上（`path`,`width`,`height`,`fps`,`bitrateKbps`,`degraded`,`message`,`reason`,`maxWidth`,`maxHeight`,`maxFps`） | 路径策略生效或自适应调整后下发；控制端更新路径/实际分辨率/目标码率/降级提示 |
+| `display.result`（被控端→控制端） | `degraded`,`message` | 显示模式请求超过当前路径上限时，被控端按上限等比降级并回执显式提示（如中继请求 3840×2160@60 → 2560×1440@60） |
+
+### 7.2 路径策略（D 中继策略）
+
+| 路径 | 分辨率/帧率上限 | 码率 | 降级提示 |
+|---|---|---|---|
+| Relay（`relay`） | **2560×1600@60**（源大于上限时等比 fit 且偶数尺寸；4K→2560×1440@60） | 初始 **500 kbps**，自适应范围 **200–800 kbps** | `degraded=true` + `message` 明确写明原请求/源尺寸、上限与实际降级结果（非静默） |
+| WAN Direct / LAN Direct | **3840×2160@60**（≤2.5K 分辨率允许最高 120fps） | 使用 Host 配置码率（默认 20 Mbps，不做中继自适应） | 直连 4K60 不降级、无提示 |
+
+- 被控端在收到 `start_video` 后、发送 `hello` 与首帧前应用策略：Relay 时重建编码器（目标尺寸/帧率/500kbps，
+  输入源尺寸通过 D3D11 VideoProcessor 缩放；软件路径同样以目标尺寸编码），并请求关键帧；
+- 控制端分辨率选择超过 Relay 上限时，先提示再请求，被控端返回 `display.result(degraded=true,message=...)` 明示降级；
+- WPF：顶部路径（LAN Direct/WAN Direct/Relay）、实际分辨率 chip、实际接收码率 chip、网络胶囊（路径/延迟/实际 fps/实际码率）、
+  Relay/降级提示条（`LinkPolicyNoticeText`）持续显示；4K 请求降级时以警告 toast + 提示条显示原因。
+
+### 7.3 中继自适应码率/画质（Host 发送侧，1s 采样）
+
+输入：实测发送背压（`SendAsync` 耗时）、ARQ 重传率（`ΔRetransmits/ΔPacketsSent`）、RTT、`InFlight/Cwnd`、实际发送码率。
+
+| 判定 | 阈值 | 动作 |
+|---|---|---|
+| 拥塞 | 重传率 > 5% 或 RTT > 400ms 或平均发送背压 > 250ms 或单帧 > 800ms 或 InFlight ≥ 0.9×Cwnd | 1.5s 冷却后先降码率：`×0.7` 向下取 50k 步进，最低 200kbps |
+| 极限拥塞（码率已 200k） | 同上 | 降帧率：60→30→15fps |
+| 极限拥塞（码率 200k + 15fps） | 同上 | 降分辨率缩放：100%→75%→50%（最低 50%，仍 ≤2560×1600） |
+| 健康 | RTT < 200ms 且重传率 < 1% 且平均背压 < 100ms（单帧 < 300ms） | 连续 5s 后每 5s 上探 +50kbps，最高 800kbps；分辨率/帧率不自动上探 |
+| 中间态 | 不满足健康也不满足拥塞 | 重置稳定计数，不调整 |
+
+每次变更输出 `[adaptive] ...` 日志（含原因/旧值→新值），重建策略编码器并下发 `video.policy`（`degraded` 与 `message` 同步更新）。

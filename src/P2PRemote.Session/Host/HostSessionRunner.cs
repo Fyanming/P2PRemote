@@ -14,6 +14,8 @@ public sealed class HostSessionOptions
     public required IVideoCapture Capture { get; init; }
     public required IVideoEncoder Encoder { get; init; }
     public Func<VideoFormat, IVideoEncoder>? EncoderFactory { get; init; }
+    public Func<VideoFormat, VideoStreamPolicy, IVideoEncoder>? PolicyEncoderFactory { get; init; }
+    public int HostConfiguredBitrateKbps { get; init; } = 20_000;
     public IHostDisplayController? DisplayControl { get; init; }
     public bool SameAccount { get; init; } = true;
     public string? ControllerDeviceId { get; init; }
@@ -124,6 +126,9 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 {
                     DisplayControl = _options.DisplayControl,
                     EncoderFactory = _options.EncoderFactory,
+                    PolicyEncoderFactory = _options.PolicyEncoderFactory,
+                    HostConfiguredBitrateKbps = _options.HostConfiguredBitrateKbps,
+                    Path = _options.Path,
                     RestoreDisplayOnExit = true,
                 },
                 inputInjector: _options.InputInjector,

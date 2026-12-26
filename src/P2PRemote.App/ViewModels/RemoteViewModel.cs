@@ -99,6 +99,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private string _connectionTypeText = "连接中";
     private string _latencyText = "-- ms";
     private string _networkFpsText = "60 fps";
+    private string _networkBitrateText = "-- Mbps";
+    private string _bitrateChipText = "-- Mbps";
+    private string _linkPolicyNoticeText = string.Empty;
+    private bool _showLinkPolicyNotice;
+    private ConnectionPath _connectionPath = ConnectionPath.Unknown;
+    private bool _isRelayPath;
+    private int _targetBitrateKbps;
+    private long _lastReceivedBytes;
+    private long _lastReceivedTick;
     private string _resolutionChipText = "—";
     private string _fpsChipText = "60fps";
     private string _hostEncoderText = string.Empty;
@@ -480,6 +489,36 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         private set => SetProperty(ref _networkFpsText, value);
     }
 
+    public string NetworkBitrateText
+    {
+        get => _networkBitrateText;
+        private set => SetProperty(ref _networkBitrateText, value);
+    }
+
+    public string BitrateChipText
+    {
+        get => _bitrateChipText;
+        private set => SetProperty(ref _bitrateChipText, value);
+    }
+
+    public string LinkPolicyNoticeText
+    {
+        get => _linkPolicyNoticeText;
+        private set => SetProperty(ref _linkPolicyNoticeText, value);
+    }
+
+    public bool ShowLinkPolicyNotice
+    {
+        get => _showLinkPolicyNotice;
+        private set => SetProperty(ref _showLinkPolicyNotice, value);
+    }
+
+    public bool IsRelayPath
+    {
+        get => _isRelayPath;
+        private set => SetProperty(ref _isRelayPath, value);
+    }
+
     public string ResolutionChipText
     {
         get => _resolutionChipText;
@@ -749,6 +788,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             _toast.Show($"已选择 {name}（连接建立后应用到被控端并回执）", ToastKind.Info, 2600);
             return;
         }
+        var selected = Resolutions[index];
+        int selectedHz = index == 3 ? Math.Min(Fps, 60) : Fps;
+        if (index != 0 && IsRelayPath && (selected.Width > VideoStreamPolicy.RelayMaxWidth || selected.Height > VideoStreamPolicy.RelayMaxHeight || selectedHz > VideoStreamPolicy.RelayMaxFps))
+        {
+            string capNotice = $"当前为 Relay 中继：强制上限 2560×1600@60，{selected.Width}×{selected.Height}@{selectedHz} 请求将显式降级（不静默）";
+            OnUi(() =>
+            {
+                LinkPolicyNoticeText = capNotice;
+                ShowLinkPolicyNotice = true;
+                _toast.Show(capNotice, ToastKind.Warning, 3600);
+            });
+        }
         try
         {
             ControlMessage result;
@@ -758,9 +809,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
             else
             {
-                var res = Resolutions[index];
-                int hz = index == 3 ? Math.Min(Fps, 60) : Fps;
-                result = await controller.SetDisplayModeAsync(res.Width, res.Height, hz).ConfigureAwait(true);
+                result = await controller.SetDisplayModeAsync(selected.Width, selected.Height, selectedHz).ConfigureAwait(true);
             }
             OnUi(() =>
             {
@@ -774,17 +823,76 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                     _hostHeight = result.Display.Height;
                     ResolutionChipText = $"{result.Display.Width}×{result.Display.Height}";
                     NotifyDisplayChanged();
-                    _toast.Show($"被控端显示已应用并回执：{result.Display.Width}×{result.Display.Height}@{result.Display.RefreshHz}Hz（临时模式，断开自动恢复）", ToastKind.Success, 3200);
+                    if (result.Degraded == true)
+                    {
+                        string notice = result.Message ?? $"当前链路已显式降级为 {result.Display.Width}×{result.Display.Height}@{result.Display.RefreshHz}";
+                        LinkPolicyNoticeText = notice;
+                        ShowLinkPolicyNotice = true;
+                        _toast.Show($"已降级：{notice}", ToastKind.Warning, 4200);
+                    }
+                    else
+                    {
+                        _toast.Show($"被控端显示已应用并回执：{result.Display.Width}×{result.Display.Height}@{result.Display.RefreshHz}Hz（临时模式，断开自动恢复）", ToastKind.Success, 3200);
+                    }
                 }
                 else
                 {
-                    _toast.Show($"被控端应用分辨率失败：{result.ErrorText ?? "未知错误"}", ToastKind.Warning, 3600);
+                    string err = result.ErrorText ?? "未知错误";
+                    if (!string.IsNullOrEmpty(result.Message))
+                    {
+                        err += " · " + result.Message;
+                        LinkPolicyNoticeText = result.Message!;
+                        ShowLinkPolicyNotice = true;
+                    }
+                    _toast.Show($"被控端应用分辨率失败：{err}", ToastKind.Warning, 4200);
                 }
             });
         }
         catch (Exception ex)
         {
             OnUi(() => _toast.Show($"分辨率请求失败：{ex.Message}", ToastKind.Warning, 3200));
+        }
+    }
+
+    private void ApplyVideoPolicy(int attemptId, ControlMessage policy)
+    {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
+        if (policy.Width is > 0 && policy.Height is > 0)
+        {
+            _hostWidth = policy.Width.Value;
+            _hostHeight = policy.Height.Value;
+            ResolutionChipText = $"{policy.Width}×{policy.Height}";
+        }
+        if (policy.BitrateKbps is > 0)
+        {
+            _targetBitrateKbps = policy.BitrateKbps.Value;
+        }
+        bool relay = string.Equals(policy.Path, "relay", StringComparison.OrdinalIgnoreCase) || IsRelayPath;
+        if (relay)
+        {
+            IsRelayPath = true;
+        }
+        string summary = relay
+            ? $"Relay 中继 · 上限 2560×1600@60 · 实际 {policy.Width ?? _hostWidth}×{policy.Height ?? _hostHeight}@{policy.Fps ?? Fps} · 目标 {(policy.BitrateKbps ?? _targetBitrateKbps)} kbps"
+            : $"直连 · 实际 {policy.Width ?? _hostWidth}×{policy.Height ?? _hostHeight}@{policy.Fps ?? Fps}";
+        if (policy.Degraded == true)
+        {
+            LinkPolicyNoticeText = string.IsNullOrEmpty(policy.Message)
+                ? $"{summary} · 已降级：{policy.Reason ?? "超过链路策略上限"}"
+                : policy.Message!;
+            ShowLinkPolicyNotice = true;
+        }
+        else if (relay)
+        {
+            LinkPolicyNoticeText = string.IsNullOrEmpty(policy.Message) ? summary : policy.Message!;
+            ShowLinkPolicyNotice = true;
+        }
+        else if (ShowLinkPolicyNotice && policy.Degraded != true && string.IsNullOrEmpty(policy.Message))
+        {
+            ShowLinkPolicyNotice = false;
         }
     }
 
@@ -1230,6 +1338,17 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 ? negotiator.LastPathKind
                 : ConnectionPathExtensions.FromLastPath(negotiator.LastPath);
             _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, true);
+            _connectionPath = path;
+            IsRelayPath = path == ConnectionPath.Relay;
+            if (IsRelayPath)
+            {
+                LinkPolicyNoticeText = "Relay 中继链路：强制上限 2560×1600@60，初始码率 500 kbps 自适应（200–800 kbps）；4K/超限请求将显式降级";
+                ShowLinkPolicyNotice = true;
+            }
+            else
+            {
+                ShowLinkPolicyNotice = false;
+            }
             ConnectionTypeText = path.ToConnectionTypeText();
             AdvanceWaitState(capturedAttempt, machine =>
                 machine.TransportConnected(path, _sameAccount, negotiator.LastAuthMode, Now()));
@@ -1264,7 +1383,25 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 HandleLog,
                 helloTimeout: Timeout.InfiniteTimeSpan);
             _controller = controller;
+            controller.NegotiatedPath = path switch
+            {
+                ConnectionPath.Relay => "relay",
+                ConnectionPath.LanDirect => "lan",
+                _ => "direct",
+            };
+            controller.RequestedFps = Fps;
+            if (_resolutionIndex == 3)
+            {
+                controller.RequestedWidth = 3840;
+                controller.RequestedHeight = 2160;
+            }
+            else if (_resolutionIndex is 1 or 2)
+            {
+                controller.RequestedWidth = Resolutions[_resolutionIndex].Width;
+                controller.RequestedHeight = Resolutions[_resolutionIndex].Height;
+            }
             controller.HostHelloReceived += hello => OnUi(() => ApplyHostHello(capturedAttempt, hello));
+            controller.VideoPolicyReceived += policy => OnUi(() => ApplyVideoPolicy(capturedAttempt, policy));
 
             _runTask = Task.Run(async () =>
             {
@@ -1329,6 +1466,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             HostEncoderText = $"{hello.Encoder}{(hello.Hardware == true ? " · 硬件" : " · 软件")}";
             string size = hello.Width is > 0 && hello.Height is > 0 ? $" · {hello.Width}×{hello.Height}" : string.Empty;
             Wait.SetHostInfo($"编码器：{HostEncoderText}{size}");
+        }
+        if (!string.IsNullOrEmpty(hello.Path) || hello.BitrateKbps is > 0 || hello.Degraded is not null)
+        {
+            ApplyVideoPolicy(attemptId, hello);
         }
     }
 
@@ -1542,6 +1683,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         ConnectionTypeText = "连接中";
         LatencyText = "-- ms";
         NetworkFpsText = $"{Fps} fps";
+        NetworkBitrateText = "-- Mbps";
+        BitrateChipText = "-- Mbps";
+        LinkPolicyNoticeText = string.Empty;
+        ShowLinkPolicyNotice = false;
+        IsRelayPath = false;
+        _lastReceivedBytes = 0;
+        _lastReceivedTick = 0;
         ResolutionChipText = "—";
         HostEncoderText = string.Empty;
         _hostWidth = 0;
@@ -1798,6 +1946,27 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
             }
             double fps = renderer?.CurrentFps ?? 0;
+            long receivedBytes = 0;
+            try
+            {
+                receivedBytes = conn.Stats.BytesReceived;
+            }
+            catch
+            {
+            }
+            long nowTick = Stopwatch.GetTimestamp();
+            double mbps = 0;
+            if (_lastReceivedTick > 0 && nowTick > _lastReceivedTick && receivedBytes >= _lastReceivedBytes)
+            {
+                double sec = (nowTick - _lastReceivedTick) / (double)Stopwatch.Frequency;
+                if (sec > 0.05)
+                {
+                    mbps = (receivedBytes - _lastReceivedBytes) * 8.0 / sec / 1_000_000.0;
+                }
+            }
+            _lastReceivedBytes = receivedBytes;
+            _lastReceivedTick = nowTick;
+            var policy = controller?.VideoPolicy;
             var hello = controller?.HostHello;
             OnUi(() =>
             {
@@ -1812,6 +1981,22 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 if (fps > 0.5)
                 {
                     NetworkFpsText = $"{fps:F0} fps";
+                }
+                if (mbps > 0.001 && double.IsFinite(mbps))
+                {
+                    NetworkBitrateText = $"{mbps:F2} Mbps";
+                    BitrateChipText = $"{mbps:F2} Mbps";
+                }
+                if (policy is not null)
+                {
+                    if (policy.Width is > 0 && policy.Height is > 0)
+                    {
+                        ResolutionChipText = $"{policy.Width}×{policy.Height}";
+                    }
+                    if (IsRelayPath && policy.BitrateKbps is > 0)
+                    {
+                        _targetBitrateKbps = policy.BitrateKbps.Value;
+                    }
                 }
                 if (hello is not null)
                 {

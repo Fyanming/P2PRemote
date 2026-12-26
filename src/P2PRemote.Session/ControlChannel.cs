@@ -16,6 +16,7 @@ public static class ControlMessageTypes
     public const string Input = "input";
     public const string DisplayRequest = "display.request";
     public const string DisplayResult = "display.result";
+    public const string VideoPolicy = "video.policy";
 }
 
 public sealed class ControlMessage
@@ -79,6 +80,26 @@ public sealed class ControlMessage
 
     [JsonPropertyName("display")]
     public DisplayState? Display { get; set; }
+
+    /// <summary>视频流路径提示：relay / direct / lan（中继策略用）。</summary>
+    [JsonPropertyName("path")]
+    public string? Path { get; set; }
+
+    /// <summary>视频策略目标码率（kbps）；adaptive 时表示当前档位。</summary>
+    [JsonPropertyName("bitrateKbps")]
+    public int? BitrateKbps { get; set; }
+
+    /// <summary>是否发生显式降级（中继上限/4K 降级/自适应降帧等）。</summary>
+    [JsonPropertyName("degraded")]
+    public bool? Degraded { get; set; }
+
+    /// <summary>路径策略上限（控制消息中仅说明用）。</summary>
+    [JsonPropertyName("maxWidth")]
+    public int? MaxWidth { get; set; }
+    [JsonPropertyName("maxHeight")]
+    public int? MaxHeight { get; set; }
+    [JsonPropertyName("maxFps")]
+    public int? MaxFps { get; set; }
 }
 
 public sealed class ControlChannel

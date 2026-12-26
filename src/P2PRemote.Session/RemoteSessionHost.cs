@@ -14,6 +14,15 @@ public sealed class RemoteSessionHostOptions
     /// <summary>分辨率变化后重建编码器的工厂（传入抓屏新尺寸）；为空时保持原编码器。</summary>
     public Func<VideoFormat, IVideoEncoder>? EncoderFactory { get; init; }
 
+    /// <summary>路径策略编码器工厂（含目标尺寸/帧率/码率与源尺寸适配）；中继自适应与 2.5K 降级使用。</summary>
+    public Func<VideoFormat, VideoStreamPolicy, IVideoEncoder>? PolicyEncoderFactory { get; init; }
+
+    /// <summary>Host 配置的直连码率（kbps），用于直连 4K60 默认码率。</summary>
+    public int HostConfiguredBitrateKbps { get; init; } = 20_000;
+
+    /// <summary>Host 侧协商路径（lan/direct/relay）；unknown 时回退 control start_video.path 提示。</summary>
+    public string Path { get; init; } = "unknown";
+
     /// <summary>会话结束时自动恢复临时显示模式并重新点亮显示器。</summary>
     public bool RestoreDisplayOnExit { get; init; } = true;
 }
@@ -39,6 +48,8 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private readonly IInputInjector? _inputInjector;
     private readonly InputHostOptions? _inputOptions;
     private InputHostSession? _inputHost;
+    private string _effectivePath = "unknown";
+    private VideoStreamPolicy? _policy;
 
     public RemoteSessionHost(
         ArqConnection connection,
@@ -67,29 +78,83 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ControlMessage? startVideo = null;
         Task? inputTask = null;
         if (_inputInjector is not null)
         {
             _inputHost = new InputHostSession(_connection, _inputInjector, _inputOptions, _log);
             inputTask = Task.Run(() => _inputHost.RunAsync(runCts.Token), CancellationToken.None);
         }
-        Task controlTask = Task.Run(() => ControlLoopAsync(startedTcs, runCts), CancellationToken.None);
+        Task controlTask = Task.Run(() => ControlLoopAsync(startedTcs, msg => startVideo = msg, runCts), CancellationToken.None);
         var sw = Stopwatch.StartNew();
 
         try
         {
+            using (var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
+            {
+                startTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    await startedTcs.Task.WaitAsync(startTimeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!runCts.IsCancellationRequested)
+                {
+                    throw new TimeoutException("等待控制端 start_video 超时");
+                }
+            }
+
+            // 路径策略：Relay 强制 2560×1600@60 + 自适应码率；Direct/LAN 保持 4K60；降级必须显式提示。
+            VideoFormat captureFormat = _capture.Format;
+            string hostPath = VideoStreamPolicy.NormalizePath(_options.Path);
+            _effectivePath = hostPath != "unknown" ? hostPath : VideoStreamPolicy.NormalizePath(startVideo?.Path);
+            _policy = VideoStreamPolicy.Resolve(
+                _effectivePath,
+                captureFormat.Width,
+                captureFormat.Height,
+                captureFormat.FrameRate,
+                startVideo?.Width,
+                startVideo?.Height,
+                startVideo?.Fps,
+                _options.HostConfiguredBitrateKbps);
+            bool needsPolicyEncoder = _options.PolicyEncoderFactory is not null &&
+                (_policy.IsRelay ||
+                 _policy.TargetWidth != (captureFormat.Width & ~1) ||
+                 _policy.TargetHeight != (captureFormat.Height & ~1) ||
+                 _policy.TargetFps != captureFormat.FrameRate);
+            if (needsPolicyEncoder)
+            {
+                await ReplaceEncoderViaPolicyAsync(captureFormat, _policy).ConfigureAwait(false);
+            }
+            _log?.Invoke($"[host] 视频路径策略: {VideoStreamPolicy.FormatSummary(_policy)}" + (_policy.Degraded ? $" · 降级原因: {_policy.DegradeReason}" : string.Empty));
+            if (!string.IsNullOrEmpty(_policy.Notice))
+            {
+                _log?.Invoke($"[host] 视频策略提示: {_policy.Notice}");
+            }
+
+            IVideoEncoder helloEncoder;
+            lock (_encoderLock)
+            {
+                helloEncoder = _encoder;
+            }
             var hello = new ControlMessage
             {
                 Type = ControlMessageTypes.Hello,
                 ProtocolVersion = ControlChannel.ProtocolVersion,
                 Role = "host",
-                Width = _capture.Format.Width,
-                Height = _capture.Format.Height,
-                Fps = _capture.Format.FrameRate,
-                Codec = _encoder.Codec.ToString(),
-                Hardware = _encoder.IsHardware,
-                Encoder = _encoder.Name,
-                Reason = _encoder.FallbackReason,
+                Width = _policy.TargetWidth,
+                Height = _policy.TargetHeight,
+                Fps = _policy.TargetFps,
+                Codec = helloEncoder.Codec.ToString(),
+                Hardware = helloEncoder.IsHardware,
+                Encoder = helloEncoder.Name,
+                Reason = helloEncoder.FallbackReason,
+                Path = _policy.Path,
+                BitrateKbps = _policy.CurrentBitrateKbps,
+                Degraded = _policy.Degraded,
+                Message = _policy.Notice,
+                MaxWidth = _policy.MaxWidth,
+                MaxHeight = _policy.MaxHeight,
+                MaxFps = _policy.MaxFps,
             };
             if (_options.DisplayControl is not null)
             {
@@ -105,25 +170,21 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 }
             }
             await _control.SendAsync(hello, runCts.Token).ConfigureAwait(false);
-
-            using (var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
-            {
-                startTimeout.CancelAfter(TimeSpan.FromSeconds(15));
-                try
-                {
-                    await startedTcs.Task.WaitAsync(startTimeout.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (!runCts.IsCancellationRequested)
-                {
-                    throw new TimeoutException("等待控制端 start_video 超时");
-                }
-            }
+            await TrySendVideoPolicyAsync(_policy, _policy.DegradeReason, runCts.Token).ConfigureAwait(false);
 
             int captured = 0, encoded = 0, keyFrames = 0;
             long encodedBytes = 0;
-            double frameIntervalTicks = Stopwatch.Frequency / (double)Math.Max(1, _capture.Format.FrameRate);
-            int encoderWidth = _capture.Format.Width;
-            int encoderHeight = _capture.Format.Height;
+            int sourceWidth = captureFormat.Width;
+            int sourceHeight = captureFormat.Height;
+            RelayAdaptiveBitrateController? adaptive = _policy.Adaptive
+                ? new RelayAdaptiveBitrateController(_policy.CurrentBitrateKbps, _policy.TargetFps)
+                : null;
+            var adaptiveSw = Stopwatch.StartNew();
+            long adaptiveBytes = 0;
+            double adaptiveSendMsSum = 0;
+            double adaptiveSendMsMax = 0;
+            int adaptiveFrames = 0;
+            TransportStatsSnapshot lastTransportStats = _connection.Stats;
 
             while (!runCts.IsCancellationRequested)
             {
@@ -144,34 +205,21 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 }
                 captured++;
 
-                if (_options.EncoderFactory is not null && (raw.Width != encoderWidth || raw.Height != encoderHeight))
+                if (raw.Width != sourceWidth || raw.Height != sourceHeight)
                 {
-                    try
+                    sourceWidth = raw.Width;
+                    sourceHeight = raw.Height;
+                    if (_policy is not null)
                     {
-                        IVideoEncoder replacement = _options.EncoderFactory(new VideoFormat(raw.Width, raw.Height, _capture.Format.FrameRate));
-                        IVideoEncoder? previous;
-                        lock (_encoderLock)
+                        VideoStreamPolicy updated = _policy.WithSource(sourceWidth, sourceHeight, _capture.Format.FrameRate, _options.HostConfiguredBitrateKbps);
+                        _policy = updated;
+                        _log?.Invoke($"[host] 显示分辨率变化为 {raw.Width}x{raw.Height} -> 路径策略目标 {updated.TargetWidth}x{updated.TargetHeight}@{updated.TargetFps}（{updated.Path}）");
+                        await ReplaceEncoderForResolutionAsync(new VideoFormat(raw.Width, raw.Height, _capture.Format.FrameRate), updated).ConfigureAwait(false);
+                        await TrySendVideoPolicyAsync(updated, "分辨率变化重新适配", runCts.Token).ConfigureAwait(false);
+                        if (updated.Adaptive)
                         {
-                            previous = _encoder;
-                            _encoder = replacement;
+                            adaptive = new RelayAdaptiveBitrateController(updated.CurrentBitrateKbps, updated.TargetFps);
                         }
-                        encoderWidth = raw.Width;
-                        encoderHeight = raw.Height;
-                        _log?.Invoke($"[host] 显示分辨率变化为 {raw.Width}x{raw.Height}，已重建编码器 {replacement.Name}（硬件={replacement.IsHardware}）");
-                        if (previous is not null)
-                        {
-                            try
-                            {
-                                await previous.DisposeAsync().ConfigureAwait(false);
-                            }
-                            catch
-                            {
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _log?.Invoke($"[host] 分辨率变化后重建编码器失败: {ex.Message}");
                     }
                 }
 
@@ -192,6 +240,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
                 foreach (var frame in frames)
                 {
+                    long sendStart = Stopwatch.GetTimestamp();
                     try
                     {
                         await _video.SendAsync(frame, runCts.Token).ConfigureAwait(false);
@@ -204,6 +253,14 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     {
                         goto Done;
                     }
+                    double sendMs = Stopwatch.GetElapsedTime(sendStart).TotalMilliseconds;
+                    adaptiveSendMsSum += sendMs;
+                    if (sendMs > adaptiveSendMsMax)
+                    {
+                        adaptiveSendMsMax = sendMs;
+                    }
+                    adaptiveFrames++;
+                    adaptiveBytes += frame.WireSize;
                     encoded++;
                     if (frame.IsKeyFrame)
                     {
@@ -212,8 +269,46 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     encodedBytes += frame.WireSize;
                 }
 
-                // 按采集帧率节流，避免高刷新率桌面（如 120Hz）下无限制超频编码拖垮链路。
-                // 用短等待 + 末尾自旋逼近目标时刻，避免 Windows 定时器粒度导致 60fps 掉到 ~55fps。
+                // 中继自适应码率/帧率：每秒按实测发送背压、ARQ 重传率/RTT 判定。
+                if (adaptive is not null && _policy is not null && adaptiveSw.ElapsedMilliseconds >= 1000)
+                {
+                    double interval = Math.Max(0.1, adaptiveSw.Elapsed.TotalSeconds);
+                    TransportStatsSnapshot stats = _connection.Stats;
+                    long deltaPackets = stats.PacketsSent - lastTransportStats.PacketsSent;
+                    long deltaRetrans = stats.Retransmits - lastTransportStats.Retransmits;
+                    double loss = deltaPackets > 0 ? Math.Clamp((double)deltaRetrans / Math.Max(1, deltaPackets), 0, 1) : 0;
+                    double measuredKbps = adaptiveBytes * 8.0 / interval / 1000.0;
+                    double avgSendMs = adaptiveFrames > 0 ? adaptiveSendMsSum / adaptiveFrames : 0;
+                    var sample = new AdaptiveSample(
+                        DateTimeOffset.UtcNow,
+                        interval,
+                        measuredKbps,
+                        loss,
+                        stats.RttMs,
+                        avgSendMs,
+                        adaptiveSendMsMax,
+                        stats.InFlight,
+                        stats.Cwnd,
+                        adaptiveFrames);
+                    AdaptiveDecision decision = adaptive.Evaluate(sample);
+                    _log?.Invoke($"[adaptive] {decision.Reason}");
+                    if (decision.Changed)
+                    {
+                        _policy = _policy.WithAdaptive(decision.BitrateKbps, decision.Fps, decision.Reason, decision.ScalePercent);
+                        await ReplaceEncoderViaPolicyAsync(new VideoFormat(sourceWidth, sourceHeight, _capture.Format.FrameRate), _policy).ConfigureAwait(false);
+                        await TrySendVideoPolicyAsync(_policy, decision.Reason, runCts.Token).ConfigureAwait(false);
+                    }
+                    adaptiveSw.Restart();
+                    adaptiveBytes = 0;
+                    adaptiveSendMsSum = 0;
+                    adaptiveSendMsMax = 0;
+                    adaptiveFrames = 0;
+                    lastTransportStats = stats;
+                }
+
+                // 按路径策略目标帧率节流，避免高刷新率桌面超频编码拖垮链路。
+                int targetFps = _policy?.TargetFps ?? _capture.Format.FrameRate;
+                double frameIntervalTicks = Stopwatch.Frequency / (double)Math.Max(1, targetFps);
                 long targetTicks = frameStartTicks + (long)frameIntervalTicks;
                 try
                 {
@@ -311,6 +406,105 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         }
     }
 
+    private async Task ReplaceEncoderViaPolicyAsync(VideoFormat source, VideoStreamPolicy policy)
+    {
+        if (_options.PolicyEncoderFactory is null)
+        {
+            return;
+        }
+        try
+        {
+            IVideoEncoder replacement = _options.PolicyEncoderFactory(source, policy);
+            replacement.RequestKeyFrame();
+            IVideoEncoder? previous;
+            lock (_encoderLock)
+            {
+                previous = _encoder;
+                _encoder = replacement;
+            }
+            _log?.Invoke($"[host] 编码器按策略重建: {replacement.Name} 目标={policy.TargetWidth}x{policy.TargetHeight}@{policy.TargetFps} 码率={policy.CurrentBitrateKbps}kbps 源={source.Width}x{source.Height}（硬件={replacement.IsHardware}）");
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 按策略重建编码器失败: {ex.Message}");
+        }
+    }
+
+    private async Task ReplaceEncoderForResolutionAsync(VideoFormat source, VideoStreamPolicy policy)
+    {
+        if (_options.PolicyEncoderFactory is not null)
+        {
+            await ReplaceEncoderViaPolicyAsync(source, policy).ConfigureAwait(false);
+            return;
+        }
+        if (_options.EncoderFactory is null)
+        {
+            return;
+        }
+        try
+        {
+            IVideoEncoder replacement = _options.EncoderFactory(new VideoFormat(source.Width, source.Height, _capture.Format.FrameRate));
+            IVideoEncoder? previous;
+            lock (_encoderLock)
+            {
+                previous = _encoder;
+                _encoder = replacement;
+            }
+            _log?.Invoke($"[host] 显示分辨率变化为 {source.Width}x{source.Height}，已重建编码器 {replacement.Name}（硬件={replacement.IsHardware}）");
+            if (previous is not null)
+            {
+                try
+                {
+                    await previous.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 分辨率变化后重建编码器失败: {ex.Message}");
+        }
+    }
+
+    private async Task TrySendVideoPolicyAsync(VideoStreamPolicy policy, string? reason, CancellationToken ct)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(800));
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.VideoPolicy,
+                Path = policy.Path,
+                Width = policy.TargetWidth,
+                Height = policy.TargetHeight,
+                Fps = policy.TargetFps,
+                BitrateKbps = policy.CurrentBitrateKbps,
+                Degraded = policy.Degraded,
+                Message = policy.Notice,
+                Reason = reason,
+                MaxWidth = policy.MaxWidth,
+                MaxHeight = policy.MaxHeight,
+                MaxFps = policy.MaxFps,
+            }, cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+    }
+
     private async Task RestoreDisplayAsync()
     {
         if (_options.DisplayControl is null || !_options.RestoreDisplayOnExit)
@@ -342,7 +536,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         }
     }
 
-    private async Task ControlLoopAsync(TaskCompletionSource startedTcs, CancellationTokenSource runCts)
+    private async Task ControlLoopAsync(TaskCompletionSource startedTcs, Action<ControlMessage> onStartVideo, CancellationTokenSource runCts)
     {
         try
         {
@@ -367,6 +561,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 switch (msg.Type)
                 {
                     case ControlMessageTypes.StartVideo:
+                        onStartVideo(msg);
                         startedTcs.TrySetResult();
                         break;
                     case ControlMessageTypes.RequestKeyFrame:
@@ -425,14 +620,37 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     op = new DisplayOperationResult(true, null, await _options.DisplayControl.GetStateAsync(ct).ConfigureAwait(false));
                     break;
                 case DisplayActions.SetMode:
-                    op = await _options.DisplayControl.SetModeAsync(msg.Width ?? 0, msg.Height ?? 0, msg.RefreshHz, ct).ConfigureAwait(false);
+                {
+                    int reqW = msg.Width ?? 0;
+                    int reqH = msg.Height ?? 0;
+                    int reqHz = msg.RefreshHz ?? 60;
+                    if (reqW > 0 && reqH > 0)
+                    {
+                        DisplayModeResolution mode = VideoStreamPolicy.ResolveDisplayMode(_effectivePath, reqW, reqH, msg.RefreshHz, 60);
+                        if (mode.Degraded)
+                        {
+                            result.Degraded = true;
+                            result.Message = mode.Notice;
+                            _log?.Invoke($"[host][policy] 显示模式请求显式降级: {mode.Notice}");
+                        }
+                        op = await _options.DisplayControl.SetModeAsync(mode.Width, mode.Height, mode.RefreshHz, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        op = await _options.DisplayControl.SetModeAsync(reqW, reqH, msg.RefreshHz, ct).ConfigureAwait(false);
+                    }
                     if (op.Ok)
                     {
                         _temporaryDisplayApplied = true;
                         RequestKeyFrameSafe();
-                        _log?.Invoke($"[host] 应用临时分辨率 {op.State.Width}x{op.State.Height}@{op.State.RefreshHz}（不改永久设置）");
+                        _log?.Invoke($"[host] 应用临时分辨率 {op.State.Width}x{op.State.Height}@{op.State.RefreshHz}（不改永久设置）" + (result.Degraded == true ? " [降级]" : string.Empty));
+                    }
+                    else if (result.Message is not null)
+                    {
+                        result.ErrorText = (op.Error ?? "应用降级分辨率失败") + " · " + result.Message;
                     }
                     break;
+                }
                 case DisplayActions.SetScale:
                     op = await _options.DisplayControl.SetScaleAsync(msg.ScalePercent ?? 100, ct).ConfigureAwait(false);
                     if (op.Ok)

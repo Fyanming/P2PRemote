@@ -216,6 +216,9 @@
                     <Border Style="{StaticResource TopChip}" Margin="6,0,0,0">
                         <TextBlock Text="{Binding FpsChipText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink700}" FontFamily="{StaticResource Font.Mono}" VerticalAlignment="Center"/>
                     </Border>
+                    <Border Style="{StaticResource TopChip}" Margin="6,0,0,0" ToolTip="实际视频接收码率">
+                        <TextBlock Text="{Binding BitrateChipText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink700}" FontFamily="{StaticResource Font.Mono}" VerticalAlignment="Center"/>
+                    </Border>
                     <Border Style="{StaticResource TopChip}" Margin="6,0,0,0" ToolTip="{Binding InputStatusTooltip}">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <Ellipse Width="6" Height="6" VerticalAlignment="Center">
@@ -369,6 +372,13 @@
             </Border>
         </Grid>
 
+        <!-- 链路策略/降级提示（Relay 上限或 4K 显式降级；不静默） -->
+        <Border Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,-34" Panel.ZIndex="45"
+                IsHitTestVisible="False" CornerRadius="10" Padding="12,6" Background="#F2FFFBEA" BorderBrush="#FFE2A3" BorderThickness="1"
+                Visibility="{Binding ShowLinkPolicyNotice, Converter={StaticResource BoolToVis}}">
+            <TextBlock Text="{Binding LinkPolicyNoticeText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#7A5200" TextWrapping="Wrap" MaxWidth="880"/>
+        </Border>
+
         <!-- 顶部 28px 唤出热区（工具栏隐藏时出现） -->
         <Border x:Name="TopHotspot" Grid.RowSpan="2" VerticalAlignment="Top" Height="28" Background="Transparent"
                 Panel.ZIndex="55" MouseEnter="Hotspot_MouseEnter"/>
@@ -412,6 +422,8 @@
                     <TextBlock Text="{Binding LatencyText}" Foreground="White" FontSize="11.5" FontFamily="{StaticResource Font.Mono}"/>
                     <TextBlock Text=" · " Foreground="#9FB2C9" FontSize="11.5"/>
                     <TextBlock Text="{Binding NetworkFpsText}" Foreground="White" FontSize="11.5" FontFamily="{StaticResource Font.Mono}"/>
+                    <TextBlock Text=" · " Foreground="#9FB2C9" FontSize="11.5"/>
+                    <TextBlock Text="{Binding NetworkBitrateText}" Foreground="White" FontSize="11.5" FontFamily="{StaticResource Font.Mono}"/>
                 </StackPanel>
             </Border>
         </Popup>

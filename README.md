@@ -212,6 +212,19 @@ tests/contracts/                   契约夹具（punch_offer_fixture.json / api
 
 ---
 
+### 2.8 中继视频策略与自适应码率（2026-12-26 R3）
+
+实现：`P2PRemote.Session.VideoStreamPolicy`、`RelayAdaptiveBitrateController`，接入 `RemoteSessionHost` / `RemoteSessionController` / `HostAgent`（`PolicyEncoderFactory`）/ `MftH264Encoder`（`SourceWidth/SourceHeight` 经 D3D11 VideoProcessor 缩放）/ `RemoteViewModel` / `RemoteWindow`；协议字段见根 [PROTOCOL.md](PROTOCOL.md) §7。
+
+| 路径 | 分辨率/帧率上限 | 初始码率 / 自适应 | 降级行为 |
+|---|---|---|---|
+| Relay（中继） | **2560×1600@60** | 初始 **500 kbps**；范围 **200–800 kbps**，1s 采样 | 源/请求超过上限时等比适配（4K→2560×1440@60），`hello`/`video.policy`/`display.result` 带 `degraded=true` 与可读 `message`（非静默） |
+| WAN/LAN Direct | **3840×2160@60**（≤2.5K 可 120fps） | 使用 Host 配置码率（默认 20 Mbps），不做中继自适应 | 直连 4K60 保持不降级、无提示 |
+
+- **自适应阈值**：拥塞 = 重传率 >5% 或 RTT >400ms 或平均发送背压 >250ms 或单帧 >800ms 或 InFlight ≥0.9×Cwnd；1.5s 冷却后先降码率 `×0.7`（50k 步进，最低 200k）→ 码率到底降帧率 60→30→15 → 仍拥塞降分辨率缩放 100%→75%→50%；健康 = RTT<200ms 且重传率<1% 且平均背压<100ms，连续 5s 后每 5s 上探 +50kbps 至 800kbps。每次决策输出 `[adaptive] ...` 日志并重建编码器/下发 `video.policy`。
+- **4K 降级提示**：Relay 下控制端选 4K 时先警告 toast；被控端回执降级后的实际模式并附原因（如 `3840×2160@60 → 2560×1440@60`）；顶部栏与网络胶囊显示路径、实际分辨率、实际接收码率，Relay/降级提示条持续显示。
+- **首帧超时定位与缓解**：真实公网强制中继复测显示单条 200KB 载荷经 Relay+PPE1+ARQ 耗时 **24.37s**（约 66 kbps，远低于假设 0.5 Mbps；Relay 日志 session `ready=2`，无错误，见 §8.5）；旧默认 20Mbps 下 2560×1600 关键帧可达数百 KB，叠加 15s 首帧等待会出现“大帧首帧超时”。缓解：① 中继强制 2560×1600@60 + 初始 500kbps + 自适应降档/降帧/降分辨率，显著减小首个 IDR 体积；② 策略在 `start_video` 后、`hello` 与首帧前生效并立即请求关键帧；③ 首帧等待状态机 15s 超时不单方面断开（可继续等待/重试），并显示 Relay 提示。复现/验证：`ProtocolIT live` 现对强制中继路径发送 200KB 大帧（本次 24,370ms 通过，29/29 PASS）。
+
 ## 3. 服务端协议对接（已按线上真实行为校准并完成联调）
 
 服务端源码未入库。本次通过 SSH 读取线上实际运行的服务端源码（8.163.29.60 的 `C:\p2p-relay\auth-server.js`、`relay-server.js`，47.114.87.165 的 `C:\p2p-punch\punch-server.js`）并直接请求公网端点校验，发现早期基于档案推断的客户端协议与实际行为存在多处出入，已全部按真实行为修正。
@@ -717,9 +730,9 @@ Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建�
 - **Windows 交互桌面/WPF 未验证**：Windows 实机验证在 SSH 用户 `root`、Session 0 下完成（PowerShell/cmd 执行、进程树终止、DPAPI CurrentUser、控制台确认语义、审计均通过）；未在交互桌面会话（用户 LaoFei，Session 8）验证 WPF 确认弹窗/托盘悬浮条/一键停止按钮，DPAPI 密钥落在 `root` 用户配置而非 LaoFei 配置；Ctrl+Break 优雅停止为 best-effort，实际取消路径以宽限后强杀进程树验证（`leftover=0`）。
 - **中继回环偶发超时**：Windows GPU 机（同时是 Relay 宿主机）经公网中转的 3 次 `live` 运行中 1 次出现 PPE1 握手成功后中继数据阶段 20s 超时（2 个中继用例同时失败），其余 2 次 29/29 全绿；与团队档案记录的「同机 frp 回环强制中继偶发超时」现象一致，未根因（跨网络中继待复测）。另观察到 Auth 公网端点一次约 10~15s 瞬时不可达后自恢复。
 - **非 ASCII 输出编码**：Windows 实机只用 ASCII 验证了 PowerShell/cmd 的 stdout/stderr 流式回传与 UTF-8 解码；中文/非 UTF-8（GBK/UTF-16）控制台输出可能出现替换字符，需后续按编码探测或 base64 回传处理。
-- **客户端启动编排已接线（CLI/库层）**：`AgentHostRunner`/`AgentControllerRunner`/`P2PRemote.AgentCli` 已接入 `/api/meta` 检查、identity 登记退避（426/TLS 指纹 fail-closed）、真实 Punch+PPE1 会话、Host `Channel4Server`（`offer.SameOwner/E2e` + `HostJobHistory.Shared`）与 DPAPI token/设备身份；**WPF 内的 Agent 设置页/会话页/确认弹窗/托盘悬浮条/审计查看器仍未实现**（设计稿已有，本次明确不做 WPF UI）；不提供 AI 面板/内置模型（D1）。
-- **`HARNESS_APPROVAL_REQUIRED` 首次接入门控未实现（明确降级）**：设计稿 `design/AGENT_OPERATION_UI.md` §5.6/K6/Q1 定义语义为控制在控制端本地授权层：Token 校验后按进程指纹（可执行文件路径 + 启动时间/PID + Token 指纹，不含 Token 明文）检查授权记录，未授权返回 `403 HARNESS_APPROVAL_REQUIRED`（或挂起首个请求 ≤20s，建议 403 + Harness 重试）；授权记录存储与弹窗属 WPF/控制端设置页范围。本阶段未实现该门控，维持 Bearer token 门控（拒绝/轮换均审计），需在 WPF 阶段按上述语义实现 `AgentHarnessAuthStore` 与拦截。
-- **DEF-05（Session 0 降级限制）**：受控 Host 以管理员身份运行时，普通命令先尝试完整 UAC 过滤受限令牌；在 SSH/服务 Session 0 窗口站 ACL 下完整受限令牌初始化失败（0xC0000142），自动降级为“仅移除特权”受限令牌（特权已剥离，但 Administrators 组仍可见 `roleAdmin=True`）。生产应**以标准用户运行 Host**（无需降权即天然非提权）；交互桌面 Session 完整受限令牌未验证；WPF 权限提示待 UI 阶段。
+- **客户端启动编排与 WPF Agent 操作 UI 已接线（2026-12-26 R3 补齐）**：`AgentHostRunner`/`AgentControllerRunner`/`P2PRemote.AgentCli` 已接入 `/api/meta` 检查、identity 登记退避（426/TLS 指纹 fail-closed）、真实 Punch+PPE1 会话、Host `Channel4Server`（`offer.SameOwner/E2e` + `HostJobHistory.Shared`）与 DPAPI token/设备身份；控制端 WPF 已实现设置页 **Agent 接入** Tab、侧栏 **Agent 会话 / 审计记录** 页、设置页视图（详见 §8）；Host WPF 已实现 **Agent 操作** 设置窗口、普通/危险两步/管理员确认弹窗、常驻悬浮指示条 + 托盘菜单、Host 审计查看器，并经 `HostSessionRunner.Channel4Handler` 接入信道 4；不提供 AI 面板/内置模型（D1）。
+- **`HARNESS_APPROVAL_REQUIRED` 首次接入门控已实现（2026-12-26 R3）**：见 §8.2；`AgentHarnessGate` 按进程指纹（可执行路径+启动时间+PID+Token 指纹，不存 Token 明文）检查本地授权记录，未授权 HTTP/WS 均返回 `403 HARNESS_APPROVAL_REQUIRED`（Harness 侧客户端已实现自动重试），本机 WPF 弹窗/Host CLI 控制台确认设备范围（全局允许 ∩ Harness 范围）；Token 轮换清空全部 Harness 授权并踢出既有 WS；拒绝/授权/清空均审计。
+- **DEF-05（2026-12-26 R3 已修复）**：见 §8.3；普通命令始终使用完整 UAC 过滤受限令牌（Administrators 仅拒绝组 + 移除特权）；Session 0 下 `CREATE_NO_WINDOW` 控制台初始化失败时改为继承父会话重试同一完整过滤令牌（不再降级保留 Administrators 组的弱令牌）；管理员能力仅由 TokenElevation（非 Administrators 组可见）决定，且必须本机显式允许 + 会话级确认 + 逐条确认 + 二次确认；标准用户 Host 管理员请求明确拒绝 `host_not_elevated`；Windows winsmoke 20/20（`roleAdminFirst/2=False`）。
 - **真实全链路覆盖范围**：真实公网两实例已验证同账号直连（PPE1+ARQ）与两步确认/执行/审计；强制中继全链路与跨网络弱网/长稳仅在进程内协议桩（MockPunch directFail 强制 Relay + MockRelay）验证，真实公网强制中继全链路待复测（既有 ProtocolIT live 中继测试偶发超时记录仍在）。
 - **长时/并发压测**：断线重连仅验证终态/unknown 两种对账与 1~2 次退避；多会话并发上限、长时间运行、大输出与 WS 慢消费仅在单测级验证；PPE1 在真实弱网丢包/限速链路上的握手重传（ClientAuth 仅 3 次连发，无独立确认帧）未验证。
 - **测试数据**：真实联调在线上创建了 `live_host_*` / `live_guest_*` 测试账号与对应设备（无删除接口），需按既有测试数据清理流程处理。
@@ -737,7 +750,7 @@ Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建�
 | DEF-02 | ✅ 已修复 | Host 有状态 UTF-8 流式编码（跨块拼多字节字符、截断不产生 U+FFFD），非 UTF-8/二进制分块 `base64`；PowerShell 使用 `-EncodedCommand`+UTF-8 前缀、cmd 使用 `chcp 65001` UTF-8 批处理文件；Controller `JobStore` 按 encoding 计长/截断；Harness 解码 base64；Linux 二进制/30KB 中文/截断边界 + Windows 中文/二进制回归通过 |
 | DEF-03 | ✅ 已修复 | 作业注册即创建 `JobCts`（链接会话取消），确认/执行 CTS 均链接它；等待确认取消 3ms 中断；accepted 后取消/进程启动前再次检查取消（工厂前后+原生启动前）不启动进程；Linux/Windows 取消回归通过 |
 | DEF-04 | ✅ 已修复（含 NEW-04 残余） | 新增 `SensitiveDataRedactor` 统一脱敏（Authorization/Bearer/Basic/Digest、key=value、开关、环境变量、ConvertTo-SecureString、空格形式；`idempotencyKey` 不误掩码），Host/Controller 共用；NEW-04 补齐 `-u user:pass`（保留 user 掩码 pass）、紧贴 `-p<secret>`（区分大小写避免误伤 `-path/-Process`）、`Authorization: Digest` 参数整体掩码；回归覆盖 16 类样本 + `-path/-Process` 反例 |
-| DEF-05 | ⚠️ 部分修复（明确降级，未能在 Session 0 修复） | 检测 Host 令牌提权并在 `agent_hello.capabilities.elevated/restrictedToken` 与审计上报；原生 Windows 启动器普通命令先尝试完整 UAC 过滤受限令牌（Administrators deny-only + 特权移除），在 SSH Session 0 服务窗口站 ACL 下该令牌出现 `0xC0000142` 初始化失败时自动回退到"仅移除特权"受限令牌（`SeDebugPrivilege`/`SeTakeOwnershipPrivilege` 等已剥离；但 Administrators 组仍可见 `roleAdmin=True`，2026-12-26 重跑 winsmoke 复现 `hostElevated=True restricted=True roleAdminFirst=True roleAdminFallback=True (Session=0)`）；已开启会话管理员模式才使用 Host 自身令牌；**明确限制：生产必须建议以标准用户运行 Host（天然非提权，不触发降级）；交互桌面（LaoFei Session 8）与标准用户 Host 未验证** |
+| DEF-05 | ✅ 已修复（2026-12-26 R3） | 去掉弱令牌回退；普通命令始终使用完整 UAC 过滤受限令牌（Administrators deny-only + 特权移除），Session 0 下 `CREATE_NO_WINDOW` 0xC0000142 时以继承父会话/无新控制台方式重试同一完整令牌；winsmoke 实测 Session 0：`hostElevated=True restricted=True privilegesStripped=True roleAdminFirst=False roleAdminFallback=False`；管理员能力仅由 TokenElevation 决定（不以 Administrators 组可见授予），需本机 AdminAllowed + 会话级确认 + 每条管理员命令逐条确认+二次确认；标准用户/非提权 Host 管理员请求拒绝 `host_not_elevated`（AgentIT `def05-standard-user-admin-not-granted` PASS）。**限制**：交互桌面（Session 8）实机复验因 GPU 机 32322 不可达未完成（仅 Session 0 winsmoke + 标准用户模拟测试） |
 | DEF-06 | ✅ 已修复（含 NEW-02） | 规则扩展覆盖 Remove-Item/ri/rm/del/rd/rmdir 同义与 `-r -fo` 变体、format/diskpart/vssadmin、IEX/iwr/下载执行、字符串拼接、`.ps1`/`-File`、Stop-Process/taskkill、注册表 HKLM/HKCR/HKU、服务/账户/ACL/计划任务/提权、编码命令解码（UTF-16LE/UTF-8）参与判定；NEW-02 覆盖 PowerShell `-EncodedCommand` 全部合法唯一前缀缩写（`-e/-ec/-en/-enc/-enco/-encod/-encode/-encoded/-encodedc/.../-encodedcommand`，含 `=`/`:` 形式）并参与解码与危险/管理员分级；回归 22 条 + 前缀缩写 9 组 |
 | DEF-07 | ✅ 已修复 | 直连 `EncryptedDatagramLink(ownsInner:true)`；Dispose 释放底层 UDP 并清零会话密钥；所有权释放回归通过 |
 | DEF-08 | ✅ 已修复 | 信道 4 `exec_request/job_status_query` 携带控制器逻辑 `sessionId`；`HostJobHistory` 幂等键按 `(sessionId,idempotencyKey)` 作用域，跨会话同键独立执行，同会话重放重写 `jobId`；Controller 忽略未知 jobId 消息并审计 |
@@ -751,7 +764,7 @@ Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建�
 | DEF-17 | ✅ 已修复（含 NEW-03） | 拒绝带 `Origin` 请求（403）、`Transfer-Encoding`（400）、非 JSON `Content-Type`、请求体 >64KiB；15s 读取超时；WS 连接上限（默认 32，超限 429）、单帧/续帧 64KiB、慢消费断开；安全响应头；token 轮换/清除审计（不记值）；NEW-03：`RotateToken()` 立即关闭并踢出既有 WS（4001，旧订阅不再收到事件），WS 头鉴权升级按 token 纳入限流、首帧鉴权握手按来源 IP 限流且认证后按 token 限流；回归通过 |
 | DEF-18 | ✅ 已修复 | Windows 原生启动器 + Job Object（KILL_ON_JOB_CLOSE）终止整棵进程树（含 Start-Process 子进程）+ `CREATE_NEW_PROCESS_GROUP` + 检查 `GenerateConsoleCtrlEvent` 返回值；Linux 优雅取消失败后按 `/proc` 后代 PID 清理；`cleanupFailed` 写审计；Linux/Windows 子进程树回归通过 |
 | DEF-19 | ✅ 已修复 | `waitMs` 上限 60s、`idempotencyKey` ≤256、args 数与长度、主题/路径上限、历史容量 512、JobStore 最多 2048 作业、已关闭会话 prune、限流桶过期清理；回归通过 |
-| DEF-20 | ✅ 已修复（哈希链仍降级） | Controller 审计补 `commandSha256/args/confirmId` 且 `idempotencyKey` 不误脱敏；Host 作业级事件使用控制器 `sessionId`（与 API 一致）；重连/对账/token 轮换审计补齐；Host 首个携带控制器逻辑 `sessionId` 的 `exec_request` 触发补写逻辑 `session_open`（`scope=logical` + `connectionSessionId`）并在关闭时同时写逻辑/连接两 scope `session_close`，与控制器 `ses_*` 对齐；Windows 审计目录通过 `icacls` 设置 ACL（关闭继承：SYSTEM/Administrators/当前用户完全控制、Users 只读）；**仍降级**：未实现审计哈希链/防篡改，本机管理员仍可修改文件 |
+| DEF-20 | ✅ 已修复（R3 已补哈希链） | Controller 审计补 `commandSha256/args/confirmId` 且 `idempotencyKey` 不误脱敏；Host 作业级事件使用控制器 `sessionId`（与 API 一致）；重连/对账/token 轮换审计补齐；Host 首个携带控制器逻辑 `sessionId` 的 `exec_request` 触发补写逻辑 `session_open`（`scope=logical` + `connectionSessionId`）并在关闭时同时写逻辑/连接两 scope `session_close`，与控制器 `ses_*` 对齐；Windows 审计目录通过 `icacls` 设置 ACL（关闭继承：SYSTEM/Administrators/当前用户完全控制、Users 只读）；审计哈希链：见 §8.4（Host/Controller 均上线 HMAC-SHA256 链 + 链头检查点 + 校验工具/篡改检测测试） |
 | DEF-21 | ✅ 已修复 | 审计启动时及每日写入自动清理 90 天前文件（可注入 TimeProvider）；单文件超 64MiB（可配）按唯一文件名轮转；回归通过 |
 | UI `HARNESS_APPROVAL_REQUIRED` | ⚠️ 未实现（明确降级） | 设计稿 `design/AGENT_OPERATION_UI.md` §5.6/K6/Q1 已明确语义：Token 校验后按进程指纹（可执行文件路径 + 启动时间/PID + Token 指纹，不含 Token 明文）检查本地授权记录，未授权返回 `403 HARNESS_APPROVAL_REQUIRED`（或挂起首个请求 ≤20s，建议 403 + Harness 重试）；因授权存储与弹窗属 WPF/设置页范围，本次未实现，维持 Bearer token 门控并审计，需在 WPF 阶段按语义实现 `AgentHarnessAuthStore` 与拦截 |
 | NEW-01 | ✅ 已修复 | `ConsoleHostConfirmPrompt` 改为单后台读线程按需读取（仅在有等待者时调用 `ReadLine`），取消/超时后遗留读取结果投递给当前最新等待者或丢弃；回归 `new01-cancel-no-stale-readline-swallow`（取消 A 后旧行丢弃，B 单次 `y` 立即允许） |
@@ -762,3 +775,41 @@ Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建�
 | NEW-06 | ✅ 已修复 | `RunAttemptAsync` 启动前取消检查/工作目录校验移到创建临时 `.cmd` 之前，取消早退不再残留 `%TEMP%\p2prm-cmd-*.cmd` |
 | DEF-11/22、DEF-23 服务端部分 | ⏭ 未改（按分工） | 服务端归属，已另派服务器构建师 |
 | 分支集成 | ✅ 已完成 | `feat/agent-operation-client` 合并 `origin/main`（`2f7d1f8`，含 `f285d1c` WPF App、剪贴板/文件传输/端口映射、LAN 直连/显示控制、输入注入）；解决 `P2PRemote.sln`/`README.md`/`server/PROTOCOL.md`/`AuthClient.cs`/`ConnectionNegotiator.cs`（LAN 单 socket + PPE1/WAN 融合，`UnifiedUdpTransport` 路由 PPE1 帧）/`TransportConstants.cs`/`ProtocolIT Program.cs` 冲突；`P2PRemote.App.csproj` 增加非 Windows 构建显式 `RuntimeIdentifier=win-x64` 以支持 Linux 交叉编译；`dotnet build P2PRemote.sln -c Release` 0 警告 0 错误；WPF UI 未新增 Agent 页面（本次不实现 UI），现有 WPF 构建不回归 |
+
+
+## 8. R3 发布缺口修复记录（2026-12-26）
+
+### 8.1 分支与 WPF Agent 操作 UI
+
+- 合并 `origin/main`（Host WPF/首帧等待/连接进度）到 `feat/agent-operation-client`；`P2PRemote.Host` 多目标 `net10.0`（库，供 AgentIT/SelfTest/AgentCli）+ `net10.0-windows`（WPF Host App）；解决方案 Release 构建 0 警告 0 错误。
+- 控制端：设置页新增 **Agent 接入** Tab（总开关、Token 显示/复制/轮换、允许设备、Harness 授权撤销、管理员请求开关、426 版本门控、安全边界/接入信息/最近事件）；侧栏新增 **Agent 会话**（会话列表、等待确认倒计时、流式输出/取消、最近作业、API 状态）与 **审计记录**（搜索/分类/详情/导出/打开目录）；新增 `HarnessApprovalWindow`、`ConfirmDialogWindow`。
+- 被控端：新增 **Agent 操作设置窗口**（总开关/管理员开关二次确认、确认超时、权限状态、审计入口）、`AgentConfirmWindow`（普通单步/危险与管理员两步二次确认，勾选核对项才可用红色确认按钮，`b` 返回上一步不重置倒计时，Esc/关闭/超时拒绝）、`AgentIndicatorWindow`（顶置悬浮指示条+一键停止，不隐藏）、托盘菜单（Agent 设置/审计/立即停止并断开）、`HostAuditWindow`；`HostSessionRunner` 新增 `IHostChannel4Handler` 在真实入连上并行运行 `Channel4Server`（传入已验证 sameOwner/e2e）。
+- Windows Server（8.163.29.60 Session 0）：`P2PRemote.App.exe --smoke-test` → `SMOKE PASS`（含 AgentSettingsView/AgentSessionsView/AgentAuditView/HarnessApprovalWindow/ConfirmDialogWindow 等）；`P2PRemote.Host.exe --smoke-test` → `HOST_SMOKE PASS`（含 AgentHostSettingsWindow/HostAuditWindow/AgentConfirmWindow 两步/管理员请求/AgentIndicatorWindow）。
+- **未完成/受阻**：GPU 验证机 `8.163.29.60:32322` 当前 TCP 可连但 SSH 服务立即关闭（连接建立后无 banner），无法进入交互 Session 8；因此 Session 8 真实视觉/交互验收未执行（仅有 Session 0 WPF 运行时冒烟），列为残留项。
+
+### 8.2 HARNESS_APPROVAL_REQUIRED 首次接入门控
+
+- 新增 `AgentHarnessGate` / `AgentHarnessAuthStore` / `SystemHarnessProcessResolver`（Windows `GetExtendedTcpTable` 取回环连接客户端 PID + 可执行路径 + 启动时间；Linux `/proc` 回退；失败降级 unknown）。
+- 进程指纹 = SHA-256(可执行路径 | 启动时间UTC | PID | Token 指纹)；Token 指纹 = SHA-256(token) 前 16 hex，展示只露后 4 位，不存 Token 明文。
+- 未授权 HTTP 返回 `403 {"code":"HARNESS_APPROVAL_REQUIRED",...}` 并触发本机确认（WPF `HarnessApprovalWindow` / CLI 控制台 prompt / `--harness-approval auto|deny|off`）；WS 头鉴权同样 403、首帧鉴权返回 error+关闭 4003；Harness 侧 `ProtocolIT/HarnessCli` 与 `AgentCli run` 自动重试等待授权。
+- 设备范围 = 全局 `allowedDeviceIds` ∩ 该 Harness 勾选范围，空 = 拒绝；会话创建/exec/管理员请求均校验 `DEVICE_NOT_ALLOWED`；同一指纹进程不重复弹窗；Token 轮换清空全部 Harness 授权（K6）并踢出 WS，审计 `harness_approval_required/approved/denied/revoked` 与 `harness_authorizations_cleared`。
+- 回归：`HarnessGateTests` 5 项 + FullChainTests 每场景新增 `harness-approval-flow/audit` 断言全部 PASS（AgentIT 175/175）。
+
+### 8.3 DEF-05（最小权限/管理员门控）
+
+- `WindowsNativeLauncher` 去掉弱令牌回退：普通命令在提权 Host 上始终使用完整 UAC 过滤受限令牌（Administrators deny-only + 移除特权）；`CREATE_NO_WINDOW` 在 Session 0 下 0xC0000142 时改为 `inheritParentConsole` 重试同一完整过滤令牌；探针确认 `flags=NPG` 可正常执行 PowerShell/cmd 且 `roleAdmin=False`。
+- `HostElevated` = `HostSettings.ElevatedOverride ?? HostPrivilege.IsElevated()`（TokenElevation，非 Administrators 组可见）；管理员请求在非提权/标准用户 Host 上直接拒绝（`admin_mode_result` 审计 `reason=host_not_elevated`），管理员命令返回 `ADMIN_REQUIRED`；管理员能力仍需本机 `AdminAllowed` + 会话级本机确认 + 每条管理员命令逐条确认+二次确认。
+- 回归：Windows `winsmoke` `windows-privilege-downgrade-normal-command` PASS（`roleAdminFirst=False roleAdminFallback=False`）；AgentIT `def05-standard-user-admin-not-granted` PASS。二进制输出测试改为 `WriteByte` 避免服务器 Defender AMSI 误杀 `[byte[]]` 编码脚本（环境策略，非产品逻辑）。
+
+### 8.4 审计 HMAC-SHA256 哈希链
+
+- 新增 `P2PRemote.Session.Security.AuditChain`：每条记录 `seq`（从 1 递增）、`prevHash`（首条 64 个 0）、`alg="HMAC-SHA256"`、`hash=HMAC-SHA256(key, prevHash + "\n" + 规范化 JSON（按属性名排序且去除 hash）)`；密钥 `audit-hmac-{host|controller}.key`（Windows DPAPI CurrentUser；非 Windows 0600 测试密钥），链头检查点 `audit-chain-{host|controller}.json`（`{seq,hash,hmac}`，HMAC 防篡改/截断）。
+- Host `HostAuditLog` 与 Controller `ControllerAuditSink` 写入自动串链；保留 90 天清理后首条 seq>1 允许（记录 FirstSeq，前缀截断不可与清理区分，已文档化）；校验检测内容篡改（HMAC 失败）、删除中间行（seq/prevHash 断裂）、尾部截断/检查点篡改（检查点不匹配/HMAC 失败）、旧格式（LEGACY_OR_MALFORMED）、缺密钥（KEY_MISSING_OR_INVALID）。
+- 校验工具：`P2PRemote.AgentCli verify-audit --dir <auditDir> [--type host|controller|auto]`，输出 `AUDIT_VERIFY PASS/FAIL`；回归 `AuditChainTests` 7 项 PASS。
+
+### 8.5 真实公网强制中继复测与 2560×1600 首帧超时
+
+- 在 Windows Server（8.163.29.60，经 Linux 构建产物运行、未在该机编译）运行 `ProtocolIT live --timeout 240`（真实 Auth `8.163.29.60:10163` / Punch `47.114.87.165:3478` / Relay `8.163.29.60:63187`）：**LIVE_RESULT PASS 29/29**。
+  - 同账号直连 20KB：22ms；跨账号票据直连 20KB：14ms；强制中继 PPE1：`PPE1 握手成功（中继）`，200KB 大帧载荷（模拟 2560×1600 关键帧规模）**24,370ms 通过**（此前 20KB 为毫秒级，说明中继有效吞吐约 66kbps，低于假设 0.5Mbps）。
+- 读取 Relay 日志 `C:\p2p-relay\logs\relay.log`：本次 session `048ec442ecbe44d77e7bb2ea7ee070dd` 双方登记 `ready=2`、持续心跳，无 timeout/error；`frp-watchdog.log` 最近 CHECK 全部 True（未修改服务端、未重启服务）。
+- 结论/缓解：真实中继下大帧传输显著慢于假设带宽，旧 20Mbps 4K 关键帧会触发 15s 首帧等待超时；本次以“2.5K60 上限 + 500kbps 初始自适应（200–800，降帧/降分辨率回退）+ 首帧前策略编码器重建/关键帧 + 等待不中断+显式提示”缓解；本地策略/协议测试（SelfTest 新增 2 项 + 中继 256KB 分片 15s 内）通过，真实强制中继 200KB 在 60s 测试上限内通过。**未完成**：真实交互桌面 2560×1600@60 视频经中继的首帧端到端耗时未实测（GPU 机 32322 与 Session 8 不可达；Session 0 无 DXGI）。

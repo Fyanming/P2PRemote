@@ -80,6 +80,9 @@ public sealed class VideoPipelineOptions
 {
     public int Width { get; init; } = 1920;
     public int Height { get; init; } = 1080;
+    /// <summary>输入源尺寸（0 表示与 Width/Height 相同）；不同时由 VideoProcessor 缩放到目标 Width/Height（中继 2.5K 降级用）。</summary>
+    public int SourceWidth { get; init; }
+    public int SourceHeight { get; init; }
     public int FrameRate { get; init; } = 60;
     public int BitRate { get; init; } = 20_000_000;
     public int KeyFrameInterval { get; init; } = 120;

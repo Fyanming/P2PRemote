@@ -55,6 +55,18 @@ public sealed class RemoteSessionController : IAsyncDisposable
     /// <summary>最近一次被控端上报/回执的显示状态。</summary>
     public DisplayState? HostDisplayState { get; private set; }
 
+    /// <summary>本端协商路径（relay/direct/lan），在 RunAsync 前设置并随 start_video 提供给被控端作策略提示。</summary>
+    public string? NegotiatedPath { get; set; }
+    public int? RequestedWidth { get; set; }
+    public int? RequestedHeight { get; set; }
+    public int? RequestedFps { get; set; }
+
+    /// <summary>被控端下发的路径策略（video.policy：实际分辨率/帧率/码率/降级提示；中继自适应也会更新）。</summary>
+    public ControlMessage? VideoPolicy { get; private set; }
+
+    /// <summary>收到 video.policy 时在控制循环线程触发（订阅者异常被隔离）。</summary>
+    public event Action<ControlMessage>? VideoPolicyReceived;
+
     public async Task<ControllerSessionStats> RunAsync(CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -67,7 +79,14 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
         try
         {
-            await _control.SendAsync(new ControlMessage { Type = ControlMessageTypes.StartVideo }, runCts.Token).ConfigureAwait(false);
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.StartVideo,
+                Path = NegotiatedPath,
+                Width = RequestedWidth,
+                Height = RequestedHeight,
+                Fps = RequestedFps,
+            }, runCts.Token).ConfigureAwait(false);
 
             ControlMessage? hello = null;
             using (var helloTcs = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
@@ -326,6 +345,19 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 if (msg is null)
                 {
                     break;
+                }
+                if (msg.Type == ControlMessageTypes.VideoPolicy)
+                {
+                    VideoPolicy = msg;
+                    try
+                    {
+                        VideoPolicyReceived?.Invoke(msg);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke($"[controller] video.policy 订阅者异常已忽略: {ex.Message}");
+                    }
+                    continue;
                 }
                 if (msg.Type == ControlMessageTypes.DisplayResult && msg.RequestId is not null)
                 {

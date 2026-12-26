@@ -57,6 +57,8 @@ internal static class Program
         await Run("输入控制端闸门/暂停释放/快捷键开关", InputTests.TestInputControllerGateAndRelease);
         await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
         await Run("首帧等待状态机（8s/15s/继续等待/失败/竞态）", FirstFrameWaitTests.TestStateMachine);
+        await Run("中继 2.5K60 上限 / 4K 显式降级 / 直连 4K60 与自适应码率策略", () => { VideoPolicyTests.TestPolicyAndAdaptive(); return Task.CompletedTask; });
+        await Run("视频路径策略协议（hello/video.policy 中继降级与直连 4K60）", TestVideoPolicyProtocol);
         await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
         await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
 
@@ -407,12 +409,83 @@ internal static class Program
         await using var client = await ArqConnection.ConnectAsync(clientLink);
         await using var server = await acceptTask;
 
-        byte[] payload = MakePayload(99, 70_000);
+        // 模拟中继上的 2560×1600 大帧规模（256KB）跨中继分片/重组
+        byte[] payload = MakePayload(99, 256_000);
+        var largeSw = Stopwatch.StartNew();
         await client.SendMessageAsync(MuxChannelIds.Video, payload);
-        byte[]? received = await server.ReceiveMessageAsync(MuxChannelIds.Video).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        byte[]? received = await server.ReceiveMessageAsync(MuxChannelIds.Video).AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+        largeSw.Stop();
+        Console.WriteLine($"       中继 256KB 大帧载荷耗时 {largeSw.ElapsedMilliseconds} ms（分片/重组/ACK）");
         Assert(received is not null && received.SequenceEqual(payload), "中继链路消息不一致");
         Assert(relay.ForwardedPackets > 0, "假中继未转发任何数据");
         Console.WriteLine($"       假中继注册端点数={relay.RegisteredEndpoints} 转发包数={relay.ForwardedPackets}");
+    }
+
+
+    private static async Task TestVideoPolicyProtocol()
+    {
+        async Task<(ControlMessage Hello, ControlMessage? Policy, long Rendered)> RunCaseAsync(string hostPath, string ctrlPath, int? reqW, int? reqH, int? reqFps, int frames)
+        {
+            var options = new VideoPipelineOptions { Width = 320, Height = 180, FrameRate = 60, KeyFrameInterval = 30, BitRate = 8_000_000 };
+            await using var serverInner = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+            await using var clientInner = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverInner.LocalEndPoint!);
+            var acceptTask = ArqConnection.AcceptAsync(serverInner);
+            await using var hostConn = await ArqConnection.ConnectAsync(clientInner);
+            await using var controllerConn = await acceptTask;
+            await using var source = new SyntheticVideoSource(options);
+            await using var encoder = new SyntheticVideoEncoder(options);
+            await using var decoder = new SyntheticVideoDecoder();
+            var renderer = new VerifyingRenderer(frames);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            renderer.OnCompleted = () => cts.Cancel();
+            var host = new RemoteSessionHost(hostConn, source, encoder, null, new RemoteSessionHostOptions { Path = hostPath });
+            var controller = new RemoteSessionController(controllerConn, decoder, renderer, null)
+            {
+                NegotiatedPath = ctrlPath,
+                RequestedWidth = reqW,
+                RequestedHeight = reqH,
+                RequestedFps = reqFps,
+            };
+            ControlMessage? policy = null;
+            controller.VideoPolicyReceived += msg => policy = msg;
+            var controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+            var hostTask = Task.Run(() => host.RunAsync(cts.Token));
+            try
+            {
+                await controllerTask.WaitAsync(TimeSpan.FromSeconds(20));
+            }
+            finally
+            {
+                cts.Cancel();
+            }
+            try
+            {
+                await hostTask.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            catch
+            {
+            }
+            Assert(controller.HostHello is not null, "未收到 hello");
+            return (controller.HostHello!, policy, renderer.VerifiedFrames);
+        }
+
+        var relay = await RunCaseAsync("relay", "relay", 3840, 2160, 60, 6);
+        Assert(string.Equals(relay.Hello.Path, "relay", StringComparison.OrdinalIgnoreCase), $"hello.path 应为 relay: {relay.Hello.Path}");
+        Assert(relay.Hello.Width <= 2560 && relay.Hello.Height <= 1600 && relay.Hello.Fps <= 60, $"中继 hello 超出 2.5K60: {relay.Hello.Width}x{relay.Hello.Height}@{relay.Hello.Fps}");
+        Assert(relay.Hello.Degraded == true && relay.Hello.Message is not null && relay.Hello.Message.Contains("降级", StringComparison.Ordinal), $"中继 4K 请求 hello 未显式降级: degraded={relay.Hello.Degraded} msg={relay.Hello.Message}");
+        Assert(relay.Hello.MaxWidth == 2560 && relay.Hello.MaxHeight == 1600 && relay.Hello.MaxFps == 60, "中继 hello 应携带上限字段");
+        Assert(relay.Policy is not null, "未收到 video.policy");
+        Assert(string.Equals(relay.Policy!.Path, "relay", StringComparison.OrdinalIgnoreCase) && relay.Policy.BitrateKbps == 500, $"video.policy 中继初始码率应为 500kbps: path={relay.Policy.Path} bitrate={relay.Policy.BitrateKbps}");
+        Assert(relay.Policy.Degraded == true && relay.Policy.Width <= 2560 && relay.Policy.Height <= 1600 && relay.Policy.Fps <= 60, "video.policy 中继字段错误");
+        Assert(relay.Policy.BitrateKbps is >= 200 and <= 800, "中继码率超出 200-800kbps 自适应范围");
+        Assert(relay.Rendered == 6, $"中继降级路径帧数不足: {relay.Rendered}");
+
+        var direct = await RunCaseAsync("direct", "direct", 3840, 2160, 60, 6);
+        Assert(string.Equals(direct.Hello.Path, "direct", StringComparison.OrdinalIgnoreCase), $"直连 hello.path 应为 direct: {direct.Hello.Path}");
+        Assert(direct.Hello.Degraded != true, $"直连 4K 请求不应降级: degraded={direct.Hello.Degraded} msg={direct.Hello.Message}");
+        Assert(direct.Hello.Width == 320 && direct.Hello.Height == 180 && direct.Hello.Fps == 60, $"直连 hello 尺寸/帧率异常: {direct.Hello.Width}x{direct.Hello.Height}@{direct.Hello.Fps}");
+        Assert(direct.Policy is not null && string.Equals(direct.Policy!.Path, "direct", StringComparison.OrdinalIgnoreCase) && direct.Policy.Degraded != true && direct.Policy.BitrateKbps == 20_000, $"直连 video.policy 应使用配置码率且不降级: {direct.Policy?.BitrateKbps}");
+        Assert(direct.Rendered == 6, $"直连路径帧数不足: {direct.Rendered}");
     }
 
     private static async Task TestSyntheticPipeline(double lossRate, int frames)

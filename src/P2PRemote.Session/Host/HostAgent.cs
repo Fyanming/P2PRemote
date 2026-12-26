@@ -461,6 +461,11 @@ public sealed class HostAgent : IAsyncDisposable
             Capture = capture,
             Encoder = encoder,
             EncoderFactory = format => media.CreateEncoder(BuildPipeline(cfg, format.Width, format.Height), capture, _log),
+            PolicyEncoderFactory = (format, policy) => media.CreateEncoder(
+                BuildPipeline(cfg, policy.TargetWidth, policy.TargetHeight, policy.TargetFps, policy.CurrentBitrateKbps * 1000, format.Width, format.Height),
+                capture,
+                _log),
+            HostConfiguredBitrateKbps = Math.Max(1000, (cfg.BitRate <= 0 ? 20_000_000 : cfg.BitRate) / 1000),
             DisplayControl = display,
             SameAccount = info.SameAccount,
             ControllerDeviceId = string.IsNullOrEmpty(info.ControllerDeviceId) ? null : info.ControllerDeviceId,
@@ -495,15 +500,17 @@ public sealed class HostAgent : IAsyncDisposable
         };
     }
 
-    private static VideoPipelineOptions BuildPipeline(HostConfig cfg, int width, int height)
+    private static VideoPipelineOptions BuildPipeline(HostConfig cfg, int width, int height, int? fpsOverride = null, int? bitrateOverrideBps = null, int? sourceWidth = null, int? sourceHeight = null)
     {
-        int fps = Math.Clamp(cfg.Fps <= 0 ? 60 : cfg.Fps, 1, 240);
+        int fps = Math.Clamp(fpsOverride ?? (cfg.Fps <= 0 ? 60 : cfg.Fps), 1, 240);
         return new VideoPipelineOptions
         {
             Width = width > 0 ? width : 1920,
             Height = height > 0 ? height : 1080,
+            SourceWidth = sourceWidth ?? 0,
+            SourceHeight = sourceHeight ?? 0,
             FrameRate = fps,
-            BitRate = cfg.BitRate <= 0 ? 20_000_000 : cfg.BitRate,
+            BitRate = bitrateOverrideBps ?? (cfg.BitRate <= 0 ? 20_000_000 : cfg.BitRate),
             KeyFrameInterval = Math.Max(1, fps * 2),
             PreferHardwareEncode = true,
             PreferHardwareDecode = true,

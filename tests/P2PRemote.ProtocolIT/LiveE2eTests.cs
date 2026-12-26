@@ -429,7 +429,7 @@ internal static class LiveE2eTests
             Console.WriteLine($"GUEST_LOG[{checkName}] {msg}");
         };
         using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        localCts.CancelAfter(TimeSpan.FromSeconds(35));
+        localCts.CancelAfter(TimeSpan.FromSeconds(expectRelayLog == true ? 60 : 35));
         ArqConnection? hostConn = null;
         ArqConnection? guestConn = null;
         try
@@ -463,13 +463,18 @@ internal static class LiveE2eTests
             Console.WriteLine($"[{checkName}] PING_OK={pingBack is not null && pingBack.AsSpan().SequenceEqual(ping)} host_stats=msgsRecv:{hostConn.Stats.MessagesReceived},pktsR:{hostConn.Stats.PacketsReceived},pktsS:{hostConn.Stats.PacketsSent},retrans:{hostConn.Stats.Retransmits} guest_stats=msgsSent:{guestConn.Stats.MessagesSent},pktsR:{guestConn.Stats.PacketsReceived},pktsS:{guestConn.Stats.PacketsSent},retrans:{guestConn.Stats.Retransmits}");
 
             byte[] payload = Encoding.UTF8.GetBytes("LIVE_E2E_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(10)));
-            byte[] payloadFull = new byte[20_000];
+            // 强制中继：发送 200KB 大帧模拟 2560×1600 关键帧经中继分片/重组（frp 有效带宽约 0.5 Mbps），验证大帧首帧链路不超时
+            int payloadSize = expectRelayLog == true ? 200_000 : 20_000;
+            byte[] payloadFull = new byte[payloadSize];
             payload.CopyTo(payloadFull, 0);
             RandomNumberGenerator.Fill(payloadFull.AsSpan(payload.Length));
             Task<byte[]?> recvTask = hostCh.ReceiveAsync(localCts.Token).AsTask();
+            var largeSw = System.Diagnostics.Stopwatch.StartNew();
             await guestCh.SendAsync(payloadFull, localCts.Token).ConfigureAwait(false);
-            byte[]? received = await recvTask.WaitAsync(TimeSpan.FromSeconds(20), localCts.Token).ConfigureAwait(false);
+            byte[]? received = await recvTask.WaitAsync(TimeSpan.FromSeconds(expectRelayLog == true ? 45 : 20), localCts.Token).ConfigureAwait(false);
+            largeSw.Stop();
             bool payloadOk = received is not null && received.AsSpan().SequenceEqual(payloadFull);
+            Console.WriteLine($"[{checkName}] LARGE_FRAME bytes={payloadSize} elapsed_ms={largeSw.ElapsedMilliseconds} ok={payloadOk}");
             lock (sync)
             {
                 bool hostPpe1 = hostLogs.Any(m => m.Contains("PPE1 握手成功"));
@@ -485,8 +490,8 @@ internal static class LiveE2eTests
                         : hostDirect && guestDirect;
                 string path = hostDirect && guestDirect ? "direct" : (hostRelay && guestRelay ? "relay" : "mixed/unknown");
                 checks.Add((checkName, payloadOk && hostPpe1 && guestPpe1 && pathOk,
-                    $"payload_ok={payloadOk} path={path} host_ppe1={hostPpe1} guest_ppe1={guestPpe1}"));
-                Console.WriteLine($"[{(payloadOk && hostPpe1 && guestPpe1 && pathOk ? "PASS" : "FAIL")}] {checkName} (payload_ok={payloadOk} path={path} host_ppe1={hostPpe1} guest_ppe1={guestPpe1})");
+                    $"payload_ok={payloadOk} bytes={payloadSize} elapsed_ms={largeSw.ElapsedMilliseconds} path={path} host_ppe1={hostPpe1} guest_ppe1={guestPpe1}"));
+                Console.WriteLine($"[{(payloadOk && hostPpe1 && guestPpe1 && pathOk ? "PASS" : "FAIL")}] {checkName} (payload_ok={payloadOk} bytes={payloadSize} elapsed_ms={largeSw.ElapsedMilliseconds} path={path} host_ppe1={hostPpe1} guest_ppe1={guestPpe1})");
             }
         }
         catch (Exception ex)

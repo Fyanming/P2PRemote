@@ -111,6 +111,8 @@ internal sealed class MftEncoderCore : IDisposable
     private readonly bool _hardware;
     private readonly int _width;
     private readonly int _height;
+    private readonly int _sourceWidth;
+    private readonly int _sourceHeight;
     private readonly int _fps;
     private readonly long _durationHns;
     private readonly D3D11VideoResources? _sharedResources;
@@ -147,6 +149,8 @@ internal sealed class MftEncoderCore : IDisposable
         _preferDxgiInput = preferDxgiInput;
         _width = Math.Max(2, options.Width & ~1);
         _height = Math.Max(2, options.Height & ~1);
+        _sourceWidth = options.SourceWidth > 0 ? Math.Max(2, options.SourceWidth & ~1) : _width;
+        _sourceHeight = options.SourceHeight > 0 ? Math.Max(2, options.SourceHeight & ~1) : _height;
         _fps = Math.Max(1, options.FrameRate);
         _durationHns = 10_000_000L / _fps;
 
@@ -197,7 +201,7 @@ internal sealed class MftEncoderCore : IDisposable
         _name = _session.Name;
         _log?.Invoke($"[encoder] 使用 MFT: {_name} (hardware={_hardware}, async={_session.IsAsync}, providesSamples={_session.ProvidesSamples})");
 
-        _converter = new VideoProcessorConverter(_resources!, _width, _height, Vortice.DXGI.Format.B8G8R8A8_UNorm, _width, _height, Vortice.DXGI.Format.NV12, _fps);
+        _converter = new VideoProcessorConverter(_resources!, _sourceWidth, _sourceHeight, Vortice.DXGI.Format.B8G8R8A8_UNorm, _width, _height, Vortice.DXGI.Format.NV12, _fps);
         // 双缓冲 NV12 输入纹理：避免异步硬件编码器尚未读完上一帧时被下一帧覆盖。
         _nv12Textures[0] = _resources!.CreateNv12Texture(_width, _height);
         _nv12Textures[1] = _resources.CreateNv12Texture(_width, _height);
@@ -556,9 +560,9 @@ internal sealed class MftEncoderCore : IDisposable
         {
             throw new NotSupportedException("MftH264Encoder 需要 DXGI BGRA 纹理输入");
         }
-        if (frame.Width != _width || frame.Height != _height)
+        if (frame.Width != _sourceWidth || frame.Height != _sourceHeight)
         {
-            throw new NotSupportedException($"编码器尺寸 {_width}x{_height} 与输入 {frame.Width}x{frame.Height} 不一致");
+            throw new NotSupportedException($"编码器输入源尺寸 {_sourceWidth}x{_sourceHeight} 与输入 {frame.Width}x{frame.Height} 不一致（目标 {_width}x{_height}）");
         }
 
         var session = _session!;
