@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using P2PRemote.Crypto;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Punch;
@@ -31,6 +32,7 @@ internal static class Program
                 "auth" => await RunAuthAsync(options),
                 "punch-check" => await RunPunchCheckAsync(options),
                 "cross-account" => await RunCrossAccountAsync(options),
+                "e2e" => await E2eContractTests.RunAsync(options),
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
@@ -64,11 +66,16 @@ internal static class Program
                   Punch 跨账号无票/错票/绑定不匹配/重放拒绝与有效票据下发、同账号免密、ConnectionNegotiator 端到端。
                   不传端点时自动启动进程内本地协议桩（含票据过期后自动重取重试场景）；传入三个端点时跑公网/远端联调。
 
-              ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40]
-                  被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ ARQ 收发校验。
+              ProtocolIT e2e
+                  本地 mock 契约测试：Auth HTTPS 自签证书指纹固定（匹配/不匹配不回退）、/api/meta、设备公钥登记/幂等/轮换、
+                  426 版本门控、Punch 身份签名下发与篡改/过期/未知 key/签名不可用/legacy fail-closed、
+                  PPE1 握手（直连/中继/强制）与 tests/contracts 夹具逐字节比对。
 
-              ProtocolIT guest --punch host:port --relay host:port --device-id ID --device-secret SECRET --target TARGET [--auth host:port] [--password PW] [--relay-only] [--timeout 40]
-                  发起方：注册打洞 → connect（给定 --password 时先 authorize 取票并携带 ticket）→ punch → 打洞探测/中继回退 → ARQ 收发校验。
+              ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40] [--punch-pubkey KEY] [--punch-key-id ID]
+                  被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ PPE1（给定 --punch-pubkey 时强制 E2E）→ ARQ 收发校验。
+
+              ProtocolIT guest --punch host:port --relay host:port --device-id ID --device-secret SECRET --target TARGET [--auth host:port] [--password PW] [--relay-only] [--timeout 40] [--punch-pubkey KEY] [--punch-key-id ID]
+                  发起方：注册打洞 → connect（给定 --password 时先 authorize 取票并携带 ticket）→ punch → 打洞探测/中继回退 → PPE1 → ARQ 收发校验。
             """);
     }
 
@@ -85,6 +92,8 @@ internal static class Program
             ["auth"] = $"127.0.0.1:{auth.Port}",
             ["punch"] = punch.EndPoint.ToString(),
             ["relay"] = relay.EndPoint.ToString(),
+            ["punch_pubkey"] = punch.SigningPublicKeyBase64Url,
+            ["punch_key_id"] = punch.SigningKeyId,
             ["direct_fail"] = directFail,
             ["asymmetric_probe"] = asymmetricProbe,
         });
@@ -103,7 +112,7 @@ internal static class Program
     private static async Task<int> RunAuthAsync(CliOptions o)
     {
         var authEndPoint = ParseEndPoint(o.Require("auth"));
-        var endpoints = new ServerEndpoints { AuthHost = authEndPoint.Address.ToString(), AuthPort = authEndPoint.Port };
+        var endpoints = new ServerEndpoints { AuthHost = authEndPoint.Address.ToString(), AuthPort = authEndPoint.Port, AuthUseTls = false };
         var checks = new List<(string Name, bool Ok, string? Detail)>();
 
         await using var auth = new AuthClient(endpoints);
@@ -206,6 +215,17 @@ internal static class Program
 
     private static int PrintAuthResult(List<(string Name, bool Ok, string? Detail)> checks) =>
         PrintResult(checks, "AUTH_RESULT");
+
+    internal static async Task<DeviceIdentity> EnsureIdentityAsync(AuthClient auth, string deviceId, string secret, CancellationToken ct)
+    {
+        DeviceIdentity identity = DeviceIdentity.Create();
+        DeviceIdentityResult result = await auth.RegisterDeviceIdentityAsync(deviceId, secret, identity.PublicKeyBase64Url, "ed25519", ct);
+        if (!result.Ok)
+        {
+            throw new InvalidOperationException($"登记设备身份失败: {result.Error} (HTTP {result.HttpStatus}, code={result.Code})");
+        }
+        return identity;
+    }
 
     private static int PrintResult(List<(string Name, bool Ok, string? Detail)> checks, string resultTag)
     {
@@ -310,6 +330,8 @@ internal static class Program
                 PunchPort = localPunch.EndPoint.Port,
                 RelayHost = "127.0.0.1",
                 RelayPort = localRelay.EndPoint.Port,
+                AuthUseTls = false,
+                PunchSigningPublicKeys = new Dictionary<string, string> { [localPunch.SigningKeyId] = localPunch.SigningPublicKeyBase64Url },
             };
             Console.WriteLine($"CROSS_ACCOUNT_MODE local auth=127.0.0.1:{localAuth.Port} punch={localPunch.EndPoint} relay={localRelay.EndPoint}");
         }
@@ -370,6 +392,21 @@ internal static class Program
             string guestSecret = guestDev.DeviceSecret!;
             string guest2Id = guestDev2.DeviceId!;
             string guest2Secret = guestDev2.DeviceSecret!;
+
+            // E2E 设备身份：新客户端默认要求 Punch 签名身份；本地 mock 全部登记，远端旧服务端需 --legacy
+            DeviceIdentity? hostIdentity = null, hostSameIdentity = null, guestIdentity = null, guest2Identity = null, lockIdentity = null;
+            if (endpoints.RequireE2E)
+            {
+                hostIdentity = await EnsureIdentityAsync(auth, hostId, hostSecret, cts.Token);
+                hostSameIdentity = await EnsureIdentityAsync(auth, hostSameAccountId, hostSameAccountSecret, cts.Token);
+                guestIdentity = await EnsureIdentityAsync(auth, guestId, guestSecret, cts.Token);
+                guest2Identity = await EnsureIdentityAsync(auth, guest2Id, guest2Secret, cts.Token);
+                lockIdentity = await EnsureIdentityAsync(auth, lockId, lockSecret, cts.Token);
+                checks.Add(("device-identities-registered",
+                    hostIdentity.PublicKeyBase64Url.Length == 43 && guestIdentity.PublicKeyBase64Url.Length == 43 &&
+                    !string.Equals(hostIdentity.PublicKeyBase64Url, guestIdentity.PublicKeyBase64Url, StringComparison.Ordinal),
+                    "ok"));
+            }
 
             // ---------- Auth：设备密码设置/更新、authorize、失败锁定 ----------
             var shortPassword = await auth.SetDevicePasswordAsync(hostId, hostSecret, "12345", cts.Token);
@@ -441,6 +478,7 @@ internal static class Program
                 {
                     AuthHost = "127.0.0.1",
                     AuthPort = rateAuthServer.Port,
+                    AuthUseTls = false,
                 });
                 var firstRate = await rateClient.AuthorizeAsync("123456789", "whatever123", "987654321", cts.Token);
                 var secondRate = await rateClient.AuthorizeAsync("123456789", "whatever123", "987654321", cts.Token);
@@ -451,10 +489,10 @@ internal static class Program
             }
 
             // ---------- Punch：跨账号无票/错票/绑定/重放/有效票据 + 同账号免密 ----------
-            await using var hostPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, hostId, hostSecret);
-            await using var guestPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, guestId, guestSecret);
-            await using var guest2Punch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, guest2Id, guest2Secret);
-            await using var sameOwnerPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, hostSameAccountId, hostSameAccountSecret);
+            await using var hostPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, hostId, hostSecret, hostIdentity?.PublicKeyBase64Url);
+            await using var guestPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, guestId, guestSecret, guestIdentity?.PublicKeyBase64Url);
+            await using var guest2Punch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, guest2Id, guest2Secret, guest2Identity?.PublicKeyBase64Url);
+            await using var sameOwnerPunch = new PunchClient(new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0)), endpoints, hostSameAccountId, hostSameAccountSecret, hostSameIdentity?.PublicKeyBase64Url);
             var hostReg = await hostPunch.RegisterAsync(cts.Token);
             var guestReg = await guestPunch.RegisterAsync(cts.Token);
             var guest2Reg = await guest2Punch.RegisterAsync(cts.Token);
@@ -532,10 +570,15 @@ internal static class Program
                     var hostWait = hostPunch.WaitPunchAsync(TimeSpan.FromSeconds(8), cts.Token);
                     var offer = await guestPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(8), boundTicket.Ticket, cts.Token);
                     var incoming = await hostWait;
+                    bool e2eMatch = !endpoints.RequireE2E ||
+                                    (offer.E2e && incoming.E2e &&
+                                     offer.PeerIdentity == hostIdentity!.PublicKeyBase64Url &&
+                                     incoming.PeerIdentity == guestIdentity!.PublicKeyBase64Url &&
+                                     offer.PeerDeviceId == hostId && incoming.PeerDeviceId == guestId);
                     bool validOk = !offer.SameOwner && !incoming.SameOwner && offer.IsInitiator && !incoming.IsInitiator &&
-                                   offer.Session.Length == 32 && offer.Session == incoming.Session;
+                                   offer.Session.Length == 32 && offer.Session == incoming.Session && e2eMatch;
                     checks.Add(("punch-cross-account-valid-ticket-dispatches", validOk,
-                        $"session_match={offer.Session == incoming.Session} same_owner={offer.SameOwner}"));
+                        $"session_match={offer.Session == incoming.Session} same_owner={offer.SameOwner} e2e={offer.E2e}/{incoming.E2e}"));
 
                     try
                     {
@@ -565,8 +608,9 @@ internal static class Program
                 var offer = await sameOwnerPunch.RequestPunchAsync(hostId, TimeSpan.FromSeconds(8), cts.Token);
                 var incoming = await hostWait;
                 checks.Add(("punch-same-owner-passwordless",
-                    offer.SameOwner && incoming.SameOwner && offer.Session == incoming.Session,
-                    $"same_owner={offer.SameOwner}"));
+                    offer.SameOwner && incoming.SameOwner && offer.Session == incoming.Session &&
+                    (!endpoints.RequireE2E || (offer.E2e && incoming.E2e)),
+                    $"same_owner={offer.SameOwner} e2e={offer.E2e}/{incoming.E2e}"));
             }
             catch (Exception ex)
             {
@@ -652,10 +696,16 @@ internal static class Program
                     }
                     Console.WriteLine("GUEST_LOG " + msg);
                 };
+                DeviceIdentity? hostNegIdentity = null, guestNegIdentity = null;
+                if (endpoints.RequireE2E)
+                {
+                    hostNegIdentity = await EnsureIdentityAsync(auth, hostNeg.DeviceId!, hostNeg.DeviceSecret!, cts.Token);
+                    guestNegIdentity = await EnsureIdentityAsync(auth, guestNeg.DeviceId!, guestNeg.DeviceSecret!, cts.Token);
+                }
                 using var e2eCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
                 e2eCts.CancelAfter(TimeSpan.FromSeconds(25));
-                var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog);
-                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog);
+                var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog, hostNegIdentity);
+                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, guestNegIdentity);
                 Task<ArqConnection>? hostTask = null;
                 ArqConnection? hostConn = null;
                 ArqConnection? guestConn = null;
@@ -772,13 +822,24 @@ internal static class Program
         ArqConnection? connection = null;
         try
         {
+            DeviceIdentity? identity = null;
+            if (endpoints.RequireE2E)
+            {
+                identity = DeviceIdentity.Create();
+                await using var authForIdentity = new AuthClient(endpoints);
+                var identityResult = await authForIdentity.RegisterDeviceIdentityAsync(deviceId, deviceSecret, identity.PublicKeyBase64Url, "ed25519", cts.Token);
+                if (!identityResult.Ok)
+                {
+                    throw new InvalidOperationException($"登记设备身份失败: {identityResult.Error} (HTTP {identityResult.HttpStatus}, code={identityResult.Code})");
+                }
+            }
             if (relayOnly)
             {
-                connection = await ConnectRelayOnlyAsync(initiator, endpoints, deviceId, deviceSecret, target, log, cts.Token);
+                connection = await ConnectRelayOnlyAsync(initiator, endpoints, deviceId, deviceSecret, target, identity, log, cts.Token);
             }
             else
             {
-                var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log);
+                var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, identity);
                 connection = initiator
                     ? (connectionPassword is null
                         ? await negotiator.ConnectAsync(deviceId, deviceSecret, target!, cts.Token)
@@ -823,11 +884,12 @@ internal static class Program
         string deviceId,
         string deviceSecret,
         string? target,
+        DeviceIdentity? identity,
         Action<string> log,
         CancellationToken ct)
     {
         var link = new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0));
-        var punch = new PunchClient(link, endpoints, deviceId, deviceSecret);
+        var punch = new PunchClient(link, endpoints, deviceId, deviceSecret, identity?.PublicKeyBase64Url);
         try
         {
             var registration = await punch.RegisterAsync(ct);
@@ -843,9 +905,53 @@ internal static class Program
             {
                 await relay.WaitReadyAsync(TimeSpan.FromSeconds(5), ct);
                 log($"[negotiate] 中继会话就绪 {offer.RelayEndPoint} session={offer.Session}");
-                return initiator
-                    ? await ArqConnection.ConnectAsync(relay, null, ct)
-                    : await ArqConnection.AcceptAsync(relay, null, ct);
+                IDatagramLink effective = relay;
+                EncryptedDatagramLink? encrypted = null;
+                if (offer.E2e)
+                {
+                    if (identity is null)
+                    {
+                        throw new PeerAuthenticationException("缺少设备身份，无法执行 PPE1 握手");
+                    }
+                    var parameters = new Ppe1Parameters
+                    {
+                        Session = offer.Session,
+                        LocalDeviceId = deviceId,
+                        PeerDeviceId = offer.PeerDeviceId!,
+                        Identity = identity,
+                        ExpectedPeerIdentityBase64Url = offer.PeerIdentity!,
+                        IsInitiator = initiator,
+                        TimeoutMs = endpoints.E2EHandshakeTimeoutMs,
+                    };
+                    Ppe1Session session = initiator
+                        ? await Ppe1Handshake.RunInitiatorAsync(relay, parameters, ct)
+                        : await Ppe1Handshake.RunResponderAsync(relay, parameters, ct);
+                    encrypted = new EncryptedDatagramLink(relay, session, ownsInner: true);
+                    effective = encrypted;
+                    log($"[negotiate] PPE1 握手成功（中继），对端身份指纹={session.PeerIdentityFingerprint[..16]}…");
+                }
+                else if (endpoints.RequireE2E)
+                {
+                    throw new PeerE2eUnavailableException();
+                }
+                try
+                {
+                    return initiator
+                        ? await ArqConnection.ConnectAsync(effective, null, ct)
+                        : await ArqConnection.AcceptAsync(effective, null, ct);
+                }
+                catch
+                {
+                    if (encrypted is not null)
+                    {
+                        await encrypted.DisposeAsync();
+                    }
+                    else
+                    {
+                        await relay.DisposeAsync();
+                    }
+                    throw;
+                }
             }
             catch
             {
@@ -936,6 +1042,10 @@ internal static class Program
             PunchPort = punch.Port,
             RelayHost = relay.Address.ToString(),
             RelayPort = relay.Port,
+            AuthUseTls = o.Has("auth-tls"),
+            AuthCertSha256Pins = ParsePins(o),
+            RequireE2E = o.TryGet("punch-pubkey", out string? pub) && !string.IsNullOrEmpty(pub),
+            PunchSigningPublicKeys = ParsePunchKeys(o),
         };
     }
 
@@ -952,7 +1062,30 @@ internal static class Program
             PunchPort = punch.Port,
             RelayHost = relay.Address.ToString(),
             RelayPort = relay.Port,
+            AuthUseTls = o.Has("auth-tls") || o.Has("auth-pin"),
+            AuthCertSha256Pins = ParsePins(o),
+            RequireE2E = !o.Has("legacy"),
+            PunchSigningPublicKeys = ParsePunchKeys(o),
         };
+    }
+
+    private static IReadOnlyList<string> ParsePins(CliOptions o)
+    {
+        if (o.TryGet("auth-pin", out string? text) && !string.IsNullOrEmpty(text))
+        {
+            return text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        }
+        return Array.Empty<string>();
+    }
+
+    private static IReadOnlyDictionary<string, string> ParsePunchKeys(CliOptions o)
+    {
+        if (o.TryGet("punch-pubkey", out string? pub) && !string.IsNullOrEmpty(pub))
+        {
+            string keyId = o.TryGet("punch-key-id", out string? kid) && !string.IsNullOrEmpty(kid) ? kid : "k1";
+            return new Dictionary<string, string> { [keyId] = pub };
+        }
+        return new Dictionary<string, string>();
     }
 
     private static IPEndPoint ParseEndPoint(string text)

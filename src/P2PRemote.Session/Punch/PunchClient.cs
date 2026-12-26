@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Threading.Channels;
+using P2PRemote.Crypto;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Session.Punch;
@@ -12,20 +13,27 @@ public sealed record PunchOffer(
     IPEndPoint? PeerEndPoint,
     IPEndPoint RelayEndPoint,
     bool IsInitiator,
-    bool SameOwner)
+    bool SameOwner,
+    bool E2e = false,
+    string? PeerDeviceId = null,
+    string? PeerIdentity = null,
+    string? SigKeyId = null,
+    long Expires = 0)
 {
     public bool Direct => PeerEndPoint is not null;
 }
 
-/// <summary>打洞服务返回 type:error 时抛出；<see cref="ServerError"/> 为服务端原始错误文本。</summary>
+/// <summary>打洞服务返回 type:error 时抛出；<see cref="ServerError"/> 为服务端原始错误文本，<see cref="Code"/> 为服务端错误码（如有）。</summary>
 public sealed class PunchException : InvalidOperationException
 {
-    public PunchException(string message, string serverError) : base(message)
+    public PunchException(string message, string serverError, string? code = null) : base(message)
     {
         ServerError = serverError;
+        Code = code;
     }
 
     public string ServerError { get; }
+    public string? Code { get; }
 }
 
 /// <summary>
@@ -51,6 +59,7 @@ public sealed class PunchClient : IAsyncDisposable
     private readonly ServerEndpoints _endpoints;
     private readonly string _deviceId;
     private readonly string _deviceSecret;
+    private readonly string? _identityPub;
     private readonly Channel<JsonDocument> _messages = Channel.CreateUnbounded<JsonDocument>(
         new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
     private readonly CancellationTokenSource _cts = new();
@@ -64,12 +73,13 @@ public sealed class PunchClient : IAsyncDisposable
     private bool _detached;
     private int _disposed;
 
-    public PunchClient(IDatagramLink link, ServerEndpoints endpoints, string deviceId, string deviceSecret)
+    public PunchClient(IDatagramLink link, ServerEndpoints endpoints, string deviceId, string deviceSecret, string? identityPub = null)
     {
         _link = link;
         _endpoints = endpoints;
         _deviceId = deviceId;
         _deviceSecret = deviceSecret;
+        _identityPub = identityPub;
         _link.RemoteEndPoint = endpoints.PunchEndPoint;
         _readTask = Task.Run(ReadLoopAsync);
         _heartbeatTask = Task.Run(HeartbeatLoopAsync);
@@ -116,7 +126,7 @@ public sealed class PunchClient : IAsyncDisposable
                     if (type == "error")
                     {
                         string error = GetString(root, "error") ?? "未知错误";
-                        throw new PunchException($"打洞注册失败: {error}", error);
+                        throw new PunchException($"打洞注册失败: {error}", error, GetString(root, "code"));
                     }
                 }
             }
@@ -168,7 +178,7 @@ public sealed class PunchClient : IAsyncDisposable
                     if (type == "error")
                     {
                         string error = GetString(root, "error") ?? "未知错误";
-                        throw new PunchException($"打洞协调失败: {error}", error);
+                        throw new PunchException($"打洞协调失败: {error}", error, GetString(root, "code"));
                     }
                 }
             }
@@ -200,7 +210,7 @@ public sealed class PunchClient : IAsyncDisposable
                     if (type == "error")
                     {
                         string error = GetString(root, "error") ?? "未知错误";
-                        throw new PunchException($"打洞协调失败: {error}", error);
+                        throw new PunchException($"打洞协调失败: {error}", error, GetString(root, "code"));
                     }
                 }
             }
@@ -213,6 +223,7 @@ public sealed class PunchClient : IAsyncDisposable
 
     private PunchOffer ParseOffer(JsonElement root, bool fallbackInitiator)
     {
+        string messageType = GetType(root);
         string? session = GetString(root, "session");
         if (string.IsNullOrEmpty(session))
         {
@@ -242,7 +253,129 @@ public sealed class PunchClient : IAsyncDisposable
         {
             isInitiator = ini.GetBoolean();
         }
-        return new PunchOffer(session, peer, relay, isInitiator, sameOwner);
+
+        bool e2e = root.TryGetProperty("e2e", out var e2eEl) && e2eEl.ValueKind == JsonValueKind.True;
+        if (!e2e)
+        {
+            if (_endpoints.RequireE2E)
+            {
+                throw new PeerE2eUnavailableException();
+            }
+            return new PunchOffer(session, peer, relay, isInitiator, sameOwner);
+        }
+
+        // E2E：按 AGENT_OPERATION_ARCH.md §9.2.4 校验签名与字段，任一失败中止连接（不探测、不建 ARQ）。
+        string? peerDeviceId = GetString(root, "peer_device_id");
+        string? peerIdentity = GetString(root, "peer_identity");
+        string? sigAlg = GetString(root, "sig_alg");
+        string? sigKeyId = GetString(root, "sig_key_id");
+        string? serverSig = GetString(root, "server_sig");
+        long? expires = root.TryGetProperty("expires", out var expEl) && expEl.ValueKind == JsonValueKind.Number && expEl.TryGetInt64(out long exp)
+            ? exp
+            : null;
+
+        if (!IsLowerHex(session, 32))
+        {
+            throw new PunchOfferAuthenticationException("Punch session 非 32 位十六进制");
+        }
+        if (!string.IsNullOrEmpty(peerDeviceId) && peerDeviceId.Length == 9 && peerDeviceId.All(char.IsDigit) &&
+            string.Equals(peerDeviceId, _deviceId, StringComparison.Ordinal))
+        {
+            throw new PunchOfferAuthenticationException("Punch 下发的对端设备 ID 为本机设备");
+        }
+        if (peerDeviceId is null || peerDeviceId.Length != 9 || !peerDeviceId.All(char.IsDigit))
+        {
+            throw new PunchOfferAuthenticationException("Punch 下发的 peer_device_id 无效");
+        }
+        if (peerIdentity is null || !Base64Url.TryDecode(peerIdentity, out byte[] peerPub) || peerPub.Length != Ed25519.PublicKeySize)
+        {
+            throw new PunchOfferAuthenticationException("Punch 下发的 peer_identity 无效");
+        }
+        if (string.IsNullOrEmpty(_identityPub))
+        {
+            throw new PunchOfferAuthenticationException("本机缺少设备身份公钥，无法校验 Punch 身份绑定");
+        }
+        if (!string.Equals(sigAlg, PunchIdentityVerifier.SigAlgEd25519, StringComparison.Ordinal))
+        {
+            throw new PunchOfferAuthenticationException("Punch 签名算法不受支持");
+        }
+        if (string.IsNullOrEmpty(sigKeyId) || string.IsNullOrEmpty(serverSig))
+        {
+            throw new PunchOfferAuthenticationException("Punch 身份字段缺少 sig_key_id/server_sig");
+        }
+        if (expires is null)
+        {
+            throw new PunchOfferAuthenticationException("Punch 身份字段缺少 expires");
+        }
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (expires.Value < nowMs - _endpoints.PunchOfferClockSkewSeconds * 1000L)
+        {
+            throw new PunchOfferAuthenticationException("Punch 下发的身份绑定已过期");
+        }
+        if (!root.TryGetProperty("same_owner", out var sameEl) || (sameEl.ValueKind != JsonValueKind.True && sameEl.ValueKind != JsonValueKind.False))
+        {
+            throw new PunchOfferAuthenticationException("Punch 响应缺少 same_owner");
+        }
+        if (!root.TryGetProperty("initiator", out var initEl) || (initEl.ValueKind != JsonValueKind.True && initEl.ValueKind != JsonValueKind.False))
+        {
+            throw new PunchOfferAuthenticationException("Punch 响应缺少 initiator");
+        }
+        bool initiatorField = initEl.GetBoolean();
+        if (initiatorField != fallbackInitiator)
+        {
+            throw new PunchOfferAuthenticationException("Punch initiator 与本机角色不一致");
+        }
+        if (relayHost is null || relayPort is null)
+        {
+            throw new PunchOfferAuthenticationException("Punch 响应缺少 relay_host/relay_port");
+        }
+
+        string initiatorDeviceId = isInitiator ? _deviceId : peerDeviceId;
+        string responderDeviceId = isInitiator ? peerDeviceId : _deviceId;
+        string initiatorIdentity = isInitiator ? _identityPub : peerIdentity;
+        string responderIdentity = isInitiator ? peerIdentity : _identityPub;
+        var fields = new PunchIdentityFields(
+            messageType,
+            session,
+            initiatorDeviceId,
+            responderDeviceId,
+            initiatorIdentity,
+            responderIdentity,
+            sameOwner,
+            peerDeviceId,
+            peerIdentity,
+            peerIpText,
+            peerPort.Value,
+            relayHost,
+            relayPort.Value,
+            isInitiator,
+            E2e: true,
+            expires.Value,
+            sigAlg!,
+            sigKeyId,
+            serverSig);
+
+        if (!PunchIdentityVerifier.VerifyCanonical(fields, _endpoints.PunchSigningPublicKeys))
+        {
+            throw new PunchOfferAuthenticationException("Punch 对端身份签名校验失败（可能被篡改、签名密钥未知或响应字段不一致）");
+        }
+        return new PunchOffer(session, peer, relay, isInitiator, sameOwner, E2e: true, peerDeviceId, peerIdentity, sigKeyId, expires.Value);
+    }
+
+    private static bool IsLowerHex(string text, int length)
+    {
+        if (text.Length != length)
+        {
+            return false;
+        }
+        foreach (char c in text)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>
@@ -315,6 +448,8 @@ public sealed class PunchClient : IAsyncDisposable
         ["type"] = "register",
         ["device_id"] = _deviceId,
         ["device_secret"] = _deviceSecret,
+        ["client_version"] = P2PClientInfo.ClientVersion,
+        ["caps"] = P2PClientInfo.Caps,
     }, ct);
 
     private async Task SendJsonAsync(Dictionary<string, object?> message, CancellationToken ct)

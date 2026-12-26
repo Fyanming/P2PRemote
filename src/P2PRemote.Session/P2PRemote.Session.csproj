@@ -6,5 +6,6 @@
   <ItemGroup>
     <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
     <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
+    <ProjectReference Include="..\P2PRemote.Crypto\P2PRemote.Crypto.csproj" />
   </ItemGroup>
 </Project>

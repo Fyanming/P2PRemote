@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>P2PRemote.Agent</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
+    <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />
+    <ProjectReference Include="..\P2PRemote.Crypto\P2PRemote.Crypto.csproj" />
+  </ItemGroup>
+</Project>

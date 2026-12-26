@@ -39,6 +39,11 @@ internal static class Program
         await Run("合成视频管线回环（无丢包）", () => TestSyntheticPipeline(lossRate: 0, frames: quick ? 8 : 20));
         await Run("合成视频管线回环（3% 丢包 + 乱序 + 重复）", () => TestSyntheticPipeline(lossRate: 0.03, frames: quick ? 10 : 25));
 
+        await Run("mux 信道表冻结（3/4/5/6/7）", CryptoPpe1Tests.TestFrozenChannels);
+        await Run("Ed25519 / X25519 已知向量", CryptoPpe1Tests.TestEd25519Vectors);
+        await Run("设备身份密钥存取与签验", CryptoPpe1Tests.TestDeviceIdentityStore);
+        await Run("PPE1 握手 + 加密链路（防篡改/防重放/冒充拒绝）", CryptoPpe1Tests.TestPpe1HandshakeAndEncryptedLink);
+
         Console.WriteLine();
         if (_failed == 0)
         {

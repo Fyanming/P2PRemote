@@ -1,0 +1,1408 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading.Channels;
+using P2PRemote.Session.Channel4;
+
+namespace P2PRemote.Agent;
+
+/// <summary>
+/// 控制端本机 Agent API（§4）：仅绑定 127.0.0.1:47821，HTTP REST + WebSocket /v1/events；
+/// Bearer token（可轮换）；Host 头校验防 DNS rebinding；限流；覆盖会话/命令执行/流式输出/取消/补拉/
+/// 审计查询/权限设置/管理员请求与错误码。
+/// </summary>
+public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    private sealed class ApiResult
+    {
+        public int Status { get; init; }
+        public byte[] Body { get; init; } = Array.Empty<byte>();
+    }
+
+    private sealed class HttpRequest
+    {
+        public string Method { get; init; } = string.Empty;
+        public string RawTarget { get; init; } = string.Empty;
+        public string Path { get; init; } = string.Empty;
+        public Dictionary<string, string> Query { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Headers { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        public byte[] Body { get; init; } = Array.Empty<byte>();
+        public string RemoteAddress { get; init; } = string.Empty;
+    }
+
+    private readonly AgentSettings _settings;
+    private readonly AgentTokenStore _tokens;
+    private readonly IAccountDeviceDirectory _directory;
+    private readonly AgentSessionPool _pool;
+    private readonly JobStore _jobs;
+    private readonly ControllerAuditSink _audit;
+    private readonly Action<string>? _log;
+    private readonly object _wsGate = new();
+    private readonly List<WsClient> _wsClients = new();
+    private readonly object _rateGate = new();
+    private readonly Dictionary<string, List<long>> _rateBuckets = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _cts = new();
+    private TcpListener? _listener;
+    private Task? _acceptTask;
+    private int _port;
+    private long _eventSeq;
+    private int _disposed;
+
+    public AgentApiServer(
+        AgentSettings settings,
+        AgentTokenStore tokens,
+        IAccountDeviceDirectory directory,
+        AgentSessionPool pool,
+        JobStore jobs,
+        ControllerAuditSink audit,
+        Action<string>? log = null)
+    {
+        _settings = settings;
+        _tokens = tokens;
+        _directory = directory;
+        _pool = pool;
+        _jobs = jobs;
+        _audit = audit;
+        _log = log;
+    }
+
+    public string Version { get; init; } = "0.3.0";
+    public int Port => _port;
+    public string? CurrentToken => _tokens.CurrentToken;
+
+    public void Start()
+    {
+        if (_listener is not null)
+        {
+            return;
+        }
+        if (!string.Equals(_settings.ListenHost, "127.0.0.1", StringComparison.Ordinal) &&
+            !string.Equals(_settings.ListenHost, "localhost", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Agent API 仅允许绑定回环地址 127.0.0.1");
+        }
+        _listener = new TcpListener(IPAddress.Loopback, _settings.ListenPort);
+        _listener.Start(64);
+        _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _settings.ListenPort = _port;
+        _settings.ListenHost = "127.0.0.1";
+        _settings.ApiEnabled = true;
+        if (!_tokens.IsConfigured)
+        {
+            _tokens.EnsureToken();
+        }
+        _settings.TokenConfigured = _tokens.IsConfigured;
+        _acceptTask = Task.Run(AcceptLoopAsync);
+    }
+
+    public string RotateToken()
+    {
+        string token = _tokens.Rotate();
+        _settings.TokenConfigured = true;
+        return token;
+    }
+
+    public async Task StopAsync()
+    {
+        try
+        {
+            _cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        try
+        {
+            _listener?.Stop();
+        }
+        catch
+        {
+        }
+        if (_acceptTask is not null)
+        {
+            try
+            {
+                await _acceptTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        CloseAllWsClients(1001, "server stopping");
+        _settings.ApiEnabled = false;
+    }
+
+    public async Task DisableAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        _tokens.Clear();
+        _settings.TokenConfigured = false;
+    }
+
+    private async Task AcceptLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener!.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException)
+            {
+                continue;
+            }
+            _ = Task.Run(() => HandleConnectionAsync(client));
+        }
+    }
+
+    private async Task HandleConnectionAsync(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                client.NoDelay = true;
+                IPEndPoint? remote = client.Client.RemoteEndPoint as IPEndPoint;
+                if (remote is null || !IPAddress.IsLoopback(remote.Address))
+                {
+                    return;
+                }
+                NetworkStream stream = client.GetStream();
+                HttpRequest? request = await ReadRequestAsync(stream, remote.Address.ToString(), _cts.Token).ConfigureAwait(false);
+                if (request is null)
+                {
+                    return;
+                }
+                if (!IsValidHostHeader(request))
+                {
+                    await WriteJsonAsync(stream, 400, ErrorBody("VALIDATION_ERROR", "Host 头非法（仅允许 127.0.0.1/localhost）"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (request.Query.ContainsKey("token"))
+                {
+                    await WriteJsonAsync(stream, 400, ErrorBody("VALIDATION_ERROR", "token 不得放在 URL query 中"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                bool isWsUpgrade = string.Equals(request.Path, "/v1/events", StringComparison.Ordinal) &&
+                                   request.Headers.TryGetValue("Upgrade", out string? upgrade) &&
+                                   upgrade.Contains("websocket", StringComparison.OrdinalIgnoreCase);
+                if (isWsUpgrade)
+                {
+                    await HandleWebSocketAsync(client, stream, request).ConfigureAwait(false);
+                    return;
+                }
+                string? token = GetBearerToken(request);
+                if (string.IsNullOrEmpty(token))
+                {
+                    await WriteJsonAsync(stream, 401, ErrorBody("TOKEN_MISSING", "缺少 Authorization: Bearer token"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (!_tokens.Verify(token))
+                {
+                    _audit.Write("api_request", detail: new Dictionary<string, object?>
+                    {
+                        ["method"] = request.Method,
+                        ["path"] = request.Path,
+                        ["status"] = 401,
+                    });
+                    await WriteJsonAsync(stream, 401, ErrorBody("TOKEN_INVALID", "token 无效或已轮换"), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (!CheckRateLimit(token, request.RemoteAddress, out int retryAfterMs))
+                {
+                    await WriteJsonAsync(stream, 429, ErrorBody("RATE_LIMITED", "请求过于频繁", retryAfterMs), _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                var sw = Stopwatch.StartNew();
+                ApiResult result;
+                try
+                {
+                    result = await RouteAsync(request, _cts.Token).ConfigureAwait(false);
+                }
+                catch (AgentApiException ex)
+                {
+                    result = new ApiResult { Status = ex.Status, Body = ErrorBody(ex.Code, ex.Message, ex.RetryAfterMs) };
+                }
+                catch (JsonException ex)
+                {
+                    result = new ApiResult { Status = 400, Body = ErrorBody("VALIDATION_ERROR", $"JSON 解析失败: {ex.Message}") };
+                }
+                catch (OperationCanceledException)
+                {
+                    result = new ApiResult { Status = 500, Body = ErrorBody("INTERNAL_ERROR", "请求被取消") };
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"[agent-api] 未处理异常: {ex}");
+                    result = new ApiResult { Status = 500, Body = ErrorBody("INTERNAL_ERROR", "服务器内部错误") };
+                }
+                await WriteJsonAsync(stream, result.Status, result.Body, _cts.Token).ConfigureAwait(false);
+                _audit.Write("api_request", detail: new Dictionary<string, object?>
+                {
+                    ["method"] = request.Method,
+                    ["path"] = request.Path,
+                    ["status"] = result.Status,
+                    ["durationMs"] = sw.ElapsedMilliseconds,
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[agent-api] 连接处理异常: {ex.Message}");
+            }
+        }
+    }
+
+    private bool IsValidHostHeader(HttpRequest request)
+    {
+        if (!request.Headers.TryGetValue("Host", out string? host) || string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+        string expected1 = $"127.0.0.1:{_port}";
+        string expected2 = $"localhost:{_port}";
+        return string.Equals(host.Trim(), expected1, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host.Trim(), expected2, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? GetBearerToken(HttpRequest request)
+    {
+        if (!request.Headers.TryGetValue("Authorization", out string? auth))
+        {
+            return null;
+        }
+        if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        string token = auth["Bearer ".Length..].Trim();
+        return token.Length == 0 ? null : token;
+    }
+
+    private bool CheckRateLimit(string token, string ip, out int retryAfterMs)
+    {
+        retryAfterMs = 0;
+        int max = _settings.RateLimitPerRequestMinute;
+        if (max <= 0)
+        {
+            return true;
+        }
+        long now = Environment.TickCount64;
+        const long windowMs = 60_000;
+        string key = token.Length > 12 ? token[..12] + ip : token + ip;
+        lock (_rateGate)
+        {
+            if (!_rateBuckets.TryGetValue(key, out List<long>? bucket))
+            {
+                bucket = new List<long>();
+                _rateBuckets[key] = bucket;
+            }
+            bucket.RemoveAll(t => now - t >= windowMs);
+            if (bucket.Count >= max)
+            {
+                retryAfterMs = (int)Math.Max(1, windowMs - (now - bucket[0]));
+                return false;
+            }
+            bucket.Add(now);
+            return true;
+        }
+    }
+
+    private static byte[] ErrorBody(string code, string message, int? retryAfterMs = null) =>
+        JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>
+        {
+            ["ok"] = false,
+            ["code"] = code,
+            ["error"] = message,
+            ["retryAfterMs"] = retryAfterMs,
+        }, JsonOptions);
+
+    private static byte[] OkBody(Dictionary<string, object?> body)
+    {
+        body["ok"] = true;
+        return JsonSerializer.SerializeToUtf8Bytes(body, JsonOptions);
+    }
+
+    private async Task<HttpRequest?> ReadRequestAsync(NetworkStream stream, string remoteAddress, CancellationToken ct)
+    {
+        var headerBytes = new List<byte>(1024);
+        byte[] one = new byte[1];
+        while (true)
+        {
+            int n = await stream.ReadAsync(one.AsMemory(0, 1), ct).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                return null;
+            }
+            headerBytes.Add(one[0]);
+            int c = headerBytes.Count;
+            if (c >= 4 && headerBytes[c - 4] == '\r' && headerBytes[c - 3] == '\n' && headerBytes[c - 2] == '\r' && headerBytes[c - 1] == '\n')
+            {
+                break;
+            }
+            if (c > 32 * 1024)
+            {
+                return null;
+            }
+        }
+        string headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
+        string[] lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0)
+        {
+            return null;
+        }
+        string[] requestLine = lines[0].Split(' ');
+        if (requestLine.Length < 3)
+        {
+            return null;
+        }
+        string method = requestLine[0].ToUpperInvariant();
+        string rawTarget = requestLine[1];
+        string path = rawTarget;
+        var query = new Dictionary<string, string>(StringComparer.Ordinal);
+        int q = rawTarget.IndexOf('?');
+        if (q >= 0)
+        {
+            path = rawTarget[..q];
+            string queryText = rawTarget[(q + 1)..];
+            foreach (string pair in queryText.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = pair.IndexOf('=');
+                string key = Uri.UnescapeDataString(eq >= 0 ? pair[..eq] : pair);
+                string value = eq >= 0 ? Uri.UnescapeDataString(pair[(eq + 1)..]) : string.Empty;
+                query[key] = value;
+            }
+        }
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon > 0)
+            {
+                headers[lines[i][..colon].Trim()] = lines[i][(colon + 1)..].Trim();
+            }
+        }
+        int contentLength = 0;
+        if (headers.TryGetValue("Content-Length", out string? cl))
+        {
+            if (!int.TryParse(cl, out contentLength) || contentLength < 0)
+            {
+                return null;
+            }
+        }
+        if (contentLength > _settings.MaxBodyBytes)
+        {
+            // 读取前直接拒绝（由调用方需要在解析后返回错误；这里由路由提前抛错不可行，交由 body 读取层标记）
+            return new HttpRequest
+            {
+                Method = method,
+                RawTarget = rawTarget,
+                Path = path,
+                Query = query,
+                Headers = headers,
+                Body = Array.Empty<byte>(),
+                RemoteAddress = remoteAddress,
+            };
+        }
+        byte[] body = new byte[contentLength];
+        int offset = 0;
+        while (offset < contentLength)
+        {
+            int n = await stream.ReadAsync(body.AsMemory(offset, contentLength - offset), ct).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                return null;
+            }
+            offset += n;
+        }
+        return new HttpRequest
+        {
+            Method = method,
+            RawTarget = rawTarget,
+            Path = path,
+            Query = query,
+            Headers = headers,
+            Body = body,
+            RemoteAddress = remoteAddress,
+        };
+    }
+
+    private static async Task WriteJsonAsync(Stream stream, int status, byte[] payload, CancellationToken ct)
+    {
+        string reason = status switch
+        {
+            200 => "OK",
+            201 => "Created",
+            202 => "Accepted",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            410 => "Gone",
+            413 => "Payload Too Large",
+            429 => "Too Many Requests",
+            500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            _ => "Status",
+        };
+        string head = $"HTTP/1.1 {status} {reason}\r\n" +
+                      "Content-Type: application/json; charset=utf-8\r\n" +
+                      $"Content-Length: {payload.Length}\r\n" +
+                      "Cache-Control: no-store\r\n" +
+                      "Connection: close\r\n\r\n";
+        byte[] headBytes = Encoding.ASCII.GetBytes(head);
+        await stream.WriteAsync(headBytes, ct).ConfigureAwait(false);
+        await stream.WriteAsync(payload, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<ApiResult> RouteAsync(HttpRequest request, CancellationToken ct)
+    {
+        string[] seg = request.Path.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (seg.Length < 2 || seg[0] != "v1")
+        {
+            throw new AgentApiException(404, "NOT_FOUND", "未知接口");
+        }
+        // 请求体上限（ReadRequestAsync 已限制不读取超限体，但需在路由返回 400）
+        if (request.Body.Length == 0 && request.Headers.TryGetValue("Content-Length", out string? clText) &&
+            int.TryParse(clText, out int cl) && cl > _settings.MaxBodyBytes)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "请求体超过 64 KiB 限制");
+        }
+
+        switch (seg[1])
+        {
+            case "health" when seg.Length == 2 && request.Method == "GET":
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["version"] = Version,
+                    ["protocolVersion"] = 1,
+                    ["apiEnabled"] = _settings.ApiEnabled,
+                });
+            case "devices" when seg.Length == 2 && request.Method == "GET":
+                return await HandleListDevicesAsync(ct).ConfigureAwait(false);
+            case "devices" when seg.Length == 4 && seg[3] == "policy" && request.Method == "GET":
+                return Ok((Dictionary<string, object?>)_pool.GetDevicePolicy(seg[2]));
+            case "sessions":
+                return await HandleSessionsAsync(request, seg, ct).ConfigureAwait(false);
+            case "jobs":
+                return await HandleJobsAsync(request, seg, ct).ConfigureAwait(false);
+            case "audit" when seg.Length == 2 && request.Method == "GET":
+                return HandleAudit(request);
+            case "settings" when seg.Length == 2:
+                return HandleSettings(request);
+            case "events":
+                throw new AgentApiException(400, "VALIDATION_ERROR", "需要 WebSocket Upgrade 连接 /v1/events");
+            default:
+                throw new AgentApiException(404, "NOT_FOUND", "未知接口");
+        }
+    }
+
+    private ApiResult Ok(Dictionary<string, object?> body) => new() { Status = 200, Body = OkBody(body) };
+
+    private async Task<ApiResult> HandleListDevicesAsync(CancellationToken ct)
+    {
+        IReadOnlyList<AccountDeviceEntry> devices;
+        try
+        {
+            devices = await _directory.GetDevicesAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new AgentApiException(502, "CONNECT_FAILED", $"无法获取账号设备列表: {ex.Message}");
+        }
+        var list = devices.Select(d => new Dictionary<string, object?>
+        {
+            ["deviceId"] = d.DeviceId,
+            ["name"] = d.Name,
+            ["isCurrentDevice"] = d.IsCurrentDevice,
+            ["presence"] = "unknown",
+        }).ToList();
+        return Ok(new Dictionary<string, object?> { ["devices"] = list });
+    }
+
+    private async Task<ApiResult> HandleSessionsAsync(HttpRequest request, string[] seg, CancellationToken ct)
+    {
+        if (seg.Length == 2 && request.Method == "GET")
+        {
+            var sessions = _pool.ListSessions().Select(SessionToDict).ToList();
+            return Ok(new Dictionary<string, object?> { ["sessions"] = sessions });
+        }
+        if (seg.Length == 2 && request.Method == "POST")
+        {
+            JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
+            string deviceId = RequireString(obj, "deviceId");
+            int? waitMs = OptionalInt(obj, "waitMs");
+            if (waitMs is < 0)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "waitMs 不能为负数");
+            }
+            var (snapshot, reused) = await _pool.OpenSessionAsync(deviceId, waitMs, ct).ConfigureAwait(false);
+            var body = SessionToDict(snapshot);
+            body.Remove("ok");
+            body["reused"] = reused;
+            var result = new ApiResult
+            {
+                Status = reused ? 200 : 201,
+                Body = OkBody(body),
+            };
+            return result;
+        }
+        if (seg.Length == 3 && request.Method == "GET")
+        {
+            SessionSnapshot snapshot = _pool.GetSession(seg[2]);
+            return Ok(SessionToDict(snapshot));
+        }
+        if (seg.Length == 3 && request.Method == "DELETE")
+        {
+            SessionSnapshot snapshot = await _pool.CloseSessionAsync(seg[2]).ConfigureAwait(false);
+            return new ApiResult
+            {
+                Status = 200,
+                Body = OkBody(new Dictionary<string, object?>
+                {
+                    ["sessionId"] = snapshot.SessionId,
+                    ["state"] = snapshot.State,
+                }),
+            };
+        }
+        if (seg.Length == 4 && seg[3] == "exec" && request.Method == "POST")
+        {
+            return await HandleExecAsync(seg[2], request, ct).ConfigureAwait(false);
+        }
+        if (seg.Length == 4 && seg[3] == "admin-request" && request.Method == "POST")
+        {
+            JsonElement obj = ParseJsonObject(request.Body, allowEmpty: true);
+            string? reason = OptionalString(obj, "reason");
+            await _pool.AdminRequestAsync(seg[2], reason).ConfigureAwait(false);
+            return new ApiResult
+            {
+                Status = 202,
+                Body = OkBody(new Dictionary<string, object?> { ["state"] = "pending_confirm" }),
+            };
+        }
+        throw new AgentApiException(404, "NOT_FOUND", "未知接口");
+    }
+
+    private async Task<ApiResult> HandleExecAsync(string sessionId, HttpRequest request, CancellationToken ct)
+    {
+        JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
+        string command = RequireString(obj, "command");
+        if (string.IsNullOrEmpty(command))
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "command 不能为空");
+        }
+        string? shell = OptionalString(obj, "shell");
+        if (shell is null)
+        {
+            shell = Channel4Protocol.ShellPowerShell;
+        }
+        if (shell != Channel4Protocol.ShellPowerShell && shell != Channel4Protocol.ShellCmd)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "shell 仅支持 powershell 或 cmd");
+        }
+        string[]? args = OptionalStringArray(obj, "args");
+        string? cwd = OptionalString(obj, "cwd");
+        int? timeoutMs = OptionalInt(obj, "timeoutMs");
+        if (timeoutMs is <= 0)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "timeoutMs 必须为正整数");
+        }
+        int? maxOutputBytes = OptionalInt(obj, "maxOutputBytes");
+        if (maxOutputBytes is <= 0)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "maxOutputBytes 必须为正整数");
+        }
+        string? idempotencyKey = OptionalString(obj, "idempotencyKey");
+        if (idempotencyKey is { Length: > 256 })
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "idempotencyKey 过长");
+        }
+        string? reason = OptionalString(obj, "reason");
+        if (reason is { Length: > 2048 })
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "reason 过长");
+        }
+        int effectiveTimeout = timeoutMs ?? _settings.DefaultTimeoutMs;
+        int effectiveMaxOutput = Math.Min(maxOutputBytes ?? _settings.MaxOutputBytes, _settings.MaxOutputBytes);
+        var submission = new JobSubmission
+        {
+            Command = command,
+            Args = args,
+            Shell = shell,
+            Cwd = cwd,
+            TimeoutMs = effectiveTimeout,
+            MaxOutputBytes = effectiveMaxOutput,
+            IdempotencyKey = string.IsNullOrEmpty(idempotencyKey) ? null : idempotencyKey,
+            Reason = reason,
+        };
+        JobSnapshot job = await _pool.SubmitExecAsync(sessionId, submission, ct).ConfigureAwait(false);
+        return new ApiResult
+        {
+            Status = 202,
+            Body = OkBody(new Dictionary<string, object?>
+            {
+                ["jobId"] = job.JobId,
+                ["sessionId"] = job.SessionId,
+                ["state"] = job.State,
+                ["createdAt"] = _jobs.Find(job.JobId)?.CreatedAt ?? JobStore.NowIso(),
+            }),
+        };
+    }
+
+    private async Task<ApiResult> HandleJobsAsync(HttpRequest request, string[] seg, CancellationToken ct)
+    {
+        if (seg.Length == 3 && request.Method == "GET")
+        {
+            JobSnapshot job = _pool.GetJob(seg[2]);
+            return Ok(new Dictionary<string, object?> { ["job"] = job });
+        }
+        if (seg.Length == 4 && seg[3] == "cancel" && request.Method == "POST")
+        {
+            JsonElement obj = ParseJsonObject(request.Body, allowEmpty: true);
+            string? reason = OptionalString(obj, "reason");
+            var (_, state) = await _pool.CancelJobAsync(seg[2], reason).ConfigureAwait(false);
+            return new ApiResult
+            {
+                Status = 202,
+                Body = OkBody(new Dictionary<string, object?>
+                {
+                    ["jobId"] = seg[2],
+                    ["state"] = state == "cancelling" ? "cancelling" : state,
+                }),
+            };
+        }
+        if (seg.Length == 4 && seg[3] == "output" && request.Method == "GET")
+        {
+            long afterSeq = 0;
+            if (request.Query.TryGetValue("afterSeq", out string? afterText))
+            {
+                if (!long.TryParse(afterText, out afterSeq) || afterSeq < 0)
+                {
+                    throw new AgentApiException(400, "VALIDATION_ERROR", "afterSeq 必须为非负整数");
+                }
+            }
+            var (found, evicted, chunks, nextSeq, eof) = _pool.GetJobOutput(seg[2], afterSeq);
+            if (!found)
+            {
+                throw new AgentApiException(404, "NOT_FOUND", "作业不存在");
+            }
+            if (evicted)
+            {
+                throw new AgentApiException(410, "OUTPUT_EVICTED", "输出缓冲已淘汰，仅剩审计摘要");
+            }
+            return Ok(new Dictionary<string, object?>
+            {
+                ["jobId"] = seg[2],
+                ["chunks"] = chunks,
+                ["nextSeq"] = nextSeq,
+                ["eof"] = eof,
+            });
+        }
+        throw new AgentApiException(404, "NOT_FOUND", "未知接口");
+    }
+
+    private ApiResult HandleAudit(HttpRequest request)
+    {
+        var query = new AuditQuery();
+        if (request.Query.TryGetValue("from", out string? fromText) && !string.IsNullOrEmpty(fromText))
+        {
+            if (!DateTimeOffset.TryParse(fromText, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var from))
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "from 时间格式非法");
+            }
+            query.From = from;
+        }
+        if (request.Query.TryGetValue("to", out string? toText) && !string.IsNullOrEmpty(toText))
+        {
+            if (!DateTimeOffset.TryParse(toText, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var to))
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "to 时间格式非法");
+            }
+            query.To = to;
+        }
+        query.DeviceId = request.Query.TryGetValue("deviceId", out string? deviceId) ? deviceId : null;
+        query.SessionId = request.Query.TryGetValue("sessionId", out string? sessionId) ? sessionId : null;
+        query.JobId = request.Query.TryGetValue("jobId", out string? jobId) ? jobId : null;
+        query.Event = request.Query.TryGetValue("event", out string? eventName) ? eventName : null;
+        if (request.Query.TryGetValue("limit", out string? limitText))
+        {
+            if (!int.TryParse(limitText, out int limit) || limit < 1 || limit > 200)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "limit 取值范围 1..200");
+            }
+            query.Limit = limit;
+        }
+        query.Cursor = request.Query.TryGetValue("cursor", out string? cursor) ? cursor : null;
+        AuditQueryResult result = _audit.Query(query);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["items"] = result.Items,
+            ["nextCursor"] = result.NextCursor,
+        });
+    }
+
+    private ApiResult HandleSettings(HttpRequest request)
+    {
+        if (request.Method == "GET")
+        {
+            return Ok(new Dictionary<string, object?> { ["settings"] = _settings.Snapshot() });
+        }
+        if (request.Method == "PATCH")
+        {
+            JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
+            if (obj.ValueKind != JsonValueKind.Object)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "请求体必须为 JSON 对象");
+            }
+            foreach (JsonProperty prop in obj.EnumerateObject())
+            {
+                if (prop.Name is not ("allowedDeviceIds" or "maxConcurrentSessions" or "defaultTimeoutMs" or "maxOutputBytes"))
+                {
+                    throw new AgentApiException(400, "VALIDATION_ERROR", $"字段不可通过 PATCH 修改（只读或未知）: {prop.Name}");
+                }
+            }
+            List<string>? allowed = null;
+            if (obj.TryGetProperty("allowedDeviceIds", out JsonElement allowedEl))
+            {
+                if (allowedEl.ValueKind != JsonValueKind.Array)
+                {
+                    throw new AgentApiException(400, "VALIDATION_ERROR", "allowedDeviceIds 必须为字符串数组");
+                }
+                allowed = new List<string>();
+                foreach (JsonElement item in allowedEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                    {
+                        throw new AgentApiException(400, "VALIDATION_ERROR", "allowedDeviceIds 必须为字符串数组");
+                    }
+                    string id = item.GetString() ?? string.Empty;
+                    if (id.Length != 9 || !id.All(char.IsDigit))
+                    {
+                        throw new AgentApiException(400, "VALIDATION_ERROR", "allowedDeviceIds 中设备码必须为 9 位数字");
+                    }
+                    if (!allowed.Contains(id, StringComparer.Ordinal))
+                    {
+                        allowed.Add(id);
+                    }
+                }
+            }
+            int? maxSessions = OptionalInt(obj, "maxConcurrentSessions");
+            if (maxSessions is < 1 or > 64)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "maxConcurrentSessions 取值范围 1..64");
+            }
+            int? defaultTimeout = OptionalInt(obj, "defaultTimeoutMs");
+            if (defaultTimeout is < 1 or > 3_600_000)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "defaultTimeoutMs 取值范围 1..3600000");
+            }
+            int? maxOutput = OptionalInt(obj, "maxOutputBytes");
+            if (maxOutput is < 1 or > 64 * 1024 * 1024)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "maxOutputBytes 取值范围 1..67108864");
+            }
+            if (allowed is not null)
+            {
+                lock (_settings.AllowedDeviceIds)
+                {
+                    _settings.AllowedDeviceIds.Clear();
+                    _settings.AllowedDeviceIds.AddRange(allowed);
+                }
+            }
+            if (maxSessions is not null)
+            {
+                _settings.MaxConcurrentSessions = maxSessions.Value;
+            }
+            if (defaultTimeout is not null)
+            {
+                _settings.DefaultTimeoutMs = defaultTimeout.Value;
+            }
+            if (maxOutput is not null)
+            {
+                _settings.MaxOutputBytes = maxOutput.Value;
+            }
+            return Ok(new Dictionary<string, object?> { ["settings"] = _settings.Snapshot() });
+        }
+        throw new AgentApiException(405, "VALIDATION_ERROR", "方法不允许");
+    }
+
+    private static Dictionary<string, object?> SessionToDict(SessionSnapshot s)
+    {
+        var d = new Dictionary<string, object?>
+        {
+            ["sessionId"] = s.SessionId,
+            ["deviceId"] = s.DeviceId,
+            ["state"] = s.State,
+            ["reused"] = s.Reused,
+            ["createdAt"] = s.CreatedAt,
+            ["lastActivityAt"] = s.LastActivityAt,
+            ["capabilities"] = s.Capabilities,
+            ["policy"] = s.Policy,
+            ["adminMode"] = s.AdminMode,
+        };
+        if (s.Error is not null)
+        {
+            d["error"] = s.Error;
+        }
+        return d;
+    }
+
+    private static JsonElement ParseJsonObject(byte[] body, bool allowEmpty)
+    {
+        if (body.Length == 0)
+        {
+            if (allowEmpty)
+            {
+                using var emptyDoc = JsonDocument.Parse("{}");
+                return emptyDoc.RootElement.Clone();
+            }
+            throw new AgentApiException(400, "VALIDATION_ERROR", "请求体不能为空");
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", "请求体必须为 JSON 对象");
+            }
+            return doc.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", "请求体不是合法 JSON");
+        }
+    }
+
+    private static string RequireString(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind != JsonValueKind.String)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", $"缺少或非法字段: {name}");
+        }
+        return el.GetString() ?? string.Empty;
+    }
+
+    private static string? OptionalString(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+        if (el.ValueKind != JsonValueKind.String)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", $"字段类型非法: {name}");
+        }
+        return el.GetString();
+    }
+
+    private static int? OptionalInt(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+        if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int value))
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", $"字段类型非法: {name}");
+        }
+        return value;
+    }
+
+    private static string[]? OptionalStringArray(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out JsonElement el) || el.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+        if (el.ValueKind != JsonValueKind.Array)
+        {
+            throw new AgentApiException(400, "VALIDATION_ERROR", $"字段必须为字符串数组: {name}");
+        }
+        var list = new List<string>();
+        foreach (JsonElement item in el.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                throw new AgentApiException(400, "VALIDATION_ERROR", $"字段必须为字符串数组: {name}");
+            }
+            list.Add(item.GetString() ?? string.Empty);
+        }
+        return list.ToArray();
+    }
+
+    // ================= WebSocket /v1/events =================
+
+    private sealed class WsClient
+    {
+        private readonly Channel<(byte[] Frame, int LogicalBytes)> _outbound = Channel.CreateUnbounded<(byte[], int)>();
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private readonly int _maxBufferedBytes;
+        private long _buffered;
+        private int _closed;
+        public volatile string? SubscribeSessionId;
+        public volatile string? SubscribeJobId;
+        public long LastInboundTicks = Environment.TickCount64;
+        public bool Authenticated;
+        public readonly TcpClient Tcp;
+        public readonly Stream Stream;
+        public readonly Task WriterTask;
+        public readonly CancellationTokenSource Cts = new();
+
+        public WsClient(TcpClient tcp, Stream stream, int maxBufferedBytes)
+        {
+            Tcp = tcp;
+            Stream = stream;
+            _maxBufferedBytes = maxBufferedBytes;
+            WriterTask = Task.Run(WriterLoopAsync);
+        }
+
+        public bool Matches(string? sessionId, string? jobId)
+        {
+            string? s = SubscribeSessionId;
+            string? j = SubscribeJobId;
+            if (s is not null && !string.Equals(s, sessionId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (j is not null && !string.Equals(j, jobId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        public bool Enqueue(byte[] frame, int logicalBytes)
+        {
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                return false;
+            }
+            long pending = Interlocked.Add(ref _buffered, logicalBytes);
+            if (pending > _maxBufferedBytes)
+            {
+                Interlocked.Add(ref _buffered, -logicalBytes);
+                return false;
+            }
+            if (!_outbound.Writer.TryWrite((frame, logicalBytes)))
+            {
+                Interlocked.Add(ref _buffered, -logicalBytes);
+                return false;
+            }
+            return true;
+        }
+
+        public bool SendText(string json)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(json);
+            return Enqueue(WebSocketProtocol.BuildFrame(WebSocketProtocol.OpcodeText, payload), payload.Length);
+        }
+
+        public bool SendPong()
+        {
+            byte[] frame = WebSocketProtocol.BuildFrame(WebSocketProtocol.OpcodePong, ReadOnlySpan<byte>.Empty);
+            return Enqueue(frame, 0);
+        }
+
+        public bool SendPingControl()
+        {
+            byte[] frame = WebSocketProtocol.BuildFrame(WebSocketProtocol.OpcodePing, ReadOnlySpan<byte>.Empty);
+            return Enqueue(frame, 0);
+        }
+
+        public void BeginClose(int code, string? reason = null)
+        {
+            if (Interlocked.Exchange(ref _closed, 1) != 0)
+            {
+                return;
+            }
+            byte[] frame = WebSocketProtocol.BuildCloseFrame(code, reason);
+            _outbound.Writer.TryWrite((frame, 0));
+            _outbound.Writer.TryComplete();
+        }
+
+        private async Task WriterLoopAsync()
+        {
+            try
+            {
+                await foreach (var (frame, logical) in _outbound.Reader.ReadAllAsync(Cts.Token).ConfigureAwait(false))
+                {
+                    await _writeLock.WaitAsync(Cts.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await Stream.WriteAsync(frame, Cts.Token).ConfigureAwait(false);
+                        await Stream.FlushAsync(Cts.Token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _writeLock.Release();
+                        Interlocked.Add(ref _buffered, -logical);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private async Task HandleWebSocketAsync(TcpClient client, Stream stream, HttpRequest request)
+    {
+        if (!request.Headers.TryGetValue("Sec-WebSocket-Key", out string? key) || string.IsNullOrWhiteSpace(key))
+        {
+            await WriteJsonAsync(stream, 400, ErrorBody("VALIDATION_ERROR", "缺少 Sec-WebSocket-Key"), _cts.Token).ConfigureAwait(false);
+            return;
+        }
+        bool headerAuthenticated = false;
+        string? authHeader = GetBearerToken(request);
+        if (!string.IsNullOrEmpty(authHeader))
+        {
+            if (!_tokens.Verify(authHeader))
+            {
+                await WriteJsonAsync(stream, 401, ErrorBody("TOKEN_INVALID", "token 无效或已轮换"), _cts.Token).ConfigureAwait(false);
+                return;
+            }
+            headerAuthenticated = true;
+        }
+        string accept = WebSocketProtocol.ComputeAcceptKey(key.Trim());
+        string handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+                           "Upgrade: websocket\r\n" +
+                           "Connection: Upgrade\r\n" +
+                           $"Sec-WebSocket-Accept: {accept}\r\n\r\n";
+        byte[] handshakeBytes = Encoding.ASCII.GetBytes(handshake);
+        await stream.WriteAsync(handshakeBytes, _cts.Token).ConfigureAwait(false);
+        await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
+
+        var ws = new WsClient(client, stream, _settings.WsMaxBufferedBytes)
+        {
+            Authenticated = headerAuthenticated,
+        };
+        using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        try
+        {
+            if (headerAuthenticated)
+            {
+                RegisterWsClient(ws);
+            }
+            else
+            {
+                // 首帧认证窗口 5 秒；超时关闭 4001（§4.2）
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(5000, wsCts.Token).ConfigureAwait(false);
+                        if (!ws.Authenticated)
+                        {
+                            ws.BeginClose(4001, "auth timeout");
+                            // 给写循环时间把 4001 关闭帧发出，再取消读循环
+                            await Task.Delay(150, CancellationToken.None).ConfigureAwait(false);
+                            wsCts.Cancel();
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                });
+            }
+            Task pingTask = Task.Run(() => WsPingLoopAsync(ws, wsCts.Token));
+            byte[]? continuation = null;
+            while (!wsCts.IsCancellationRequested)
+            {
+                (bool ok, int opcode, bool fin, byte[] payload) = await WebSocketProtocol.ReadFrameAsync(stream, 128 * 1024, wsCts.Token).ConfigureAwait(false);
+                if (!ok)
+                {
+                    break;
+                }
+                ws.LastInboundTicks = Environment.TickCount64;
+                if (opcode == WebSocketProtocol.OpcodeClose)
+                {
+                    ws.BeginClose(1000, null);
+                    break;
+                }
+                if (opcode == WebSocketProtocol.OpcodePing)
+                {
+                    ws.Enqueue(WebSocketProtocol.BuildFrame(WebSocketProtocol.OpcodePong, payload), 0);
+                    continue;
+                }
+                if (opcode == WebSocketProtocol.OpcodePong)
+                {
+                    continue;
+                }
+                if (opcode == WebSocketProtocol.OpcodeBinary)
+                {
+                    continue;
+                }
+                if (opcode == WebSocketProtocol.OpcodeText || opcode == WebSocketProtocol.OpcodeContinuation)
+                {
+                    byte[] data;
+                    if (opcode == WebSocketProtocol.OpcodeContinuation && continuation is not null)
+                    {
+                        data = new byte[continuation.Length + payload.Length];
+                        continuation.CopyTo(data, 0);
+                        payload.CopyTo(data, continuation.Length);
+                    }
+                    else
+                    {
+                        data = payload;
+                    }
+                    if (!fin)
+                    {
+                        continuation = data;
+                        continue;
+                    }
+                    continuation = null;
+                    if (!await HandleWsTextAsync(ws, data, wsCts.Token).ConfigureAwait(false))
+                    {
+                        break;
+                    }
+                }
+            }
+            try
+            {
+                await pingTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            wsCts.Cancel();
+            ws.BeginClose(1000, null);
+            try
+            {
+                await ws.WriterTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            ws.Cts.Cancel();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            UnregisterWsClient(ws);
+            ws.BeginClose(1000, null);
+            try
+            {
+                await ws.WriterTask.WaitAsync(TimeSpan.FromMilliseconds(300)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            ws.Cts.Cancel();
+        }
+    }
+
+    private async Task<bool> HandleWsTextAsync(WsClient ws, byte[] data, CancellationToken ct)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(data);
+        }
+        catch (JsonException)
+        {
+            return true;
+        }
+        using (doc)
+        {
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return true;
+            }
+            string type = root.TryGetProperty("type", out JsonElement typeEl) && typeEl.ValueKind == JsonValueKind.String
+                ? typeEl.GetString() ?? string.Empty
+                : string.Empty;
+            if (type == "auth")
+            {
+                if (ws.Authenticated)
+                {
+                    ws.SendText("{\"type\":\"auth_ok\"}");
+                    return true;
+                }
+                string? token = root.TryGetProperty("token", out JsonElement tokenEl) && tokenEl.ValueKind == JsonValueKind.String
+                    ? tokenEl.GetString()
+                    : null;
+                if (!_tokens.Verify(token))
+                {
+                    ws.BeginClose(4001, "unauthorized");
+                    return false;
+                }
+                ws.Authenticated = true;
+                RegisterWsClient(ws);
+                ws.SendText("{\"type\":\"auth_ok\"}");
+                return true;
+            }
+            if (!ws.Authenticated)
+            {
+                ws.BeginClose(4001, "unauthorized");
+                return false;
+            }
+            if (type == "subscribe")
+            {
+                ws.SubscribeSessionId = root.TryGetProperty("sessionId", out JsonElement sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
+                ws.SubscribeJobId = root.TryGetProperty("jobId", out JsonElement jid) && jid.ValueKind == JsonValueKind.String ? jid.GetString() : null;
+                return true;
+            }
+            if (type == "ping")
+            {
+                ws.SendText("{\"type\":\"pong\"}");
+                return true;
+            }
+            if (type == "pong")
+            {
+                return true;
+            }
+            return true;
+        }
+    }
+
+    private async Task WsPingLoopAsync(WsClient ws, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(15_000, ct).ConfigureAwait(false);
+                if (!ws.Authenticated)
+                {
+                    continue;
+                }
+                if (Environment.TickCount64 - ws.LastInboundTicks > 45_000)
+                {
+                    ws.BeginClose(1001, "pong timeout");
+                    break;
+                }
+                if (!ws.SendText("{\"type\":\"ping\"}"))
+                {
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void RegisterWsClient(WsClient ws)
+    {
+        lock (_wsGate)
+        {
+            if (!_wsClients.Contains(ws))
+            {
+                _wsClients.Add(ws);
+            }
+        }
+    }
+
+    private void UnregisterWsClient(WsClient ws)
+    {
+        lock (_wsGate)
+        {
+            _wsClients.Remove(ws);
+        }
+    }
+
+    private void CloseAllWsClients(int code, string reason)
+    {
+        List<WsClient> clients;
+        lock (_wsGate)
+        {
+            clients = _wsClients.ToList();
+            _wsClients.Clear();
+        }
+        foreach (WsClient ws in clients)
+        {
+            ws.BeginClose(code, reason);
+        }
+    }
+
+    public void Publish(string eventName, string? sessionId, string? jobId, object data)
+    {
+        var envelope = new Dictionary<string, object?>
+        {
+            ["type"] = "event",
+            ["eventSeq"] = Interlocked.Increment(ref _eventSeq),
+            ["event"] = eventName,
+            ["ts"] = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            ["sessionId"] = sessionId,
+            ["jobId"] = jobId,
+            ["data"] = data,
+        };
+        string json = JsonSerializer.Serialize(envelope, JsonOptions);
+        List<WsClient> targets;
+        lock (_wsGate)
+        {
+            targets = _wsClients.ToList();
+        }
+        foreach (WsClient ws in targets)
+        {
+            if (!ws.Matches(sessionId, jobId))
+            {
+                continue;
+            }
+            if (!ws.SendText(json))
+            {
+                // 慢消费：待发缓冲超限，关闭该连接（1009/1013），作业不受影响
+                UnregisterWsClient(ws);
+                ws.BeginClose(1013, "slow consumer");
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        await StopAsync().ConfigureAwait(false);
+        _cts.Dispose();
+    }
+}

@@ -1,12 +1,16 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using P2PRemote.Crypto;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Punch;
 using P2PRemote.Session.Relay;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Session;
+
+/// <summary>一次协商的结果：ARQ 连接 + Punch 下发的（已验证的）offer 信息。</summary>
+public sealed record NegotiatedConnection(ArqConnection Connection, PunchOffer Offer);
 
 /// <summary>跨账号连接授权失败的分类，供调用方区分密码错误、限速锁定、票据被拒与服务不可用。</summary>
 public enum ConnectionAuthorizationFailure
@@ -60,7 +64,6 @@ public sealed class ConnectionAuthorizationException : InvalidOperationException
 /// </summary>
 public sealed class ConnectionNegotiator : IAsyncDisposable
 {
-    private const int DirectHandshakeTimeoutMs = 3000;
     private static readonly TimeSpan PunchRequestTimeout = TimeSpan.FromSeconds(8);
     private const string CrossAccountTicketRequiredError = "跨账号连接需要设备密码授权票据";
     private const string TicketRejectedError = "连接授权无效或已过期";
@@ -70,14 +73,22 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private readonly TransportOptions _transportOptions;
     private readonly TransportOptions _directTransportOptions;
     private readonly Action<string>? _log;
+    private readonly DeviceIdentity? _identity;
 
-    public ConnectionNegotiator(ServerEndpoints? endpoints = null, TransportOptions? transportOptions = null, Action<string>? log = null)
+    public ConnectionNegotiator(
+        ServerEndpoints? endpoints = null,
+        TransportOptions? transportOptions = null,
+        Action<string>? log = null,
+        DeviceIdentity? identity = null)
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
         _transportOptions = transportOptions ?? new TransportOptions();
-        _directTransportOptions = WithConnectTimeout(_transportOptions, DirectHandshakeTimeoutMs);
+        _directTransportOptions = WithConnectTimeout(_transportOptions, _endpoints.DirectHandshakeTimeoutMs);
         _log = log;
+        _identity = identity;
     }
+
+    public DeviceIdentity? Identity => _identity;
 
     /// <summary>主动发起到目标设备（9 位设备码）的连接，免密路径（同账号或服务端不要求票据的场景）。</summary>
     public Task<ArqConnection> ConnectAsync(string deviceId, string deviceSecret, string targetDeviceId, CancellationToken ct = default)
@@ -95,14 +106,27 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         string? connectionPassword,
         CancellationToken ct = default)
     {
+        var negotiated = await ConnectWithOfferAsync(deviceId, deviceSecret, targetDeviceId, connectionPassword, ct).ConfigureAwait(false);
+        return negotiated.Connection;
+    }
+
+    /// <summary>同 <see cref="ConnectAsync(string,string,string,string?,CancellationToken)"/>，并返回已验证的 PunchOffer（供 Agent 校验同账号等）。</summary>
+    public async Task<NegotiatedConnection> ConnectWithOfferAsync(
+        string deviceId,
+        string deviceSecret,
+        string targetDeviceId,
+        string? connectionPassword,
+        CancellationToken ct = default)
+    {
         var link = new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0), options: _transportOptions);
-        await using var punch = new PunchClient(link, _endpoints, deviceId, deviceSecret);
+        await using var punch = new PunchClient(link, _endpoints, deviceId, deviceSecret, _identity?.PublicKeyBase64Url);
         try
         {
             var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
             _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
             var offer = await RequestPunchWithAuthorizationAsync(deviceId, targetDeviceId, connectionPassword, punch, ct).ConfigureAwait(false);
-            return await EstablishAsync(link, punch, offer, initiator: true, deviceId, ct).ConfigureAwait(false);
+            var connection = await EstablishAsync(link, punch, offer, initiator: true, deviceId, ct).ConfigureAwait(false);
+            return new NegotiatedConnection(connection, offer);
         }
         catch
         {
@@ -242,7 +266,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     public async Task<ArqConnection> AcceptAsync(string deviceId, string deviceSecret, CancellationToken ct = default)
     {
         var link = new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0), options: _transportOptions);
-        await using var punch = new PunchClient(link, _endpoints, deviceId, deviceSecret);
+        await using var punch = new PunchClient(link, _endpoints, deviceId, deviceSecret, _identity?.PublicKeyBase64Url);
         try
         {
             var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
@@ -272,35 +296,70 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             await punch.DetachLinkAsync().ConfigureAwait(false);
             if (punched)
             {
-                _log?.Invoke("[negotiate] 打洞探测成功，尝试建立直连 ARQ");
+                _log?.Invoke("[negotiate] 打洞探测成功，尝试建立直连加密链路与 ARQ");
+                EncryptedDatagramLink? encrypted = null;
                 try
                 {
                     link.RemoteEndPoint = offer.PeerEndPoint;
-                    ArqConnection direct;
-                    if (initiator)
+                    IDatagramLink effective = link;
+                    if (offer.E2e)
                     {
-                        direct = await ArqConnection.ConnectAsync(link, _directTransportOptions, ct).ConfigureAwait(false);
+                        var session = await RunPpe1Async(link, offer, initiator, deviceId, ct).ConfigureAwait(false);
+                        encrypted = new EncryptedDatagramLink(link, session, ownsInner: false);
+                        effective = encrypted;
+                        _log?.Invoke($"[negotiate] PPE1 握手成功（直连），对端身份指纹={session.PeerIdentityFingerprint[..16]}…");
                     }
-                    else
+                    else if (_endpoints.RequireE2E)
                     {
-                        using var directCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        directCts.CancelAfter(DirectHandshakeTimeoutMs);
-                        direct = await ArqConnection.AcceptAsync(link, _transportOptions, directCts.Token).ConfigureAwait(false);
+                        throw new PeerE2eUnavailableException();
                     }
+                    using var directCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    directCts.CancelAfter(_endpoints.DirectHandshakeTimeoutMs);
+                    ArqConnection direct = initiator
+                        ? await ArqConnection.ConnectAsync(effective, _directTransportOptions, directCts.Token).ConfigureAwait(false)
+                        : await ArqConnection.AcceptAsync(effective, _transportOptions, directCts.Token).ConfigureAwait(false);
                     _log?.Invoke("[negotiate] 打洞成功，建立直连 ARQ");
                     return direct;
                 }
+                catch (PeerE2eUnavailableException)
+                {
+                    if (encrypted is not null)
+                    {
+                        await encrypted.DisposeAsync().ConfigureAwait(false);
+                    }
+                    throw;
+                }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    _log?.Invoke("[negotiate] 直连 ARQ 握手超时，回退中继");
+                    if (encrypted is not null)
+                    {
+                        await encrypted.DisposeAsync().ConfigureAwait(false);
+                    }
+                    _log?.Invoke("[negotiate] 直连握手超时，回退中继");
                 }
                 catch (TimeoutException ex)
                 {
-                    _log?.Invoke($"[negotiate] 直连 ARQ 握手失败（{ex.Message}），回退中继");
+                    if (encrypted is not null)
+                    {
+                        await encrypted.DisposeAsync().ConfigureAwait(false);
+                    }
+                    _log?.Invoke($"[negotiate] 直连握手失败（{ex.Message}），回退中继");
                 }
                 catch (TransportException ex)
                 {
-                    _log?.Invoke($"[negotiate] 直连 ARQ 握手失败（{ex.Message}），回退中继");
+                    if (encrypted is not null)
+                    {
+                        await encrypted.DisposeAsync().ConfigureAwait(false);
+                    }
+                    _log?.Invoke($"[negotiate] 直连握手失败（{ex.Message}），回退中继");
+                }
+                catch (PeerAuthenticationException ex)
+                {
+                    if (encrypted is not null)
+                    {
+                        await encrypted.DisposeAsync().ConfigureAwait(false);
+                    }
+                    _log?.Invoke($"[negotiate] 直连 PPE1 对端认证失败（{ex.Message}），回退中继重试一次");
                 }
             }
             else
@@ -319,19 +378,71 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         await link.DisposeAsync().ConfigureAwait(false);
         link = new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0), options: _transportOptions);
         var relay = new RelayDatagramLink(link, offer.RelayEndPoint, offer.Session, deviceId, ownsInner: true);
+        EncryptedDatagramLink? relayEncrypted = null;
         try
         {
             await relay.WaitReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
             _log?.Invoke($"[negotiate] 中继会话就绪 {offer.RelayEndPoint} session={offer.Session}");
+            IDatagramLink effective = relay;
+            if (offer.E2e)
+            {
+                var session = await RunPpe1Async(relay, offer, initiator, deviceId, ct).ConfigureAwait(false);
+                relayEncrypted = new EncryptedDatagramLink(relay, session, ownsInner: true);
+                effective = relayEncrypted;
+                _log?.Invoke($"[negotiate] PPE1 握手成功（中继），对端身份指纹={session.PeerIdentityFingerprint[..16]}…");
+            }
+            else if (_endpoints.RequireE2E)
+            {
+                throw new PeerE2eUnavailableException();
+            }
             return initiator
-                ? await ArqConnection.ConnectAsync(relay, _transportOptions, ct).ConfigureAwait(false)
-                : await ArqConnection.AcceptAsync(relay, _transportOptions, ct).ConfigureAwait(false);
+                ? await ArqConnection.ConnectAsync(effective, _transportOptions, ct).ConfigureAwait(false)
+                : await ArqConnection.AcceptAsync(effective, _transportOptions, ct).ConfigureAwait(false);
         }
         catch
         {
-            await relay.DisposeAsync().ConfigureAwait(false);
+            if (relayEncrypted is not null)
+            {
+                await relayEncrypted.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                await relay.DisposeAsync().ConfigureAwait(false);
+            }
             throw;
         }
+    }
+
+    private async Task<Ppe1Session> RunPpe1Async(
+        IDatagramLink link,
+        PunchOffer offer,
+        bool initiator,
+        string deviceId,
+        CancellationToken ct)
+    {
+        if (_identity is null)
+        {
+            throw new PeerAuthenticationException("缺少设备身份，无法执行 PPE1 握手");
+        }
+        if (string.IsNullOrEmpty(offer.PeerDeviceId) || string.IsNullOrEmpty(offer.PeerIdentity))
+        {
+            throw new PeerAuthenticationException("Punch 响应缺少对端身份，无法执行 PPE1 握手");
+        }
+        var parameters = new Ppe1Parameters
+        {
+            Session = offer.Session,
+            LocalDeviceId = deviceId,
+            PeerDeviceId = offer.PeerDeviceId,
+            Identity = _identity,
+            ExpectedPeerIdentityBase64Url = offer.PeerIdentity,
+            IsInitiator = initiator,
+            TimeoutMs = _endpoints.E2EHandshakeTimeoutMs,
+        };
+        using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        handshakeCts.CancelAfter(_endpoints.E2EHandshakeTimeoutMs);
+        return initiator
+            ? await Ppe1Handshake.RunInitiatorAsync(link, parameters, handshakeCts.Token).ConfigureAwait(false)
+            : await Ppe1Handshake.RunResponderAsync(link, parameters, handshakeCts.Token).ConfigureAwait(false);
     }
 
     private static TransportOptions WithConnectTimeout(TransportOptions options, int connectTimeoutMs) => new()

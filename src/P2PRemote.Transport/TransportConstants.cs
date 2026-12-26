@@ -43,14 +43,27 @@ public static class TransportConstants
     public const int MaxMessageSize = 32 * 1024 * 1024;
 }
 
-/// <summary>mux 信道编号，对齐 RustDesk / P2PRemote 约定。</summary>
+/// <summary>
+/// mux 信道编号（已冻结，D4/D12）：
+/// 0 控制 / 1 视频 / 2 输入 / 3 剪贴板 / 4 Terminal-AgentExec / 5 文件传输 / 6 音频 / 7 端口映射。
+/// 远程终端与 Agent 操作共用信道 4（见 P2PRemote.Session/Channel4 与 AGENT_OPERATION_ARCH.md §5）。
+/// </summary>
 public static class MuxChannelIds
 {
     public const byte Control = 0;
     public const byte Video = 1;
     public const byte Input = 2;
     public const byte Clipboard = 3;
-    public const byte FileTransfer = 4;
-    public const byte Terminal = 5;
+    /// <summary>远程终端与 Agent 操作（信道 4，冻结）。</summary>
+    public const byte Terminal = 4;
+    public const byte AgentExec = 4;
+    public const byte FileTransfer = 5;
     public const byte Audio = 6;
+    public const byte PortMapping = 7;
+
+    public const string ClipboardName = "剪贴板";
+    public const string TerminalName = "Terminal / AgentExec";
+    public const string FileTransferName = "文件传输";
+    public const string AudioName = "音频";
+    public const string PortMappingName = "端口映射";
 }

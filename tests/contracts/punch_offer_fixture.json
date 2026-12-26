@@ -1,0 +1,55 @@
+{
+  "description": "Punch server_sig 契约夹具（AGENT_OPERATION_ARCH.md §9.2.4）；签名用 RFC8032 测试种子，仅用于契约测试，不入生产。",
+  "sigAlg": "ed25519",
+  "sigKeyId": "k1",
+  "signingSeedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "signingPublicKeyBase64Url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+  "testDeviceIdentitySeeds": {
+    "initiator": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "responder": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+  },
+  "punch": {
+    "fields": {
+      "session": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "initiatorDeviceId": "123456789",
+      "responderDeviceId": "987654321",
+      "initiatorIdentity": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0",
+      "responderIdentity": "F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U",
+      "sameOwner": true,
+      "relayHost": "8.163.29.60",
+      "relayPort": 63187,
+      "isInitiator": true,
+      "e2e": true,
+      "expires": 1798300120000,
+      "messageType": "punch",
+      "peerDeviceId": "987654321",
+      "peerIdentity": "F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U",
+      "peerIp": "1.2.3.4",
+      "peerPort": 12345
+    },
+    "canonical": "PPE1|v1|punch|a1b2c3d4e5f60718293a4b5c6d7e8f90|123456789|987654321|JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0|F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U|1|987654321|F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U|1.2.3.4|12345|8.163.29.60|63187|true|true|1798300120000",
+    "serverSigBase64Url": "xMtwgbPfATLBLLiykddFz9wfk-ifYrpsW7qJGLKcAjzGQ-Nfb4GhKVZ0vxn0LJd6MHctVOcmqU-lEIJGDO41Cg"
+  },
+  "incoming": {
+    "fields": {
+      "session": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "initiatorDeviceId": "123456789",
+      "responderDeviceId": "987654321",
+      "initiatorIdentity": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0",
+      "responderIdentity": "F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U",
+      "sameOwner": true,
+      "relayHost": "8.163.29.60",
+      "relayPort": 63187,
+      "isInitiator": false,
+      "e2e": true,
+      "expires": 1798300120000,
+      "messageType": "incoming",
+      "peerDeviceId": "123456789",
+      "peerIdentity": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0",
+      "peerIp": "5.6.7.8",
+      "peerPort": 54321
+    },
+    "canonical": "PPE1|v1|incoming|a1b2c3d4e5f60718293a4b5c6d7e8f90|123456789|987654321|JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0|F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U|1|123456789|JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0|5.6.7.8|54321|8.163.29.60|63187|false|true|1798300120000",
+    "serverSigBase64Url": "vzZXjGUuu32XDv3rFnixhNhSzwzljc7Ti3mVdHvZh6Jx5-QbQHwSw3kSUOmTbOjdses-8N7koyw3EdAuY5o8Dw"
+  }
+}

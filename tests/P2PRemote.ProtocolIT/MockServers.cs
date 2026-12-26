@@ -1,9 +1,13 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using P2PRemote.Crypto;
 
 namespace P2PRemote.ProtocolIT;
 
@@ -20,6 +24,8 @@ internal sealed class MockAuthState
         public required string Owner { get; init; }
         public long Created { get; init; }
         public PasswordRecord? Password { get; set; }
+        public string? IdentityPub { get; set; }
+        public long? IdentityUpdated { get; set; }
     }
 
     private sealed record PasswordRecord(string Salt, string Hash, long Updated);
@@ -183,6 +189,62 @@ internal sealed class MockAuthState
         lock (_gate)
         {
             return _devices.TryGetValue(deviceId, out DeviceRecord? d) ? d.Owner : null;
+        }
+    }
+
+    public string? GetIdentityPub(string deviceId)
+    {
+        lock (_gate)
+        {
+            return _devices.TryGetValue(deviceId, out DeviceRecord? d) ? d.IdentityPub : null;
+        }
+    }
+
+    /// <summary>POST /api/device/identity 状态逻辑（版本门控/参数校验由 MockAuthServer 处理）。</summary>
+    public (int Status, Dictionary<string, object?> Body) SetIdentity(string? deviceId, string? secret, string? identityPub, string? alg)
+    {
+        if (string.IsNullOrEmpty(deviceId) || string.IsNullOrEmpty(secret) || string.IsNullOrEmpty(identityPub))
+        {
+            return (400, Error("需要 device_id、device_secret 和 identity_pub"));
+        }
+        if (!string.IsNullOrEmpty(alg) && alg != "ed25519")
+        {
+            return (400, Error("不支持的算法"));
+        }
+        if (!Base64Url.TryDecode(identityPub, out byte[] pub) || pub.Length != Ed25519.PublicKeySize)
+        {
+            return (400, Error("identity_pub 必须为 32 字节 Ed25519 公钥"));
+        }
+        lock (_gate)
+        {
+            if (!_devices.TryGetValue(deviceId, out DeviceRecord? d) || !FixedTimeEquals(d.Secret, secret))
+            {
+                return (401, Error("设备凭证无效"));
+            }
+            bool updated = !string.IsNullOrEmpty(d.IdentityPub) && d.IdentityPub != identityPub;
+            bool changed = d.IdentityPub != identityPub;
+            d.IdentityPub = identityPub;
+            d.IdentityUpdated = NowMs();
+            return (200, new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["device_id"] = deviceId,
+                ["identity_pub"] = identityPub,
+                ["updated"] = updated,
+                ["changed"] = changed,
+            });
+        }
+    }
+
+    public (bool Ok, string? IdentityPub) GetIdentity(string deviceId)
+    {
+        lock (_gate)
+        {
+            if (!_devices.TryGetValue(deviceId, out DeviceRecord? d))
+            {
+                return (false, null);
+            }
+            return (true, d.IdentityPub);
         }
     }
 
@@ -439,16 +501,33 @@ internal sealed class MockAuthState
     private static Dictionary<string, object?> Error(string error) => new() { ["ok"] = false, ["error"] = error };
 }
 
+internal sealed class MockAuthOptions
+{
+    public bool UseTls { get; init; }
+    public string E2eMinClientVersion { get; init; } = "0.3.0";
+    public string? MinClientVersion { get; init; }
+    public int IdentityRateLimitPerMinute { get; init; } = 60;
+}
+
 internal sealed class MockAuthServer : IAsyncDisposable
 {
     private readonly TcpListener _listener;
     private readonly MockAuthState _state;
+    private readonly MockAuthOptions _options;
+    private readonly X509Certificate2? _tlsCertificate;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
+    private readonly Dictionary<string, List<long>> _identityRate = new();
 
-    public MockAuthServer(MockAuthState state)
+    public MockAuthServer(MockAuthState state, MockAuthOptions? options = null)
     {
         _state = state;
+        _options = options ?? new MockAuthOptions();
+        if (_options.UseTls)
+        {
+            _tlsCertificate = CreateSelfSignedCertificate();
+            CertPinSha256 = Convert.ToHexString(SHA256.HashData(_tlsCertificate.RawData)).ToLowerInvariant();
+        }
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -456,6 +535,20 @@ internal sealed class MockAuthServer : IAsyncDisposable
     }
 
     public int Port { get; }
+    public string? CertPinSha256 { get; }
+
+    private static X509Certificate2 CreateSelfSignedCertificate()
+    {
+        using ECDsa ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=P2PRemote Mock Auth", ecdsa, HashAlgorithmName.SHA256);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        using X509Certificate2 cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+        return X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null);
+    }
 
     private async Task AcceptLoopAsync()
     {
@@ -480,11 +573,24 @@ internal sealed class MockAuthServer : IAsyncDisposable
 
     private async Task HandleClientAsync(TcpClient client)
     {
+        SslStream? sslStream = null;
         try
         {
             using (client)
             {
-                var stream = client.GetStream();
+                Stream stream = client.GetStream();
+                if (_tlsCertificate is not null)
+                {
+                    sslStream = new SslStream(stream, leaveInnerStreamOpen: false);
+                    await sslStream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificate = _tlsCertificate,
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                    }, _cts.Token).ConfigureAwait(false);
+                    stream = sslStream;
+                }
                 var headerBytes = new List<byte>(512);
                 int matched = 0;
                 byte[] one = new byte[1];
@@ -527,7 +633,8 @@ internal sealed class MockAuthServer : IAsyncDisposable
                     return;
                 }
                 string method = requestLine[0];
-                string path = requestLine[1].Split('?')[0];
+                string rawTarget = requestLine[1];
+                string path = rawTarget.Split('?')[0];
                 var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 1; i < lines.Length; i++)
                 {
@@ -538,6 +645,11 @@ internal sealed class MockAuthServer : IAsyncDisposable
                     }
                 }
                 int contentLength = headers.TryGetValue("Content-Length", out string? cl) && int.TryParse(cl, out int len) ? len : 0;
+                if (contentLength > 64 * 1024)
+                {
+                    await WriteMockResponseAsync(stream, 413, new Dictionary<string, object?> { ["ok"] = false, ["error"] = "请求体过大" }, null).ConfigureAwait(false);
+                    return;
+                }
                 byte[] bodyBytes = new byte[contentLength];
                 if (contentLength > 0)
                 {
@@ -570,18 +682,9 @@ internal sealed class MockAuthServer : IAsyncDisposable
                 }
 
                 string source = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
-                (int status, Dictionary<string, object?> response, int? retryAfter) = Route(method, path, token, body, source);
-                string json = JsonSerializer.Serialize(response);
-                byte[] payload = Encoding.UTF8.GetBytes(json);
-                string retryHeader = retryAfter is int ra ? $"Retry-After: {ra}\r\n" : string.Empty;
-                string head = $"HTTP/1.1 {status} {(status == 200 ? "OK" : "ERR")}\r\n" +
-                              "Content-Type: application/json; charset=utf-8\r\n" +
-                              retryHeader +
-                              $"Content-Length: {payload.Length}\r\n" +
-                              "Connection: close\r\n\r\n";
-                await stream.WriteAsync(Encoding.ASCII.GetBytes(head), _cts.Token).ConfigureAwait(false);
-                await stream.WriteAsync(payload, _cts.Token).ConfigureAwait(false);
-                await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
+                string? clientVersion = headers.TryGetValue("X-P2P-Client-Version", out string? cv) ? cv : null;
+                (int status, Dictionary<string, object?> response, int? retryAfter) = Route(method, path, rawTarget, token, body, source, clientVersion);
+                await WriteMockResponseAsync(stream, status, response, retryAfter).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -593,6 +696,54 @@ internal sealed class MockAuthServer : IAsyncDisposable
         catch (ObjectDisposedException)
         {
         }
+        finally
+        {
+            if (sslStream is not null)
+            {
+                await sslStream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task WriteMockResponseAsync(Stream stream, int status, Dictionary<string, object?> response, int? retryAfter)
+    {
+        string json = JsonSerializer.Serialize(response);
+        byte[] payload = Encoding.UTF8.GetBytes(json);
+        string retryHeader = retryAfter is int ra ? $"Retry-After: {ra}\r\n" : string.Empty;
+        string head = $"HTTP/1.1 {status} {(status == 200 ? "OK" : "ERR")}\r\n" +
+                      "Content-Type: application/json; charset=utf-8\r\n" +
+                      retryHeader +
+                      $"Content-Length: {payload.Length}\r\n" +
+                      "Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head)).ConfigureAwait(false);
+        await stream.WriteAsync(payload).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+    }
+
+    private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    private static int CompareVersion(string? version, string? min)
+    {
+        if (string.IsNullOrEmpty(min))
+        {
+            return 1;
+        }
+        if (string.IsNullOrEmpty(version))
+        {
+            return -1;
+        }
+        string[] a = version.Split('.');
+        string[] b = min.Split('.');
+        for (int i = 0; i < 3; i++)
+        {
+            int av = i < a.Length && int.TryParse(a[i], out int x) ? x : 0;
+            int bv = i < b.Length && int.TryParse(b[i], out int y) ? y : 0;
+            if (av != bv)
+            {
+                return av < bv ? -1 : 1;
+            }
+        }
+        return 0;
     }
 
     private static (int Status, Dictionary<string, object?> Body, int? RetryAfterSeconds) NoRetry(
@@ -601,14 +752,120 @@ internal sealed class MockAuthServer : IAsyncDisposable
     private (int Status, Dictionary<string, object?> Body, int? RetryAfterSeconds) Route(
         string method,
         string path,
+        string rawTarget,
         string? token,
         JsonElement? body,
-        string source)
+        string source,
+        string? clientVersion)
     {
         string? GetStr(string name) =>
             body is { ValueKind: JsonValueKind.Object } b && b.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
                 ? v.GetString()
                 : null;
+
+        // 版本硬性下限（排除 /api/meta 与内部接口/GET identity）
+        bool isInternal = path is "/api/meta" or "/api/device/verify" or "/api/ticket/verify" ||
+                          (method == "GET" && path == "/api/device/identity");
+        if (!isInternal && !string.IsNullOrEmpty(_options.MinClientVersion) &&
+            CompareVersion(clientVersion, _options.MinClientVersion) < 0)
+        {
+            return (426, new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["code"] = "CLIENT_VERSION_TOO_OLD",
+                ["error"] = "客户端版本过低，请升级",
+                ["min_client_version"] = _options.MinClientVersion,
+            }, null);
+        }
+
+        if (method == "GET" && path == "/api/meta")
+        {
+            return (200, new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["protocol"] = 2,
+                ["min_client_version"] = _options.MinClientVersion,
+                ["e2e_min_client_version"] = _options.E2eMinClientVersion,
+                ["features"] = new Dictionary<string, object?>
+                {
+                    ["e2e"] = true,
+                    ["device_identity"] = true,
+                    ["ticket"] = true,
+                    ["password"] = true,
+                },
+                ["auth_tls"] = new Dictionary<string, object?>
+                {
+                    ["https"] = _options.UseTls,
+                    ["cert_sha256"] = CertPinSha256,
+                },
+            }, null);
+        }
+        if (method == "POST" && path == "/api/device/identity")
+        {
+            lock (_identityRate)
+            {
+                long now = NowMs();
+                if (!_identityRate.TryGetValue(source, out List<long>? list))
+                {
+                    list = new List<long>();
+                    _identityRate[source] = list;
+                }
+                list.RemoveAll(t => now - t >= 60_000);
+                if (list.Count >= _options.IdentityRateLimitPerMinute)
+                {
+                    return (429, new Dictionary<string, object?> { ["ok"] = false, ["error"] = "请求过于频繁，请稍后再试" }, 60);
+                }
+                list.Add(now);
+            }
+            if (CompareVersion(clientVersion, _options.E2eMinClientVersion) < 0)
+            {
+                return (426, new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["code"] = "E2E_CLIENT_VERSION_REQUIRED",
+                    ["error"] = "当前客户端版本不支持端到端认证，请升级",
+                    ["e2e_min_client_version"] = _options.E2eMinClientVersion,
+                }, null);
+            }
+            var result = _state.SetIdentity(GetStr("device_id"), GetStr("device_secret"), GetStr("identity_pub"), GetStr("alg"));
+            if (result.Status == 200)
+            {
+                // 返回体按契约不含 changed 内部字段
+                result.Body.Remove("changed");
+            }
+            return (result.Status, result.Body, null);
+        }
+        if (method == "GET" && path == "/api/device/identity")
+        {
+            string? deviceId = null;
+            int q = rawTarget.IndexOf('?');
+            if (q >= 0)
+            {
+                foreach (string pair in rawTarget[(q + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int eq = pair.IndexOf('=');
+                    if (eq > 0 && pair[..eq] == "device_id")
+                    {
+                        deviceId = Uri.UnescapeDataString(pair[(eq + 1)..]);
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(deviceId) || deviceId.Length != 9 || !deviceId.All(char.IsDigit))
+            {
+                return (400, new Dictionary<string, object?> { ["ok"] = false, ["error"] = "需要 9 位 device_id" }, null);
+            }
+            var (exists, pub) = _state.GetIdentity(deviceId);
+            if (!exists)
+            {
+                return (200, new Dictionary<string, object?> { ["ok"] = false, ["error"] = "设备不存在" }, null);
+            }
+            return (200, new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["device_id"] = deviceId,
+                ["identity_pub"] = pub,
+            }, null);
+        }
 
         if (method == "POST" && path == "/api/register")
         {
@@ -636,7 +893,12 @@ internal sealed class MockAuthServer : IAsyncDisposable
             }
             if (_state.VerifyDevice(deviceId, secret, out string? owner))
             {
-                return (200, new Dictionary<string, object?> { ["ok"] = true, ["owner"] = owner }, null);
+                return (200, new Dictionary<string, object?>
+                {
+                    ["ok"] = true,
+                    ["owner"] = owner,
+                    ["identity_pub"] = _state.GetIdentityPub(deviceId),
+                }, null);
             }
             return (200, new Dictionary<string, object?> { ["ok"] = false, ["error"] = "设备不存在" }, null);
         }
@@ -678,24 +940,47 @@ internal sealed class MockAuthServer : IAsyncDisposable
     }
 }
 
+internal enum MockPunchOfferMode
+{
+    Normal,
+    Legacy,
+    TamperPeerIdentity,
+    Expired,
+    UnknownKeyId,
+    BadSignature,
+    SigningUnavailable,
+    VersionTooOld,
+}
+
+internal sealed class MockPunchOptions
+{
+    public string SigningKeyId { get; init; } = "test-k1";
+    public byte[]? SigningSeed { get; init; }
+}
+
 internal sealed class MockPunchServer : IAsyncDisposable
 {
-    private sealed record DeviceRecord(IPEndPoint EndPoint, long LastSeen);
+    private sealed record DeviceRecord(IPEndPoint EndPoint, long LastSeen, string? ClientVersion, string[] Caps);
 
     private readonly Socket _socket;
     private readonly MockAuthState _auth;
     private readonly HttpClient _http;
     private readonly bool _directFail;
     private readonly bool _asymmetricProbe;
+    private readonly DeviceIdentity _signingIdentity;
+    private readonly string _signingKeyId;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
     private readonly Dictionary<string, DeviceRecord> _devices = new();
 
-    public MockPunchServer(MockAuthState auth, int authPort, IPEndPoint relayEndPoint, bool directFail, bool asymmetricProbe)
+    public MockPunchServer(MockAuthState auth, int authPort, IPEndPoint relayEndPoint, bool directFail, bool asymmetricProbe, MockPunchOptions? options = null)
     {
         _auth = auth;
         _directFail = directFail;
         _asymmetricProbe = asymmetricProbe;
+        options ??= new MockPunchOptions();
+        _signingKeyId = options.SigningKeyId;
+        _signingIdentity = options.SigningSeed is { Length: 32 } seed ? DeviceIdentity.FromSeed(seed) : DeviceIdentity.Create();
         RelayEndPoint = relayEndPoint;
         _http = new HttpClient
         {
@@ -710,6 +995,13 @@ internal sealed class MockPunchServer : IAsyncDisposable
 
     public IPEndPoint EndPoint { get; }
     public IPEndPoint RelayEndPoint { get; }
+    public DeviceIdentity SigningIdentity => _signingIdentity;
+    public string SigningPublicKeyBase64Url => _signingIdentity.PublicKeyBase64Url;
+    public string SigningKeyId => _signingKeyId;
+
+    /// <summary>测试注入：切换下一次 connect 下发的 offer 行为（正常/篡改/过期/未知 key/签名不可用/e2e:false 等）。</summary>
+    public MockPunchOfferMode OfferMode { get; set; } = MockPunchOfferMode.Normal;
+    public bool RejectRegisterVersion { get; set; }
 
     private async Task LoopAsync()
     {
@@ -731,6 +1023,47 @@ internal sealed class MockPunchServer : IAsyncDisposable
             {
             }
         }
+    }
+
+    private static int CompareVersion(string? version, string min)
+    {
+        if (string.IsNullOrEmpty(version))
+        {
+            return -1;
+        }
+        string[] a = version.Split('.');
+        string[] b = min.Split('.');
+        for (int i = 0; i < 3; i++)
+        {
+            int av = i < a.Length && int.TryParse(a[i], out int x) ? x : 0;
+            int bv = i < b.Length && int.TryParse(b[i], out int y) ? y : 0;
+            if (av != bv)
+            {
+                return av < bv ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
+    private static string[] ParseCaps(JsonElement root)
+    {
+        if (root.TryGetProperty("caps", out var capsEl) && capsEl.ValueKind == JsonValueKind.Array)
+        {
+            var list = new List<string>();
+            foreach (var item in capsEl.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    string? v = item.GetString();
+                    if (!string.IsNullOrEmpty(v) && v.Length <= 32)
+                    {
+                        list.Add(v);
+                    }
+                }
+            }
+            return list.ToArray();
+        }
+        return Array.Empty<string>();
     }
 
     private async Task HandleMessageAsync(byte[] data, IPEndPoint source)
@@ -782,17 +1115,33 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     SendJson(new Dictionary<string, object?> { ["type"] = "error", ["error"] = "缺少 device_id/device_secret" }, source);
                     return;
                 }
+                if (RejectRegisterVersion)
+                {
+                    SendJson(new Dictionary<string, object?>
+                    {
+                        ["type"] = "error",
+                        ["code"] = "CLIENT_VERSION_TOO_OLD",
+                        ["error"] = "客户端版本过低，请升级",
+                        ["min_client_version"] = "0.3.0",
+                    }, source);
+                    return;
+                }
                 if (!_auth.VerifyDevice(deviceId, secret, out _))
                 {
                     SendJson(new Dictionary<string, object?> { ["type"] = "error", ["error"] = "设备凭证校验失败" }, source);
                     return;
                 }
-                _devices[deviceId] = new DeviceRecord(source, Environment.TickCount64);
+                string? clientVersion = GetString(root, "client_version");
+                string[] caps = ParseCaps(root);
+                _devices[deviceId] = new DeviceRecord(source, Environment.TickCount64, clientVersion, caps);
                 SendJson(new Dictionary<string, object?>
                 {
                     ["type"] = "registered",
                     ["your_ip"] = source.Address.ToString(),
                     ["your_port"] = source.Port,
+                    ["server_protocol"] = 2,
+                    ["e2e_available"] = true,
+                    ["e2e_min_client_version"] = "0.3.0",
                 }, source);
                 return;
             }
@@ -835,7 +1184,38 @@ internal sealed class MockPunchServer : IAsyncDisposable
                 string session = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
                 IPEndPoint initiatorPeer = _directFail || _asymmetricProbe ? new IPEndPoint(IPAddress.Loopback, 1) : dst.EndPoint;
                 IPEndPoint receiverPeer = _directFail ? new IPEndPoint(IPAddress.Loopback, 1) : source;
-                SendJson(new Dictionary<string, object?>
+
+                MockPunchOfferMode mode = OfferMode;
+                if (mode == MockPunchOfferMode.VersionTooOld)
+                {
+                    SendJson(new Dictionary<string, object?>
+                    {
+                        ["type"] = "error",
+                        ["code"] = "CLIENT_VERSION_TOO_OLD",
+                        ["error"] = "客户端版本过低，请升级",
+                        ["min_client_version"] = "0.3.0",
+                    }, source);
+                    return;
+                }
+                if (mode == MockPunchOfferMode.SigningUnavailable)
+                {
+                    SendJson(new Dictionary<string, object?>
+                    {
+                        ["type"] = "error",
+                        ["code"] = "E2E_SIGNING_UNAVAILABLE",
+                        ["error"] = "端到端认证服务暂不可用",
+                    }, source);
+                    return;
+                }
+
+                string? srcIdentity = _auth.GetIdentityPub(srcId);
+                string? dstIdentity = _auth.GetIdentityPub(dstId);
+                bool e2e = mode != MockPunchOfferMode.Legacy &&
+                           srcIdentity is not null && dstIdentity is not null &&
+                           src.Caps.Contains("e2e", StringComparer.Ordinal) && dst.Caps.Contains("e2e", StringComparer.Ordinal) &&
+                           CompareVersion(src.ClientVersion, "0.3.0") >= 0 && CompareVersion(dst.ClientVersion, "0.3.0") >= 0;
+
+                Dictionary<string, object?> punch = new()
                 {
                     ["type"] = "punch",
                     ["session"] = session,
@@ -845,8 +1225,8 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     ["relay_host"] = RelayEndPoint.Address.ToString(),
                     ["relay_port"] = RelayEndPoint.Port,
                     ["initiator"] = true,
-                }, source);
-                SendJson(new Dictionary<string, object?>
+                };
+                Dictionary<string, object?> incoming = new()
                 {
                     ["type"] = "incoming",
                     ["session"] = session,
@@ -856,10 +1236,89 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     ["relay_host"] = RelayEndPoint.Address.ToString(),
                     ["relay_port"] = RelayEndPoint.Port,
                     ["initiator"] = false,
-                }, dst.EndPoint);
+                };
+                if (!e2e)
+                {
+                    punch["e2e"] = false;
+                    incoming["e2e"] = false;
+                }
+                else
+                {
+                    long expires = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 120_000;
+                    if (mode == MockPunchOfferMode.Expired)
+                    {
+                        expires = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 10 * 60 * 1000;
+                    }
+                    string sigKeyId = mode == MockPunchOfferMode.UnknownKeyId ? "unknown-k9" : _signingKeyId;
+                    SignAndAppendOffer(punch, "punch", session, srcId, dstId, srcIdentity!, dstIdentity!, sameOwner, dstId, dstIdentity!, initiatorPeer, expires, sigKeyId, mode);
+                    SignAndAppendOffer(incoming, "incoming", session, srcId, dstId, srcIdentity!, dstIdentity!, sameOwner, srcId, srcIdentity!, receiverPeer, expires, sigKeyId, mode);
+                }
+                SendJson(punch, source);
+                SendJson(incoming, dst.EndPoint);
                 return;
             }
         }
+    }
+
+    private void SignAndAppendOffer(
+        Dictionary<string, object?> message,
+        string messageType,
+        string session,
+        string initiatorDeviceId,
+        string responderDeviceId,
+        string initiatorIdentity,
+        string responderIdentity,
+        bool sameOwner,
+        string peerDeviceId,
+        string peerIdentity,
+        IPEndPoint peer,
+        long expires,
+        string sigKeyId,
+        MockPunchOfferMode mode)
+    {
+        string peerIp = peer.Address.ToString();
+        int peerPort = peer.Port;
+        var fields = new PunchIdentityFields(
+            messageType,
+            session,
+            initiatorDeviceId,
+            responderDeviceId,
+            initiatorIdentity,
+            responderIdentity,
+            sameOwner,
+            peerDeviceId,
+            peerIdentity,
+            peerIp,
+            peerPort,
+            RelayEndPoint.Address.ToString(),
+            RelayEndPoint.Port,
+            messageType == "punch",
+            E2e: true,
+            expires,
+            PunchIdentityVerifier.SigAlgEd25519,
+            sigKeyId,
+            string.Empty);
+        string canonical = PunchIdentityVerifier.BuildCanonicalString(fields);
+        string signature = _signingIdentity.SignBase64Url(Encoding.UTF8.GetBytes(canonical));
+        if (mode == MockPunchOfferMode.BadSignature)
+        {
+            byte[] sigBytes = Base64Url.Decode(signature);
+            sigBytes[0] ^= 0x01;
+            signature = Base64Url.Encode(sigBytes);
+        }
+        string sentPeerIdentity = peerIdentity;
+        if (mode == MockPunchOfferMode.TamperPeerIdentity)
+        {
+            // 签名后篡改 peer_identity（有效公钥但签名不匹配）
+            sentPeerIdentity = DeviceIdentity.Create().PublicKeyBase64Url;
+        }
+        message["e2e"] = true;
+        message["peer_device_id"] = peerDeviceId;
+        message["peer_identity"] = sentPeerIdentity;
+        message["expires"] = expires;
+        message["sig_alg"] = PunchIdentityVerifier.SigAlgEd25519;
+        message["sig_key_id"] = sigKeyId;
+        message["server_sig"] = signature;
     }
 
     private async Task<(bool Ok, bool AuthUnavailable)> VerifyTicketAsync(string ticket, string targetDeviceId, string requesterDeviceId)

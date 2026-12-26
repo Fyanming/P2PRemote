@@ -1,0 +1,107 @@
+{
+  "description": "P2PRemote Agent 操作本机 API 与信道 4 契约夹具（AGENT_OPERATION_ARCH.md §4/§5）。AgentIT 校验实际响应字段包含 required 列表。",
+  "version": 1,
+  "errorCodes": {
+    "TOKEN_INVALID": 401,
+    "TOKEN_MISSING": 401,
+    "VALIDATION_ERROR": 400,
+    "DEVICE_NOT_ALLOWED": 403,
+    "CROSS_ACCOUNT_NOT_ALLOWED": 403,
+    "AGENT_DISABLED": 403,
+    "ADMIN_REQUEST_DISABLED": 403,
+    "ADMIN_NOT_ALLOWED": 403,
+    "NOT_FOUND": 404,
+    "SESSION_NOT_CONNECTED": 409,
+    "OUTPUT_EVICTED": 410,
+    "RATE_LIMITED": 429,
+    "BUSY": 429,
+    "CONNECT_FAILED": 502,
+    "PEER_AUTH_FAILED": 502,
+    "PEER_E2E_UNAVAILABLE": 502,
+    "INTERNAL_ERROR": 500
+  },
+  "responses": {
+    "health": {
+      "required": ["ok", "version", "protocolVersion", "apiEnabled"]
+    },
+    "devices": {
+      "required": ["ok", "devices"],
+      "itemRequired": ["deviceId", "name", "isCurrentDevice", "presence"]
+    },
+    "session": {
+      "required": ["ok", "sessionId", "deviceId", "state", "reused", "createdAt", "capabilities", "policy"],
+      "capabilitiesRequired": ["exec", "pty", "adminAllowed", "requirePerCommandConfirm", "unattendedAllowed", "maxConcurrentJobs", "maxOutputBytes", "maxTimeoutMs"],
+      "policyRequired": ["agentEnabled", "policyVersion"]
+    },
+    "execAccepted": {
+      "required": ["ok", "jobId", "sessionId", "state", "createdAt"]
+    },
+    "job": {
+      "required": ["ok", "job"],
+      "itemRequired": ["jobId", "sessionId", "deviceId", "state", "exitCode", "startedAt", "finishedAt", "durationMs", "outputBytes", "truncated", "hostAuditId", "confirm", "error"]
+    },
+    "output": {
+      "required": ["ok", "jobId", "chunks", "nextSeq", "eof"],
+      "chunkRequired": ["seq", "stream", "encoding", "offset", "data"]
+    },
+    "audit": {
+      "required": ["ok", "items", "nextCursor"],
+      "itemRequired": ["ts", "event"]
+    },
+    "settings": {
+      "required": ["ok", "settings"],
+      "itemRequired": ["apiEnabled", "listen", "tokenConfigured", "allowedDeviceIds", "maxConcurrentSessions", "defaultTimeoutMs", "maxOutputBytes", "allowAdminRequest"]
+    },
+    "error": {
+      "required": ["ok", "code", "error"]
+    }
+  },
+  "events": {
+    "envelopeRequired": ["type", "eventSeq", "event", "ts", "data"],
+    "types": ["session.state", "session.policy", "job.state", "job.waiting_confirm", "job.output", "job.finished", "job.denied"],
+    "jobOutputRequired": ["seq", "stream", "encoding", "offset", "data"],
+    "jobFinishedRequired": ["state", "startedAt", "finishedAt", "durationMs", "outputBytes", "truncated", "hostAuditId", "policyDecision"],
+    "waitingConfirmRequired": ["confirmId", "riskLevel", "summary", "expiresAt"],
+    "deniedRequired": ["code", "message", "hostAuditId"]
+  },
+  "channel4": {
+    "protocolVersion": 1,
+    "messages": {
+      "agent_hello": ["protocolVersion", "type", "hostId", "os", "shells", "policyVersion", "capabilities", "policy"],
+      "exec_request": ["protocolVersion", "type", "jobId", "shell", "command", "timeoutMs"],
+      "exec_waiting_confirm": ["protocolVersion", "type", "jobId", "confirmId", "riskLevel", "summary", "expiresAt"],
+      "exec_accepted": ["protocolVersion", "type", "jobId", "state"],
+      "exec_output": ["protocolVersion", "type", "jobId", "seq", "stream", "encoding", "offset", "data"],
+      "exec_exit": ["protocolVersion", "type", "jobId", "state", "startedAt", "finishedAt", "durationMs", "outputBytes", "truncated", "hostAuditId", "policyDecision"],
+      "exec_denied": ["protocolVersion", "type", "jobId", "code", "message", "hostAuditId"],
+      "exec_cancel": ["protocolVersion", "type", "jobId"],
+      "job_status_query": ["protocolVersion", "type"],
+      "job_status": ["protocolVersion", "type", "jobId", "state"],
+      "admin_mode_request": ["protocolVersion", "type"],
+      "admin_mode_result": ["protocolVersion", "type", "state"],
+      "agent_error": ["protocolVersion", "type", "code", "message"]
+    }
+  },
+  "examples": {
+    "sessionOpenRequest": { "deviceId": "924018573", "waitMs": 20000 },
+    "execRequest": {
+      "command": "Get-ChildItem -Force",
+      "args": null,
+      "shell": "powershell",
+      "cwd": "C:\\Users\\me",
+      "timeoutMs": 60000,
+      "maxOutputBytes": 1048576,
+      "idempotencyKey": "run-42-step-3",
+      "reason": "列出用户目录"
+    },
+    "auditItem": {
+      "ts": "2026-12-26T08:00:04Z",
+      "event": "confirm_result",
+      "sessionId": "ses_7f3c9a12",
+      "jobId": "job_9a1b2c3d",
+      "deviceId": "924018573",
+      "hostAuditId": "ha_5e6f7a8b",
+      "detail": { "result": "allowed" }
+    }
+  }
+}

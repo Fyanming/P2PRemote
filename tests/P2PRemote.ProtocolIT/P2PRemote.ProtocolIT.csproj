@@ -7,5 +7,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\P2PRemote.Transport\P2PRemote.Transport.csproj" />
     <ProjectReference Include="..\..\src\P2PRemote.Session\P2PRemote.Session.csproj" />
+    <ProjectReference Include="..\..\src\P2PRemote.Crypto\P2PRemote.Crypto.csproj" />
   </ItemGroup>
 </Project>
