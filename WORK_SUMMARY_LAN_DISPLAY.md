@@ -76,10 +76,10 @@ README.md / WORK_SUMMARY_LAN_DISPLAY.md   文档与总结
 
 ### 4.1 构建
 - Linux：App `dotnet build src/P2PRemote.App -c Release -r win-x64` 及各工程 → **0 警告 0 错误**。
-- Windows 服务器（8.163.29.60:22266，.NET SDK 10.0.403）：`dotnet build P2PRemote.sln -c Release` → **0 警告 0 错误**。
+- Windows 服务器（8.163.29.60:22266，.NET SDK 10.0.403）：`dotnet build P2PRemote.sln -c Release` → **0 警告 0 错误**（已 rebase 到并行提交 `0b5bcda` 后重新验证，含并行功能与 LAN/显示控制合并构建）。
 
 ### 4.2 Linux 自测与协议联调
-- `P2PRemote.SelfTest --quick`：15 项全部 PASS，含新增：
+- `P2PRemote.SelfTest --quick`：合并并行提交（剪贴板/文件传输/端口映射）后共 21 项全部 PASS，含新增：
   - Ed25519 RFC 8032 两组长向量 + 篡改签名/消息/公钥拒绝；
   - LAN 单机回环（127.0.0.1/127.0.0.2 同时绑定 UDP 47820）：发现、TOFU、密码准入、ARQ 直连、控制信道收发、广播/组播端点配置、缓存；
   - LAN 被拒（SameAccountOnly 拒绝密码模式）、忙、公钥不一致（未发送凭据/未调用准入）、Off 策略（发现窗口超时）；
@@ -94,7 +94,7 @@ README.md / WORK_SUMMARY_LAN_DISPLAY.md   文档与总结
 
 ### 4.3 Windows 服务器交互桌面（Session 1 / 用户 laofei，临时计划任务执行，测后已清理）
 - `P2PRemote.Client profile`：`network_profile=Public lan_default_enabled=False`（公用网络默认关，符合要求）。
-- `P2PRemote.SelfTest --quick`（Windows）：15 项全部 PASS（含 LAN 回环 UDP 47820 与控制信道显示回执）。
+- `P2PRemote.SelfTest --quick`（Windows，合并并行提交后）：全部 PASS（含 LAN 回环 UDP 47820、控制信道显示回执及并行剪贴板/文件传输/端口映射测试）。
 - `P2PRemote.Client display-test`（DXGI）→ **DISPLAY_TEST PASS**：
   - 输出：Adapter[0] Intel HD Graphics 6000 / `\\.\DISPLAY4` 2560x1600；活动显示设备为 **GameViewer Virtual Display Adapter（虚拟显示，active=True）**；
   - 初始 2560x1600@144 → 临时应用 1920x1080@60（`apply ok=True`，校验一致）→ DXGI 抓屏 1920x1080（frames=5, lumaMean=33.5）；
@@ -106,7 +106,7 @@ README.md / WORK_SUMMARY_LAN_DISPLAY.md   文档与总结
 - 虚拟屏创建阻塞点：服务器未安装 WDK、无签名 IddCx 驱动安装条件；已安装的虚拟适配器中 GameViewer 处于活动状态可直接提供无物理显示器画面，Luminal/RustDeskIddDriver 未激活，未实现驱动专用 IOCTL 创建/激活新虚拟屏；按要求未安装驱动、未重启、未改永久显示设置与服务器服务。
 
 ### 4.4 双机同局域网验证限制
-- 服务器 8.163.29.60（192.168.1.195，WLAN Public）与 32322（192.168.1.182/122，Public）同属 192.168.1.0/24，但两台机器的网络位置均为 **Public**，Windows 防火墙默认拦截入站 UDP 47820。双向临时 UDP 47820 探针（32322→服务器、服务器→32322）均未收到报文；按要求**未修改防火墙/网络位置**，因此双机 LAN 发现/直连无法实测。已用服务器单机（127.0.0.1/127.0.0.2 同时绑定 UDP 47820）和 Linux 双进程回环完成协议/鉴权/ARQ 验证；真实跨机广播/组播发现与防火墙规则需在两台机器均设为专用网络并运行 `scripts/windows/install-lan-firewall.ps1` 后复测。
+- 服务器 8.163.29.60（192.168.1.195，WLAN Public）与 32322（192.168.1.182/122，Public）同属 192.168.1.0/24，但两台机器的网络位置均为 **Public**，Windows 防火墙默认拦截入站 UDP 47820。双向临时 UDP 47820 探针（32322→服务器、服务器→32322）均未收到报文；按要求**未修改防火墙/网络位置**，因此双机 LAN 发现/直连无法实测。32322 仅通过 SSH Session 0 后台运行临时 PowerShell UDP 探针（无窗口、无输入注入、无抓屏、无显示设置改动，测试脚本已删除），未影响用户操作。已用服务器单机（127.0.0.1/127.0.0.2 同时绑定 UDP 47820）和 Linux 双进程回环完成协议/鉴权/ARQ 验证；真实跨机广播/组播发现与防火墙规则需在两台机器均设为专用网络并运行 `scripts/windows/install-lan-firewall.ps1` 后复测。
 
 ## 5. 已知问题与后续
 

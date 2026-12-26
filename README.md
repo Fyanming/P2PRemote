@@ -508,7 +508,7 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 
 - **LAN Direct**：`UnifiedUdpTransport` 单 UDP socket 统一 Punch 注册/心跳/探测、LAN 发现（UDP 47820 广播 + 组播 239.255.42.99 TTL=1）、直连 ARQ 与中继数据；`lan.query/lan.reply/lan.connect/lan.accept/lan.reject`，发现窗口 800ms、建链 1200ms、缓存 10 分钟；选路 **LAN Direct > WAN Direct > Relay**，被拒/忙/公钥不一致不回退。Ed25519 公钥 TOFU/服务端值校验后再发 token/密码；准入 Off / SameAccountOnly / SameAccountAndDeviceCode；专用网络默认开、公用网络默认关；`scripts/windows/install-lan-firewall.ps1` 仅专用网络放行 UDP 47820。
 - **显示控制**：控制信道 `display.request/display.result` 回执；被控端临时分辨率（`CDS_FULLSCREEN`，不写注册表，会话结束自动恢复）、`SC_MONITORPOWER` 关闭/点亮显示器（会话结束自动点亮）、虚拟显示适配器/活动输出检测（服务器活动输出为 GameViewer 虚拟显示；新建/激活 IddCx 虚拟屏为明确阻塞点，未伪称完成）、GDI 桌面抓屏回退；缩放按设计基线在控制端本机即时生效。
-- **验证**：Linux SelfTest 15 项全过、ProtocolIT cross-account 27 项全过、单 socket 中继回退双进程 PASS、双进程 LAN（密码 / 同账号 token）`path=lan` PASS；Windows 服务器（8.163.29.60:22266）完整解决方案 0 警告 0 错误、SelfTest 15/15、`display-test`（DXGI 与 GDI）PASS（2560x1600@144 ↔ 1920x1080@60 临时切换/恢复，关闭显示器后捕获重建并继续出帧）、App `--smoke-test` PASS。双机 LAN 因两台机器均为 Public 网络配置且禁止改防火墙，未实测；详见总结。
+- **验证**：Linux SelfTest（合并并行剪贴板/文件传输/端口映射后 21 项）全过、ProtocolIT cross-account 27 项全过、单 socket 中继回退双进程 PASS、双进程 LAN（密码 / 同账号 token）`path=lan` PASS；Windows 服务器（8.163.29.60:22266）完整解决方案 0 警告 0 错误、SelfTest（合并后）全过、`display-test`（DXGI 与 GDI）PASS（2560x1600@144 ↔ 1920x1080@60 临时切换/恢复，关闭显示器后捕获重建并继续出帧）、App `--smoke-test` PASS。双机 LAN 因两台机器均为 Public 网络配置且禁止改防火墙，未实测；详见总结。
 
 ## 5. 已知限制 / 后续阶段
 
