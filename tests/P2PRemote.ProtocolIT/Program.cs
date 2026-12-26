@@ -34,6 +34,7 @@ internal static class Program
                 "cross-account" => await RunCrossAccountAsync(options),
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
+                "agent-e2e" => await AgentE2E.RunAsync(),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
             };
         }
@@ -64,6 +65,10 @@ internal static class Program
                   跨账号“设备码+密码”全流程：Auth 设置/更新密码、authorize 取票、失败锁定 429、
                   Punch 跨账号无票/错票/绑定不匹配/重放拒绝与有效票据下发、同账号免密、ConnectionNegotiator 端到端。
                   不传端点时自动启动进程内本地协议桩（含票据过期后自动重取重试场景）；传入三个端点时跑公网/远端联调。
+
+              ProtocolIT agent-e2e
+                  本地协议桩 + HostAgent 全链路联调：同账号免密 / 跨账号设备码+密码票据 /
+                  Ask 接受与拒绝 / Off / LAN 同账号 token，以及视频/剪贴板/文件/端口映射/输入/显示控制。
 
               ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40]
                   被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ ARQ 收发校验。

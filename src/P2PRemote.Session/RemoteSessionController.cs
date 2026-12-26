@@ -77,6 +77,10 @@ public sealed class RemoteSessionController : IAsyncDisposable
                             hello = msg;
                             break;
                         }
+                        if (msg.Type == ControlMessageTypes.Error)
+                        {
+                            throw new InvalidOperationException(msg.Message ?? "被控端拒绝连接");
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (!runCts.IsCancellationRequested)

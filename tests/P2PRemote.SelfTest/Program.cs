@@ -51,6 +51,8 @@ internal static class Program
         await Run("LAN 被拒/忙/公钥不一致/策略 Off 不回退", TestLanRejections);
         await Run("LAN 发现缓存 10 分钟", TestLanCacheTtl);
         await Run("控制信道显示控制请求/回执/临时模式恢复", TestDisplayControlSession);
+        await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
+        await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
 
         Console.WriteLine();
         if (_failed == 0)

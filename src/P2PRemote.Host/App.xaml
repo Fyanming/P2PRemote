@@ -1,0 +1,12 @@
+<Application x:Class="P2PRemote.Host.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:P2PRemote.Host"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <local:HostBoolToVisibilityConverter x:Key="BoolToVis"/>
+        <local:HostBoolToVisibilityConverter x:Key="InvBoolToVis" Invert="True"/>
+        <local:HostNumberEqualsConverter x:Key="NumberEquals"/>
+        <local:HostNullOrEmptyToVisibilityConverter x:Key="NullOrEmptyToVis"/>
+    </Application.Resources>
+</Application>

@@ -76,6 +76,18 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     /// <summary>最近一次连接/接受时服务端下发的同账号标记（同账号免密=true，跨账号授权=false），未知为 null。</summary>
     public bool? LastSameOwner { get; private set; }
 
+    /// <summary>最近一次成功建立连接的实际路径：lan / direct / relay。</summary>
+    public string? LastPath { get; private set; }
+
+    /// <summary>最近一次连接的认证方式：LAN 为 token/password；WAN 为 same_owner/ticket。</summary>
+    public string? LastAuthMode { get; private set; }
+
+    /// <summary>LAN 直连时已知的控制端设备码；WAN 打洞协议不下发该字段，保持 null。</summary>
+    public string? LastControllerDeviceId { get; private set; }
+
+    /// <summary>最近一次连接的对端端点（LAN 直连地址或打洞对端地址）；中继回退时仍为对端端点（如有）。</summary>
+    public IPEndPoint? LastPeerEndPoint { get; private set; }
+
     public ConnectionNegotiator(
         ServerEndpoints? endpoints = null,
         TransportOptions? transportOptions = null,
@@ -105,6 +117,11 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         string? connectionPassword,
         CancellationToken ct = default)
     {
+        LastPath = null;
+        LastAuthMode = null;
+        LastControllerDeviceId = null;
+        LastPeerEndPoint = null;
+        LastSameOwner = null;
         var transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, isHost: false, out bool lanActive));
         bool handedOff = false;
         try
@@ -124,6 +141,10 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                         ArqConnection? lanConnection = await lanClient.ConnectAsync(peer, connectionPassword, _transportOptions, ct).ConfigureAwait(false);
                         if (lanConnection is not null)
                         {
+                            LastPath = "lan";
+                            LastAuthMode = string.IsNullOrEmpty(connectionPassword) ? LanConstants.AuthToken : LanConstants.AuthPassword;
+                            LastSameOwner = string.IsNullOrEmpty(connectionPassword);
+                            LastPeerEndPoint = peer.EndPoint;
                             handedOff = true;
                             return lanConnection;
                         }
@@ -292,10 +313,22 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private static bool IsAuthServiceUnavailable(PunchException ex) =>
         ex.ServerError.Contains(AuthServiceUnavailableError, StringComparison.Ordinal);
 
-    /// <summary>作为被控设备等待远端发起（LAN 发现/连接优先，同时监听 Punch incoming）。</summary>
-    public async Task<ArqConnection> AcceptAsync(string deviceId, string deviceSecret, CancellationToken ct = default)
+    /// <summary>
+    /// 作为被控设备等待远端发起（LAN 发现/连接优先，同时监听 Punch incoming）。
+    /// punchWaitTimeout 为空时沿用默认 20 秒；常驻被控端可传较长/无限等待，保持同一 UDP socket 与 LAN 监听不中断。
+    /// </summary>
+    public async Task<ArqConnection> AcceptAsync(
+        string deviceId,
+        string deviceSecret,
+        CancellationToken ct = default,
+        TimeSpan? punchWaitTimeout = null)
     {
         _hostBusy = false;
+        LastPath = null;
+        LastAuthMode = null;
+        LastControllerDeviceId = null;
+        LastPeerEndPoint = null;
+        LastSameOwner = null;
         var transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, isHost: true, out bool lanActive));
         bool handedOff = false;
         try
@@ -316,7 +349,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                     lanTask = Task.Run(() => listener.WaitForConnectionAsync(raceCts.Token), CancellationToken.None);
                 }
                 // LAN 监听不依赖 Punch 注册成功（离线局域网/服务端不可达时仍可直连）。
-                Task<PunchOffer> punchTask = RegisterAndWaitPunchAsync(punch, deviceId, raceCts.Token);
+                Task<PunchOffer> punchTask = RegisterAndWaitPunchAsync(punch, deviceId, punchWaitTimeout ?? TimeSpan.FromSeconds(20), raceCts.Token);
 
                 if (lanTask is not null)
                 {
@@ -339,6 +372,11 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                             try
                             {
                                 ArqConnection lanConn = await AcceptLanArqAsync(transport, las, ct).ConfigureAwait(false);
+                                LastPath = "lan";
+                                LastAuthMode = las.AuthMode;
+                                LastControllerDeviceId = las.ControllerDeviceId;
+                                LastPeerEndPoint = las.PeerEndPoint;
+                                LastSameOwner = las.AuthMode == LanConstants.AuthToken;
                                 handedOff = true;
                                 return lanConn;
                             }
@@ -386,11 +424,11 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         }
     }
 
-    private async Task<PunchOffer> RegisterAndWaitPunchAsync(PunchClient punch, string deviceId, CancellationToken ct)
+    private async Task<PunchOffer> RegisterAndWaitPunchAsync(PunchClient punch, string deviceId, TimeSpan waitTimeout, CancellationToken ct)
     {
         var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
         _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
-        return await punch.WaitPunchAsync(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        return await punch.WaitPunchAsync(waitTimeout, ct).ConfigureAwait(false);
     }
 
     private async Task<ArqConnection> AcceptLanArqAsync(UnifiedUdpTransport transport, LanAcceptResult accepted, CancellationToken ct)
@@ -428,6 +466,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         Action markHandedOff)
     {
         LastSameOwner = offer.SameOwner;
+        LastAuthMode = offer.SameOwner ? "same_owner" : "ticket";
+        LastControllerDeviceId = null;
+        LastPeerEndPoint = offer.PeerEndPoint;
         if (offer.Direct && offer.PeerEndPoint is not null)
         {
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");
@@ -453,6 +494,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                     }
                     directLink.TakeTransportOwnership();
                     markHandedOff();
+                    LastPath = "direct";
                     _log?.Invoke("[negotiate] 打洞成功，建立直连 ARQ");
                     return direct;
                 }
@@ -494,6 +536,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 : await ArqConnection.AcceptAsync(relay, _transportOptions, ct).ConfigureAwait(false);
             relayInner.TakeTransportOwnership();
             markHandedOff();
+            LastPath = "relay";
             return relayConn;
         }
         catch

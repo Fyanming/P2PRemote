@@ -3,6 +3,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>P2PRemote.Media.Windows</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseWPF>true</UseWPF>
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
   <ItemGroup>
