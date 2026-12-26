@@ -305,6 +305,21 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
     }
 
+    /// <summary>P1-08：会话中下发帧率上限（控制信道 video.params），由被控端按路径上限生效并回 video.policy。</summary>
+    public async Task SetVideoFpsAsync(int fps, CancellationToken ct = default)
+    {
+        if (_runCts is null)
+        {
+            return;
+        }
+        RequestedFps = fps;
+        await _control.SendAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.SetVideoParams,
+            Fps = fps,
+        }, ct).ConfigureAwait(false);
+    }
+
     public Task<ControlMessage> SetDisplayModeAsync(int width, int height, int? refreshHz = null, CancellationToken ct = default) =>
         SendDisplayRequestAsync(DisplayActions.SetMode, width: width, height: height, refreshHz: refreshHz, ct: ct);
 

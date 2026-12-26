@@ -27,6 +27,8 @@ public sealed class HostAgentOptions
     public TimeSpan AcceptRetryDelay { get; init; } = TimeSpan.FromSeconds(2);
     /// <summary>等待打洞 incoming 的超时；常驻 Host 使用长等待以保持同一 UDP socket / LAN 监听不中断。</summary>
     public TimeSpan PunchWaitTimeout { get; init; } = TimeSpan.FromDays(1);
+    /// <summary>P1-02：允许并发服务的会话数上限（默认 4）。</summary>
+    public int MaxConcurrentSessions { get; init; } = 4;
     public LanTrustStore? LanTrustStore { get; init; }
     public LanPeerCache? LanPeerCache { get; init; }
     public string? LanIdentityPath { get; init; }
@@ -53,12 +55,16 @@ public sealed class HostAgent : IAsyncDisposable
     private HostSessionInfo? _currentSession;
     private CancellationTokenSource? _listenerCts;
     private CancellationTokenSource? _currentSessionCts;
+    private readonly List<CancellationTokenSource> _sessionCtsList = new();
+    private readonly SemaphoreSlim _sessionGate;
+    private readonly SemaphoreSlim _approvalGate = new(1, 1);
     private HostSessionRunResult? _lastSession;
     private string? _lastError;
     private string? _lastPath;
     private int _sessionsServed;
     private bool _clipboardAvailable;
     private bool _inputAvailable;
+    private int _activeSessions;
     private int _started;
     private int _disposed;
 
@@ -72,6 +78,7 @@ public sealed class HostAgent : IAsyncDisposable
         _trust = options.LanTrustStore ?? new LanTrustStore(options.ConfigStore.LanTrustPath);
         _cache = options.LanPeerCache ?? new LanPeerCache();
         _inputAvailable = options.InputInjector?.IsAvailable == true;
+        _sessionGate = new SemaphoreSlim(Math.Max(1, options.MaxConcurrentSessions), Math.Max(1, options.MaxConcurrentSessions));
     }
 
     public HostRuntimeInfo Status
@@ -130,17 +137,20 @@ public sealed class HostAgent : IAsyncDisposable
 
     public void DisconnectCurrentSession()
     {
-        CancellationTokenSource? cts;
+        CancellationTokenSource[] ctsList;
         lock (_gate)
         {
-            cts = _currentSessionCts;
+            ctsList = _sessionCtsList.ToArray();
         }
-        try
+        foreach (CancellationTokenSource cts in ctsList)
         {
-            cts?.Cancel();
-        }
-        catch
-        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -188,209 +198,151 @@ public sealed class HostAgent : IAsyncDisposable
                     _listenerCts = listenerCts;
                     _listening = true;
                     _lastError = null;
-                    _currentSession = null;
                 }
                 PublishStatus();
                 _log?.Invoke($"[host] 开始监听：设备={cfg.DeviceId} 策略={HostPolicyNames.ToWire(cfg.AccessPolicyValue)} LAN={cfg.LanMode} 服务端={_endpoints.PunchHost}:{_endpoints.PunchPort}");
 
-                ArqConnection? conn = null;
-                IVideoCapture? capture = null;
-                IVideoEncoder? encoder = null;
-                IHostDisplayController? display = null;
-                IDisposable? ownedInjector = null;
                 try
                 {
-                    string? pathFromLog = null;
-                    Action<string> log = msg =>
-                    {
-                        if (msg.Contains("LAN 直连成功", StringComparison.Ordinal))
-                        {
-                            pathFromLog = "lan";
-                        }
-                        else if (msg.Contains("打洞成功", StringComparison.Ordinal))
-                        {
-                            pathFromLog = "direct";
-                        }
-                        else if (msg.Contains("中继", StringComparison.Ordinal))
-                        {
-                            pathFromLog = "relay";
-                        }
-                        _log?.Invoke(msg);
-                    };
-
                     LanDirectOptions? lanOptions = BuildLanOptions(cfg);
-                    await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lan: lanOptions);
-                    NegotiatedConnection negotiated = await negotiator.AcceptWithOfferAsync(cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
-                    conn = negotiated.Connection;
-                    PunchOffer offer = negotiated.Offer;
-                    string path = negotiator.LastPath ?? negotiated.Path ?? pathFromLog ?? "unknown";
-                    string controllerDeviceId = negotiator.LastControllerDeviceId
-                        ?? (string.Equals(offer.PeerDeviceId, cfg.DeviceId, StringComparison.Ordinal) ? string.Empty : offer.PeerDeviceId ?? string.Empty);
-                    var info = new HostSessionInfo
+                    bool lanExclusive = lanOptions is not null;
+                    while (!listenerCts.IsCancellationRequested)
                     {
-                        ControllerDeviceId = controllerDeviceId,
-                        PeerEndPoint = negotiator.LastPeerEndPoint?.ToString(),
-                        Path = path,
-                        AuthMode = negotiator.LastAuthMode ?? string.Empty,
-                        SameAccount = negotiator.LastSameOwner ?? offer.SameOwner,
-                        E2e = offer.E2e,
-                        PeerIdentity = offer.PeerIdentity,
-                        ConnectionSessionId = "ses_host_" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
-                        StartedAt = DateTimeOffset.UtcNow,
-                    };
-                    lock (_gate)
-                    {
-                        _listening = false;
-                        _lastPath = path;
-                        _currentSession = info;
-                    }
-                    PublishStatus();
-                    _log?.Invoke($"[host] 收到入站连接：路径={path} 认证={info.AuthMode} 同账号={info.SameAccount} 控制端={(string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知(WAN)" : info.ControllerDeviceId)} 对端={info.PeerEndPoint ?? "未知"}");
-
-                    HostConfig sessionCfg = CurrentConfig;
-                    bool approved = await ApproveAsync(sessionCfg, info, listenerCts.Token).ConfigureAwait(false);
-                    if (!approved)
-                    {
-                        _log?.Invoke("[host] 已拒绝入站会话（策略 Off/Ask 拒绝或确认超时）");
-                        await SendErrorAsync(conn, "被控端拒绝连接").ConfigureAwait(false);
-                        await conn.DisposeAsync().ConfigureAwait(false);
-                        conn = null;
-                        lock (_gate)
+                        // LAN 监听使用固定 UDP 端口（单 socket 绑定）：存在活跃会话时等待其结束再重新绑定，
+                        // 避免新监听 socket 与活跃会话争抢同一端口导致 ARQ 丢包；WAN（LAN=off）路径保持并发 accept。
+                        if (lanExclusive && Volatile.Read(ref _activeSessions) > 0)
                         {
-                            _currentSession = null;
+                            while (Volatile.Read(ref _activeSessions) > 0 && !listenerCts.IsCancellationRequested)
+                            {
+                                await Task.Delay(50, listenerCts.Token).ConfigureAwait(false);
+                            }
                         }
-                        PublishStatus();
-                        continue;
-                    }
+                        ArqConnection? conn = null;
+                        HostSessionInfo? info = null;
+                        try
+                        {
+                            string? pathFromLog = null;
+                            Action<string> log = msg =>
+                            {
+                                if (msg.Contains("LAN 直连成功", StringComparison.Ordinal))
+                                {
+                                    pathFromLog = "lan";
+                                }
+                                else if (msg.Contains("打洞成功", StringComparison.Ordinal))
+                                {
+                                    pathFromLog = "direct";
+                                }
+                                else if (msg.Contains("中继", StringComparison.Ordinal))
+                                {
+                                    pathFromLog = "relay";
+                                }
+                                _log?.Invoke(msg);
+                            };
 
-                    IHostMediaFactory media = _options.Media
-                        ?? throw new InvalidOperationException("未配置媒体工厂（Windows 需 WindowsHostMediaFactory）");
-                    capture = media.CreateCapture(BuildPipeline(sessionCfg, 0, 0), out string? captureFallback);
-                    _log?.Invoke($"[host] 抓屏源: {capture.Name} 格式={capture.Format}" + (captureFallback is null ? string.Empty : $"（DXGI 回退原因: {captureFallback}）"));
-                    encoder = media.CreateEncoder(BuildPipeline(sessionCfg, capture.Format.Width, capture.Format.Height), capture, _log);
-                    _log?.Invoke($"[host] 编码器: {encoder.Name} 硬件={encoder.IsHardware} 回退={encoder.FallbackReason ?? "无"}");
-                    display = sessionCfg.DisplayControlEnabled ? media.CreateDisplayController(capture) : null;
-                    IHostClipboardBridge? clipboardBridge = media.CreateClipboardBridge();
-                    IInputInjector? createdInjector = _options.InputInjector is null ? media.CreateInputInjector() : null;
-                    ownedInjector = createdInjector;
-                    IInputInjector injector = _options.InputInjector ?? createdInjector ?? new UnavailableInputInjector();
-                    _log?.Invoke($"[host] 输入注入: {injector.Name} 可用={injector.IsAvailable} 原因={injector.UnavailableReason ?? "无"}");
-                    lock (_gate)
-                    {
-                        _clipboardAvailable = clipboardBridge is not null;
-                        _inputAvailable = injector.IsAvailable;
+                            await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lan: lanOptions);
+                            NegotiatedConnection negotiated = await negotiator.AcceptWithOfferAsync(cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
+                            conn = negotiated.Connection;
+                            PunchOffer offer = negotiated.Offer;
+                            string path = negotiator.LastPath ?? negotiated.Path ?? pathFromLog ?? "unknown";
+                            string controllerDeviceId = negotiator.LastControllerDeviceId
+                                ?? (string.Equals(offer.PeerDeviceId, cfg.DeviceId, StringComparison.Ordinal) ? string.Empty : offer.PeerDeviceId ?? string.Empty);
+                            info = new HostSessionInfo
+                            {
+                                ControllerDeviceId = controllerDeviceId,
+                                PeerEndPoint = negotiator.LastPeerEndPoint?.ToString(),
+                                Path = path,
+                                AuthMode = negotiator.LastAuthMode ?? string.Empty,
+                                SameAccount = negotiator.LastSameOwner ?? offer.SameOwner,
+                                E2e = offer.E2e,
+                                PeerIdentity = offer.PeerIdentity,
+                                ConnectionSessionId = "ses_host_" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
+                                StartedAt = DateTimeOffset.UtcNow,
+                            };
+                            // P1-02：accept 不等待会话结束；会话独立任务并发运行，持续保持监听/注册，支持多会话与断线重连
+                            await _sessionGate.WaitAsync(listenerCts.Token).ConfigureAwait(false);
+                            ArqConnection sessionConn = conn;
+                            conn = null;
+                            HostSessionInfo sessionInfo = info;
+                            info = null;
+                            // P1-02：会话使用接入时的最新配置（监听常驻期间策略/超时/管理员开关可能已变更）
+                            HostConfig sessionCfg = CurrentConfig;
+                            Interlocked.Increment(ref _activeSessions);
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await RunSessionAsync(sessionConn, sessionInfo, sessionCfg, token).ConfigureAwait(false);
+                                }
+                                finally
+                                {
+                                    Interlocked.Decrement(ref _activeSessions);
+                                    _sessionGate.Release();
+                                }
+                            }, CancellationToken.None);
+                        }
+                        catch (OperationCanceledException) when (listenerCts.IsCancellationRequested && !token.IsCancellationRequested)
+                        {
+                            _log?.Invoke("[host] 监听被配置变更或重启请求中止");
+                            if (conn is not null)
+                            {
+                                try
+                                {
+                                    await conn.DisposeAsync().ConfigureAwait(false);
+                                }
+                                catch
+                                {
+                                }
+                            }
+                            break;
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            if (conn is not null)
+                            {
+                                try
+                                {
+                                    await conn.DisposeAsync().ConfigureAwait(false);
+                                }
+                                catch
+                                {
+                                }
+                            }
+                            break;
+                        }
+                        catch (TimeoutException ex)
+                        {
+                            _log?.Invoke($"[host] 等待入站连接超时，重新注册: {ex.Message}");
+                            lock (_gate)
+                            {
+                                _lastError = ex.Message;
+                            }
+                        }
+                        catch (PunchException ex)
+                        {
+                            _log?.Invoke($"[host] 打洞注册/等待失败: {ex.Message}");
+                            lock (_gate)
+                            {
+                                _lastError = ex.Message;
+                            }
+                            await DelayAsync(_options.AcceptRetryDelay, listenerCts.Token).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            _log?.Invoke($"[host] 监听异常: {ex.GetType().Name}: {ex.Message}");
+                            lock (_gate)
+                            {
+                                _lastError = ex.Message;
+                            }
+                            await DelayAsync(_options.AcceptRetryDelay, listenerCts.Token).ConfigureAwait(false);
+                        }
                     }
-
-                    HostSessionOptions sessionOptions = BuildSessionOptions(sessionCfg, info, capture, encoder, display, clipboardBridge, injector, media);
-                    using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    lock (_gate)
-                    {
-                        _currentSessionCts = sessionCts;
-                    }
-                    PublishStatus();
-                    await using var runner = new HostSessionRunner(conn, sessionOptions);
-                    HostSessionRunResult result = await runner.RunAsync(sessionCts.Token).ConfigureAwait(false);
-                    lock (_gate)
-                    {
-                        _lastSession = result;
-                        _sessionsServed++;
-                        _lastError = null;
-                    }
-                    _log?.Invoke($"[host] 会话结束：采集={result.Video.FramesCaptured} 编码={result.Video.FramesEncoded} 关键帧={result.Video.KeyFrames} fps={result.Video.Fps:F1} 码率={result.Video.BitrateMbps:F2}Mbps 输入收到={result.InputEventsReceived} 输入注入={result.InputEventsInjected}");
-                }
-                catch (OperationCanceledException) when (listenerCts.IsCancellationRequested && !token.IsCancellationRequested)
-                {
-                    _log?.Invoke("[host] 监听/会话已被配置变更或断开请求中止");
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    break;
-                }
-                catch (TimeoutException ex)
-                {
-                    _log?.Invoke($"[host] 等待入站连接超时，重新注册: {ex.Message}");
-                    lock (_gate)
-                    {
-                        _lastError = ex.Message;
-                    }
-                }
-                catch (PunchException ex)
-                {
-                    _log?.Invoke($"[host] 打洞注册/等待失败: {ex.Message}");
-                    lock (_gate)
-                    {
-                        _lastError = ex.Message;
-                    }
-                    await DelayAsync(_options.AcceptRetryDelay, token).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    _log?.Invoke($"[host] 监听/会话异常: {ex.GetType().Name}: {ex.Message}");
-                    lock (_gate)
-                    {
-                        _lastError = ex.Message;
-                    }
-                    await DelayAsync(_options.AcceptRetryDelay, token).ConfigureAwait(false);
                 }
                 finally
                 {
                     lock (_gate)
                     {
                         _listening = false;
-                        _currentSession = null;
-                        _currentSessionCts = null;
                         _listenerCts = null;
-                    }
-                    if (conn is not null)
-                    {
-                        try
-                        {
-                            await conn.DisposeAsync().ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                        }
-                    }
-                    if (encoder is not null)
-                    {
-                        try
-                        {
-                            await encoder.DisposeAsync().ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                        }
-                    }
-                    if (capture is not null)
-                    {
-                        try
-                        {
-                            await capture.DisposeAsync().ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                        }
-                    }
-                    if (display is not null)
-                    {
-                        try
-                        {
-                            await display.DisposeAsync().ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                        }
-                    }
-                    if (ownedInjector is not null)
-                    {
-                        try
-                        {
-                            ownedInjector.Dispose();
-                        }
-                        catch
-                        {
-                        }
-                        ownedInjector = null;
                     }
                     PublishStatus();
                 }
@@ -403,7 +355,164 @@ public sealed class HostAgent : IAsyncDisposable
                 _listening = false;
                 _currentSession = null;
                 _listenerCts = null;
-                _currentSessionCts = null;
+            }
+            PublishStatus();
+        }
+    }
+
+    private async Task RunSessionAsync(
+        ArqConnection conn,
+        HostSessionInfo info,
+        HostConfig sessionCfg,
+        CancellationToken sessionToken)
+    {
+        IVideoCapture? capture = null;
+        IVideoEncoder? encoder = null;
+        IHostDisplayController? display = null;
+        IDisposable? ownedInjector = null;
+        CancellationTokenSource? sessionCts = null;
+        try
+        {
+            lock (_gate)
+            {
+                _currentSession = info;
+                _lastPath = info.Path;
+            }
+            PublishStatus();
+            _log?.Invoke($"[host] 收到入站连接：路径={info.Path} 认证={info.AuthMode} 同账号={info.SameAccount} 控制端={(string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知(WAN)" : info.ControllerDeviceId)} 对端={info.PeerEndPoint ?? "未知"}");
+
+            bool approved = await ApproveSerializedAsync(sessionCfg, info, sessionToken).ConfigureAwait(false);
+            if (!approved)
+            {
+                _log?.Invoke("[host] 已拒绝入站会话（策略 Off/Ask 拒绝或确认超时）");
+                await SendErrorAsync(conn, "被控端拒绝连接").ConfigureAwait(false);
+                return;
+            }
+
+            IHostMediaFactory media = _options.Media
+                ?? throw new InvalidOperationException("未配置媒体工厂（Windows 需 WindowsHostMediaFactory）");
+            string? captureFallback = null;
+            try
+            {
+                capture = media.CreateCapture(BuildPipeline(sessionCfg, 0, 0), out captureFallback);
+                _log?.Invoke($"[host] 抓屏源: {capture.Name} 格式={capture.Format}" + (captureFallback is null ? string.Empty : $"（DXGI 回退原因: {captureFallback}）"));
+                encoder = media.CreateEncoder(BuildPipeline(sessionCfg, capture.Format.Width, capture.Format.Height), capture, _log);
+                _log?.Invoke($"[host] 编码器: {encoder.Name} 硬件={encoder.IsHardware} 回退={encoder.FallbackReason ?? "无"}");
+                display = sessionCfg.DisplayControlEnabled ? media.CreateDisplayController(capture) : null;
+            }
+            catch (Exception ex) when (_options.Channel4Handler is not null)
+            {
+                // P0-02：媒体不可用（如无显示的 Session 0/无 DXGI）不应阻断 Agent-only（信道 4）会话
+                _log?.Invoke($"[host] 媒体初始化失败（Agent-only 会话继续；视频请求将失败）: {ex.Message}");
+                capture ??= new UnavailableVideoCapture(ex.Message);
+                encoder ??= new UnavailableVideoEncoder(ex.Message);
+                display = null;
+            }
+            IHostClipboardBridge? clipboardBridge = media.CreateClipboardBridge();
+            IInputInjector? createdInjector = _options.InputInjector is null ? media.CreateInputInjector() : null;
+            ownedInjector = createdInjector;
+            IInputInjector injector = _options.InputInjector ?? createdInjector ?? new UnavailableInputInjector();
+            _log?.Invoke($"[host] 输入注入: {injector.Name} 可用={injector.IsAvailable} 原因={injector.UnavailableReason ?? "无"}");
+            lock (_gate)
+            {
+                _clipboardAvailable = clipboardBridge is not null;
+                _inputAvailable = injector.IsAvailable;
+            }
+
+            HostSessionOptions sessionOptions = BuildSessionOptions(sessionCfg, info, capture, encoder, display, clipboardBridge, injector, media);
+            sessionCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            lock (_gate)
+            {
+                _currentSessionCts = sessionCts;
+                _sessionCtsList.Add(sessionCts);
+            }
+            PublishStatus();
+            await using var runner = new HostSessionRunner(conn, sessionOptions);
+            HostSessionRunResult result = await runner.RunAsync(sessionCts.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _lastSession = result;
+                _sessionsServed++;
+                _lastError = null;
+            }
+            _log?.Invoke($"[host] 会话结束：采集={result.Video.FramesCaptured} 编码={result.Video.FramesEncoded} 关键帧={result.Video.KeyFrames} fps={result.Video.Fps:F1} 码率={result.Video.BitrateMbps:F2}Mbps 输入收到={result.InputEventsReceived} 输入注入={result.InputEventsInjected}");
+        }
+        catch (OperationCanceledException) when (sessionToken.IsCancellationRequested)
+        {
+            _log?.Invoke("[host] 会话已被配置变更或断开请求中止");
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 会话异常: {ex.GetType().Name}: {ex.Message}");
+            lock (_gate)
+            {
+                _lastError = ex.Message;
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_currentSession, info))
+                {
+                    _currentSession = null;
+                }
+                if (sessionCts is not null)
+                {
+                    _sessionCtsList.Remove(sessionCts);
+                    if (ReferenceEquals(_currentSessionCts, sessionCts))
+                    {
+                        _currentSessionCts = null;
+                    }
+                    sessionCts.Dispose();
+                }
+            }
+            if (encoder is not null)
+            {
+                try
+                {
+                    await encoder.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            if (capture is not null)
+            {
+                try
+                {
+                    await capture.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            if (display is not null)
+            {
+                try
+                {
+                    await display.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            if (ownedInjector is not null)
+            {
+                try
+                {
+                    ownedInjector.Dispose();
+                }
+                catch
+                {
+                }
+            }
+            try
+            {
+                await conn.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
             }
             PublishStatus();
         }
@@ -591,6 +700,19 @@ public sealed class HostAgent : IAsyncDisposable
         }
     }
 
+    private async Task<bool> ApproveSerializedAsync(HostConfig cfg, HostSessionInfo info, CancellationToken ct)
+    {
+        await _approvalGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ApproveAsync(cfg, info, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _approvalGate.Release();
+        }
+    }
+
     private async Task<bool> ApproveAsync(HostConfig cfg, HostSessionInfo info, CancellationToken ct)
     {
         HostAccessPolicy policy = cfg.AccessPolicyValue;
@@ -735,4 +857,30 @@ public sealed class HostAgent : IAsyncDisposable
         _lifetimeCts.Dispose();
         return ValueTask.CompletedTask;
     }
+}
+
+
+/// <summary>P0-02：媒体不可用时的占位抓屏（仅保证 HostSessionRunner 可启动，Agent-only 不触发 Format/Capture；视频请求会明确失败）。</summary>
+internal sealed class UnavailableVideoCapture : IVideoCapture
+{
+    private readonly string _reason;
+    public UnavailableVideoCapture(string reason) => _reason = reason;
+    public string Name => "unavailable";
+    public VideoFormat Format => throw new InvalidOperationException($"视频采集不可用: {_reason}");
+    public ValueTask<RawVideoFrame?> CaptureAsync(CancellationToken ct) => throw new InvalidOperationException($"视频采集不可用: {_reason}");
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+internal sealed class UnavailableVideoEncoder : IVideoEncoder
+{
+    private readonly string _reason;
+    public UnavailableVideoEncoder(string reason) => _reason = reason;
+    public string Name => "unavailable";
+    public VideoCodec Codec => VideoCodec.H264;
+    public bool IsHardware => false;
+    public string? FallbackReason => _reason;
+    public ValueTask<IReadOnlyList<EncodedVideoFrame>> EncodeAsync(RawVideoFrame frame, CancellationToken ct) =>
+        throw new InvalidOperationException($"视频编码不可用: {_reason}");
+    public void RequestKeyFrame() { }
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

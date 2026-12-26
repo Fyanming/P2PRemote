@@ -2,12 +2,21 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.Json.Serialization;
 using P2PRemote.Crypto;
 
 namespace P2PRemote.Session.Security;
 
-public sealed record AuditChainHead(long Seq, string Hash);
+public sealed record AuditChainHead(long Seq, string Hash, long FirstSeq = 1);
+
+public sealed class AuditChainBrokenException : InvalidOperationException
+{
+    public string Code { get; }
+
+    public AuditChainBrokenException(string code, string message) : base(message)
+    {
+        Code = code;
+    }
+}
 
 public sealed class AuditVerificationResult
 {
@@ -24,11 +33,13 @@ public sealed class AuditVerificationResult
 }
 
 /// <summary>
-/// 审计哈希链（Host/Controller 共用）：HMAC-SHA256(审计密钥, prevHash + "\n" + 规范化 JSON（去掉 hash 字段）)。
-/// - 密钥文件 audit-hmac-{namespace}.key：Windows DPAPI CurrentUser 保护；非 Windows 为 0600 原始密钥（仅测试/开发）。
-/// - 链头检查点 audit-chain-{namespace}.json：{seq, hash, hmac}，HMAC 防止攻击者无密钥改写检查点后截断尾部。
-/// - 每条记录字段：seq（从 1 递增）、prevHash（前一条 hash，首条为 64 个 0）、alg="HMAC-SHA256"、hash。
-/// - 校验：逐条校验收敛 HMAC、seq 连续、prevHash 连续、文件内顺序递增、检查点匹配；任一项失败即 Tampered/Legacy。
+/// 审计哈希链（Host/Controller 共用）：
+/// - 每条记录 seq（从 firstSeq 递增）、prevHash、alg="HMAC-SHA256"、hash=HMAC(key, prevHash+"\n"+规范化JSON(去hash))；
+/// - 密钥文件 audit-hmac-{ns}.key（Windows DPAPI CurrentUser；非 Windows 0600 原始测试密钥）；已有审计文件/检查点但缺密钥时 fail-closed，不静默换钥；
+/// - 链头检查点 audit-chain-{ns}.json：{firstSeq, seq, hash, hmac}，HMAC 覆盖 firstSeq/seq/hash；
+/// - 写入/校验通过 audit-chain-{ns}.lock 跨进程互斥，ReadHead+Append+Checkpoint 原子化；
+/// - P0-04：检查点缺失/损坏/与文件不一致时 fail-closed（绝不从文件尾静默重锚）；空目录/删光/仅 export/缺 checkpoint/截尾/前缀删除均 FAIL；
+/// - P1-04：append 后崩溃（文件尾比检查点多 1 条且哈希衔接）可恢复；verify 读取使用 FileShare.ReadWrite|Delete。
 /// </summary>
 public static class AuditChain
 {
@@ -45,6 +56,42 @@ public static class AuditChain
 
     public static string KeyPath(string directory, string ns) => Path.Combine(directory, $"audit-hmac-{ns}.key");
     public static string CheckpointPath(string directory, string ns) => Path.Combine(directory, $"audit-chain-{ns}.json");
+    public static string LockPath(string directory, string ns) => Path.Combine(directory, $"audit-chain-{ns}.lock");
+
+    /// <summary>跨进程互斥（按目录+命名空间）。超时抛 AuditChainBrokenException("LOCK_TIMEOUT")。</summary>
+    public static IDisposable AcquireLock(string directory, string ns, int timeoutMs = 5000)
+    {
+        Directory.CreateDirectory(directory);
+        string path = LockPath(directory, ns);
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(Math.Max(100, timeoutMs));
+        Exception? last = null;
+        while (true)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex)
+            {
+                last = ex;
+                if (DateTimeOffset.UtcNow >= deadline)
+                {
+                    throw new AuditChainBrokenException("LOCK_TIMEOUT", $"无法获取审计链锁（{timeoutMs}ms）: {ex.Message}");
+                }
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private static bool HasAuditFiles(string directory, string? filePattern)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return false;
+        }
+        string pattern = string.IsNullOrEmpty(filePattern) ? "*.jsonl" : filePattern!;
+        return Directory.EnumerateFiles(directory, pattern).Any(f => !IsExportFile(f));
+    }
 
     public static byte[] LoadOrCreateKey(string directory, string ns, IKeyProtector? protector = null)
     {
@@ -60,6 +107,11 @@ public static class AuditChain
                 throw new InvalidDataException($"审计链密钥长度非法: {key.Length}");
             }
             return key;
+        }
+        // P2-05/P0-04：已有检查点或审计文件但密钥缺失时 fail-closed，绝不新建密钥静默破坏旧链
+        if (File.Exists(CheckpointPath(directory, ns)) || HasAuditFiles(directory, null))
+        {
+            throw new AuditChainBrokenException("KEY_MISSING", $"缺少审计链密钥但存在既有审计数据/检查点，拒绝新建密钥（fail-closed）: {path}");
         }
         byte[] raw = RandomNumberGenerator.GetBytes(32);
         byte[] blob = protector.Protect(raw);
@@ -95,7 +147,6 @@ public static class AuditChain
         return key;
     }
 
-    /// <summary>规范化 JSON：递归按属性名排序（UTF-8 序），并移除顶层 hash 字段；用于写入与校验一致的 HMAC 输入。</summary>
     public static string CanonicalizeWithoutHash(string json)
     {
         using JsonDocument doc = JsonDocument.Parse(json);
@@ -155,23 +206,30 @@ public static class AuditChain
         return Convert.ToHexString(HMACSHA256.HashData(key, input)).ToLowerInvariant();
     }
 
-    public static string ComputeCheckpointHmac(byte[] key, long seq, string hash)
+    public static string ComputeCheckpointHmac(byte[] key, long seq, string hash) =>
+        ComputeCheckpointHmac(key, 1, seq, hash);
+
+    public static string ComputeCheckpointHmac(byte[] key, long firstSeq, long seq, string hash)
     {
-        return Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"audit-chain-head|{seq}|{hash}"))).ToLowerInvariant();
+        return Convert.ToHexString(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"audit-chain-head|{firstSeq}|{seq}|{hash}"))).ToLowerInvariant();
     }
 
-    /// <summary>为无 hash 的 JSON 条目追加 hash/alg 字段并返回最终行（JSON 对象单行）。</summary>
     public static string SignJson(byte[] key, string unsignedJson)
     {
-        using JsonDocument doc = JsonDocument.Parse(unsignedJson);
-        string prevHash = doc.RootElement.TryGetProperty("prevHash", out JsonElement ph) ? ph.GetString() ?? string.Empty : string.Empty;
-        string hash = ComputeHash(key, prevHash, unsignedJson);
         JsonObject? obj = JsonNode.Parse(unsignedJson)?.AsObject();
         if (obj is null)
         {
             throw new InvalidDataException("审计条目不是 JSON 对象");
         }
         obj["alg"] = Algorithm;
+        obj.Remove("hash");
+        string body = obj.ToJsonString(new JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            WriteIndented = false,
+        });
+        string prevHash = obj["prevHash"]?.GetValue<string>() ?? string.Empty;
+        string hash = ComputeHash(key, prevHash, body);
         obj["hash"] = hash;
         return obj.ToJsonString(new JsonSerializerOptions
         {
@@ -180,74 +238,164 @@ public static class AuditChain
         });
     }
 
-    /// <summary>读取链头：优先读取经 HMAC 校验的检查点；无效/缺失时扫描最新审计文件最后一行；均无则返回 0/Genesis。</summary>
-    public static AuditChainHead ReadHead(string directory, string ns, byte[] key, string filePattern)
+    private sealed record TailInfo(bool Exists, long Seq, string PrevHash, string Hash, bool Valid);
+
+    private static TailInfo ReadTailInfo(string directory, string filePattern, byte[] key)
     {
-        string cp = CheckpointPath(directory, ns);
-        if (File.Exists(cp))
+        if (!Directory.Exists(directory))
         {
-            try
-            {
-                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(cp, Encoding.UTF8));
-                JsonElement root = doc.RootElement;
-                long seq = root.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long sv) ? sv : -1;
-                string hash = root.TryGetProperty("hash", out JsonElement h) ? h.GetString() ?? string.Empty : string.Empty;
-                string hmac = root.TryGetProperty("hmac", out JsonElement hm) ? hm.GetString() ?? string.Empty : string.Empty;
-                if (seq >= 0 && hash.Length == 64)
-                {
-                    string expected = ComputeCheckpointHmac(key, seq, hash);
-                    if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(hmac)))
-                    {
-                        return new AuditChainHead(seq, hash);
-                    }
-                }
-            }
-            catch
-            {
-            }
+            return new TailInfo(false, 0, string.Empty, string.Empty, false);
         }
-        // 回退：读取最近修改的审计文件最后一行
+        string? file;
         try
         {
-            if (Directory.Exists(directory))
-            {
-                var files = Directory.EnumerateFiles(directory, filePattern)
-                    .Where(f => !IsExportFile(f))
-                    .OrderByDescending(f => File.GetLastWriteTimeUtc(f))
-                    .ToList();
-                foreach (string file in files)
-                {
-                    string? last = ReadLastNonEmptyLine(file);
-                    if (last is null)
-                    {
-                        continue;
-                    }
-                    using JsonDocument doc = JsonDocument.Parse(last);
-                    JsonElement root = doc.RootElement;
-                    if (root.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long seq) && seq > 0 &&
-                        root.TryGetProperty("hash", out JsonElement h) && h.GetString() is { Length: 64 } hash)
-                    {
-                        return new AuditChainHead(seq, hash);
-                    }
-                }
-            }
+            file = Directory.EnumerateFiles(directory, filePattern)
+                .Where(f => !IsExportFile(f))
+                .OrderByDescending(f => File.GetLastWriteTimeUtc(f))
+                .ThenByDescending(f => f, StringComparer.Ordinal)
+                .FirstOrDefault();
         }
         catch
         {
+            return new TailInfo(false, 0, string.Empty, string.Empty, false);
         }
-        return new AuditChainHead(0, GenesisPrevHash);
+        if (file is null)
+        {
+            return new TailInfo(false, 0, string.Empty, string.Empty, false);
+        }
+        string? last = ReadLastNonEmptyLine(file);
+        if (last is null)
+        {
+            return new TailInfo(false, 0, string.Empty, string.Empty, false);
+        }
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(last);
+            JsonElement root = doc.RootElement;
+            if (!root.TryGetProperty("seq", out JsonElement s) || !s.TryGetInt64(out long seq) || seq <= 0 ||
+                !root.TryGetProperty("prevHash", out JsonElement p) || p.GetString() is not { Length: 64 } prev ||
+                !root.TryGetProperty("hash", out JsonElement h) || h.GetString() is not { Length: 64 } hash ||
+                !root.TryGetProperty("alg", out JsonElement a) || a.GetString() != Algorithm)
+            {
+                return new TailInfo(true, 0, string.Empty, string.Empty, false);
+            }
+            bool valid = CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(ComputeHash(key, prev, last)),
+                Encoding.ASCII.GetBytes(hash));
+            return new TailInfo(true, seq, prev, hash, valid);
+        }
+        catch
+        {
+            return new TailInfo(true, 0, string.Empty, string.Empty, false);
+        }
     }
 
-    public static void SaveCheckpoint(string directory, string ns, byte[] key, long seq, string hash)
+    private sealed record CheckpointInfo(long FirstSeq, long Seq, string Hash);
+
+    private static CheckpointInfo? TryReadCheckpoint(string directory, string ns, byte[] key)
+    {
+        string cp = CheckpointPath(directory, ns);
+        if (!File.Exists(cp))
+        {
+            return null;
+        }
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(cp, Encoding.UTF8));
+        JsonElement root = doc.RootElement;
+        long firstSeq = root.TryGetProperty("firstSeq", out JsonElement fs) && fs.TryGetInt64(out long fsv) ? fsv : 1;
+        long seq = root.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long sv) ? sv : -1;
+        string hash = root.TryGetProperty("hash", out JsonElement h) ? h.GetString() ?? string.Empty : string.Empty;
+        string hmac = root.TryGetProperty("hmac", out JsonElement hm) ? hm.GetString() ?? string.Empty : string.Empty;
+        if (seq < 0 || firstSeq < 1 || firstSeq > seq + 1 || hash.Length != 64)
+        {
+            throw new AuditChainBrokenException("CHECKPOINT_INVALID", $"检查点字段非法（firstSeq={firstSeq} seq={seq}）");
+        }
+        string expected = ComputeCheckpointHmac(key, firstSeq, seq, hash);
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(hmac)))
+        {
+            throw new AuditChainBrokenException("CHECKPOINT_INVALID", "检查点 HMAC 校验失败（检查点被篡改或密钥不匹配）");
+        }
+        return new CheckpointInfo(firstSeq, seq, hash);
+    }
+
+    /// <summary>
+    /// 写入端读取链头（必须在持有链锁下调用）：
+    /// 检查点存在则必须有效且与文件尾一致（允许 append 后崩溃尾多 1 条并自动接续）；检查点缺失且存在审计文件 → 失败，绝不重锚。
+    /// </summary>
+    public static AuditChainHead ReadHeadForWrite(string directory, string ns, byte[] key, string filePattern)
+    {
+        string cpPath = CheckpointPath(directory, ns);
+        CheckpointInfo? cp = null;
+        if (File.Exists(cpPath))
+        {
+            try
+            {
+                cp = TryReadCheckpoint(directory, ns, key);
+            }
+            catch (AuditChainBrokenException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                throw new AuditChainBrokenException("CHECKPOINT_INVALID", $"检查点解析失败: {ex.Message}");
+            }
+        }
+        bool hasFiles = HasAuditFiles(directory, filePattern);
+        if (cp is null)
+        {
+            if (hasFiles)
+            {
+                throw new AuditChainBrokenException("CHECKPOINT_MISSING", "检查点缺失但存在审计文件，拒绝从文件尾重锚（fail-closed）");
+            }
+            return new AuditChainHead(0, GenesisPrevHash, 1);
+        }
+        TailInfo tail = ReadTailInfo(directory, filePattern, key);
+        if (cp.Seq == 0)
+        {
+            return new AuditChainHead(0, GenesisPrevHash, cp.FirstSeq);
+        }
+        if (!tail.Exists)
+        {
+            throw new AuditChainBrokenException("AUDIT_FILES_MISSING", $"检查点记录 seq={cp.Seq} 但审计文件缺失/为空（可能被删除或截断）");
+        }
+        if (tail.Seq < cp.Seq)
+        {
+            throw new AuditChainBrokenException("TAIL_TRUNCATED", $"审计文件尾 seq={tail.Seq} 小于检查点 seq={cp.Seq}（尾部被截断）");
+        }
+        if (tail.Seq == cp.Seq)
+        {
+            if (!string.Equals(tail.Hash, cp.Hash, StringComparison.Ordinal))
+            {
+                throw new AuditChainBrokenException("TAIL_MISMATCH", "审计文件尾哈希与检查点不一致");
+            }
+            return new AuditChainHead(cp.Seq, cp.Hash, cp.FirstSeq);
+        }
+        if (tail.Seq == cp.Seq + 1 && tail.Valid && string.Equals(tail.PrevHash, cp.Hash, StringComparison.Ordinal))
+        {
+            // 崩溃恢复：append 成功但 SaveCheckpoint 未完成，且尾行 HMAC 有效并衔接检查点
+            return new AuditChainHead(tail.Seq, tail.Hash, cp.FirstSeq);
+        }
+        throw new AuditChainBrokenException("CHAIN_FORK_OR_GAP", $"审计文件尾 seq={tail.Seq} 与检查点 seq={cp.Seq} 不衔接或尾行 HMAC 无效（fail-closed）");
+    }
+
+    /// <summary>兼容旧调用：不返回 firstSeq（内部按严格校验）。</summary>
+    public static AuditChainHead ReadHead(string directory, string ns, byte[] key, string filePattern) =>
+        ReadHeadForWrite(directory, ns, key, filePattern);
+
+    public static bool SaveCheckpoint(string directory, string ns, byte[] key, long seq, string hash) =>
+        SaveCheckpoint(directory, ns, key, 1, seq, hash);
+
+    public static bool SaveCheckpoint(string directory, string ns, byte[] key, long firstSeq, long seq, string hash)
     {
         try
         {
             Directory.CreateDirectory(directory);
             string cp = CheckpointPath(directory, ns);
-            string hmac = ComputeCheckpointHmac(key, seq, hash);
+            string hmac = ComputeCheckpointHmac(key, firstSeq, seq, hash);
             string json = JsonSerializer.Serialize(new Dictionary<string, object?>
             {
                 ["alg"] = Algorithm,
+                ["firstSeq"] = firstSeq,
                 ["seq"] = seq,
                 ["hash"] = hash,
                 ["hmac"] = hmac,
@@ -256,10 +404,68 @@ public static class AuditChain
             string tmp = cp + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
             File.Move(tmp, cp, overwrite: true);
+            return true;
         }
         catch
         {
-            // 检查点写失败不阻断审计追加（下次校验会报检查点缺失/不匹配）
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 90 天清理后更新检查点 firstSeq（必须在持有链锁下调用）：记录合法前缀边界，使删除前缀可被 verify 检测。
+    /// </summary>
+    public static void UpdateCheckpointAfterPruneLocked(string directory, string ns, byte[] key, string filePattern)
+    {
+        try
+        {
+            if (!File.Exists(CheckpointPath(directory, ns)))
+            {
+                return;
+            }
+            CheckpointInfo? cp = TryReadCheckpoint(directory, ns, key);
+            if (cp is null)
+            {
+                return;
+            }
+            long? minSeq = null;
+            if (Directory.Exists(directory))
+            {
+                foreach (string file in Directory.EnumerateFiles(directory, filePattern).Where(f => !IsExportFile(f)))
+                {
+                    foreach (string line in ReadLinesShared(file))
+                    {
+                        if (string.IsNullOrWhiteSpace(line))
+                        {
+                            continue;
+                        }
+                        try
+                        {
+                            using JsonDocument doc = JsonDocument.Parse(line);
+                            if (doc.RootElement.TryGetProperty("seq", out JsonElement se) && se.TryGetInt64(out long seq) && seq > 0)
+                            {
+                                if (minSeq is null || seq < minSeq)
+                                {
+                                    minSeq = seq;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                        break;
+                    }
+                }
+            }
+            long newFirst = minSeq ?? cp.Seq + 1;
+            if (newFirst != cp.FirstSeq || !File.Exists(CheckpointPath(directory, ns)))
+            {
+                SaveCheckpoint(directory, ns, key, newFirst, cp.Seq, cp.Hash);
+            }
+        }
+        catch
+        {
+            // 清理边界更新失败留待 verify 报错（不静默重锚）
         }
     }
 
@@ -273,7 +479,7 @@ public static class AuditChain
     {
         try
         {
-            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (fs.Length == 0)
             {
                 return null;
@@ -300,7 +506,6 @@ public static class AuditChain
                 {
                     continue;
                 }
-                // 若从文件中间截断，首行可能不完整；取最后一个完整非空行即可
                 return line;
             }
         }
@@ -310,184 +515,257 @@ public static class AuditChain
         return null;
     }
 
+    /// <summary>共享模式逐行读取（P1-04：不阻塞并发写入/读取）。</summary>
+    public static IEnumerable<string> ReadLinesShared(string file)
+    {
+        FileStream? stream = null;
+        StreamReader? reader = null;
+        try
+        {
+            stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            reader = new StreamReader(stream, Encoding.UTF8);
+            while (true)
+            {
+                string? line;
+                try
+                {
+                    line = reader.ReadLine();
+                }
+                catch (IOException)
+                {
+                    yield break;
+                }
+                if (line is null)
+                {
+                    yield break;
+                }
+                yield return line;
+            }
+        }
+        finally
+        {
+            reader?.Dispose();
+            stream?.Dispose();
+        }
+    }
+
     /// <summary>
-    /// 校验目录内指定命名空间的审计链：
-    /// 旧格式（缺少 seq/prevHash/hash/alg）→ Legacy/不通过；HMAC 不匹配 → 篡改；seq 缺口/重复或 prevHash 断裂 → 删除/重排；
-    /// 检查点缺失或与链尾不匹配 → 尾部截断/检查点篡改；支持 90 天清理后的前缀截断（首条 seq>1 时允许，但记录 FirstSeq）。
+    /// 校验目录内指定命名空间的审计链（P0-04 严格 fail-closed）：
+    /// 空目录/无条目、缺密钥、缺/坏 checkpoint、仅 export、截尾、前缀删除（firstSeq 不匹配）、HMAC/seq/prevHash 断裂全部 FAIL。
     /// </summary>
     public static AuditVerificationResult VerifyDirectory(string directory, string filePattern, string ns, IKeyProtector? protector = null)
     {
         var errors = new List<string>();
-        byte[] key;
+        IDisposable? chainLock = null;
         try
         {
-            key = LoadKey(directory, ns, protector);
-        }
-        catch (Exception ex)
-        {
-            return new AuditVerificationResult
+            if (!Directory.Exists(directory))
             {
-                Ok = false,
-                Error = "KEY_MISSING_OR_INVALID",
-                Errors = [ex.Message],
-            };
-        }
-        if (!Directory.Exists(directory))
-        {
-            return new AuditVerificationResult { Ok = false, Error = "DIRECTORY_NOT_FOUND", Errors = [directory] };
-        }
-        List<string> files = Directory.EnumerateFiles(directory, filePattern)
-            .Where(f => !IsExportFile(f))
-            .OrderBy(f => Path.GetFileName(f), StringComparer.Ordinal)
-            .ToList();
-        var entries = new List<(long Seq, string PrevHash, string Hash, string Json, string File, int Line)>();
-        int filesChecked = 0;
-        foreach (string file in files)
-        {
-            filesChecked++;
-            int lineNo = 0;
-            long? prevInFile = null;
+                return new AuditVerificationResult { Ok = false, Error = "DIRECTORY_NOT_FOUND", Errors = [directory] };
+            }
             try
             {
-                foreach (string line in File.ReadLines(file, Encoding.UTF8))
+                chainLock = AcquireLock(directory, ns);
+            }
+            catch (AuditChainBrokenException ex)
+            {
+                return new AuditVerificationResult { Ok = false, Error = ex.Code, Errors = [ex.Message] };
+            }
+            byte[] key;
+            try
+            {
+                key = LoadKey(directory, ns, protector);
+            }
+            catch (Exception ex)
+            {
+                return new AuditVerificationResult
                 {
-                    lineNo++;
-                    if (string.IsNullOrWhiteSpace(line))
+                    Ok = false,
+                    Error = "KEY_MISSING_OR_INVALID",
+                    Errors = [ex.Message],
+                };
+            }
+            List<string> files = Directory.EnumerateFiles(directory, filePattern)
+                .Where(f => !IsExportFile(f))
+                .OrderBy(f => Path.GetFileName(f), StringComparer.Ordinal)
+                .ToList();
+            var entries = new List<(long Seq, string PrevHash, string Hash, string Json, string File, int Line)>();
+            int filesChecked = 0;
+            foreach (string file in files)
+            {
+                filesChecked++;
+                int lineNo = 0;
+                long? prevInFile = null;
+                try
+                {
+                    foreach (string line in ReadLinesShared(file))
                     {
-                        continue;
-                    }
-                    try
-                    {
-                        using JsonDocument doc = JsonDocument.Parse(line);
-                        JsonElement root = doc.RootElement;
-                        if (root.ValueKind != JsonValueKind.Object)
+                        lineNo++;
+                        if (string.IsNullOrWhiteSpace(line))
                         {
-                            errors.Add($"{Path.GetFileName(file)}:{lineNo} 非 JSON 对象");
                             continue;
                         }
-                        if (!root.TryGetProperty("seq", out JsonElement seqEl) || !seqEl.TryGetInt64(out long seq) ||
-                            !root.TryGetProperty("prevHash", out JsonElement prevEl) || prevEl.GetString() is not { Length: 64 } prev ||
-                            !root.TryGetProperty("hash", out JsonElement hashEl) || hashEl.GetString() is not { Length: 64 } hash ||
-                            !root.TryGetProperty("alg", out JsonElement algEl) || algEl.GetString() != Algorithm)
+                        try
                         {
-                            errors.Add($"{Path.GetFileName(file)}:{lineNo} 旧格式或缺失哈希链字段（seq/prevHash/hash/alg）");
-                            continue;
+                            using JsonDocument doc = JsonDocument.Parse(line);
+                            JsonElement root = doc.RootElement;
+                            if (root.ValueKind != JsonValueKind.Object)
+                            {
+                                errors.Add($"{Path.GetFileName(file)}:{lineNo} 非 JSON 对象");
+                                continue;
+                            }
+                            if (!root.TryGetProperty("seq", out JsonElement seqEl) || !seqEl.TryGetInt64(out long seq) ||
+                                !root.TryGetProperty("prevHash", out JsonElement prevEl) || prevEl.GetString() is not { Length: 64 } prev ||
+                                !root.TryGetProperty("hash", out JsonElement hashEl) || hashEl.GetString() is not { Length: 64 } hash ||
+                                !root.TryGetProperty("alg", out JsonElement algEl) || algEl.GetString() != Algorithm)
+                            {
+                                errors.Add($"{Path.GetFileName(file)}:{lineNo} 旧格式或缺失哈希链字段（seq/prevHash/hash/alg）");
+                                continue;
+                            }
+                            if (prevInFile is { } p && seq <= p)
+                            {
+                                errors.Add($"{Path.GetFileName(file)}:{lineNo} 文件内 seq 未递增（{p} -> {seq}）");
+                            }
+                            prevInFile = seq;
+                            entries.Add((seq, prev, hash, line, Path.GetFileName(file), lineNo));
                         }
-                        if (prevInFile is { } p && seq <= p)
+                        catch (JsonException ex)
                         {
-                            errors.Add($"{Path.GetFileName(file)}:{lineNo} 文件内 seq 未递增（{p} -> {seq}）");
+                            errors.Add($"{Path.GetFileName(file)}:{lineNo} JSON 解析失败: {ex.Message}");
                         }
-                        prevInFile = seq;
-                        entries.Add((seq, prev, hash, line, Path.GetFileName(file), lineNo));
-                    }
-                    catch (JsonException ex)
-                    {
-                        errors.Add($"{Path.GetFileName(file)}:{lineNo} JSON 解析失败: {ex.Message}");
                     }
                 }
+                catch (IOException ex)
+                {
+                    errors.Add($"{Path.GetFileName(file)} 读取失败: {ex.Message}");
+                }
             }
-            catch (IOException ex)
+            if (errors.Count > 0)
             {
-                errors.Add($"{Path.GetFileName(file)} 读取失败: {ex.Message}");
+                return new AuditVerificationResult
+                {
+                    Ok = false,
+                    FilesChecked = filesChecked,
+                    EntriesChecked = entries.Count,
+                    Error = "LEGACY_OR_MALFORMED",
+                    Errors = errors.Take(20).ToList(),
+                };
             }
-        }
-        if (errors.Count > 0)
-        {
+            string cpPath = CheckpointPath(directory, ns);
+            if (entries.Count == 0)
+            {
+                bool cpExists = File.Exists(cpPath);
+                return new AuditVerificationResult
+                {
+                    Ok = false,
+                    FilesChecked = filesChecked,
+                    EntriesChecked = 0,
+                    Error = cpExists ? "NO_ENTRIES_BUT_CHECKPOINT" : "EMPTY_OR_MISSING",
+                    Errors = [cpExists ? "审计目录无有效日志条目但检查点存在（日志被删除或仅剩 export）" : "审计目录为空或缺少有效日志（fail-closed）"],
+                };
+            }
+            CheckpointInfo? cp;
+            try
+            {
+                if (!File.Exists(cpPath))
+                {
+                    return new AuditVerificationResult
+                    {
+                        Ok = false,
+                        FilesChecked = filesChecked,
+                        EntriesChecked = entries.Count,
+                        Error = "CHECKPOINT_MISSING",
+                        Errors = ["缺少链头检查点文件（可能被删除或旧日志）"],
+                    };
+                }
+                cp = TryReadCheckpoint(directory, ns, key);
+            }
+            catch (Exception ex)
+            {
+                return new AuditVerificationResult
+                {
+                    Ok = false,
+                    FilesChecked = filesChecked,
+                    EntriesChecked = entries.Count,
+                    Error = ex is AuditChainBrokenException ab ? ab.Code : "CHECKPOINT_INVALID",
+                    Errors = [ex.Message],
+                };
+            }
+            entries.Sort((a, b) => a.Seq != b.Seq ? a.Seq.CompareTo(b.Seq) : string.CompareOrdinal(a.File, b.File));
+            long firstSeq = entries[0].Seq;
+            if (cp is not null && firstSeq != cp.FirstSeq)
+            {
+                errors.Add($"首条 seq={firstSeq} 与检查点 firstSeq={cp.FirstSeq} 不一致（前缀被删除/截断，且无合法清理记录）");
+            }
+            string expectedPrev = firstSeq == 1 ? GenesisPrevHash : entries[0].PrevHash;
+            if (firstSeq == 1 && entries[0].PrevHash != GenesisPrevHash)
+            {
+                errors.Add($"首条记录 seq=1 但 prevHash 非创世哈希（{entries[0].File}:{entries[0].Line}）");
+            }
+            long lastSeq = firstSeq - 1;
+            string lastHash = expectedPrev;
+            foreach (var e in entries)
+            {
+                if (e.Seq != lastSeq + 1)
+                {
+                    errors.Add($"seq 不连续/重复：期望 {lastSeq + 1} 实际 {e.Seq}（{e.File}:{e.Line}）");
+                }
+                if (e.PrevHash != lastHash)
+                {
+                    errors.Add($"prevHash 断裂：seq={e.Seq}（{e.File}:{e.Line}）");
+                }
+                string expectedHash;
+                try
+                {
+                    expectedHash = ComputeHash(key, e.PrevHash, e.Json);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add($"seq={e.Seq} 规范化失败: {ex.Message}");
+                    expectedHash = string.Empty;
+                }
+                if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expectedHash), Encoding.ASCII.GetBytes(e.Hash)))
+                {
+                    errors.Add($"HMAC 校验失败（内容被篡改）：seq={e.Seq}（{e.File}:{e.Line}）");
+                }
+                lastSeq = e.Seq;
+                lastHash = e.Hash;
+            }
+            if (cp is not null)
+            {
+                if (cp.Seq == lastSeq)
+                {
+                    if (!string.Equals(cp.Hash, lastHash, StringComparison.Ordinal))
+                    {
+                        errors.Add($"检查点与链尾不一致（尾部可能被截断）：checkpoint seq={cp.Seq} 实际 seq={lastSeq}");
+                    }
+                }
+                else if (cp.Seq == lastSeq - 1 && entries.FirstOrDefault(x => x.Seq == cp.Seq).Hash == cp.Hash && entries[^1].PrevHash == cp.Hash)
+                {
+                    // 崩溃窗口：最后一条已落盘但检查点尚未更新；验证通过（下次写入会修复检查点）
+                }
+                else
+                {
+                    errors.Add($"检查点与链尾不一致（尾部可能被截断）：checkpoint seq={cp.Seq} 实际 seq={lastSeq}");
+                }
+            }
             return new AuditVerificationResult
             {
-                Ok = false,
+                Ok = errors.Count == 0,
                 FilesChecked = filesChecked,
                 EntriesChecked = entries.Count,
-                Error = "LEGACY_OR_MALFORMED",
+                FirstSeq = firstSeq,
+                LastSeq = lastSeq,
+                LastHash = lastHash,
+                CheckpointSeq = cp?.Seq.ToString(),
+                CheckpointHash = cp?.Hash,
+                Error = errors.Count == 0 ? null : errors[0],
                 Errors = errors.Take(20).ToList(),
             };
         }
-        if (entries.Count == 0)
+        finally
         {
-            return new AuditVerificationResult { Ok = true, FilesChecked = filesChecked, EntriesChecked = 0, Error = null };
+            chainLock?.Dispose();
         }
-        entries.Sort((a, b) => a.Seq != b.Seq ? a.Seq.CompareTo(b.Seq) : string.CompareOrdinal(a.File, b.File));
-        long firstSeq = entries[0].Seq;
-        string expectedPrev = firstSeq == 1 ? GenesisPrevHash : entries[0].PrevHash;
-        if (firstSeq == 1 && entries[0].PrevHash != GenesisPrevHash)
-        {
-            errors.Add($"首条记录 seq=1 但 prevHash 非创世哈希（{entries[0].File}:{entries[0].Line}）");
-        }
-        long lastSeq = firstSeq - 1;
-        string lastHash = expectedPrev;
-        foreach (var e in entries)
-        {
-            if (e.Seq != lastSeq + 1)
-            {
-                errors.Add($"seq 不连续/重复：期望 {lastSeq + 1} 实际 {e.Seq}（{e.File}:{e.Line}）");
-            }
-            if (e.PrevHash != lastHash)
-            {
-                errors.Add($"prevHash 断裂：seq={e.Seq}（{e.File}:{e.Line}）");
-            }
-            string expectedHash;
-            try
-            {
-                expectedHash = ComputeHash(key, e.PrevHash, e.Json);
-            }
-            catch (Exception ex)
-            {
-                errors.Add($"seq={e.Seq} 规范化失败: {ex.Message}");
-                expectedHash = string.Empty;
-            }
-            if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expectedHash), Encoding.ASCII.GetBytes(e.Hash)))
-            {
-                errors.Add($"HMAC 校验失败（内容被篡改）：seq={e.Seq}（{e.File}:{e.Line}）");
-            }
-            lastSeq = e.Seq;
-            lastHash = e.Hash;
-        }
-        // 检查点
-        string? cpSeq = null;
-        string? cpH = null;
-        string cpPath = CheckpointPath(directory, ns);
-        if (!File.Exists(cpPath))
-        {
-            errors.Add("缺少链头检查点文件（可能被删除或旧日志）");
-        }
-        else
-        {
-            try
-            {
-                using JsonDocument cpDoc = JsonDocument.Parse(File.ReadAllText(cpPath, Encoding.UTF8));
-                JsonElement cp = cpDoc.RootElement;
-                long seq = cp.TryGetProperty("seq", out JsonElement s) && s.TryGetInt64(out long sv) ? sv : -1;
-                string hash = cp.TryGetProperty("hash", out JsonElement h) ? h.GetString() ?? string.Empty : string.Empty;
-                string hmac = cp.TryGetProperty("hmac", out JsonElement hm) ? hm.GetString() ?? string.Empty : string.Empty;
-                cpSeq = seq.ToString();
-                cpH = hash;
-                if (seq != lastSeq || hash != lastHash)
-                {
-                    errors.Add($"检查点与链尾不一致（尾部可能被截断）：checkpoint seq={seq} 实际 seq={lastSeq}");
-                }
-                string expectedCp = ComputeCheckpointHmac(key, seq, hash);
-                if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expectedCp), Encoding.ASCII.GetBytes(hmac)))
-                {
-                    errors.Add("检查点 HMAC 校验失败（检查点被篡改或密钥不匹配）");
-                }
-            }
-            catch (Exception ex)
-            {
-                errors.Add($"检查点解析失败: {ex.Message}");
-            }
-        }
-        return new AuditVerificationResult
-        {
-            Ok = errors.Count == 0,
-            FilesChecked = filesChecked,
-            EntriesChecked = entries.Count,
-            FirstSeq = firstSeq,
-            LastSeq = lastSeq,
-            LastHash = lastHash,
-            CheckpointSeq = cpSeq,
-            CheckpointHash = cpH,
-            Error = errors.Count == 0 ? null : errors[0],
-            Errors = errors.Take(20).ToList(),
-        };
     }
 }

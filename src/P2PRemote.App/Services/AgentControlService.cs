@@ -55,8 +55,11 @@ public sealed class AgentControlService : IAsyncDisposable
             AuditDirectory = Path.Combine(baseDir, "audit"),
         };
         _settingsStore.ApplyTo(Settings);
-        HarnessStore = new AgentHarnessAuthStore(_harnessAuthPath);
+        HarnessStore = new AgentHarnessAuthStore(_harnessAuthPath, msg => LastError = msg);
+        HarnessStore.Changed += OnHarnessStoreChanged;
     }
+
+    private void OnHarnessStoreChanged() => NotifyStateChanged();
 
     public AgentSettings Settings { get; }
     public AgentHarnessAuthStore HarnessStore { get; }
@@ -130,6 +133,9 @@ public sealed class AgentControlService : IAsyncDisposable
         return _devices;
     }
 
+    /// <summary>P2-02：API 启动（含 Auth 身份登记）最长等待时间，避免 Auth 不可达时 UI 无限忙碌。</summary>
+    public TimeSpan StartApiTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     public async Task<bool> StartApiAsync(CancellationToken ct = default)
     {
         if (_runner is not null)
@@ -144,6 +150,8 @@ public sealed class AgentControlService : IAsyncDisposable
         LastError = null;
         IsVersionGateActive = false;
         VersionGateMessage = null;
+        using var startCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        startCts.CancelAfter(StartApiTimeout);
         try
         {
             DeviceIdentity identity = GetIdentity();
@@ -158,6 +166,8 @@ public sealed class AgentControlService : IAsyncDisposable
                 TokenProtector = Protector,
                 TokenPath = _tokenPath,
                 HarnessAuthPath = _harnessAuthPath,
+                HarnessAuthStore = HarnessStore,
+                PersistSettings = _settingsStore.Save,
                 RequireHarnessApproval = true,
                 Log = msg => Console.WriteLine("[agent-wpf] " + msg),
             };
@@ -167,7 +177,7 @@ public sealed class AgentControlService : IAsyncDisposable
             runner.Server.EventPublished += OnServerEvent;
             try
             {
-                await runner.StartAsync(ct).ConfigureAwait(true);
+                await runner.StartAsync(startCts.Token).ConfigureAwait(true);
             }
             catch (ClientVersionGateException ex)
             {
@@ -175,6 +185,15 @@ public sealed class AgentControlService : IAsyncDisposable
                 IsVersionGateActive = true;
                 VersionGateTitle = "客户端版本过低，无法使用 Agent 操作（426 Upgrade Required）";
                 VersionGateMessage = $"服务端要求 {ex.MinVersion ?? "更高版本"}（当前 {P2PClientInfo.ClientVersion}，code {ex.Code ?? "CLIENT_VERSION_TOO_OLD"}）。请升级客户端后重启；现有设置不会丢失。";
+                Settings.ApiEnabled = false;
+                _settingsStore.Save(Settings);
+                NotifyStateChanged();
+                return false;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                await runner.DisposeAsync().ConfigureAwait(true);
+                LastError = $"等待 Auth 身份登记超时（{StartApiTimeout.TotalSeconds:F0}s），已取消启动；请确认网络后重试";
                 Settings.ApiEnabled = false;
                 _settingsStore.Save(Settings);
                 NotifyStateChanged();
@@ -240,8 +259,18 @@ public sealed class AgentControlService : IAsyncDisposable
 
     public string RotateToken()
     {
-        string token = _runner is not null ? _runner.RotateToken() : GetTokenStore().Rotate();
-        NotifyStateChanged();
+        string token;
+        if (_runner is not null)
+        {
+            token = _runner.RotateToken();
+        }
+        else
+        {
+            token = GetTokenStore().Rotate();
+            // P2-02：runner 为空时也必须清理旧 token 的 Harness 授权，避免残留幽灵授权
+            HarnessStore.ClearAll();
+            NotifyStateChanged();
+        }
         return token;
     }
 
@@ -253,6 +282,8 @@ public sealed class AgentControlService : IAsyncDisposable
             Settings.AllowedDeviceIds.AddRange(deviceIds.Where(d => !string.IsNullOrWhiteSpace(d)).Distinct(StringComparer.Ordinal));
         }
         _settingsStore.Save(Settings);
+        // P0-01/P1-01：同步裁剪所有 Harness 授权快照，确保全局移除设备立即生效
+        _runner?.HarnessGate?.PruneGlobalDevices(deviceIds);
         if (_runner is not null)
         {
             foreach (SessionSnapshot snapshot in _runner.Pool.ListSessions())
@@ -306,7 +337,8 @@ public sealed class AgentControlService : IAsyncDisposable
         await _approvalGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            if (HarnessStore.Find(request.Fingerprint, request.TokenFingerprint) is not null)
+            AgentHarnessGate? gate = _runner?.HarnessGate;
+            if (gate is null || gate.Store.Find(request.Fingerprint, request.TokenFingerprint) is not null)
             {
                 return;
             }
@@ -317,37 +349,64 @@ public sealed class AgentControlService : IAsyncDisposable
             IReadOnlyList<DeviceInfo> devices = _devices;
             if (Application.Current is null)
             {
+                gate.Deny(request, "no_ui");
                 return;
             }
             await Application.Current.Dispatcher.InvokeAsync(() =>
             {
+                if (_runner?.HarnessGate is not { } activeGate)
+                {
+                    return;
+                }
+                // P1-06：弹窗带 60s 超时自动拒绝；关闭(X)/Esc/超时均拒绝
                 var window = new HarnessApprovalWindow(request, devices, _session.DeviceId, Settings.AllowedDeviceIds.ToList());
                 if (Application.Current.MainWindow is { IsVisible: true } owner && !ReferenceEquals(owner, window))
                 {
                     window.Owner = owner;
                 }
                 bool? result = window.ShowDialog();
-                if (result == true && _runner?.HarnessGate is { } gate)
+                if (result == true)
                 {
-                    HarnessAuthorization auth = gate.Approve(request, window.SelectedDeviceIds);
-                    string names = string.Join("、", window.SelectedDeviceIds);
-                    _toast.Show($"已允许 Harness 接入 · 设备范围：{(string.IsNullOrEmpty(names) ? "空（不允许任何设备）" : names)}", ToastKind.Success, 3200);
-                    NotifyStateChanged();
+                    HarnessAuthorization? auth = activeGate.Approve(request, window.SelectedDeviceIds);
+                    if (auth is null)
+                    {
+                        _toast.Show("授权请求已过期（Token 已轮换），请让 Harness 重新发起连接", ToastKind.Warning, 3600);
+                        NotifyStateChanged();
+                    }
+                    else
+                    {
+                        string names = string.Join("、", window.SelectedDeviceIds);
+                        _toast.Show($"已允许 Harness 接入 · 设备范围：{(string.IsNullOrEmpty(names) ? "空（不允许任何设备）" : names)}", ToastKind.Success, 3200);
+                        NotifyStateChanged();
+                    }
                 }
                 else
                 {
-                    _runner?.HarnessGate?.Deny(request, "user_rejected");
-                    _toast.Show("已拒绝本次接入（Harness 收到 403 HARNESS_APPROVAL_REQUIRED）", ToastKind.Warning, 3200);
+                    activeGate.Deny(request, window.TimedOut ? "timeout" : "user_rejected");
+                    _toast.Show(window.TimedOut ? "审批已超时，已自动拒绝本次接入" : "已拒绝本次接入（Harness 收到 403 HARNESS_APPROVAL_REQUIRED）", ToastKind.Warning, 3200);
                     NotifyStateChanged();
                 }
             });
         }
         catch
         {
+            try
+            {
+                _runner?.HarnessGate?.Deny(request, "ui_error");
+            }
+            catch
+            {
+            }
         }
         finally
         {
-            _approvalGate.Release();
+            try
+            {
+                _approvalGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
@@ -358,6 +417,7 @@ public sealed class AgentControlService : IAsyncDisposable
             return;
         }
         await StopApiAsync().ConfigureAwait(false);
+        HarnessStore.Changed -= OnHarnessStoreChanged;
         _approvalGate.Dispose();
     }
 }

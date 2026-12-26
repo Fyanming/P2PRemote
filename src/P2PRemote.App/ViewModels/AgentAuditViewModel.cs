@@ -22,6 +22,8 @@ public sealed class AgentAuditViewModel : ObservableObject, IDisposable
     private string _detailText = "选择一条审计记录查看详情";
     private string _detailRaw = "";
     private DateTime _lastRefresh = DateTime.MinValue;
+    private int _refreshGeneration;
+    private int _disposed;
 
     public AgentAuditViewModel(AgentControlService? service, ToastService toast)
     {
@@ -104,8 +106,43 @@ public sealed class AgentAuditViewModel : ObservableObject, IDisposable
             return;
         }
         _lastRefresh = DateTime.UtcNow;
-        _allRows = AuditLogReader.ReadDirectory(_service.AuditDirectory, "agent-controller-*.jsonl", 2000);
-        ApplyFilter();
+        string directory = _service.AuditDirectory;
+        int gen = Interlocked.Increment(ref _refreshGeneration);
+        // P1-05/P1-09：后台线程读取大日志，避免阻塞 UI；返回后仅在 UI 线程替换不可变列表
+        _ = Task.Run(() =>
+        {
+            IReadOnlyList<AuditLogRow> rows;
+            try
+            {
+                rows = AuditLogReader.ReadDirectory(directory, "agent-controller-*.jsonl", 2000);
+            }
+            catch
+            {
+                return;
+            }
+            if (Volatile.Read(ref _disposed) != 0 || gen != Volatile.Read(ref _refreshGeneration))
+            {
+                return;
+            }
+            void Apply()
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+                _allRows = rows;
+                ApplyFilter();
+            }
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null || dispatcher.CheckAccess())
+            {
+                Apply();
+            }
+            else
+            {
+                dispatcher.BeginInvoke(new Action(Apply));
+            }
+        });
     }
 
     private void OnEventPublished(string eventName, string? sessionId, string? jobId, object data)
@@ -147,12 +184,14 @@ public sealed class AgentAuditViewModel : ObservableObject, IDisposable
             return;
         }
         IReadOnlyList<AuditLogRow> filtered = AuditLogReader.Filter(_allRows, SearchText, SelectedCategory);
-        string path = Path.Combine(_service.AuditDirectory, $"agent-controller-export-{DateTime.Now:yyyyMMdd-HHmmss}.jsonl");
+        // P1-05：导出到独立 exports 子目录，文件名含毫秒+随机后缀避免同秒覆盖；枚举/校验统一排除 export
+        string exportDir = Path.Combine(_service.AuditDirectory, "exports");
+        string path = Path.Combine(exportDir, $"agent-controller-export-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid().ToString("N")[..6]}.jsonl");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, string.Join("\n", filtered.Select(r => r.RawJson)) + "\n", new UTF8Encoding(false));
-            _toast.Show($"已导出 {filtered.Count} 条到 {Path.GetFileName(path)}（不包含 Token/密钥/输出全文）", ToastKind.Success, 3200);
+            _toast.Show($"已导出 {filtered.Count} 条到 exports\\{Path.GetFileName(path)}（不包含 Token/密钥/输出全文）", ToastKind.Success, 3200);
         }
         catch (Exception ex)
         {
@@ -179,6 +218,7 @@ public sealed class AgentAuditViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _disposed, 1);
         if (_service is not null)
         {
             _service.EventPublished -= OnEventPublished;

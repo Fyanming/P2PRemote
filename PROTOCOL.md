@@ -1,6 +1,6 @@
 # P2PRemote 客户端 mux 信道与功能协议
 
-本文档描述 ARQ 连接上的 mux 信道分配及 4 个功能信道的应用层协议（剪贴板、文件传输、端口映射、输入）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
+本文档描述 ARQ 连接上的 mux 信道分配及功能信道的应用层协议（剪贴板、文件传输、端口映射、输入，以及 Agent 操作信道 4）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
 
 底层 ARQ 提供按信道独立序号、可靠有序、自动分片/重传/去重；应用层消息大小不超过 32 MiB。同一信道上并发发送时，`ArqConnection.SendMessageAsync` 按信道串行化整条消息，避免分片交错。
 
@@ -12,7 +12,7 @@
 | 1 | Video（H.264 Annex-B / 合成帧） | 已实现 |
 | 2 | Input（输入事件） | 已实现（InputChannel / InputController / SendInput 注入） |
 | 3 | Clipboard（剪贴板同步） | 已实现 |
-| 4 | Terminal / AgentExec | 预留（WPF 占位 TODO） |
+| 4 | Terminal / AgentExec | 已实现（Host `Channel4Server` + 控制端 `AgentExecClient`；Agent-only 与视频生命周期解耦） |
 | 5 | FileTransfer（文件传输） | 已实现 |
 | 6 | Audio | 保留 |
 | 7 | PortMapping（端口映射） | 已实现 |
@@ -159,10 +159,10 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 
 ## 6. 预留/未实现
 
-- 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
+- 信道 4（`Terminal / AgentExec`）协议消息（`agent_hello`/`exec_request`/`exec_output`/`exec_exit`/`exec_cancel`/`exec_waiting_confirm`/`exec_admin_request`/`job_status`/`agent_error` 等）见 Agent 操作设计与 `README.md` §6；已由 `Channel4Server` / `AgentExecClient` 实现并接入 WPF Host 与生产 CLI。
 - 信道 6 音频：保留编号。
 - 剪贴板/文件传输/端口映射的被控端宿主（Agent）不在 WPF 控制端内；WPF 控制端已接线三功能面板与设置策略。
-- Host Agent 当前仅提供最小入口（`P2PRemote.Client agent` / `--agent` / `--service`：承载视频与输入注入）；完整常驻 Host Agent、多信道宿主整合与双机端到端联调另行安排。
+- Agent-only 会话（仅打开信道 4、不发 `start_video`）不依赖视频；视频 `start_video` 15s 超时或视频异常只结束视频任务，不取消信道 4/不杀作业（会话由连接断开/用户停止驱动）。
 
 
 ## 7. 控制信道 0：视频路径策略与中继自适应（2026-12-26）
@@ -174,17 +174,19 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 
 | 消息 | 新增/相关字段 | 语义 |
 |---|---|---|
-| `start_video`（控制端→被控端） | `path`: `relay`/`direct`/`lan`；`width`,`height`,`fps`（请求目标） | 控制端告知协商路径与期望分辨率/帧率；被控端以自身协商路径为准（`HostSessionOptions.Path`，未知时回退提示） |
-| `hello`（被控端→控制端） | `path`,`width`,`height`,`fps`,`bitrateKbps`,`degraded`,`message`,`maxWidth`,`maxHeight`,`maxFps` | `width/height/fps` 为应用路径策略后的**实际输出**；`degraded=true` 表示已显式降级；`message` 为可读降级/策略提示 |
-| `video.policy`（被控端→控制端，新增类型） | 同上（`path`,`width`,`height`,`fps`,`bitrateKbps`,`degraded`,`message`,`reason`,`maxWidth`,`maxHeight`,`maxFps`） | 路径策略生效或自适应调整后下发；控制端更新路径/实际分辨率/目标码率/降级提示 |
-| `display.result`（被控端→控制端） | `degraded`,`message` | 显示模式请求超过当前路径上限时，被控端按上限等比降级并回执显式提示（如中继请求 3840×2160@60 → 2560×1440@60） |
+| `start_video`（控制端→被控端） | `path`: `relay`/`direct`/`lan`；`width`,`height`,`fps`（请求目标） | 控制端告知协商路径与期望分辨率/帧率；被控端以自身协商路径为准。请求 `width/height/fps` 参与目标计算（在路径上限内按请求盒等比适配源）；路径缺失/`unknown` 时 **fail-closed 按 relay 保守上限**（不按直连 4K） |
+| `hello`（被控端→控制端） | `path`,`width`,`height`,`fps`,`bitrateKbps`,`degraded`,`message`,`maxWidth`,`maxHeight`,`maxFps` | `width/height/fps` 为应用路径策略后的**实际输出**（含请求分辨率）；`degraded=true` 表示已显式降级；`message` 为可读降级/策略提示 |
+| `video.policy`（被控端→控制端，新增类型） | 同上（`path`,`width`,`height`,`fps`,`bitrateKbps`,`degraded`,`message`,`reason`,`maxWidth`,`maxHeight`,`maxFps`） | 路径策略生效、请求分辨率/帧率变更或自适应调整后下发；控制端更新路径/实际分辨率/目标码率/降级提示；编码器按策略重建失败时回滚/标记 `degraded=true` 并以 `reason=encoder_rebuild_failed` 显式下发，不假报新参数 |
+| `video.params`（控制端→被控端，新增类型） | `fps`（可选） | 会话中动态调整目标帧率；被控端按路径上限裁剪（超限显式降级），重建策略编码器成功后才生效并回 `video.policy(fps=...)`，重建失败回滚旧策略并回 `video.policy(reason=encoder_rebuild_failed)` |
+| `display.result`（被控端→控制端） | `degraded`,`message` | 显示模式请求超过当前路径上限（或路径 `unknown` 按 relay fail-closed）时，被控端按上限等比降级并回执显式提示（如中继请求 3840×2160@60 → 2560×1440@60） |
 
 ### 7.2 路径策略（D 中继策略）
 
 | 路径 | 分辨率/帧率上限 | 码率 | 降级提示 |
 |---|---|---|---|
-| Relay（`relay`） | **2560×1600@60**（源大于上限时等比 fit 且偶数尺寸；4K→2560×1440@60） | 初始 **500 kbps**，自适应范围 **200–800 kbps** | `degraded=true` + `message` 明确写明原请求/源尺寸、上限与实际降级结果（非静默） |
-| WAN Direct / LAN Direct | **3840×2160@60**（≤2.5K 分辨率允许最高 120fps） | 使用 Host 配置码率（默认 20 Mbps，不做中继自适应） | 直连 4K60 不降级、无提示 |
+| Relay（`relay`） | **2560×1600@60**（源/请求大于上限时等比 fit 且偶数尺寸；4K→2560×1440@60） | 初始 **500 kbps**，自适应范围 **200–800 kbps** | `degraded=true` + `message` 明确写明原请求/源尺寸、上限与实际降级结果（非静默） |
+| WAN Direct / LAN Direct | **3840×2160@60**（≤2.5K 分辨率允许最高 120fps） | 使用 Host 配置码率（默认 20 Mbps，不做中继自适应） | 直连 4K60 不降级、无提示（按控制端请求分辨率输出时不视为降级，但给出提示） |
+| 未知/缺失（`unknown`） | **按 Relay 保守策略 fail-closed**（2560×1600@60 / 500kbps 自适应） | 同 Relay | `degraded=true`、`message` 含「链路路径未知，按中继保守策略 fail-closed」 |
 
 - 被控端在收到 `start_video` 后、发送 `hello` 与首帧前应用策略：Relay 时重建编码器（目标尺寸/帧率/500kbps，
   输入源尺寸通过 D3D11 VideoProcessor 缩放；软件路径同样以目标尺寸编码），并请求关键帧；

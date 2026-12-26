@@ -123,7 +123,7 @@ internal static class FullChainTests
             var hostAudit = new HostAuditLog(hostSettings.AuditDirectory);
             var visibility = new HostVisibilityTracker();
             var promptOutput = new StringWriter();
-            var hostPrompt = new ConsoleHostConfirmPrompt(new StringReader("y\n"), promptOutput);
+            var hostPrompt = new ConsoleHostConfirmPrompt(new StringReader("y\ny\ny\ny\ny\n"), promptOutput);
             Func<ExecProcessSpec, ProcessStartInfo> factory = LoopbackHostTransport.CreateTestStartInfo;
             var executor = new SystemProcessExecutor(factory, HostLog);
             var hostRunner = new AgentHostRunner(new AgentHostRunnerOptions
@@ -245,6 +245,117 @@ internal static class FullChainTests
             bool promptShown = promptOutput.ToString().Contains("命令确认", StringComparison.Ordinal);
             check($"fullchain-{tag}-host-confirm-path", promptShown && visibility.ActiveSessionCount >= 0,
                 $"promptShown={promptShown}");
+
+            if (!forceRelay)
+            {
+                // P1-02：Host accept 并发 —— 首会话长命令仍运行期间，第二控制器可立即接入并完成命令
+                var controller2Dev = await auth.CreateDeviceAsync(login.Token!, cts.Token).ConfigureAwait(false);
+                if (controller2Dev.Ok && !string.IsNullOrEmpty(controller2Dev.DeviceId))
+                {
+                    var agentSettings2 = new AgentSettings
+                    {
+                        ListenHost = "127.0.0.1",
+                        ListenPort = 0,
+                        AllowedDeviceIds = [hostId],
+                        CurrentDeviceId = controller2Dev.DeviceId!,
+                        MaxConcurrentSessions = 2,
+                        DefaultTimeoutMs = 15_000,
+                        MaxOutputBytes = 1024 * 1024,
+                        AllowAdminRequest = false,
+                        RateLimitPerRequestMinute = 1000,
+                        AuditDirectory = Path.Combine(tempRoot, "controller2-audit"),
+                    };
+                    var controller2 = new AgentControllerRunner(new AgentControllerRunnerOptions
+                    {
+                        Settings = agentSettings2,
+                        DeviceId = controller2Dev.DeviceId!,
+                        DeviceSecret = controller2Dev.DeviceSecret!,
+                        AccountToken = login.Token!,
+                        Identity = DeviceIdentity.Create(),
+                        Endpoints = endpoints,
+                        TokenProtector = new PassThroughProtector(),
+                        TokenPath = Path.Combine(tempRoot, "agent2", "api-token.dat"),
+                        Log = _ => { },
+                    });
+                    await using var controller2Disposable = controller2;
+                    if (controller2.HarnessGate is { } gate2)
+                    {
+                        gate2.ApprovalRequired += req => gate2.Approve(req, [hostId]);
+                    }
+                    await controller2.StartAsync(cts.Token).ConfigureAwait(false);
+
+                    int sessionsBefore;
+                    lock (logGate)
+                    {
+                        sessionsBefore = hostLogs.Count(m => m.Contains("会话已建立", StringComparison.Ordinal));
+                    }
+                    var longOut = new StringWriter();
+                    var longErr = new StringWriter();
+                    Task<HarnessResult> longTask = HarnessCli.ExecuteAsync(new HarnessOptions
+                    {
+                        Url = $"http://127.0.0.1:{controllerRunner.Port}",
+                        Token = controllerRunner.Token,
+                        DeviceId = hostId,
+                        Command = "sleep 8",
+                        Shell = "powershell",
+                        TimeoutMs = 15_000,
+                        WaitTimeoutMs = 20_000,
+                        Out = longOut,
+                        Err = longErr,
+                    }, cts.Token);
+                    await WaitForAsync(() =>
+                    {
+                        lock (logGate) return hostLogs.Count(m => m.Contains("会话已建立", StringComparison.Ordinal)) > sessionsBefore;
+                    }, 10000).ConfigureAwait(false);
+                    bool longRunningWhenQuickStarts = !longTask.IsCompleted;
+                    var quickOut = new StringWriter();
+                    var quickErr = new StringWriter();
+                    var quickSw = Stopwatch.StartNew();
+                    Task<HarnessResult> quickTask = HarnessCli.ExecuteAsync(new HarnessOptions
+                    {
+                        Url = $"http://127.0.0.1:{controller2.Port}",
+                        Token = controller2.Token,
+                        DeviceId = hostId,
+                        Command = "printf 'concurrent-ok\\n'",
+                        Shell = "powershell",
+                        TimeoutMs = 10_000,
+                        WaitTimeoutMs = 15_000,
+                        Out = quickOut,
+                        Err = quickErr,
+                    }, cts.Token);
+                    // 关键断言：Host 在首会话（8s 长命令）仍运行时已建立第二会话（串行 accept 会等首会话结束后才建立）
+                    bool quickEstablishedWhileLongRunning = false;
+                    var overlapSw = Stopwatch.StartNew();
+                    while (overlapSw.ElapsedMilliseconds < 12000)
+                    {
+                        lock (logGate)
+                        {
+                            if (hostLogs.Count(m => m.Contains("会话已建立", StringComparison.Ordinal)) > sessionsBefore + 1)
+                            {
+                                quickEstablishedWhileLongRunning = !longTask.IsCompleted;
+                                break;
+                            }
+                        }
+                        if (longTask.IsCompleted)
+                        {
+                            break;
+                        }
+                        await Task.Delay(25).ConfigureAwait(false);
+                    }
+                    HarnessResult quick = await quickTask.WaitAsync(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
+                    long quickMs = quickSw.ElapsedMilliseconds;
+                    HarnessResult longResult = await longTask.WaitAsync(TimeSpan.FromSeconds(25)).ConfigureAwait(false);
+                    check("r3-p1-02-concurrent-controller-accept",
+                        longRunningWhenQuickStarts && quickEstablishedWhileLongRunning &&
+                        quick.Ok && quick.State == "exited" && quick.ExitCode == 0 && quick.Output.Contains("concurrent-ok", StringComparison.Ordinal) &&
+                        longResult.Ok && longResult.State == "exited" && longResult.ExitCode == 0,
+                        $"quickOk={quick.Ok} quickMs={quickMs} longRunningStart={longRunningWhenQuickStarts} overlap={quickEstablishedWhileLongRunning} longOk={longResult.Ok} longState={longResult.State} quickErr={quick.Error}");
+                }
+                else
+                {
+                    check("r3-p1-02-concurrent-controller-accept", false, $"create controller2 device failed: {controller2Dev.Error}");
+                }
+            }
 
             // 等待会话关闭落审计
             await Task.Delay(400, cts.Token).ConfigureAwait(false);

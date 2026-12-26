@@ -23,8 +23,10 @@ public sealed class ExecProcessSpec
     public string[]? Args { get; init; }
     public string? Cwd { get; init; }
     public required string FullCommandText { get; init; }
-    /// <summary>当前会话是否已由本机确认开启管理员模式（仅此时允许在提权 Host 上以管理员令牌执行）。</summary>
+    /// <summary>当前命令是否为已确认的管理员命令（仅管理员风险命令可为 true；普通命令恒 false，始终受限令牌）。</summary>
     public bool AdminModeEnabled { get; init; }
+    /// <summary>测试/诊断覆盖 Host 提权判定（生产为 null 读取进程令牌）。</summary>
+    public bool? HostElevatedOverride { get; init; }
 }
 
 public enum ExecStopKind
@@ -47,6 +49,8 @@ public sealed class ExecProcessResult
     public bool KillFailed { get; init; }
     /// <summary>是否以受限令牌（降权）启动。</summary>
     public bool UsedRestrictedToken { get; init; }
+    /// <summary>P0-05：本次实际启动方式（standard/admin/restricted-nowindow/restricted-inherit）供审计。</summary>
+    public string? LaunchMode { get; set; }
 }
 
 /// <summary>
@@ -798,6 +802,73 @@ internal static class WindowsNativeLauncher
         }
     }
 
+    private const uint DetachedProcess = 0x00000008;
+    private static int _restrictedLaunchMode = -1; // 0=CREATE_NO_WINDOW；1=继承父会话（无新控制台）；2=fail-closed（不自动回退）
+    private static readonly object RestrictedModeGate = new();
+
+    private static int EnsureRestrictedLaunchMode(SystemProcessExecutor executor)
+    {
+        int cached = Volatile.Read(ref _restrictedLaunchMode);
+        if (cached >= 0)
+        {
+            return cached;
+        }
+        lock (RestrictedModeGate)
+        {
+            if (_restrictedLaunchMode >= 0)
+            {
+                return _restrictedLaunchMode;
+            }
+            // P0-05：用无关探针命令预先判定受限令牌控制台初始化能力，避免用真实命令的退出码/输出猜测“未初始化”
+            int mode = 2;
+            IntPtr probeToken = CreateRestrictedTokenFresh(true);
+            if (probeToken != IntPtr.Zero)
+            {
+                try
+                {
+                    var probeSpec = new ExecProcessSpec
+                    {
+                        JobId = "probe-launch-mode",
+                        Shell = Channel4Protocol.ShellCmd,
+                        Command = "exit 0",
+                        FullCommandText = "exit 0",
+                        AdminModeEnabled = false,
+                    };
+                    ExecProcessResult probe = RunAttemptAsync(
+                        executor,
+                        probeSpec,
+                        5000,
+                        4096,
+                        _ => Task.CompletedTask,
+                        _ => { },
+                        CancellationToken.None,
+                        probeToken,
+                        inheritParentConsole: false).GetAwaiter().GetResult();
+                    if (probe.StartError is null && probe.StopKind == ExecStopKind.None && probe.ExitCode == 0)
+                    {
+                        mode = 0;
+                    }
+                    else if (Process.GetCurrentProcess().SessionId == 0)
+                    {
+                        // Session 0（服务/SSH）无可见桌面：继承服务会话无新控制台可用且不会弹出可见窗口
+                        mode = 1;
+                    }
+                    else
+                    {
+                        mode = 2;
+                    }
+                    executor._log?.Invoke($"[executor] 受限令牌启动模式探测: nowindow_exit={probe.ExitCode?.ToString() ?? "null"} startError={probe.StartError ?? "无"} session={Process.GetCurrentProcess().SessionId} -> mode={mode}");
+                }
+                finally
+                {
+                    CloseHandle(probeToken);
+                }
+            }
+            Volatile.Write(ref _restrictedLaunchMode, mode);
+            return mode;
+        }
+    }
+
     public static async Task<ExecProcessResult> RunAsync(
         SystemProcessExecutor executor,
         ExecProcessSpec spec,
@@ -807,11 +878,27 @@ internal static class WindowsNativeLauncher
         Action<IProcessControl> onStarted,
         CancellationToken sessionCt)
     {
-        bool elevated = HostPrivilege.IsElevated();
+        bool elevated = spec.HostElevatedOverride ?? HostPrivilege.IsElevated();
         bool useRestricted = elevated && !spec.AdminModeEnabled;
         if (!useRestricted)
         {
-            return await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, IntPtr.Zero).ConfigureAwait(false);
+            ExecProcessResult direct = await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, IntPtr.Zero).ConfigureAwait(false);
+            direct.LaunchMode = spec.AdminModeEnabled && elevated ? "admin-full-token" : "standard-user";
+            executor._log?.Invoke($"[executor] 尝试执行 job={spec.JobId} mode={direct.LaunchMode} admin={spec.AdminModeEnabled} restricted=false");
+            return direct;
+        }
+        int launchMode = EnsureRestrictedLaunchMode(executor);
+        if (launchMode == 2)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            executor._log?.Invoke($"[executor] job={spec.JobId} 受限令牌控制台初始化不可用且当前为交互会话，fail-closed（不自动回退、不重复执行）");
+            return new ExecProcessResult
+            {
+                StartedAt = now,
+                FinishedAt = now,
+                StartError = "受限令牌当前会话无法无窗口启动且交互会话禁止回退（fail-closed，请以标准用户运行 Host）",
+                LaunchMode = "restricted-fail-closed",
+            };
         }
         IntPtr full = CreateRestrictedTokenFresh(true);
         if (full == IntPtr.Zero)
@@ -822,40 +909,29 @@ internal static class WindowsNativeLauncher
                 StartedAt = now,
                 FinishedAt = now,
                 StartError = "Host 以管理员权限运行且无法创建完整 UAC 过滤受限令牌（Administrators 拒绝组），已拒绝普通命令（fail-closed；请以标准用户运行 Host）",
+                LaunchMode = "restricted-token-failed",
             };
         }
-        ExecProcessResult firstResult;
         try
         {
-            firstResult = await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, full).ConfigureAwait(false);
+            bool inheritConsole = launchMode == 1;
+            ExecProcessResult result = await RunAttemptAsync(
+                executor,
+                spec,
+                timeoutMs,
+                maxOutputBytes,
+                onOutput,
+                onStarted,
+                sessionCt,
+                full,
+                inheritParentConsole: inheritConsole).ConfigureAwait(false);
+            result.LaunchMode = inheritConsole ? "restricted-inherit" : "restricted-nowindow";
+            executor._log?.Invoke($"[executor] 尝试执行 job={spec.JobId} mode={result.LaunchMode} restricted=true exit={result.ExitCode?.ToString() ?? "null"} startError={result.StartError ?? "无"}（最多执行一次，不按退出码重放）");
+            return result;
         }
         finally
         {
             CloseHandle(full);
-        }
-        // 完整过滤令牌在 Session 0/服务窗口站下使用 CREATE_NO_WINDOW 可能 0xC0000142（conhost 初始化失败）；
-        // 不再降级为保留 Administrators 组的弱令牌（那会错误授权），改为不创建新控制台（继承父进程会话/无控制台）重试同一完整过滤令牌。
-        bool initFailed = firstResult.StartError is not null ||
-                          (firstResult.StartError is null && firstResult.StopKind == ExecStopKind.None &&
-                           firstResult.OutputBytesPumped == 0 &&
-                           (firstResult.ExitCode == unchecked((int)0xC0000142) || firstResult.ExitCode == unchecked((int)0xC0000022)));
-        if (!initFailed)
-        {
-            return firstResult;
-        }
-        executor._log?.Invoke("[executor] 完整受限令牌 + CREATE_NO_WINDOW 控制台初始化失败，改用继承父会话无新控制台方式重试（仍为完整过滤令牌，Administrators 仅拒绝组）");
-        IntPtr retry = CreateRestrictedTokenFresh(true);
-        if (retry == IntPtr.Zero)
-        {
-            return firstResult;
-        }
-        try
-        {
-            return await RunAttemptAsync(executor, spec, timeoutMs, maxOutputBytes, onOutput, onStarted, sessionCt, retry, inheritParentConsole: true).ConfigureAwait(false);
-        }
-        finally
-        {
-            CloseHandle(retry);
         }
     }
 
@@ -922,7 +998,7 @@ internal static class WindowsNativeLauncher
             };
             var sb = new StringBuilder(commandLine, 32768);
             uint flags = inheritParentConsole
-                ? CreateNewProcessGroup | CreateUnicodeEnvironment
+                ? CreateNewProcessGroup | CreateUnicodeEnvironment | (spec.Shell == Channel4Protocol.ShellCmd ? DetachedProcess : 0u)
                 : CreateNoWindow | CreateNewProcessGroup | CreateUnicodeEnvironment;
             bool created;
             if (restrictedToken != IntPtr.Zero)

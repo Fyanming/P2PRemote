@@ -913,7 +913,25 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 _toast.Show("4K 下不支持 120 fps，已保持 60 fps", ToastKind.Warning);
             }
             NotifyDisplayChanged();
-            _toast.Show($"帧率上限：{_fps} fps（编码重新协商待接入 TODO）", ToastKind.Info, 2400);
+            var controller = _controller;
+            if (controller is not null && IsConnected)
+            {
+                _ = controller.SetVideoFpsAsync(_fps).ContinueWith(t =>
+                {
+                    if (t.IsFaulted)
+                    {
+                        OnUi(() => _toast.Show($"帧率调整请求失败：{t.Exception?.GetBaseException().Message}", ToastKind.Warning, 3000));
+                    }
+                    else
+                    {
+                        OnUi(() => _toast.Show($"帧率请求已发送：{_fps} fps（被控端按路径上限生效并回执）", ToastKind.Info, 2400));
+                    }
+                }, TaskScheduler.Default);
+            }
+            else
+            {
+                _toast.Show($"帧率上限：{_fps} fps（连接建立后生效）", ToastKind.Info, 2400);
+            }
         }
     }
 

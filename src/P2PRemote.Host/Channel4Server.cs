@@ -145,6 +145,7 @@ public sealed class Channel4Server : IAsyncDisposable
     private readonly List<Task> _backgroundTasks = new();
     private readonly CancellationTokenSource _sessionCts = new();
     private readonly SemaphoreSlim _adminGate = new(1, 1);
+    private readonly object _adminPolicyGate = new();
     private volatile bool _adminModeEnabled;
     private int _disposed;
     private string? _logicalSessionId;
@@ -163,8 +164,8 @@ public sealed class Channel4Server : IAsyncDisposable
         HostJobHistory history,
         TimeProvider? time = null,
         Action<string>? log = null,
-        bool sameOwner = true,
-        bool e2e = true)
+        bool sameOwner = false,
+        bool e2e = false)
     {
         _channel = channel4;
         _settings = settings;
@@ -180,6 +181,7 @@ public sealed class Channel4Server : IAsyncDisposable
         _log = log;
         _peerSameOwner = sameOwner;
         _peerE2e = e2e;
+        _settings.AdminAllowedChanged += OnAdminAllowedChanged;
         if (!_peerSameOwner)
         {
             _sessionRejectCode = Channel4ErrorCodes.CrossAccountNotAllowed;
@@ -196,6 +198,57 @@ public sealed class Channel4Server : IAsyncDisposable
 
     /// <summary>Host 是否具备管理员能力：仅由进程令牌 TokenElevation 决定（非仅 Administrators 组可见），测试可覆盖。</summary>
     private bool HostElevated => _settings.ElevatedOverride ?? HostPrivilege.IsElevated();
+
+    private void OnAdminAllowedChanged(bool allowed)
+    {
+        if (!allowed)
+        {
+            _ = Task.Run(() => RevokeAdminModeAsync("policy_changed"));
+        }
+    }
+
+    /// <summary>P0-03：关闭 AdminAllowed / 失去提权时立即清除会话级管理员模式并通知控制端。</summary>
+    private async Task RevokeAdminModeAsync(string reason)
+    {
+        lock (_adminPolicyGate)
+        {
+            if (!_adminModeEnabled)
+            {
+                return;
+            }
+            _adminModeEnabled = false;
+        }
+        try
+        {
+            await SendSafeAsync(new AdminModeResult { State = "disabled" }, _sessionCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        _audit.Write("admin_mode_result", e =>
+        {
+            e.SessionId = _sessionId;
+            e.PeerDeviceId = _peerDeviceId;
+            e.PeerIdentityFingerprint = _peerIdentityFingerprint;
+            e.PolicyVersion = _settings.PolicyVersion;
+            e.HostVersion = _settings.HostVersion;
+            e.Detail = new Dictionary<string, object?>
+            {
+                ["state"] = "disabled",
+                ["reason"] = reason,
+                ["hostElevated"] = HostElevated,
+                ["adminAllowedSetting"] = _settings.AdminAllowed,
+            };
+        });
+    }
+
+    private void SyncAdminPolicy()
+    {
+        if (_adminModeEnabled && (!_settings.AdminAllowed || !HostElevated))
+        {
+            _ = Task.Run(() => RevokeAdminModeAsync("policy_changed"));
+        }
+    }
 
     private static string EffectiveSessionId(string connectionSessionId, string? requestSessionId) =>
         string.IsNullOrEmpty(requestSessionId) ? connectionSessionId : requestSessionId!;
@@ -563,6 +616,9 @@ public sealed class Channel4Server : IAsyncDisposable
             return;
         }
 
+        // P0-03：每次请求前同步 AdminAllowed/提权状态，关闭开关后立即失效
+        SyncAdminPolicy();
+
         // 3) 策略判定（权威）
         PolicyEvaluation evaluation;
         lock (_jobsGate)
@@ -809,6 +865,9 @@ public sealed class Channel4Server : IAsyncDisposable
             });
             _visibility.UpdateJob(job.Evaluation.Summary + "（执行中）", job.Evaluation.RiskLevel);
 
+            // P0-03：仅风险级别为 admin 的命令在显式开启且开关/提权均满足时使用 Host 令牌；普通命令始终受限令牌
+            bool commandUsesAdmin = job.Evaluation.RiskLevel == Channel4RiskLevels.Admin &&
+                                    _adminModeEnabled && _settings.AdminAllowed && HostElevated;
             var spec = new ExecProcessSpec
             {
                 JobId = request.JobId,
@@ -817,7 +876,8 @@ public sealed class Channel4Server : IAsyncDisposable
                 Args = request.Args,
                 Cwd = request.Cwd,
                 FullCommandText = fullCommand,
-                AdminModeEnabled = _adminModeEnabled,
+                AdminModeEnabled = commandUsesAdmin,
+                HostElevatedOverride = _settings.ElevatedOverride,
             };
             ExecProcessResult result = await _executor.ExecuteAsync(
                 spec,
@@ -906,6 +966,9 @@ public sealed class Channel4Server : IAsyncDisposable
                     ["cleanupFailed"] = result.KillFailed,
                     ["usedRestrictedToken"] = result.UsedRestrictedToken,
                     ["hostElevated"] = HostElevated,
+                    ["adminMode"] = commandUsesAdmin,
+                    ["riskLevel"] = job.Evaluation.RiskLevel,
+                    ["launchMode"] = result.LaunchMode,
                 };
             });
             await SendSafeAsync(exit, _sessionCts.Token).ConfigureAwait(false);
@@ -1122,6 +1185,7 @@ public sealed class Channel4Server : IAsyncDisposable
 
     private async Task OnAdminModeRequestAsync(AdminModeRequest request)
     {
+        SyncAdminPolicy();
         await _adminGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -1177,6 +1241,11 @@ public sealed class Channel4Server : IAsyncDisposable
                 decision = HostConfirmDecision.TimedOut;
             }
             catch
+            {
+                decision = HostConfirmDecision.Rejected;
+            }
+            if (decision == HostConfirmDecision.Allowed &&
+                (_sessionRejectCode is not null || !_settings.AgentEnabled || !_settings.AdminAllowed || !HostElevated))
             {
                 decision = HostConfirmDecision.Rejected;
             }
@@ -1404,6 +1473,7 @@ public sealed class Channel4Server : IAsyncDisposable
         {
             return;
         }
+        _settings.AdminAllowedChanged -= OnAdminAllowedChanged;
         _sessionCts.Cancel();
         Task[] pending;
         lock (_tasksGate)

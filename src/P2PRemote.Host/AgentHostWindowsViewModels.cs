@@ -74,11 +74,12 @@ public sealed class AgentHostSettingsViewModel : HostObservable
     public string PermissionText { get; private set; } = string.Empty;
     public string PermissionWarning { get; private set; } = string.Empty;
     public string AuditDirectory => Service.AuditDirectory;
+    public string AuditStatusText { get; private set; } = string.Empty;
     public string LimitsText => "并发作业上限 1 · 单作业超时上限 300s · 输出上限 1 MiB · 命令最大 16 KiB · 审计保留 90 天";
     public string VisibilityText => "会话期间屏幕顶部常驻悬浮指示条 + 托盘高亮，不可隐藏；提供一键「立即停止并断开」（无需二次确认）。确认弹窗系统置顶、默认焦点拒绝、关闭/Esc/超时均拒绝。";
     public string AdminCapabilityText => IsAdminAllowed
         ? "管理员能力已显式允许：仍需会话级本机确认 + 每条管理员命令逐条确认 + 二次确认；始终以 Host 进程当前权限执行，不自动 UAC 提权，也不因 Administrators 组可见就授予。"
-        : "管理员能力未开启：管理员级命令直接 exec_denied(ADMIN_REQUIRED)，不弹确认、不执行。";
+        : "管理员能力未开启：管理员级命令直接 exec_denied(ADMIN_REQUIRED)，不弹确认、不执行；关闭后活动会话管理员模式立即失效并通知控制端。";
 
     public void Refresh()
     {
@@ -88,9 +89,13 @@ public sealed class AgentHostSettingsViewModel : HostObservable
         PermissionText = $"当前 Host：{(elevated ? "管理员/提权令牌" : "标准用户（未提权）")} · Session {sessionId} · 普通命令降权：{(elevated ? (restricted ? "已启用受限令牌" : "未启用（fail-closed）") : "无需降权")}";
         PermissionWarning = elevated
             ? (sessionId == 0
-                ? "警告：当前在 Session 0（服务/SSH）以管理员运行。普通命令尝试完整 UAC 过滤令牌，服务窗口站 ACL 下可能降级为仅移除特权令牌（Administrators 组仍可见）；生产建议以标准用户运行 Host。管理员命令仅在显式开启+逐条确认后执行。"
-                : "当前以管理员身份运行：普通命令使用完整 UAC 过滤受限令牌（Administrators 仅拒绝组）；管理员命令仅在显式开启会话管理员模式+逐条确认+二次确认后使用 Host 当前令牌；生产仍建议以标准用户运行 Host。")
-            : "当前以标准用户运行：普通命令天然非管理员；管理员命令受管理员开关+会话确认+逐条确认+二次确认门控（标准用户下不会自动提权）。";
+                ? "当前在 Session 0（服务/SSH）以管理员运行：普通命令始终使用完整 UAC 过滤受限令牌（Administrators 仅拒绝组+特权移除）；Session 0 下无窗口控制台初始化失败时以继承服务会话方式启动，绝不回退为保留 Administrators 组的弱令牌，也不因退出码重复执行。生产仍建议以标准用户运行 Host。"
+                : "当前以管理员身份运行：普通命令始终使用完整 UAC 过滤受限令牌（Administrators 仅拒绝组）；仅管理员风险命令在显式开启会话管理员模式+逐条确认+二次确认后使用 Host 当前令牌。关闭管理员开关立即撤销会话管理员模式。生产仍建议以标准用户运行 Host。")
+            : "当前以标准用户运行：普通命令天然非管理员；管理员请求与管理员命令会被拒绝（host_not_elevated），不会自动 UAC 提权。";
+        string fallback = Service.Audit.DirectoryFallbackReason ?? string.Empty;
+        AuditStatusText = Service.Audit.Degraded
+            ? "警告：审计写入降级（WriteFailures=" + Service.Audit.WriteFailures + "），请检查目录权限/磁盘。"
+            : (string.IsNullOrEmpty(fallback) ? "审计目录可写（HMAC-SHA256 哈希链启用；仅当前用户/SYSTEM/Administrators 可读写）。" : fallback + "（HMAC 哈希链启用）");
         OnPropertyChanged(nameof(IsAgentEnabled));
         OnPropertyChanged(nameof(IsAdminAllowed));
         OnPropertyChanged(nameof(AgentButtonText));
@@ -101,6 +106,7 @@ public sealed class AgentHostSettingsViewModel : HostObservable
         OnPropertyChanged(nameof(PermissionText));
         OnPropertyChanged(nameof(PermissionWarning));
         OnPropertyChanged(nameof(AuditDirectory));
+        OnPropertyChanged(nameof(AuditStatusText));
         OnPropertyChanged(nameof(AdminCapabilityText));
         OnPropertyChanged(nameof(ConfirmTimeoutSec));
         OnPropertyChanged(nameof(AdminDescription));
@@ -180,6 +186,7 @@ public sealed class AgentHostSettingsViewModel : HostObservable
 /// <summary>被控端本机审计查看器（读取 agent-host-*.jsonl）。</summary>
 public sealed class HostAuditViewModel : HostObservable
 {
+    private int _refreshGeneration;
     private readonly AgentHostService _service;
     private IReadOnlyList<AuditLogRow> _allRows = Array.Empty<AuditLogRow>();
     private string _searchText = string.Empty;
@@ -237,8 +244,38 @@ public sealed class HostAuditViewModel : HostObservable
 
     public void Refresh()
     {
-        _allRows = AuditLogReader.ReadDirectory(_service.AuditDirectory, "agent-host-*.jsonl", 2000);
-        ApplyFilter();
+        string directory = _service.AuditDirectory;
+        int gen = Interlocked.Increment(ref _refreshGeneration);
+        _ = Task.Run(() =>
+        {
+            IReadOnlyList<AuditLogRow> rows;
+            try
+            {
+                rows = AuditLogReader.ReadDirectory(directory, "agent-host-*.jsonl", 2000);
+            }
+            catch
+            {
+                return;
+            }
+            if (gen != Volatile.Read(ref _refreshGeneration))
+            {
+                return;
+            }
+            void Apply()
+            {
+                _allRows = rows;
+                ApplyFilter();
+            }
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher is null || dispatcher.CheckAccess())
+            {
+                Apply();
+            }
+            else
+            {
+                dispatcher.BeginInvoke(new Action(Apply));
+            }
+        });
     }
 
     private void ApplyFilter()
@@ -256,12 +293,13 @@ public sealed class HostAuditViewModel : HostObservable
     private void Export()
     {
         IReadOnlyList<AuditLogRow> filtered = AuditLogReader.Filter(_allRows, SearchText, SelectedCategory);
-        string path = Path.Combine(_service.AuditDirectory, $"agent-host-export-{DateTime.Now:yyyyMMdd-HHmmss}.jsonl");
+        string exportDir = Path.Combine(_service.AuditDirectory, "exports");
+        string path = Path.Combine(exportDir, $"agent-host-export-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid().ToString("N")[..6]}.jsonl");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, string.Join("\n", filtered.Select(r => r.RawJson)) + "\n", new UTF8Encoding(false));
-            Message = $"已导出 {filtered.Count} 条到 {Path.GetFileName(path)}（不包含输出全文）";
+            Message = $"已导出 {filtered.Count} 条到 exports\\{Path.GetFileName(path)}（不包含输出全文）";
         }
         catch (Exception ex)
         {

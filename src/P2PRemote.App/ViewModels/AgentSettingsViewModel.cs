@@ -183,6 +183,9 @@ public sealed class AgentSettingsViewModel : ObservableObject
         }
     }
 
+    /// <summary>P2-07：离开设置/Agent 页面时自动隐藏 Token 明文。</summary>
+    public void HideToken() => IsTokenRevealed = false;
+
     public async Task InitializeAsync()
     {
         if (_service is null)
@@ -275,16 +278,41 @@ public sealed class AgentSettingsViewModel : ObservableObject
 
     private void RefreshRecentEvents()
     {
-        RecentEvents.Clear();
         if (_service is null)
         {
             return;
         }
-        IReadOnlyList<AuditLogRow> rows = AuditLogReader.ReadDirectory(_service.AuditDirectory, "agent-controller-*.jsonl", 50);
-        foreach (AuditLogRow row in rows.Take(3))
+        string directory = _service.AuditDirectory;
+        _ = Task.Run(() =>
         {
-            RecentEvents.Add(row);
-        }
+            IReadOnlyList<AuditLogRow> rows;
+            try
+            {
+                rows = AuditLogReader.ReadDirectory(directory, "agent-controller-*.jsonl", 200);
+            }
+            catch
+            {
+                return;
+            }
+            IReadOnlyList<AuditLogRow> latest = rows.Take(3).ToList();
+            void Apply()
+            {
+                RecentEvents.Clear();
+                foreach (AuditLogRow row in latest)
+                {
+                    RecentEvents.Add(row);
+                }
+            }
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null || dispatcher.CheckAccess())
+            {
+                Apply();
+            }
+            else
+            {
+                dispatcher.BeginInvoke(new Action(Apply));
+            }
+        });
     }
 
     public async Task RefreshDevicesAsync()

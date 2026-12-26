@@ -33,6 +33,7 @@ public sealed class HostSessionOptions
     public InputHostOptions? Input { get; init; }
     public IHostChannel4Handler? Channel4Handler { get; init; }
     public HostChannel4Context? Channel4Context { get; init; }
+    public TimeSpan StartVideoTimeout { get; init; } = TimeSpan.FromSeconds(15);
     public Action<string>? Log { get; init; }
 }
 
@@ -130,21 +131,76 @@ public sealed class HostSessionRunner : IAsyncDisposable
                     HostConfiguredBitrateKbps = _options.HostConfiguredBitrateKbps,
                     Path = _options.Path,
                     RestoreDisplayOnExit = true,
+                    StartVideoTimeout = _options.StartVideoTimeout,
                 },
                 inputInjector: _options.InputInjector,
                 inputOptions: _options.Input ?? new InputHostOptions { Enabled = _options.InputInjector?.IsAvailable == true });
 
-            HostSessionStats videoStats;
-            try
+            // P0-02：信道 4 等功能信道与视频生命周期解耦。
+            // Agent-only 控制器只开信道 4、不会发 start_video；视频 15s 超时只能结束视频任务，绝不能取消信道 4 或杀作业。
+            HostSessionStats videoStats = new();
+            Task<HostSessionStats> videoTask = remoteHost.RunAsync(featureCts.Token);
+            if (tasks.Count == 0)
             {
-                videoStats = await remoteHost.RunAsync(featureCts.Token).ConfigureAwait(false);
+                try
+                {
+                    videoStats = await videoTask.ConfigureAwait(false);
+                }
+                catch (TimeoutException ex)
+                {
+                    log?.Invoke($"[host] 视频未在限定时间内收到 start_video（无其它功能信道）: {ex.Message}");
+                }
+                finally
+                {
+                    featureCts.Cancel();
+                }
             }
-            finally
+            else
             {
-                featureCts.Cancel();
+                Task first = await Task.WhenAny(tasks.Append(videoTask)).ConfigureAwait(false);
+                if (!ReferenceEquals(first, videoTask))
+                {
+                    // 功能信道先结束（连接关闭/控制端 bye/处理器退出）：收尾视频任务
+                    featureCts.Cancel();
+                    try
+                    {
+                        videoStats = await videoTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        log?.Invoke($"[host] 视频任务结束异常: {ex.Message}");
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        videoStats = await videoTask.ConfigureAwait(false);
+                        featureCts.Cancel();
+                    }
+                    catch (TimeoutException ex)
+                    {
+                        log?.Invoke($"[host] 视频未在 15s 内收到 start_video（可能为 Agent-only 会话），保持信道 4/其它功能信道: {ex.Message}");
+                        await WaitRemainingFeaturesAsync(tasks, linked.Token, log).ConfigureAwait(false);
+                        featureCts.Cancel();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        featureCts.Cancel();
+                    }
+                    catch (Exception ex)
+                    {
+                        // P0-02：视频异常只结束视频任务，不取消信道 4/其它功能信道（等连接关闭或用户停止）
+                        log?.Invoke($"[host] 视频任务异常（保持信道 4/其它功能信道）: {ex.Message}");
+                        await WaitRemainingFeaturesAsync(tasks, linked.Token, log).ConfigureAwait(false);
+                        featureCts.Cancel();
+                    }
+                }
+                await AwaitFeaturesAsync(tasks, log).ConfigureAwait(false);
             }
-
-            await AwaitFeaturesAsync(tasks, log).ConfigureAwait(false);
             InputHostStats inputStats = remoteHost.InputHost?.Stats ?? new InputHostStats();
             return new HostSessionRunResult
             {
@@ -208,6 +264,21 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 }
             }
             Clipboard = null;
+        }
+    }
+
+    private static async Task WaitRemainingFeaturesAsync(List<Task> tasks, CancellationToken ct, Action<string>? log)
+    {
+        try
+        {
+            await Task.WhenAll(tasks).WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[host] 功能信道任务结束异常: {ex.Message}");
         }
     }
 

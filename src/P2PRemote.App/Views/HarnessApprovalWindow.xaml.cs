@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Windows;
+using System.Windows.Threading;
 using P2PRemote.Agent;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.Session.Auth;
@@ -24,7 +25,10 @@ public sealed class HarnessDeviceOption : ObservableObject
 /// <summary>Harness 首次接入授权弹窗（UI §5.6）：默认焦点拒绝；Esc/关闭=拒绝；勾选允许设备范围。</summary>
 public partial class HarnessApprovalWindow : Window
 {
+    public const int TimeoutSeconds = 60;
     private readonly ObservableCollection<HarnessDeviceOption> _devices;
+    private readonly DispatcherTimer _timeoutTimer;
+    private bool _closed;
 
     public HarnessApprovalWindow(HarnessApprovalRequest request, IReadOnlyList<DeviceInfo> devices, string currentDeviceId, IReadOnlyList<string> globallyAllowed)
     {
@@ -47,14 +51,7 @@ public partial class HarnessApprovalWindow : Window
                 IsSelected = !isCurrent && globallyAllowed.Contains(d.DeviceId, StringComparer.Ordinal),
             });
         }
-        if (options.All(o => !o.IsSelected))
-        {
-            HarnessDeviceOption? first = options.FirstOrDefault(o => !o.IsCurrent) ?? options.FirstOrDefault();
-            if (first is not null)
-            {
-                first.IsSelected = true;
-            }
-        }
+        // P2-07：默认不自动勾选任何设备（空选 = 全部拒绝）；避免 UI 显示“已选”造成误导
         _devices = new ObservableCollection<HarnessDeviceOption>(options);
         DevicesList.ItemsSource = _devices;
         EmptyDevicesText.Visibility = devices.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -63,18 +60,43 @@ public partial class HarnessApprovalWindow : Window
             option.PropertyChanged += (_, _) => UpdateCount();
         }
         UpdateCount();
-        Loaded += (_, _) => RejectButton.Focus();
+        _timeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(TimeoutSeconds) };
+        _timeoutTimer.Tick += (_, _) =>
+        {
+            _timeoutTimer.Stop();
+            if (_closed)
+            {
+                return;
+            }
+            TimedOut = true;
+            DialogResult = false;
+            Close();
+        };
+        Loaded += (_, _) =>
+        {
+            RejectButton.Focus();
+            _timeoutTimer.Start();
+        };
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _timeoutTimer.Stop();
+        };
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == System.Windows.Input.Key.Escape)
             {
-                DialogResult = false;
-                Close();
+                if (!_closed)
+                {
+                    DialogResult = false;
+                    Close();
+                }
             }
         };
     }
 
     public HarnessApprovalRequest HarnessApprovalRequest { get; }
+    public bool TimedOut { get; private set; }
 
     public IReadOnlyList<string> SelectedDeviceIds =>
         _devices.Where(d => d.IsSelected).Select(d => d.DeviceId).ToList();
@@ -88,12 +110,20 @@ public partial class HarnessApprovalWindow : Window
 
     private void Allow_Click(object sender, RoutedEventArgs e)
     {
+        if (_closed)
+        {
+            return;
+        }
         DialogResult = true;
         Close();
     }
 
     private void Reject_Click(object sender, RoutedEventArgs e)
     {
+        if (_closed)
+        {
+            return;
+        }
         DialogResult = false;
         Close();
     }

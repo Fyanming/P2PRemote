@@ -142,9 +142,26 @@ internal static class HarnessGateTests
                 return ((int)resp.StatusCode, text, code);
             }
 
-            // 1) 未授权：健康检查 403 HARNESS_APPROVAL_REQUIRED，事件只触发一次
+            async Task WaitApprovalsAsync(int min)
+            {
+                for (int i = 0; i < 100; i++)
+                {
+                    lock (approvals)
+                    {
+                        if (approvals.Count >= min)
+                        {
+                            break;
+                        }
+                    }
+                    await Task.Delay(20).ConfigureAwait(false);
+                }
+            }
+
+            // 1) 未授权：健康检查 403 HARNESS_APPROVAL_REQUIRED，事件只触发一次（审批事件异步派发，等待其到达）
             var first = await Send(HttpMethod.Get, "/v1/health");
             var second = await Send(HttpMethod.Get, "/v1/health");
+            await WaitApprovalsAsync(1).ConfigureAwait(false);
+            await Task.Delay(80).ConfigureAwait(false);
             int eventCount;
             lock (approvals) eventCount = approvals.Count;
             bool fingerprintOk;
@@ -166,15 +183,26 @@ internal static class HarnessGateTests
 
             // 3) 用户允许接入但只勾选设备 222222222：全局允许 333333333 不在 Harness 范围 → DEVICE_NOT_ALLOWED
             HarnessApprovalRequest req;
+            for (int i = 0; i < 50; i++)
+            {
+                lock (approvals)
+                {
+                    if (approvals.Count > 0)
+                    {
+                        break;
+                    }
+                }
+                await Task.Delay(20).ConfigureAwait(false);
+            }
             lock (approvals) req = approvals[0];
-            HarnessAuthorization granted = gate.Approve(req, ["222222222"]);
+            HarnessAuthorization? granted = gate.Approve(req, ["222222222"]);
             var allowedDevice = await Send(HttpMethod.Post, "/v1/sessions", new { deviceId = "222222222", waitMs = 0 });
             var deniedDevice = await Send(HttpMethod.Post, "/v1/sessions", new { deviceId = "333333333", waitMs = 0 });
             var healthAfter = await Send(HttpMethod.Get, "/v1/health");
             string wsAfter = await RawHttpAsync(server.Port,
                 $"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:{server.Port}\r\nAuthorization: Bearer {token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
             check("harness-gate-approve-scope-and-ws", healthAfter.Status == 200 && wsAfter.StartsWith("HTTP/1.1 101", StringComparison.Ordinal) &&
-                allowedDevice.Status != 403 && deniedDevice.Status == 403 && deniedDevice.Code == "DEVICE_NOT_ALLOWED" && granted.AllowedDeviceIds.SequenceEqual(["222222222"]),
+                allowedDevice.Status != 403 && deniedDevice.Status == 403 && deniedDevice.Code == "DEVICE_NOT_ALLOWED" && granted is not null && granted.AllowedDeviceIds.SequenceEqual(["222222222"]),
                 $"health={healthAfter.Status} ws101={wsAfter.StartsWith("HTTP/1.1 101")} allowed={allowedDevice.Status} denied={deniedDevice.Status}/{deniedDevice.Code}");
 
             // 4) Token 轮换：清空 Harness 授权，旧 token 401，新 token 再次 403 并重新触发授权事件
@@ -182,6 +210,7 @@ internal static class HarnessGateTests
             http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", newToken);
             var oldTokenResp = await RawHttpAsync(server.Port, $"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{server.Port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
             var afterRotate = await Send(HttpMethod.Get, "/v1/health");
+            await WaitApprovalsAsync(2).ConfigureAwait(false);
             int eventsAfterRotate;
             lock (approvals) eventsAfterRotate = approvals.Count;
             string auditText = string.Join("\n", Directory.EnumerateFiles(settings.AuditDirectory, "*.jsonl").Select(File.ReadAllText));

@@ -81,20 +81,83 @@ public sealed class HostAuditLog
         long maxFileBytes = 64L * 1024 * 1024,
         Action<string>? onWriteError = null)
     {
-        _directory = directory;
         _retentionDays = retentionDays;
         _time = time ?? TimeProvider.System;
         _maxFileBytes = Math.Max(256, maxFileBytes);
         _onWriteError = onWriteError ?? (msg => Console.Error.WriteLine($"[host-audit] {msg}"));
+        _directory = ResolveWritableDirectory(directory, out string? fallbackReason);
+        DirectoryFallbackReason = fallbackReason;
         TouchDirectory();
-        lock (_gate)
+        try
         {
-            PruneOldLogsLocked(_time.GetUtcNow());
-            _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+            using IDisposable chainLock = AuditChain.AcquireLock(_directory, "host");
+            lock (_gate)
+            {
+                PruneOldLogsLocked(_time.GetUtcNow());
+                _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+            }
+        }
+        catch (Exception ex)
+        {
+            _onWriteError?.Invoke($"初始化审计目录链锁失败: {ex.Message}");
+            lock (_gate)
+            {
+                PruneOldLogsLocked(_time.GetUtcNow());
+                _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+            }
         }
     }
 
     public string DirectoryPath => _directory;
+    /// <summary>P1-10：配置目录不可写时回退到用户级 LocalAppData 审计目录的原因（null=未回退）。</summary>
+    public string? DirectoryFallbackReason { get; }
+
+    private string ResolveWritableDirectory(string configured, out string? fallbackReason)
+    {
+        fallbackReason = null;
+        if (IsDirectoryWritable(configured))
+        {
+            return configured;
+        }
+        string localRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localRoot))
+        {
+            fallbackReason = $"配置审计目录不可写且无法获取 LocalAppData: {configured}";
+            return configured;
+        }
+        string fallback = Path.Combine(localRoot, "P2PRemote", "audit");
+        if (IsDirectoryWritable(fallback))
+        {
+            fallbackReason = $"配置审计目录不可写，已回退到用户级审计目录: {configured} -> {fallback}";
+            try
+            {
+                _onWriteError?.Invoke("[host-audit] " + fallbackReason);
+            }
+            catch
+            {
+            }
+            return fallback;
+        }
+        fallbackReason = $"配置审计目录与用户级回退目录均不可写: {configured}";
+        return configured;
+    }
+
+    private static bool IsDirectoryWritable(string directory)
+    {
+        try
+        {
+            Directory.CreateDirectory(directory);
+            string probe = Path.Combine(directory, ".write-probe-" + Guid.NewGuid().ToString("N"));
+            using (File.Create(probe, 16, FileOptions.DeleteOnClose))
+            {
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public long WriteFailures => Interlocked.Read(ref _writeFailures);
 
@@ -128,13 +191,19 @@ public sealed class HostAuditLog
             object fileGate = FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
             lock (fileGate)
             {
+                using IDisposable chainLock = AuditChain.AcquireLock(_directory, "host");
                 lock (_gate)
                 {
                     MaybeDailyPruneLocked(now);
                 }
                 byte[] key = _chainKey ??= AuditChain.LoadOrCreateKey(_directory, "host", AuditChain.DefaultProtector);
-                AuditChainHead head = AuditChain.ReadHead(_directory, "host", key, "agent-host-*.jsonl");
+                AuditChainHead head = AuditChain.ReadHeadForWrite(_directory, "host", key, "agent-host-*.jsonl");
+                long firstSeq = head.FirstSeq;
                 entry.Seq = head.Seq + 1;
+                if (head.Seq == 0)
+                {
+                    firstSeq = entry.Seq;
+                }
                 entry.PrevHash = head.Hash;
                 entry.Alg = AuditChain.Algorithm;
                 entry.Hash = null;
@@ -143,7 +212,10 @@ public sealed class HostAuditLog
                 entry.Hash = hash;
                 string line = JsonSerializer.Serialize(entry, JsonOptions);
                 AppendLineWithRetry(path, line, now);
-                AuditChain.SaveCheckpoint(_directory, "host", key, entry.Seq, hash);
+                if (!AuditChain.SaveCheckpoint(_directory, "host", key, firstSeq, entry.Seq, hash))
+                {
+                    _onWriteError?.Invoke("检查点写入失败（下次写入将按崩溃恢复校验；请检查磁盘/权限）");
+                }
             }
         }
         catch (Exception ex)
@@ -170,7 +242,7 @@ public sealed class HostAuditLog
                 RollIfNeeded(path, now);
                 using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, FileOptions.WriteThrough);
                 stream.Write(bytes, 0, bytes.Length);
-                stream.Flush();
+                stream.Flush(flushToDisk: true);
                 return;
             }
             catch (IOException) when (attempt < 4)
@@ -215,9 +287,17 @@ public sealed class HostAuditLog
     /// <summary>清理超过保留期（默认 90 天）的月度审计文件（按文件最后写入时间；只删本模块命名文件）。</summary>
     public int PruneOldLogs(DateTimeOffset now)
     {
-        lock (_gate)
+        try
         {
-            return PruneOldLogsLocked(now);
+            using IDisposable chainLock = AuditChain.AcquireLock(_directory, "host");
+            lock (_gate)
+            {
+                return PruneOldLogsLocked(now);
+            }
+        }
+        catch
+        {
+            return 0;
         }
     }
 
@@ -231,6 +311,10 @@ public sealed class HostAuditLog
         int deleted = 0;
         foreach (string file in Directory.EnumerateFiles(_directory, "agent-host-*.jsonl"))
         {
+            if (AuditChain.IsExportFile(file))
+            {
+                continue;
+            }
             try
             {
                 if (File.GetLastWriteTimeUtc(file) < cutoff)
@@ -243,6 +327,19 @@ public sealed class HostAuditLog
             {
             }
             catch (UnauthorizedAccessException)
+            {
+            }
+        }
+        if (deleted > 0)
+        {
+            // P0-04：记录合法清理后的前缀边界（更新检查点 firstSeq），使非清理前缀删除可被 verify 检测
+            try
+            {
+                byte[] key = _chainKey ?? AuditChain.LoadKey(_directory, "host", AuditChain.DefaultProtector);
+                _chainKey = key;
+                AuditChain.UpdateCheckpointAfterPruneLocked(_directory, "host", key, "agent-host-*.jsonl");
+            }
+            catch
             {
             }
         }
@@ -261,8 +358,7 @@ public sealed class HostAuditLog
             {
                 try
                 {
-                    File.SetUnixFileMode(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                                                      UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
+                    File.SetUnixFileMode(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 }
                 catch
                 {
@@ -287,7 +383,7 @@ public sealed class HostAuditLog
     }
 
     /// <summary>
-    /// DEF-20：Windows 审计目录 ACL —— 关闭继承，SYSTEM/Administrators/当前用户可写，Users 只读（防普通用户篡改审计）。
+    /// P1-10：Windows 审计目录 ACL —— 关闭继承，仅 SYSTEM/Administrators/当前运行用户完全控制（移除 Users，防读取/篡改）。
     /// 使用 icacls + 明确 SID（避免本地化组名差异）；失败仅记录告警，不阻塞审计写入。
     /// </summary>
     private void ApplyWindowsAcl(string directory)
@@ -316,7 +412,7 @@ public sealed class HostAuditLog
             {
                 psi.ArgumentList.Add("*" + currentUserSid + ":(OI)(CI)F");
             }
-            psi.ArgumentList.Add("*S-1-5-32-545:(OI)(CI)R"); // Users 只读
+            // P1-10：移除 Users 读取权限（避免本机任意标准用户读取审计）；仅当前用户/SYSTEM/Administrators 完全控制
             using var process = System.Diagnostics.Process.Start(psi);
             if (process is null)
             {

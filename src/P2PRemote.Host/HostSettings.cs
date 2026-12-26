@@ -16,8 +16,31 @@ public sealed class HostSettings
     /// <summary>逐条确认强制开启，不提供关闭入口（D5）。</summary>
     public bool RequirePerCommandConfirm => true;
 
-    /// <summary>允许管理员权限请求（默认关，仅本机设置页可开；开启后仍需每次会话本机确认）。</summary>
-    public bool AdminAllowed { get; set; }
+    private volatile bool _adminAllowed;
+
+    /// <summary>允许管理员权限请求（默认关，仅本机设置页可开；开启后仍需每次会话本机确认）。关闭立即通知活动会话撤销管理员模式。</summary>
+    public bool AdminAllowed
+    {
+        get => _adminAllowed;
+        set
+        {
+            bool changed = _adminAllowed != value;
+            _adminAllowed = value;
+            if (changed)
+            {
+                try
+                {
+                    AdminAllowedChanged?.Invoke(value);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    /// <summary>AdminAllowed 变更通知（P0-03：关闭后会话级管理员模式立即失效）。</summary>
+    public event Action<bool>? AdminAllowedChanged;
 
     /// <summary>仅测试/诊断：覆盖 Host 提权判定（生产为 null，始终读取进程令牌 TokenElevation；标准用户/降权令牌不可授予管理员能力）。</summary>
     public bool? ElevatedOverride { get; set; }

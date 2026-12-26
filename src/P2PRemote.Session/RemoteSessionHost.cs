@@ -25,6 +25,9 @@ public sealed class RemoteSessionHostOptions
 
     /// <summary>会话结束时自动恢复临时显示模式并重新点亮显示器。</summary>
     public bool RestoreDisplayOnExit { get; init; } = true;
+
+    /// <summary>等待控制端 start_video 的超时（默认 15s；Agent-only 控制器不发 start_video，超时只结束视频任务，由 HostSessionRunner 保持信道 4）。</summary>
+    public TimeSpan StartVideoTimeout { get; init; } = TimeSpan.FromSeconds(15);
 }
 
 /// <summary>
@@ -92,7 +95,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         {
             using (var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
             {
-                startTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                startTimeout.CancelAfter(_options.StartVideoTimeout);
                 try
                 {
                     await startedTcs.Task.WaitAsync(startTimeout.Token).ConfigureAwait(false);
@@ -123,7 +126,17 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                  _policy.TargetFps != captureFormat.FrameRate);
             if (needsPolicyEncoder)
             {
-                await ReplaceEncoderViaPolicyAsync(captureFormat, _policy).ConfigureAwait(false);
+                bool built = await ReplaceEncoderViaPolicyAsync(captureFormat, _policy).ConfigureAwait(false);
+                if (!built)
+                {
+                    _policy = _policy with
+                    {
+                        Degraded = true,
+                        DegradeReason = (_policy.DegradeReason is null ? string.Empty : _policy.DegradeReason + "；") + "encoder_rebuild_failed",
+                        Notice = (_policy.Notice ?? string.Empty) + "；编码器按路径策略重建失败（encoder_rebuild_failed，fail-closed）",
+                    };
+                    _log?.Invoke("[host] 路径策略编码器初始化失败（fail-closed）");
+                }
             }
             _log?.Invoke($"[host] 视频路径策略: {VideoStreamPolicy.FormatSummary(_policy)}" + (_policy.Degraded ? $" · 降级原因: {_policy.DegradeReason}" : string.Empty));
             if (!string.IsNullOrEmpty(_policy.Notice))
@@ -212,13 +225,28 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     if (_policy is not null)
                     {
                         VideoStreamPolicy updated = _policy.WithSource(sourceWidth, sourceHeight, _capture.Format.FrameRate, _options.HostConfiguredBitrateKbps);
-                        _policy = updated;
                         _log?.Invoke($"[host] 显示分辨率变化为 {raw.Width}x{raw.Height} -> 路径策略目标 {updated.TargetWidth}x{updated.TargetHeight}@{updated.TargetFps}（{updated.Path}）");
-                        await ReplaceEncoderForResolutionAsync(new VideoFormat(raw.Width, raw.Height, _capture.Format.FrameRate), updated).ConfigureAwait(false);
-                        await TrySendVideoPolicyAsync(updated, "分辨率变化重新适配", runCts.Token).ConfigureAwait(false);
-                        if (updated.Adaptive)
+                        bool rebuilt = await ReplaceEncoderForResolutionAsync(new VideoFormat(raw.Width, raw.Height, _capture.Format.FrameRate), updated).ConfigureAwait(false);
+                        if (rebuilt)
                         {
-                            adaptive = new RelayAdaptiveBitrateController(updated.CurrentBitrateKbps, updated.TargetFps);
+                            _policy = updated;
+                            await TrySendVideoPolicyAsync(updated, "分辨率变化重新适配", runCts.Token).ConfigureAwait(false);
+                            if (updated.Adaptive)
+                            {
+                                adaptive = new RelayAdaptiveBitrateController(updated.CurrentBitrateKbps, updated.TargetFps);
+                            }
+                        }
+                        else
+                        {
+                            // P1-08：重建失败不静默上报新策略；保留旧策略并显式标记错误
+                            VideoStreamPolicy failed = updated with
+                            {
+                                Degraded = true,
+                                DegradeReason = (updated.DegradeReason is null ? string.Empty : updated.DegradeReason + "；") + "encoder_rebuild_failed",
+                                Notice = (updated.Notice ?? string.Empty) + "；分辨率变化后编码器重建失败（encoder_rebuild_failed）",
+                            };
+                            _policy = failed;
+                            await TrySendVideoPolicyAsync(failed, "encoder_rebuild_failed", runCts.Token).ConfigureAwait(false);
                         }
                     }
                 }
@@ -294,9 +322,24 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     _log?.Invoke($"[adaptive] {decision.Reason}");
                     if (decision.Changed)
                     {
-                        _policy = _policy.WithAdaptive(decision.BitrateKbps, decision.Fps, decision.Reason, decision.ScalePercent);
-                        await ReplaceEncoderViaPolicyAsync(new VideoFormat(sourceWidth, sourceHeight, _capture.Format.FrameRate), _policy).ConfigureAwait(false);
-                        await TrySendVideoPolicyAsync(_policy, decision.Reason, runCts.Token).ConfigureAwait(false);
+                        VideoStreamPolicy candidate = _policy.WithAdaptive(decision.BitrateKbps, decision.Fps, decision.Reason, decision.ScalePercent);
+                        bool rebuilt = await ReplaceEncoderViaPolicyAsync(new VideoFormat(sourceWidth, sourceHeight, _capture.Format.FrameRate), candidate).ConfigureAwait(false);
+                        if (rebuilt)
+                        {
+                            _policy = candidate;
+                            await TrySendVideoPolicyAsync(_policy, decision.Reason, runCts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // P1-08：编码器重建失败回滚策略，并显式下发 degraded 错误提示（不假报新参数）
+                            VideoStreamPolicy rollback = _policy with
+                            {
+                                Degraded = true,
+                                DegradeReason = (_policy.DegradeReason is null ? string.Empty : _policy.DegradeReason + "；") + "encoder_rebuild_failed",
+                                Notice = (_policy.Notice ?? string.Empty) + "；编码器重建失败，已回滚上一档策略（encoder_rebuild_failed）",
+                            };
+                            await TrySendVideoPolicyAsync(rollback, "encoder_rebuild_failed", runCts.Token).ConfigureAwait(false);
+                        }
                     }
                     adaptiveSw.Restart();
                     adaptiveBytes = 0;
@@ -406,11 +449,11 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         }
     }
 
-    private async Task ReplaceEncoderViaPolicyAsync(VideoFormat source, VideoStreamPolicy policy)
+    private async Task<bool> ReplaceEncoderViaPolicyAsync(VideoFormat source, VideoStreamPolicy policy)
     {
         if (_options.PolicyEncoderFactory is null)
         {
-            return;
+            return true;
         }
         try
         {
@@ -433,23 +476,24 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 {
                 }
             }
+            return true;
         }
         catch (Exception ex)
         {
             _log?.Invoke($"[host] 按策略重建编码器失败: {ex.Message}");
+            return false;
         }
     }
 
-    private async Task ReplaceEncoderForResolutionAsync(VideoFormat source, VideoStreamPolicy policy)
+    private async Task<bool> ReplaceEncoderForResolutionAsync(VideoFormat source, VideoStreamPolicy policy)
     {
         if (_options.PolicyEncoderFactory is not null)
         {
-            await ReplaceEncoderViaPolicyAsync(source, policy).ConfigureAwait(false);
-            return;
+            return await ReplaceEncoderViaPolicyAsync(source, policy).ConfigureAwait(false);
         }
         if (_options.EncoderFactory is null)
         {
-            return;
+            return true;
         }
         try
         {
@@ -471,10 +515,12 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 {
                 }
             }
+            return true;
         }
         catch (Exception ex)
         {
             _log?.Invoke($"[host] 分辨率变化后重建编码器失败: {ex.Message}");
+            return false;
         }
     }
 
@@ -571,6 +617,9 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     case ControlMessageTypes.DisplayRequest:
                         await HandleDisplayRequestAsync(msg, runCts.Token).ConfigureAwait(false);
                         break;
+                    case ControlMessageTypes.SetVideoParams:
+                        await HandleSetVideoParamsAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
                     case ControlMessageTypes.Bye:
                         _log?.Invoke("[host] 控制端结束会话");
                         runCts.Cancel();
@@ -585,6 +634,50 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+        }
+    }
+
+    private async Task HandleSetVideoParamsAsync(ControlMessage msg, CancellationToken ct)
+    {
+        if (_policy is null)
+        {
+            return;
+        }
+        VideoStreamPolicy old = _policy;
+        int? reqFps = msg.Fps;
+        int targetFps = Math.Max(1, Math.Min(old.MaxFps, reqFps ?? old.TargetFps));
+        bool fpsExceeded = reqFps is > 0 && reqFps.Value > old.MaxFps;
+        VideoStreamPolicy candidate = old with
+        {
+            RequestedFps = reqFps ?? old.RequestedFps,
+            TargetFps = targetFps,
+            Degraded = old.Degraded || fpsExceeded,
+            DegradeReason = fpsExceeded ? (old.DegradeReason is null ? string.Empty : old.DegradeReason + "；") + $"请求帧率 {reqFps} 超过上限 {old.MaxFps}，已降级为 {targetFps}" : old.DegradeReason,
+            Notice = fpsExceeded
+                ? $"路径上限 {old.MaxWidth}×{old.MaxHeight}@{old.MaxFps}：帧率请求 {reqFps} 已显式降级为 {targetFps}fps（非静默）"
+                : old.Notice,
+        };
+        if (candidate.TargetFps == old.TargetFps && !fpsExceeded)
+        {
+            await TrySendVideoPolicyAsync(old, "fps_unchanged", ct).ConfigureAwait(false);
+            return;
+        }
+        VideoFormat source = new(_capture.Format.Width, _capture.Format.Height, _capture.Format.FrameRate);
+        bool rebuilt = await ReplaceEncoderViaPolicyAsync(source, candidate).ConfigureAwait(false);
+        if (rebuilt)
+        {
+            _policy = candidate;
+            await TrySendVideoPolicyAsync(_policy, $"fps={targetFps}", ct).ConfigureAwait(false);
+        }
+        else
+        {
+            VideoStreamPolicy rollback = old with
+            {
+                Degraded = true,
+                DegradeReason = (old.DegradeReason is null ? string.Empty : old.DegradeReason + "；") + "encoder_rebuild_failed",
+                Notice = (old.Notice ?? string.Empty) + "；帧率变更编码器重建失败，已回滚（encoder_rebuild_failed）",
+            };
+            await TrySendVideoPolicyAsync(rollback, "encoder_rebuild_failed", ct).ConfigureAwait(false);
         }
     }
 

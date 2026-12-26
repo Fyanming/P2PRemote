@@ -52,10 +52,11 @@ public sealed class AuditLogRow
 /// <summary>审计文件读取/过滤工具（查看器与导出共用，只读；不修改文件）。</summary>
 public static class AuditLogReader
 {
+    /// <summary>P1-05：按最新优先读取；排除导出文件；单文件超过 maxRows 时保留最新 N 条（非最早）；共享只读不阻塞写入。</summary>
     public static IReadOnlyList<AuditLogRow> ReadDirectory(string directory, string pattern = "*.jsonl", int maxRows = 3000)
     {
         var rows = new List<AuditLogRow>();
-        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
+        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory) || maxRows <= 0)
         {
             return rows;
         }
@@ -63,6 +64,7 @@ public static class AuditLogReader
         try
         {
             files = Directory.EnumerateFiles(directory, pattern)
+                .Where(f => !IsExportFile(f))
                 .OrderByDescending(f => f, StringComparer.Ordinal)
                 .ToList();
         }
@@ -72,14 +74,16 @@ public static class AuditLogReader
         }
         foreach (string file in files)
         {
-            if (rows.Count >= maxRows)
+            int remaining = maxRows - rows.Count;
+            if (remaining <= 0)
             {
                 break;
             }
+            var fileRows = new Queue<AuditLogRow>();
             int lineNo = 0;
             try
             {
-                foreach (string line in File.ReadLines(file, Encoding.UTF8))
+                foreach (string line in AuditChain.ReadLinesShared(file))
                 {
                     lineNo++;
                     if (string.IsNullOrWhiteSpace(line))
@@ -87,22 +91,31 @@ public static class AuditLogReader
                         continue;
                     }
                     AuditLogRow? row = TryParse(line, Path.GetFileName(file), lineNo);
-                    if (row is not null)
+                    if (row is null)
                     {
-                        rows.Add(row);
-                        if (rows.Count >= maxRows)
-                        {
-                            break;
-                        }
+                        continue;
+                    }
+                    fileRows.Enqueue(row);
+                    while (fileRows.Count > remaining)
+                    {
+                        fileRows.Dequeue();
                     }
                 }
             }
             catch
             {
             }
+            rows.AddRange(fileRows);
         }
-        return rows.OrderByDescending(r => r.Timestamp, StringComparer.Ordinal).ToList();
+        return rows.OrderByDescending(r => r.Timestamp, StringComparer.Ordinal)
+            .ThenBy(r => r.FileName, StringComparer.Ordinal)
+            .ThenByDescending(r => r.LineNumber)
+            .Take(maxRows)
+            .ToList();
     }
+
+    public static bool IsExportFile(string path) =>
+        Path.GetFileName(path).Contains("-export-", StringComparison.OrdinalIgnoreCase);
 
     private static AuditLogRow? TryParse(string line, string fileName, int lineNo)
     {

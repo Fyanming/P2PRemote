@@ -11,6 +11,9 @@ public sealed class AgentSettingsStore
         public bool ApiEnabled { get; set; }
         public List<string> AllowedDeviceIds { get; set; } = new();
         public bool AllowAdminRequest { get; set; }
+        public int? MaxConcurrentSessions { get; set; }
+        public int? DefaultTimeoutMs { get; set; }
+        public int? MaxOutputBytes { get; set; }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
@@ -51,6 +54,18 @@ public sealed class AgentSettingsStore
                     .Distinct(StringComparer.Ordinal));
             }
             settings.AllowAdminRequest = model.AllowAdminRequest;
+            if (model.MaxConcurrentSessions is >= 1 and <= 64)
+            {
+                settings.MaxConcurrentSessions = model.MaxConcurrentSessions.Value;
+            }
+            if (model.DefaultTimeoutMs is >= 1 and <= 3_600_000)
+            {
+                settings.DefaultTimeoutMs = model.DefaultTimeoutMs.Value;
+            }
+            if (model.MaxOutputBytes is >= 1 and <= 64 * 1024 * 1024)
+            {
+                settings.MaxOutputBytes = model.MaxOutputBytes.Value;
+            }
         }
         catch
         {
@@ -66,6 +81,9 @@ public sealed class AgentSettingsStore
                 ApiEnabled = settings.ApiEnabled,
                 AllowedDeviceIds = settings.AllowedDeviceIds.ToList(),
                 AllowAdminRequest = settings.AllowAdminRequest,
+                MaxConcurrentSessions = settings.MaxConcurrentSessions,
+                DefaultTimeoutMs = settings.DefaultTimeoutMs,
+                MaxOutputBytes = settings.MaxOutputBytes,
             };
             string? dir = Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(dir))

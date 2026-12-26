@@ -193,28 +193,29 @@ public sealed record VideoStreamPolicy
     public string? DegradeReason { get; init; }
     public string? Notice { get; init; }
 
-    public static bool IsRelayPath(string? path) =>
-        !string.IsNullOrEmpty(path) && path.Contains("relay", StringComparison.OrdinalIgnoreCase);
+    public static bool IsRelayPath(string? path) => NormalizePath(path) == "relay";
 
     public static string NormalizePath(string? path)
     {
-        if (string.IsNullOrEmpty(path))
+        string p = (path ?? string.Empty).Trim().ToLowerInvariant();
+        if (p.Length == 0 || p == "unknown")
         {
             return "unknown";
         }
-        if (path.Contains("relay", StringComparison.OrdinalIgnoreCase))
+        if (p == "relay" || p.EndsWith("/relay", StringComparison.Ordinal) || p.Contains("relay", StringComparison.Ordinal))
         {
             return "relay";
         }
-        if (string.Equals(path, "lan", StringComparison.OrdinalIgnoreCase) || path.Contains("lan", StringComparison.OrdinalIgnoreCase))
+        if (p == "lan" || p == "landirect" || p.EndsWith(" direct", StringComparison.Ordinal) && p.StartsWith("lan", StringComparison.Ordinal))
         {
             return "lan";
         }
-        if (string.Equals(path, "direct", StringComparison.OrdinalIgnoreCase) || path.Contains("direct", StringComparison.OrdinalIgnoreCase) || path.Contains("wan", StringComparison.OrdinalIgnoreCase))
+        if (p == "direct" || p == "wandirect" || p.Contains("direct", StringComparison.Ordinal))
         {
             return "direct";
         }
-        return path;
+        // P1-08：未知路径不按直连处理（由 Resolve 保守按中继上限）
+        return "unknown";
     }
 
     public static (int Width, int Height) FitWithin(int width, int height, int maxWidth, int maxHeight)
@@ -244,7 +245,9 @@ public sealed record VideoStreamPolicy
         int hostConfiguredBitrateKbps = 20_000)
     {
         string normalized = NormalizePath(path);
-        bool relay = normalized == "relay";
+        // P1-08：unknown 路径 fail-closed，按中继保守上限（不按直连 4K/20Mbps）
+        bool unknownPath = normalized == "unknown";
+        bool relay = normalized == "relay" || unknownPath;
         int srcW = Math.Max(2, sourceWidth & ~1);
         int srcH = Math.Max(2, sourceHeight & ~1);
         int srcFps = Math.Max(1, sourceFps <= 0 ? 60 : sourceFps);
@@ -257,26 +260,43 @@ public sealed record VideoStreamPolicy
         bool is4KRequest = reqW > RelayMaxWidth || reqH > RelayMaxHeight || srcW > RelayMaxWidth || srcH > RelayMaxHeight;
         int maxFps = relay ? RelayMaxFps : (is4KRequest ? Direct4KMaxFps : DirectSmallMaxFps);
 
-        // 以源显示尺寸为基准等比适配到路径上限；控制器请求仅用于标记超限/降级原因。
-        (int targetW, int targetH) = FitWithin(srcW, srcH, maxW, maxH);
+        // P1-08：请求分辨率参与目标尺寸计算（在路径上限内按请求盒等比适配源）
+        int boxW = reqW > 0 ? reqW : maxW;
+        int boxH = reqH > 0 ? reqH : maxH;
+        int limitW = Math.Min(maxW, boxW);
+        int limitH = Math.Min(maxH, boxH);
+        (int targetW, int targetH) = FitWithin(srcW, srcH, limitW, limitH);
         int desiredFps = reqFps > 0 ? reqFps : srcFps;
         int targetFps = Math.Max(1, Math.Min(Math.Min(srcFps, desiredFps), maxFps));
 
-        bool resDegraded = targetW != srcW || targetH != srcH || reqW > maxW || reqH > maxH;
+        bool requestExceedsCap = reqW > maxW || reqH > maxH || desiredFps > maxFps;
+        bool resDegraded = requestExceedsCap || (unknownPath && (srcW > maxW || srcH > maxH));
         bool fpsDegraded = desiredFps > maxFps;
-        bool degraded = resDegraded || fpsDegraded;
+        bool degraded = resDegraded || fpsDegraded || unknownPath;
         string? reason = null;
         string? notice = null;
         if (degraded)
         {
             var parts = new List<string>();
-            if (resDegraded)
+            if (unknownPath)
+            {
+                parts.Add("链路路径未知，按中继保守策略 fail-closed");
+            }
+            if (reqW > maxW || reqH > maxH)
             {
                 parts.Add($"分辨率 {reqW}×{reqH}（源 {srcW}×{srcH}）超过上限 {maxW}×{maxH}，已降级为 {targetW}×{targetH}");
+            }
+            else if (unknownPath && (srcW > maxW || srcH > maxH))
+            {
+                parts.Add($"源分辨率 {srcW}×{srcH} 超过保守上限 {maxW}×{maxH}，已降级为 {targetW}×{targetH}");
             }
             if (fpsDegraded)
             {
                 parts.Add($"帧率 {desiredFps}fps 超过上限 {maxFps}fps，已降级为 {targetFps}fps");
+            }
+            if (parts.Count == 0)
+            {
+                parts.Add($"目标 {targetW}×{targetH}@{targetFps} 受路径策略约束");
             }
             reason = string.Join("；", parts);
             notice = relay
@@ -287,13 +307,17 @@ public sealed record VideoStreamPolicy
         {
             notice = $"中继链路上限 {RelayMaxWidth}×{RelayMaxHeight}@{RelayMaxFps}：当前 {targetW}×{targetH}@{targetFps}；初始码率 {RelayAdaptiveBitrateController.RelayInitialBitrateKbps} kbps（自适应 {RelayAdaptiveBitrateController.RelayMinBitrateKbps}-{RelayAdaptiveBitrateController.RelayMaxBitrateKbps} kbps，优先保帧率与可用性）";
         }
+        else if (targetW != srcW || targetH != srcH || targetFps != srcFps)
+        {
+            notice = $"按请求分辨率输出 {targetW}×{targetH}@{targetFps}（源 {srcW}×{srcH}@{srcFps}）";
+        }
 
         int initialBitrate = relay
             ? RelayAdaptiveBitrateController.RelayInitialBitrateKbps
             : Math.Max(1000, hostConfiguredBitrateKbps <= 0 ? 20_000 : hostConfiguredBitrateKbps);
         return new VideoStreamPolicy
         {
-            Path = normalized,
+            Path = normalized == "unknown" ? "relay" : normalized,
             IsRelay = relay,
             SourceWidth = srcW,
             SourceHeight = srcH,
@@ -347,18 +371,21 @@ public sealed record VideoStreamPolicy
     public VideoStreamPolicy WithSource(int sourceWidth, int sourceHeight, int sourceFps, int hostConfiguredBitrateKbps)
     {
         VideoStreamPolicy fresh = Resolve(Path, sourceWidth, sourceHeight, sourceFps, RequestedWidth, RequestedHeight, RequestedFps, hostConfiguredBitrateKbps);
-        // 保留当前自适应码率与帧率（显示分辨率变化时按新源尺寸重新适配，但沿用已协商码率/上限）
+        // 保留当前自适应码率与帧率，并合并降级标记/原因（P2-04：不丢降级状态）
         return fresh with
         {
             CurrentBitrateKbps = Math.Clamp(CurrentBitrateKbps, fresh.MinBitrateKbps, fresh.MaxBitrateKbps),
             TargetFps = Math.Min(fresh.TargetFps, TargetFps),
+            Degraded = fresh.Degraded || Degraded,
+            DegradeReason = string.Join("；", new[] { DegradeReason, fresh.DegradeReason }.Where(x => !string.IsNullOrEmpty(x))),
         };
     }
 
     public static DisplayModeResolution ResolveDisplayMode(string? path, int requestWidth, int requestHeight, int? requestHz, int currentHz = 60)
     {
         string normalized = NormalizePath(path);
-        bool relay = normalized == "relay";
+        bool unknownPath = normalized == "unknown";
+        bool relay = normalized == "relay" || unknownPath;
         int maxW = relay ? RelayMaxWidth : DirectMaxWidth;
         int maxH = relay ? RelayMaxHeight : DirectMaxHeight;
         bool is4K = requestWidth > RelayMaxWidth || requestHeight > RelayMaxHeight;
@@ -366,6 +393,11 @@ public sealed record VideoStreamPolicy
         int hz = requestHz is > 0 ? requestHz.Value : (currentHz > 0 ? currentHz : 60);
         bool degraded = false;
         var parts = new List<string>();
+        if (unknownPath)
+        {
+            degraded = true;
+            parts.Add("链路路径未知，按中继保守策略 fail-closed");
+        }
         int appliedW = requestWidth;
         int appliedH = requestHeight;
         if (appliedW > maxW || appliedH > maxH)

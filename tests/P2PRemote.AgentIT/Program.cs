@@ -65,6 +65,7 @@ internal static class Program
         await RunTest("生产全链路 E2E（Harness→API→PPE1 加密会话→信道4→Host 确认→输出→审计）", () => FullChainTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
         await RunTest("HARNESS_APPROVAL_REQUIRED 首次接入门控（403/进程指纹/设备范围/WS/轮换清空/审计）", () => HarnessGateTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
         await RunTest("审计 HMAC-SHA256 哈希链（写入/校验/篡改/删除/截断/检查点/旧格式/缺密钥）", () => AuditChainTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
+        await RunTest("R3 缺陷回归（Harness 全路径范围/Agent-only/管理员联动/审计链严格校验/Console/并发/脱敏）", () => R3RegressionTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
 
         Console.WriteLine();
         int failed = Checks.Count(c => !c.Ok);
@@ -1078,7 +1079,7 @@ internal static class Program
             ArqConnection hostConn = await acceptTask.WaitAsync(TimeSpan.FromSeconds(5));
             var executor = new SystemProcessExecutor(LoopbackHostTransport.CreateTestStartInfo);
             var server = new Channel4Server(hostConn.GetChannel(MuxChannelIds.Terminal), settings, "ses_direct", "111111111", "fp-direct",
-                executor, prompt, audit, visibility, history);
+                executor, prompt, audit, visibility, history, sameOwner: true, e2e: true);
             Task serverTask = Task.Run(() => server.RunAsync());
             var channel = new MuxChannel4(guestConn.GetChannel(MuxChannelIds.Terminal), guestConn);
             try
@@ -1262,7 +1263,7 @@ internal static class Program
         var jobs = new JobStore();
         var deferred = new ForwardEventSink();
         await using var pool = new AgentSessionPool(settings, transport, directory, jobs, sink, deferred);
-        await using var server = new AgentApiServer(settings, tokenStore, directory, pool, jobs, sink);
+        await using var server = new AgentApiServer(settings, tokenStore, directory, pool, jobs, sink, harnessGateDisabled: true);
         deferred.Target = server;
         server.Start();
         string token = tokenStore.CurrentToken!;

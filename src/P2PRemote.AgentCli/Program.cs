@@ -249,39 +249,49 @@ internal static class Program
         await using var runner = new AgentControllerRunner(runnerOptions);
         if (runner.HarnessGate is { } gate)
         {
+            // P1-06：审批回调可能在多个连接线程并发触发，CLI 统一串行化读取，保证输入归属唯一
+            using var approvalLock = new SemaphoreSlim(1, 1);
             gate.ApprovalRequired += request =>
             {
-                // 首次接入授权（UI §5.6）：生产由 WPF 弹窗确认；CLI 支持 prompt（默认控制台）/ auto（自动化测试）/ deny
-                Console.WriteLine($"[controller] HARNESS_APPROVAL_REQUIRED 进程={request.Process.ProcessName} pid={request.Process.Pid} path={request.Process.ExecutablePath} tokenFp={HarnessFingerprint.ShortTokenFingerprint(request.TokenFingerprint)}");
-                bool approve = false;
-                if (harnessApprovalMode == "auto")
+                approvalLock.Wait();
+                try
                 {
-                    approve = true;
-                }
-                else if (harnessApprovalMode == "prompt")
-                {
-                    Console.Write($"允许该 Harness 接入？允许设备=[{string.Join(",", allowed)}] 输入 y 允许，其他拒绝: ");
-                    Console.Out.Flush();
-                    try
+                    // 首次接入授权（UI §5.6）：生产由 WPF 弹窗确认；CLI 支持 prompt（默认控制台）/ auto（自动化测试）/ deny
+                    Console.WriteLine($"[controller] HARNESS_APPROVAL_REQUIRED 进程={request.Process.ProcessName} pid={request.Process.Pid} path={request.Process.ExecutablePath} tokenFp={HarnessFingerprint.ShortTokenFingerprint(request.TokenFingerprint)}");
+                    bool approve = false;
+                    if (harnessApprovalMode == "auto")
                     {
-                        string? line = Console.ReadLine();
-                        approve = string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
-                                   string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase);
+                        approve = true;
                     }
-                    catch
+                    else if (harnessApprovalMode == "prompt")
                     {
-                        approve = false;
+                        Console.Write($"允许该 Harness 接入？允许设备=[{string.Join(",", allowed)}] 输入 y 允许，其他拒绝: ");
+                        Console.Out.Flush();
+                        try
+                        {
+                            string? line = Console.ReadLine();
+                            approve = string.Equals(line?.Trim(), "y", StringComparison.OrdinalIgnoreCase) ||
+                                       string.Equals(line?.Trim(), "yes", StringComparison.OrdinalIgnoreCase);
+                        }
+                        catch
+                        {
+                            approve = false;
+                        }
+                    }
+                    if (approve)
+                    {
+                        HarnessAuthorization? auth = gate.Approve(request, allowed);
+                        Console.WriteLine(auth is null ? "[controller] 授权请求已过期（Token 已轮换），未写入授权" : "[controller] 已允许 Harness 接入");
+                    }
+                    else
+                    {
+                        gate.Deny(request, "cli_rejected");
+                        Console.WriteLine("[controller] 已拒绝本次 Harness 接入（冷却后可重新触发审批，Harness 持续收到 403 HARNESS_APPROVAL_REQUIRED）");
                     }
                 }
-                if (approve)
+                finally
                 {
-                    gate.Approve(request, allowed);
-                    Console.WriteLine("[controller] 已允许 Harness 接入");
-                }
-                else
-                {
-                    gate.Deny(request, "cli_rejected");
-                    Console.WriteLine("[controller] 已拒绝本次 Harness 接入（360 秒内不重复打扰，Harness 持续收到 403 HARNESS_APPROVAL_REQUIRED）");
+                    approvalLock.Release();
                 }
             };
         }

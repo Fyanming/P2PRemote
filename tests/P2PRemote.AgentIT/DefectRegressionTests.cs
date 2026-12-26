@@ -403,7 +403,7 @@ internal static class DefectRegressionTests
         ArqConnection hostConn = await acceptTask.WaitAsync(TimeSpan.FromSeconds(5));
         var executor = new SystemProcessExecutor(executorFactory ?? LoopbackHostTransport.CreateTestStartInfo);
         var server = new Channel4Server(hostConn.GetChannel(MuxChannelIds.Terminal), settings, "ses_host_direct", "111111111", "fp",
-            executor, prompt, audit, visibility, history, sameOwner: sameOwner);
+            executor, prompt, audit, visibility, history, sameOwner: sameOwner, e2e: true);
         Task serverTask = Task.Run(() => server.RunAsync());
         var channel = new MuxChannel4(guestConn.GetChannel(MuxChannelIds.Terminal), guestConn);
         return (channel, server, guestConn, hostConn, serverTask, tempDir);

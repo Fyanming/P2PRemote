@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -32,10 +33,14 @@ public sealed class SystemHarnessProcessResolver : IHarnessProcessResolver
     {
         try
         {
+            if (!IPAddress.TryParse(string.IsNullOrEmpty(remoteAddress) ? "127.0.0.1" : remoteAddress, out IPAddress? clientAddr))
+            {
+                clientAddr = IPAddress.Loopback;
+            }
             int pid = OperatingSystem.IsWindows()
-                ? FindPidWindows(remotePort, serverPort)
+                ? FindPidWindows(clientAddr, remotePort, serverPort)
                 : OperatingSystem.IsLinux()
-                    ? FindPidLinux(remotePort, serverPort)
+                    ? FindPidLinux(clientAddr, remotePort, serverPort)
                     : 0;
             if (pid <= 0)
             {
@@ -120,10 +125,38 @@ public sealed class SystemHarnessProcessResolver : IHarnessProcessResolver
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
 
-    private static int FindPidWindows(int clientPort, int serverPort)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MibTcp6RowOwnerPid
+    {
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public byte[] LocalAddr;
+        public uint LocalScopeId;
+        public uint LocalPort;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public byte[] RemoteAddr;
+        public uint RemoteScopeId;
+        public uint RemotePort;
+        public uint State;
+        public uint OwningPid;
+    }
+
+    private static int FindPidWindows(IPAddress clientAddress, int clientPort, int serverPort)
+    {
+        int pid = FindPidWindowsV4(clientAddress, clientPort, serverPort);
+        if (pid > 0)
+        {
+            return pid;
+        }
+        if (clientAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 || Socket.OSSupportsIPv6)
+        {
+            pid = FindPidWindowsV6(clientAddress, clientPort, serverPort);
+        }
+        return pid;
+    }
+
+    private static int FindPidWindowsV4(IPAddress clientAddress, int clientPort, int serverPort)
     {
         const int afInet = 2;
         const int tableClass = 4; // TCP_TABLE_OWNER_PID_CONNECTIONS
+        const uint stateEstablished = 5; // MIB_TCP_STATE_ESTABLISHED
         int size = 0;
         const int errorInsufficientBuffer = 122;
         uint result = GetExtendedTcpTable(IntPtr.Zero, ref size, true, afInet, tableClass, 0);
@@ -146,13 +179,76 @@ public sealed class SystemHarnessProcessResolver : IHarnessProcessResolver
             int count = Marshal.ReadInt32(buffer);
             IntPtr rowPtr = IntPtr.Add(buffer, 4);
             int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
+            uint expectedLocal = BitConverter.ToUInt32(clientAddress.MapToIPv4().GetAddressBytes(), 0);
+            uint expectedRemote = BitConverter.ToUInt32(IPAddress.Loopback.GetAddressBytes(), 0);
             for (int i = 0; i < count; i++)
             {
                 MibTcpRowOwnerPid row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(IntPtr.Add(rowPtr, i * rowSize));
+                if (row.State != stateEstablished)
+                {
+                    continue;
+                }
                 int localPort = (ushort)IPAddress.NetworkToHostOrder((short)(row.LocalPort & 0xFFFF));
                 int remotePort = (ushort)IPAddress.NetworkToHostOrder((short)(row.RemotePort & 0xFFFF));
-                // 取客户端一侧：本地端口=客户端来源端口，远端端口=API 服务端口
-                if (localPort == clientPort && remotePort == serverPort && row.OwningPid > 0)
+                // 完整四元组匹配：客户端本地地址/端口 + 服务端回环地址/端口 + ESTABLISHED
+                if (localPort == clientPort && remotePort == serverPort &&
+                    row.LocalAddr == expectedLocal && row.RemoteAddr == expectedRemote && row.OwningPid > 0)
+                {
+                    return (int)row.OwningPid;
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+        return 0;
+    }
+
+    private static int FindPidWindowsV6(IPAddress clientAddress, int clientPort, int serverPort)
+    {
+        const int afInet6 = 23;
+        const int tableClass = 4;
+        const uint stateEstablished = 5;
+        int size = 0;
+        const int errorInsufficientBuffer = 122;
+        uint result = GetExtendedTcpTable(IntPtr.Zero, ref size, true, afInet6, tableClass, 0);
+        if (result != errorInsufficientBuffer && result != 0)
+        {
+            return 0;
+        }
+        if (size <= 0)
+        {
+            return 0;
+        }
+        IntPtr buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            result = GetExtendedTcpTable(buffer, ref size, true, afInet6, tableClass, 0);
+            if (result != 0)
+            {
+                return 0;
+            }
+            int count = Marshal.ReadInt32(buffer);
+            IntPtr rowPtr = IntPtr.Add(buffer, 4);
+            int rowSize = Marshal.SizeOf<MibTcp6RowOwnerPid>();
+            byte[] expectedLocal = clientAddress.IsIPv4MappedToIPv6 ? clientAddress.GetAddressBytes() : clientAddress.GetAddressBytes();
+            byte[] loopbackV6 = IPAddress.IPv6Loopback.GetAddressBytes();
+            byte[] mappedLoopback = IPAddress.Loopback.MapToIPv6().GetAddressBytes();
+            for (int i = 0; i < count; i++)
+            {
+                MibTcp6RowOwnerPid row = Marshal.PtrToStructure<MibTcp6RowOwnerPid>(IntPtr.Add(rowPtr, i * rowSize));
+                if (row.State != stateEstablished || row.LocalAddr is null || row.RemoteAddr is null)
+                {
+                    continue;
+                }
+                int localPort = (ushort)IPAddress.NetworkToHostOrder((short)(row.LocalPort & 0xFFFF));
+                int remotePort = (ushort)IPAddress.NetworkToHostOrder((short)(row.RemotePort & 0xFFFF));
+                bool localMatch = row.LocalAddr.AsSpan().SequenceEqual(expectedLocal) ||
+                                  row.LocalAddr.AsSpan().SequenceEqual(mappedLoopback);
+                bool remoteMatch = row.RemoteAddr.AsSpan().SequenceEqual(loopbackV6) ||
+                                   row.RemoteAddr.AsSpan().SequenceEqual(mappedLoopback);
+                if (localPort == clientPort && remotePort == serverPort && localMatch && remoteMatch && row.OwningPid > 0)
                 {
                     return (int)row.OwningPid;
                 }
@@ -185,36 +281,10 @@ public sealed class SystemHarnessProcessResolver : IHarnessProcessResolver
     }
 
     // ---------- Linux：/proc/net/tcp + /proc/<pid>/fd ----------
-    private static int FindPidLinux(int clientPort, int serverPort)
+    private static int FindPidLinux(IPAddress clientAddress, int clientPort, int serverPort)
     {
-        string? inode = null;
-        if (File.Exists("/proc/net/tcp"))
-        {
-            foreach (string line in File.ReadLines("/proc/net/tcp").Skip(1))
-            {
-                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length < 10)
-                {
-                    continue;
-                }
-                string[] local = parts[1].Split(':');
-                string[] remote = parts[2].Split(':');
-                if (local.Length != 2 || remote.Length != 2)
-                {
-                    continue;
-                }
-                if (!int.TryParse(local[1], System.Globalization.NumberStyles.HexNumber, null, out int lp) ||
-                    !int.TryParse(remote[1], System.Globalization.NumberStyles.HexNumber, null, out int rp))
-                {
-                    continue;
-                }
-                if (lp == clientPort && rp == serverPort)
-                {
-                    inode = parts[9];
-                    break;
-                }
-            }
-        }
+        string? inode = FindProcInode("/proc/net/tcp", clientAddress, clientPort, serverPort, ipv6: false)
+                        ?? FindProcInode("/proc/net/tcp6", clientAddress, clientPort, serverPort, ipv6: true);
         if (string.IsNullOrEmpty(inode) || inode == "0")
         {
             return 0;
@@ -255,6 +325,99 @@ public sealed class SystemHarnessProcessResolver : IHarnessProcessResolver
         {
         }
         return 0;
+    }
+
+    private static string? FindProcInode(string path, IPAddress clientAddress, int clientPort, int serverPort, bool ipv6)
+    {
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        try
+        {
+            foreach (string line in File.ReadLines(path).Skip(1))
+            {
+                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 10)
+                {
+                    continue;
+                }
+                // 状态 01 = ESTABLISHED
+                if (!string.Equals(parts[3], "01", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string[] local = parts[1].Split(':');
+                string[] remote = parts[2].Split(':');
+                if (local.Length != 2 || remote.Length != 2)
+                {
+                    continue;
+                }
+                if (!int.TryParse(local[1], System.Globalization.NumberStyles.HexNumber, null, out int lp) ||
+                    !int.TryParse(remote[1], System.Globalization.NumberStyles.HexNumber, null, out int rp))
+                {
+                    continue;
+                }
+                if (lp != clientPort || rp != serverPort)
+                {
+                    continue;
+                }
+                if (!TryParseProcAddress(local[0], ipv6, out IPAddress? localAddr) ||
+                    !TryParseProcAddress(remote[0], ipv6, out IPAddress? remoteAddr))
+                {
+                    continue;
+                }
+                IPAddress? localNorm = localAddr is null ? null : (localAddr.IsIPv4MappedToIPv6 ? localAddr.MapToIPv4() : localAddr);
+                IPAddress clientNorm = clientAddress.IsIPv4MappedToIPv6 ? clientAddress.MapToIPv4() : clientAddress;
+                IPAddress? remoteNorm = remoteAddr is null ? null : (remoteAddr.IsIPv4MappedToIPv6 ? remoteAddr.MapToIPv4() : remoteAddr);
+                bool localOk = localNorm is not null && localNorm.Equals(clientNorm);
+                bool remoteOk = remoteNorm is not null && IPAddress.IsLoopback(remoteNorm);
+                if (localOk && remoteOk)
+                {
+                    return parts[9];
+                }
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private static bool TryParseProcAddress(string hex, bool ipv6, out IPAddress? address)
+    {
+        address = null;
+        try
+        {
+            if (!ipv6)
+            {
+                if (hex.Length != 8)
+                {
+                    return false;
+                }
+                uint value = uint.Parse(hex, System.Globalization.NumberStyles.HexNumber);
+                byte[] bytes = BitConverter.GetBytes(value);
+                address = new IPAddress(bytes);
+                return true;
+            }
+            if (hex.Length != 32)
+            {
+                return false;
+            }
+            byte[] result = new byte[16];
+            for (int word = 0; word < 4; word++)
+            {
+                byte[] wordBytes = Convert.FromHexString(hex.Substring(word * 8, 8));
+                Array.Reverse(wordBytes);
+                Buffer.BlockCopy(wordBytes, 0, result, word * 4, 4);
+            }
+            address = new IPAddress(result);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }
 
@@ -301,7 +464,9 @@ public sealed record HarnessApprovalRequest(
     string Fingerprint,
     string TokenFingerprint,
     HarnessProcessInfo Process,
-    DateTimeOffset RequestedAt);
+    DateTimeOffset RequestedAt,
+    string? RequestedPath = null,
+    bool IsWebSocket = false);
 
 public sealed record HarnessGateResult(bool Authorized, HarnessAuthorization? Authorization, string? Code, string? Message)
 {
@@ -320,15 +485,25 @@ public sealed class AgentHarnessAuthStore
     };
     private readonly object _gate = new();
     private readonly string _path;
+    private readonly Action<string>? _onSaveError;
     private List<HarnessAuthorization> _items = new();
+    private string? _lastSaveError;
 
-    public AgentHarnessAuthStore(string path)
+    public AgentHarnessAuthStore(string path, Action<string>? onSaveError = null)
     {
         _path = path;
+        _onSaveError = onSaveError;
         Load();
+        PruneLocked(DateTimeOffset.UtcNow);
     }
 
     public string FilePath => _path;
+    public string? LastSaveError => Volatile.Read(ref _lastSaveError);
+    public const int MaxItems = 64;
+    public static readonly TimeSpan MaxAge = TimeSpan.FromDays(30);
+
+    /// <summary>授权列表变更事件（批准/撤销/清空/裁剪）；UI 线程订阅者需自行切回 Dispatcher。</summary>
+    public event Action? Changed;
 
     private void Load()
     {
@@ -347,7 +522,31 @@ public sealed class AgentHarnessAuthStore
         }
     }
 
-    private void SaveLocked()
+    private void PruneLocked(DateTimeOffset now)
+    {
+        bool changed = false;
+        int before = _items.Count;
+        _items.RemoveAll(a =>
+        {
+            DateTimeOffset last = now;
+            if (DateTimeOffset.TryParse(a.LastSeenAt ?? a.GrantedAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed))
+            {
+                last = parsed;
+            }
+            return now - last > MaxAge;
+        });
+        if (_items.Count > MaxItems)
+        {
+            _items = _items.OrderByDescending(a => a.LastSeenAt ?? a.GrantedAt ?? string.Empty, StringComparer.Ordinal).Take(MaxItems).ToList();
+        }
+        changed = before != _items.Count;
+        if (changed)
+        {
+            SaveLocked();
+        }
+    }
+
+    private bool SaveLocked()
     {
         try
         {
@@ -369,6 +568,28 @@ public sealed class AgentHarnessAuthStore
                 }
             }
             File.Move(tmp, _path, overwrite: true);
+            Volatile.Write(ref _lastSaveError, null);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Volatile.Write(ref _lastSaveError, ex.Message);
+            try
+            {
+                _onSaveError?.Invoke($"保存 Harness 授权失败: {ex.Message}");
+            }
+            catch
+            {
+            }
+            return false;
+        }
+    }
+
+    private void RaiseChanged()
+    {
+        try
+        {
+            Changed?.Invoke();
         }
         catch
         {
@@ -414,34 +635,74 @@ public sealed class AgentHarnessAuthStore
         {
             _items.RemoveAll(a => string.Equals(a.Fingerprint, fingerprint, StringComparison.Ordinal));
             _items.Add(auth);
+            if (_items.Count > MaxItems)
+            {
+                _items = _items.OrderByDescending(a => a.LastSeenAt ?? a.GrantedAt ?? string.Empty, StringComparer.Ordinal).Take(MaxItems).ToList();
+            }
             SaveLocked();
-            return Clone(auth);
+            HarnessAuthorization result = Clone(auth);
+            RaiseChanged();
+            return result;
         }
     }
 
     public bool Revoke(string id)
     {
+        bool removed;
         lock (_gate)
         {
-            int removed = _items.RemoveAll(a => string.Equals(a.Id, id, StringComparison.Ordinal) || string.Equals(a.Fingerprint, id, StringComparison.Ordinal));
-            if (removed > 0)
+            removed = _items.RemoveAll(a => string.Equals(a.Id, id, StringComparison.Ordinal) || string.Equals(a.Fingerprint, id, StringComparison.Ordinal)) > 0;
+            if (removed)
             {
                 SaveLocked();
-                return true;
             }
-            return false;
         }
+        if (removed)
+        {
+            RaiseChanged();
+        }
+        return removed;
     }
 
     public int ClearAll()
     {
+        int count;
         lock (_gate)
         {
-            int count = _items.Count;
+            count = _items.Count;
             _items.Clear();
             SaveLocked();
-            return count;
         }
+        RaiseChanged();
+        return count;
+    }
+
+    /// <summary>全局允许设备被裁剪/移除时，同步裁剪所有 Harness 授权范围（防止旧快照绕过撤销）。</summary>
+    public int PruneGlobalDevices(IEnumerable<string> globalAllowed)
+    {
+        var global = new HashSet<string>(globalAllowed, StringComparer.Ordinal);
+        int changed = 0;
+        lock (_gate)
+        {
+            foreach (HarnessAuthorization item in _items)
+            {
+                int before = item.AllowedDeviceIds.Count;
+                item.AllowedDeviceIds = item.AllowedDeviceIds.Where(global.Contains).ToList();
+                if (item.AllowedDeviceIds.Count != before)
+                {
+                    changed++;
+                }
+            }
+            if (changed > 0)
+            {
+                SaveLocked();
+            }
+        }
+        if (changed > 0)
+        {
+            RaiseChanged();
+        }
+        return changed;
     }
 
     public void Touch(string fingerprint, string tokenFingerprint, DateTimeOffset now)
@@ -490,17 +751,24 @@ public sealed class AgentHarnessGate
     private readonly ControllerAuditSink? _audit;
     private int _serverPort;
     private readonly object _gate = new();
-    private readonly HashSet<string> _notified = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _denied = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _notifiedAt = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _deniedAt = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _repeatCount = new(StringComparer.Ordinal);
     private readonly TimeProvider _time;
+    private readonly Func<string?>? _currentTokenProvider;
 
-    public AgentHarnessGate(AgentHarnessAuthStore store, int serverPort, IHarnessProcessResolver? resolver = null, ControllerAuditSink? audit = null, TimeProvider? time = null)
+    public const double PromptCooldownSeconds = 60;
+    public const double DeniedCooldownSeconds = 5;
+    public const double UnknownAuditCooldownSeconds = 30;
+
+    public AgentHarnessGate(AgentHarnessAuthStore store, int serverPort, IHarnessProcessResolver? resolver = null, ControllerAuditSink? audit = null, TimeProvider? time = null, Func<string?>? currentTokenProvider = null)
     {
         _store = store;
         _serverPort = serverPort;
         _resolver = resolver ?? new SystemHarnessProcessResolver();
         _audit = audit;
         _time = time ?? TimeProvider.System;
+        _currentTokenProvider = currentTokenProvider;
     }
 
     public AgentHarnessAuthStore Store => _store;
@@ -522,6 +790,37 @@ public sealed class AgentHarnessGate
         DateTimeOffset now = _time.GetUtcNow();
         string tokenFp = HarnessFingerprint.TokenFingerprint(token);
         HarnessProcessInfo process = _resolver.Resolve(remoteAddress, remotePort, _serverPort);
+        bool unresolved = !process.Resolved || process.Pid <= 0 || string.IsNullOrEmpty(process.ExecutablePath) || process.StartedAt is null;
+        if (unresolved)
+        {
+            // P1-07：无法确认进程身份不得共享持久化授权，直接拒绝并审计（不弹窗避免骚扰/误批）
+            string unknownKey = $"{tokenFp}|{remoteAddress}|{remotePort}";
+            bool auditUnknown;
+            lock (_gate)
+            {
+                auditUnknown = !_notifiedAt.TryGetValue("unknown:" + unknownKey, out DateTimeOffset last) ||
+                               (now - last).TotalSeconds >= UnknownAuditCooldownSeconds;
+                if (auditUnknown)
+                {
+                    _notifiedAt["unknown:" + unknownKey] = now;
+                }
+            }
+            if (auditUnknown)
+            {
+                _audit?.Write("harness_denied", detail: new Dictionary<string, object?>
+                {
+                    ["fingerprint"] = string.Empty,
+                    ["tokenFingerprint"] = HarnessFingerprint.ShortTokenFingerprint(tokenFp),
+                    ["processName"] = process.ProcessName,
+                    ["pid"] = process.Pid,
+                    ["executablePath"] = process.ExecutablePath,
+                    ["requestedPath"] = path,
+                    ["isWebSocket"] = isWebSocket,
+                    ["reason"] = "process_unresolved",
+                });
+            }
+            return new HarnessGateResult(false, null, "HARNESS_PROCESS_UNRESOLVED", "无法确认 Harness 进程身份，已拒绝接入（请使用可识别的本机用户进程发起请求）");
+        }
         string fingerprint = HarnessFingerprint.Compute(process, tokenFp);
         HarnessAuthorization? existing = _store.Find(fingerprint, tokenFp);
         if (existing is not null)
@@ -529,12 +828,27 @@ public sealed class AgentHarnessGate
             _store.Touch(fingerprint, tokenFp, now);
             return HarnessGateResult.Allowed(existing);
         }
-        var request = new HarnessApprovalRequest(fingerprint, tokenFp, process, now);
+        var request = new HarnessApprovalRequest(fingerprint, tokenFp, process, now, path, isWebSocket);
         bool notify = false;
+        int repeatCount = 1;
         lock (_gate)
         {
-            if (_notified.Add(fingerprint))
+            if (_deniedAt.TryGetValue(fingerprint, out DateTimeOffset deniedAt) && (now - deniedAt).TotalSeconds < DeniedCooldownSeconds)
             {
+                notify = false;
+            }
+            else if (_notifiedAt.TryGetValue(fingerprint, out DateTimeOffset notifiedAt) && (now - notifiedAt).TotalSeconds < PromptCooldownSeconds)
+            {
+                repeatCount = _repeatCount.TryGetValue(fingerprint, out int c) ? c + 1 : 1;
+                _repeatCount[fingerprint] = repeatCount;
+                notify = false;
+            }
+            else
+            {
+                repeatCount = _repeatCount.TryGetValue(fingerprint, out int c) ? c + 1 : 1;
+                _repeatCount.Remove(fingerprint);
+                _notifiedAt[fingerprint] = now;
+                _deniedAt.Remove(fingerprint);
                 notify = true;
             }
         }
@@ -549,26 +863,62 @@ public sealed class AgentHarnessGate
                 ["executablePath"] = process.ExecutablePath,
                 ["requestedPath"] = path,
                 ["isWebSocket"] = isWebSocket,
+                ["repeatCount"] = repeatCount,
             });
-            try
+            // P1-06：异步派发审批，不阻塞 HTTP/WS 处理线程（当前请求立即 403，Harness 重试）
+            _ = Task.Run(() =>
             {
-                ApprovalRequired?.Invoke(request);
-            }
-            catch
-            {
-            }
+                try
+                {
+                    ApprovalRequired?.Invoke(request);
+                }
+                catch
+                {
+                }
+            });
         }
         return HarnessGateResult.ApprovalRequired("新的 Harness 进程请求接入，需本机用户确认授权（403 HARNESS_APPROVAL_REQUIRED）");
     }
 
-    public HarnessAuthorization Approve(HarnessApprovalRequest request, IReadOnlyList<string> allowedDeviceIds)
+    public HarnessAuthorization? Approve(HarnessApprovalRequest request, IReadOnlyList<string> allowedDeviceIds)
     {
         DateTimeOffset now = _time.GetUtcNow();
+        if (!request.Process.Resolved || request.Process.Pid <= 0 || string.IsNullOrEmpty(request.Process.ExecutablePath) || request.Process.StartedAt is null)
+        {
+            Deny(request, "process_unresolved");
+            return null;
+        }
+        if (_currentTokenProvider is not null)
+        {
+            string? current = _currentTokenProvider();
+            string currentFp = HarnessFingerprint.TokenFingerprint(current ?? string.Empty);
+            if (!string.Equals(currentFp, request.TokenFingerprint, StringComparison.Ordinal))
+            {
+                _audit?.Write("approval_expired", detail: new Dictionary<string, object?>
+                {
+                    ["fingerprint"] = request.Fingerprint,
+                    ["tokenFingerprint"] = HarnessFingerprint.ShortTokenFingerprint(request.TokenFingerprint),
+                    ["processName"] = request.Process.ProcessName,
+                    ["pid"] = request.Process.Pid,
+                    ["executablePath"] = request.Process.ExecutablePath,
+                    ["requestedPath"] = request.RequestedPath,
+                    ["reason"] = "token_rotated_or_expired",
+                });
+                lock (_gate)
+                {
+                    _notifiedAt.Remove(request.Fingerprint);
+                    _deniedAt.Remove(request.Fingerprint);
+                    _repeatCount.Remove(request.Fingerprint);
+                }
+                return null;
+            }
+        }
         HarnessAuthorization auth = _store.Approve(request.Process, request.TokenFingerprint, allowedDeviceIds, now);
         lock (_gate)
         {
-            _notified.Remove(request.Fingerprint);
-            _denied.Remove(request.Fingerprint);
+            _notifiedAt.Remove(request.Fingerprint);
+            _deniedAt.Remove(request.Fingerprint);
+            _repeatCount.Remove(request.Fingerprint);
         }
         _audit?.Write("harness_approved", detail: new Dictionary<string, object?>
         {
@@ -578,6 +928,7 @@ public sealed class AgentHarnessGate
             ["processName"] = auth.ProcessName,
             ["pid"] = auth.Pid,
             ["executablePath"] = auth.ExecutablePath,
+            ["requestedPath"] = request.RequestedPath,
             ["allowedDeviceIds"] = auth.AllowedDeviceIds,
         });
         try
@@ -592,9 +943,12 @@ public sealed class AgentHarnessGate
 
     public void Deny(HarnessApprovalRequest request, string? reason = null)
     {
+        DateTimeOffset now = _time.GetUtcNow();
         lock (_gate)
         {
-            _denied.Add(request.Fingerprint);
+            _deniedAt[request.Fingerprint] = now;
+            _notifiedAt.Remove(request.Fingerprint);
+            _repeatCount.Remove(request.Fingerprint);
         }
         _audit?.Write("harness_denied", detail: new Dictionary<string, object?>
         {
@@ -602,6 +956,8 @@ public sealed class AgentHarnessGate
             ["tokenFingerprint"] = HarnessFingerprint.ShortTokenFingerprint(request.TokenFingerprint),
             ["processName"] = request.Process.ProcessName,
             ["pid"] = request.Process.Pid,
+            ["executablePath"] = request.Process.ExecutablePath,
+            ["requestedPath"] = request.RequestedPath,
             ["reason"] = reason ?? "user_rejected",
         });
     }
@@ -614,8 +970,9 @@ public sealed class AgentHarnessGate
             _audit?.Write("harness_revoked", detail: new Dictionary<string, object?> { ["grantId"] = id });
             lock (_gate)
             {
-                _notified.Clear();
-                _denied.Clear();
+                _notifiedAt.Clear();
+                _deniedAt.Clear();
+                _repeatCount.Clear();
             }
             try
             {
@@ -634,8 +991,9 @@ public sealed class AgentHarnessGate
         int count = _store.ClearAll();
         lock (_gate)
         {
-            _notified.Clear();
-            _denied.Clear();
+            _notifiedAt.Clear();
+            _deniedAt.Clear();
+            _repeatCount.Clear();
         }
         _audit?.Write("api_request", detail: new Dictionary<string, object?>
         {
@@ -656,6 +1014,25 @@ public sealed class AgentHarnessGate
             }
         }
     }
+
+    public int PruneGlobalDevices(IEnumerable<string> globalAllowed)
+    {
+        int changed = _store.PruneGlobalDevices(globalAllowed);
+        if (changed > 0)
+        {
+            try
+            {
+                AuthorizationsChanged?.Invoke();
+            }
+            catch
+            {
+            }
+        }
+        return changed;
+    }
+
+    public bool IsAuthorizationActive(HarnessAuthorization auth) =>
+        _store.Find(auth.Fingerprint, auth.TokenFingerprint) is not null;
 
     /// <summary>最终可操作设备 = 全局 allowedDeviceIds ∩ 该 Harness 授权范围；空 = 拒绝。</summary>
     public bool IsDeviceAllowed(HarnessAuthorization auth, string deviceId, Func<string, bool> globalAllowed)

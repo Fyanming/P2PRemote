@@ -574,6 +574,8 @@ public sealed class AgentSessionPool : IAsyncDisposable
             ["timeoutMs"] = submission.TimeoutMs,
             ["reason"] = submission.Reason,
             ["idempotencyKey"] = submission.IdempotencyKey,
+            ["harnessFingerprint"] = submission.HarnessFingerprint,
+            ["harnessGrantId"] = submission.HarnessGrantId,
         });
         DispatchNext(session);
         return JobStore.ToSnapshot(job);

@@ -57,7 +57,8 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
     private readonly TextReader _input;
     private readonly TextWriter _output;
     private readonly object _gate = new();
-    private readonly Queue<TaskCompletionSource<string?>> _waiters = new();
+    private readonly SemaphoreSlim _promptLock = new(1, 1);
+    private TaskCompletionSource<string?>? _activeWaiter;
     private bool _reading;
     private bool _eof;
     private bool _readerStarted;
@@ -68,7 +69,35 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
         _output = output ?? Console.Out;
     }
 
-    public async Task<HostConfirmDecision> RequestConfirmationAsync(HostConfirmRequest request, CancellationToken ct)
+    public Task<HostConfirmDecision> RequestConfirmationAsync(HostConfirmRequest request, CancellationToken ct) =>
+        RunSerializedAsync(() => RequestConfirmationCoreAsync(request, ct), ct);
+
+    public Task<HostConfirmDecision> RequestAdminModeConfirmationAsync(HostAdminConfirmRequest request, CancellationToken ct) =>
+        RunSerializedAsync(() => RequestAdminModeConfirmationCoreAsync(request, ct), ct);
+
+    private async Task<HostConfirmDecision> RunSerializedAsync(Func<Task<HostConfirmDecision>> action, CancellationToken ct)
+    {
+        bool acquired = false;
+        try
+        {
+            await _promptLock.WaitAsync(ct).ConfigureAwait(false);
+            acquired = true;
+            return await action().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return HostConfirmDecision.TimedOut;
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _promptLock.Release();
+            }
+        }
+    }
+
+    private async Task<HostConfirmDecision> RequestConfirmationCoreAsync(HostConfirmRequest request, CancellationToken ct)
     {
         // 确认提示展示完整命令/参数（不脱敏），但所有不可信文本经控制字符转义，防终端伪造/ANSI 注入（DEF-14）
         _output.WriteLine("================ P2PRemote 被控端命令确认 ================");
@@ -145,7 +174,7 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
         }
     }
 
-    public async Task<HostConfirmDecision> RequestAdminModeConfirmationAsync(HostAdminConfirmRequest request, CancellationToken ct)
+    private async Task<HostConfirmDecision> RequestAdminModeConfirmationCoreAsync(HostAdminConfirmRequest request, CancellationToken ct)
     {
         _output.WriteLine("================ P2PRemote 被控端管理员模式请求 ================");
         _output.WriteLine($"来源设备: {TerminalSanitizer.SanitizeForDisplay(request.PeerDeviceId)}");
@@ -169,8 +198,9 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
     }
 
     /// <summary>
-    /// 单读线程按需读取：只有当存在活动等待者时读线程才调用 ReadLine；取消/超时后若旧读取返回，
-    /// 结果投递给当前最新等待者（若无等待者则丢弃），避免遗留阻塞读取吞掉下一次确认输入（NEW-01）。
+    /// P1-03：读取与 waiter 强绑定。同一时刻仅一个活动 waiter（外层信号量已串行化）；
+    /// 若读取返回时该 waiter 已取消或已被替换，则该行直接丢弃，绝不投递给后来入队的 waiter，
+    /// 防止取消/超时后的遗留输入批准下一条命令。
     /// </summary>
     private Task<string?> ReadLineCancellableAsync(CancellationToken ct)
     {
@@ -186,7 +216,7 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
                 return Task.FromResult<string?>(null);
             }
             waiter = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _waiters.Enqueue(waiter);
+            _activeWaiter = waiter;
             if (!_readerStarted)
             {
                 _readerStarted = true;
@@ -217,26 +247,9 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
         }
         lock (_gate)
         {
-            if (_waiters.Count > 0 && ReferenceEquals(_waiters.Peek(), waiter))
+            if (ReferenceEquals(_activeWaiter, waiter))
             {
-                _waiters.Dequeue();
-            }
-            else if (_waiters.Contains(waiter))
-            {
-                // 极少数并发确认场景：移除指定等待者（Queue 无 Remove，重建保留顺序）
-                var kept = new Queue<TaskCompletionSource<string?>>();
-                foreach (var w in _waiters)
-                {
-                    if (!ReferenceEquals(w, waiter))
-                    {
-                        kept.Enqueue(w);
-                    }
-                }
-                _waiters.Clear();
-                foreach (var w in kept)
-                {
-                    _waiters.Enqueue(w);
-                }
+                _activeWaiter = null;
             }
         }
         return null;
@@ -246,15 +259,21 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
     {
         while (true)
         {
+            TaskCompletionSource<string?>? target;
             lock (_gate)
             {
-                while (!_eof && (_waiters.Count == 0 || _reading))
+                while (!_eof && (_activeWaiter is null || _reading))
                 {
                     Monitor.Wait(_gate);
                 }
-                if (_eof || _waiters.Count == 0)
+                if (_eof)
                 {
                     return;
+                }
+                target = _activeWaiter;
+                if (target is null)
+                {
+                    continue;
                 }
                 _reading = true;
             }
@@ -271,31 +290,33 @@ public sealed class ConsoleHostConfirmPrompt : IHostConfirmPrompt
             {
                 line = null;
             }
-            TaskCompletionSource<string?>? target = null;
-            var remaining = new List<TaskCompletionSource<string?>>();
+            bool deliver = false;
+            TaskCompletionSource<string?>? eofWaiter = null;
             lock (_gate)
             {
-                if (line is null || _eof)
+                _reading = false;
+                if (line is null)
                 {
                     _eof = true;
-                    remaining.AddRange(_waiters);
-                    _waiters.Clear();
+                    eofWaiter = _activeWaiter;
+                    _activeWaiter = null;
                 }
-                else if (_waiters.Count > 0)
+                else if (ReferenceEquals(_activeWaiter, target))
                 {
-                    target = _waiters.Dequeue();
+                    // 仅投递给发起本次读取的 waiter；若已取消/被替换则丢弃该行
+                    _activeWaiter = null;
+                    deliver = true;
                 }
-                _reading = false;
                 Monitor.PulseAll(_gate);
-            }
-            target?.TrySetResult(line);
-            foreach (var w in remaining)
-            {
-                w.TrySetResult(null);
             }
             if (line is null)
             {
+                eofWaiter?.TrySetResult(null);
                 return;
+            }
+            if (deliver)
+            {
+                target.TrySetResult(line);
             }
         }
     }

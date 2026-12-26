@@ -50,6 +50,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     private readonly JobStore _jobs;
     private readonly ControllerAuditSink _audit;
     private readonly Action<string>? _log;
+    private readonly Action<AgentSettings>? _persistSettings;
     private readonly object _wsGate = new();
     private readonly List<WsClient> _wsClients = new();
     private readonly object _rateGate = new();
@@ -70,9 +71,17 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         JobStore jobs,
         ControllerAuditSink audit,
         Action<string>? log = null,
-        AgentHarnessGate? harnessGate = null)
+        AgentHarnessGate? harnessGate = null,
+        Action<AgentSettings>? persistSettings = null,
+        bool harnessGateDisabled = false)
     {
+        // P2-01：Harness 审批门控默认 fail-closed；未注入 gate 的调用方必须显式声明禁用（仅离线/测试）
+        if (harnessGate is null && !harnessGateDisabled)
+        {
+            throw new ArgumentException("未注入 AgentHarnessGate 时必须显式设置 harnessGateDisabled=true（Harness 审批门控默认必须开启）", nameof(harnessGate));
+        }
         _settings = settings;
+        _persistSettings = persistSettings;
         _harnessGate = harnessGate;
         _tokens = tokens;
         _directory = directory;
@@ -88,7 +97,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     public int Port => _port;
     public string? CurrentToken => _tokens.CurrentToken;
 
-    public void Start()
+    public void Start(Action<int>? onPortBound = null)
     {
         if (_listener is not null)
         {
@@ -110,6 +119,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             _tokens.EnsureToken();
         }
         _settings.TokenConfigured = _tokens.IsConfigured;
+        // 端口已确定后再通知 gate 并启动 accept 循环（消除 ListenPort=0 竞态）
+        onPortBound?.Invoke(_port);
         _acceptTask = Task.Run(AcceptLoopAsync);
     }
 
@@ -302,13 +313,19 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                     result = new ApiResult { Status = 500, Body = ErrorBody("INTERNAL_ERROR", "服务器内部错误") };
                 }
                 await WriteJsonAsync(stream, result.Status, result.Body, _cts.Token).ConfigureAwait(false);
-                _audit.Write("api_request", detail: new Dictionary<string, object?>
+                var apiDetail = new Dictionary<string, object?>
                 {
                     ["method"] = request.Method,
                     ["path"] = request.Path,
                     ["status"] = result.Status,
                     ["durationMs"] = sw.ElapsedMilliseconds,
-                });
+                };
+                if (_harnessContext.Value is { } apiHarness)
+                {
+                    apiDetail["harnessFingerprint"] = apiHarness.Fingerprint;
+                    apiDetail["harnessGrantId"] = apiHarness.Id;
+                }
+                _audit.Write("api_request", detail: apiDetail);
             }
             catch (OperationCanceledException)
             {
@@ -581,6 +598,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             case "devices" when seg.Length == 2 && request.Method == "GET":
                 return await HandleListDevicesAsync(ct).ConfigureAwait(false);
             case "devices" when seg.Length == 4 && seg[3] == "policy" && request.Method == "GET":
+                EnsureHarnessDeviceAllowed(seg[2]);
                 return Ok((Dictionary<string, object?>)_pool.GetDevicePolicy(seg[2]));
             case "sessions":
                 return await HandleSessionsAsync(request, seg, ct).ConfigureAwait(false);
@@ -610,6 +628,10 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         {
             throw new AgentApiException(502, "CONNECT_FAILED", $"无法获取账号设备列表: {ex.Message}");
         }
+        if (IsHarnessScoped)
+        {
+            devices = devices.Where(d => IsHarnessDeviceAllowed(d.DeviceId)).ToList();
+        }
         var list = devices.Select(d => new Dictionary<string, object?>
         {
             ["deviceId"] = d.DeviceId,
@@ -620,14 +642,39 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         return Ok(new Dictionary<string, object?> { ["devices"] = list });
     }
 
+    private bool IsHarnessScoped => _harnessGate is not null && _harnessContext.Value is not null;
+
+    private List<string> EffectiveHarnessDeviceIds()
+    {
+        HarnessAuthorization? auth = _harnessContext.Value;
+        if (auth is null)
+        {
+            return new List<string>();
+        }
+        lock (_settings.AllowedDeviceIds)
+        {
+            return auth.AllowedDeviceIds.Where(d => _settings.AllowedDeviceIds.Contains(d, StringComparer.Ordinal)).ToList();
+        }
+    }
+
+    private bool IsHarnessDeviceAllowed(string? deviceId)
+    {
+        if (!IsHarnessScoped)
+        {
+            return true;
+        }
+        HarnessAuthorization? auth = _harnessContext.Value;
+        return deviceId is not null && auth is not null && _harnessGate!.IsDeviceAllowed(auth, deviceId, d => _settings.IsDeviceAllowed(d));
+    }
+
     private void EnsureHarnessDeviceAllowed(string deviceId)
     {
-        if (_harnessGate is null)
+        if (!IsHarnessScoped)
         {
             return;
         }
         HarnessAuthorization? auth = _harnessContext.Value;
-        if (auth is null || !_harnessGate.IsDeviceAllowed(auth, deviceId, d => _settings.IsDeviceAllowed(d)))
+        if (auth is null || !_harnessGate!.IsDeviceAllowed(auth, deviceId, d => _settings.IsDeviceAllowed(d)))
         {
             throw new AgentApiException(403, "DEVICE_NOT_ALLOWED", "设备不在该 Harness 授权范围或全局允许设备列表中");
         }
@@ -635,7 +682,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
 
     private void EnsureHarnessDeviceAllowedForSession(string sessionId)
     {
-        if (_harnessGate is null)
+        if (!IsHarnessScoped)
         {
             return;
         }
@@ -643,11 +690,98 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         EnsureHarnessDeviceAllowed(snapshot.DeviceId);
     }
 
+    private void EnsureHarnessDeviceAllowedForJob(string jobId)
+    {
+        if (!IsHarnessScoped)
+        {
+            return;
+        }
+        JobSnapshot job = _pool.GetJob(jobId);
+        EnsureHarnessDeviceAllowed(job.DeviceId);
+    }
+
+    private string? TryResolveEventDeviceId(string? sessionId, string? jobId, object? data)
+    {
+        if (!string.IsNullOrEmpty(jobId))
+        {
+            try
+            {
+                JobSnapshot job = _pool.GetJob(jobId);
+                if (!string.IsNullOrEmpty(job.DeviceId))
+                {
+                    return job.DeviceId;
+                }
+                if (!string.IsNullOrEmpty(job.SessionId))
+                {
+                    return _pool.GetSession(job.SessionId).DeviceId;
+                }
+            }
+            catch
+            {
+            }
+        }
+        if (!string.IsNullOrEmpty(sessionId))
+        {
+            try
+            {
+                return _pool.GetSession(sessionId).DeviceId;
+            }
+            catch
+            {
+            }
+        }
+        switch (data)
+        {
+            case SessionSnapshot ss when !string.IsNullOrEmpty(ss.DeviceId):
+                return ss.DeviceId;
+            case JobSnapshot js when !string.IsNullOrEmpty(js.DeviceId):
+                return js.DeviceId;
+            case IDictionary<string, object?> dict:
+                foreach (string key in new[] { "deviceId", "device_id", "DeviceId" })
+                {
+                    if (dict.TryGetValue(key, out object? v) && v is string sv && !string.IsNullOrEmpty(sv))
+                    {
+                        return sv;
+                    }
+                }
+                break;
+            case JsonElement je when je.ValueKind == JsonValueKind.Object:
+                foreach (string key in new[] { "deviceId", "device_id", "DeviceId" })
+                {
+                    if (je.TryGetProperty(key, out JsonElement p) && p.ValueKind == JsonValueKind.String)
+                    {
+                        return p.GetString();
+                    }
+                }
+                break;
+        }
+        if (data is not null)
+        {
+            foreach (string prop in new[] { "DeviceId", "deviceId", "device_id" })
+            {
+                try
+                {
+                    var pi = data.GetType().GetProperty(prop);
+                    if (pi?.GetValue(data) is string val && !string.IsNullOrEmpty(val))
+                    {
+                        return val;
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+        return null;
+    }
+
     private async Task<ApiResult> HandleSessionsAsync(HttpRequest request, string[] seg, CancellationToken ct)
     {
         if (seg.Length == 2 && request.Method == "GET")
         {
-            var sessions = _pool.ListSessions().Select(SessionToDict).ToList();
+            var sessions = _pool.ListSessions()
+                .Where(s => IsHarnessDeviceAllowed(s.DeviceId))
+                .Select(SessionToDict).ToList();
             return Ok(new Dictionary<string, object?> { ["sessions"] = sessions });
         }
         if (seg.Length == 2 && request.Method == "POST")
@@ -674,10 +808,12 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         if (seg.Length == 3 && request.Method == "GET")
         {
             SessionSnapshot snapshot = _pool.GetSession(seg[2]);
+            EnsureHarnessDeviceAllowed(snapshot.DeviceId);
             return Ok(SessionToDict(snapshot));
         }
         if (seg.Length == 3 && request.Method == "DELETE")
         {
+            EnsureHarnessDeviceAllowedForSession(seg[2]);
             SessionSnapshot snapshot = await _pool.CloseSessionAsync(seg[2]).ConfigureAwait(false);
             return new ApiResult
             {
@@ -760,6 +896,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             MaxOutputBytes = effectiveMaxOutput,
             IdempotencyKey = string.IsNullOrEmpty(idempotencyKey) ? null : idempotencyKey,
             Reason = reason,
+            HarnessFingerprint = _harnessContext.Value?.Fingerprint,
+            HarnessGrantId = _harnessContext.Value?.Id,
         };
         JobSnapshot job = await _pool.SubmitExecAsync(sessionId, submission, ct).ConfigureAwait(false);
         return new ApiResult
@@ -780,10 +918,12 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         if (seg.Length == 3 && request.Method == "GET")
         {
             JobSnapshot job = _pool.GetJob(seg[2]);
+            EnsureHarnessDeviceAllowed(job.DeviceId);
             return Ok(new Dictionary<string, object?> { ["job"] = job });
         }
         if (seg.Length == 4 && seg[3] == "cancel" && request.Method == "POST")
         {
+            EnsureHarnessDeviceAllowedForJob(seg[2]);
             JsonElement obj = ParseJsonObject(request.Body, allowEmpty: true);
             string? reason = OptionalString(obj, "reason");
             var (_, state) = await _pool.CancelJobAsync(seg[2], reason).ConfigureAwait(false);
@@ -799,6 +939,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         }
         if (seg.Length == 4 && seg[3] == "output" && request.Method == "GET")
         {
+            EnsureHarnessDeviceAllowedForJob(seg[2]);
             long afterSeq = 0;
             if (request.Query.TryGetValue("afterSeq", out string? afterText))
             {
@@ -859,6 +1000,25 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             query.Limit = limit;
         }
         query.Cursor = request.Query.TryGetValue("cursor", out string? cursor) ? cursor : null;
+        if (IsHarnessScoped)
+        {
+            if (!string.IsNullOrEmpty(query.DeviceId))
+            {
+                EnsureHarnessDeviceAllowed(query.DeviceId);
+            }
+            else
+            {
+                query.DeviceIds = EffectiveHarnessDeviceIds();
+                if (query.DeviceIds.Count == 0)
+                {
+                    return Ok(new Dictionary<string, object?>
+                    {
+                        ["items"] = Array.Empty<ControllerAuditEntry>(),
+                        ["nextCursor"] = null,
+                    });
+                }
+            }
+        }
         AuditQueryResult result = _audit.Query(query);
         return Ok(new Dictionary<string, object?>
         {
@@ -871,10 +1031,29 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     {
         if (request.Method == "GET")
         {
-            return Ok(new Dictionary<string, object?> { ["settings"] = _settings.Snapshot() });
+            AgentSettings.AgentSettingsSnapshot snapshot = _settings.Snapshot();
+            if (IsHarnessScoped)
+            {
+                snapshot = new AgentSettings.AgentSettingsSnapshot
+                {
+                    ApiEnabled = snapshot.ApiEnabled,
+                    Listen = snapshot.Listen,
+                    TokenConfigured = snapshot.TokenConfigured,
+                    AllowedDeviceIds = EffectiveHarnessDeviceIds().ToArray(),
+                    MaxConcurrentSessions = snapshot.MaxConcurrentSessions,
+                    DefaultTimeoutMs = snapshot.DefaultTimeoutMs,
+                    MaxOutputBytes = snapshot.MaxOutputBytes,
+                    AllowAdminRequest = snapshot.AllowAdminRequest,
+                };
+            }
+            return Ok(new Dictionary<string, object?> { ["settings"] = snapshot });
         }
         if (request.Method == "PATCH")
         {
+            if (IsHarnessScoped)
+            {
+                throw new AgentApiException(403, "HARNESS_SETTINGS_READONLY", "Harness 仅可读取设置；全局允许设备/并发/超时等只允许本机设置页修改");
+            }
             JsonElement obj = ParseJsonObject(request.Body, allowEmpty: false);
             if (obj.ValueKind != JsonValueKind.Object)
             {
@@ -927,6 +1106,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             {
                 throw new AgentApiException(400, "VALIDATION_ERROR", "maxOutputBytes 取值范围 1..67108864");
             }
+            string[] allowedBefore = _settings.Snapshot().AllowedDeviceIds;
             if (allowed is not null)
             {
                 lock (_settings.AllowedDeviceIds)
@@ -934,6 +1114,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                     _settings.AllowedDeviceIds.Clear();
                     _settings.AllowedDeviceIds.AddRange(allowed);
                 }
+                // P0-01：全局移除设备时同步裁剪所有 Harness 授权快照，防止旧快照恢复/绕过撤销
+                _harnessGate?.PruneGlobalDevices(allowed);
                 // DEF-23：移除允许设备后关闭其现有会话
                 foreach (SessionSnapshot snap in _pool.ListSessions())
                 {
@@ -961,6 +1143,26 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             {
                 _settings.MaxOutputBytes = maxOutput.Value;
             }
+            // P2-02：持久化 PATCH 修改（由 runner 注入 settings store 保存回调）
+            try
+            {
+                _persistSettings?.Invoke(_settings);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[agent-api] 持久化设置失败: {ex.Message}");
+            }
+            _audit.Write("api_request", detail: new Dictionary<string, object?>
+            {
+                ["action"] = "settings_patch",
+                ["method"] = "PATCH",
+                ["path"] = "/v1/settings",
+                ["allowedDeviceIdsBefore"] = allowedBefore,
+                ["allowedDeviceIdsAfter"] = _settings.Snapshot().AllowedDeviceIds,
+                ["maxConcurrentSessions"] = _settings.MaxConcurrentSessions,
+                ["defaultTimeoutMs"] = _settings.DefaultTimeoutMs,
+                ["maxOutputBytes"] = _settings.MaxOutputBytes,
+            });
             return Ok(new Dictionary<string, object?> { ["settings"] = _settings.Snapshot() });
         }
         throw new AgentApiException(405, "VALIDATION_ERROR", "方法不允许");
@@ -1481,8 +1683,26 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             }
             if (type == "subscribe")
             {
-                ws.SubscribeSessionId = root.TryGetProperty("sessionId", out JsonElement sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
-                ws.SubscribeJobId = root.TryGetProperty("jobId", out JsonElement jid) && jid.ValueKind == JsonValueKind.String ? jid.GetString() : null;
+                string? subSession = root.TryGetProperty("sessionId", out JsonElement sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null;
+                string? subJob = root.TryGetProperty("jobId", out JsonElement jid) && jid.ValueKind == JsonValueKind.String ? jid.GetString() : null;
+                if (ws.HarnessAuth is not null)
+                {
+                    string? deviceId = TryResolveEventDeviceId(subSession, subJob, null);
+                    if (deviceId is null || _harnessGate is null ||
+                        !_harnessGate.IsDeviceAllowed(ws.HarnessAuth, deviceId, d => _settings.IsDeviceAllowed(d)))
+                    {
+                        ws.SendText(JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["type"] = "error",
+                            ["code"] = "DEVICE_NOT_ALLOWED",
+                            ["message"] = "订阅目标不在该 Harness 授权设备范围",
+                        }, JsonOptions));
+                        ws.BeginClose(4003, "device not allowed");
+                        return false;
+                    }
+                }
+                ws.SubscribeSessionId = subSession;
+                ws.SubscribeJobId = subJob;
                 return true;
             }
             if (type == "ping")
@@ -1578,6 +1798,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         catch
         {
         }
+        string? eventDeviceId = TryResolveEventDeviceId(sessionId, jobId, data);
         List<WsClient> targets;
         lock (_wsGate)
         {
@@ -1588,6 +1809,19 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             if (!ws.Matches(sessionId, jobId))
             {
                 continue;
+            }
+            if (ws.HarnessAuth is not null)
+            {
+                if (_harnessGate is null || !_harnessGate.IsAuthorizationActive(ws.HarnessAuth))
+                {
+                    UnregisterWsClient(ws);
+                    ws.Kick(4003, "authorization revoked");
+                    continue;
+                }
+                if (eventDeviceId is null || !_harnessGate.IsDeviceAllowed(ws.HarnessAuth, eventDeviceId, d => _settings.IsDeviceAllowed(d)))
+                {
+                    continue;
+                }
             }
             if (!ws.SendText(json))
             {

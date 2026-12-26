@@ -249,11 +249,13 @@ public sealed class AgentSessionsViewModel : ObservableObject, IDisposable
         }
         var pool = _service.Runner.Pool;
         var jobs = _service.Runner.Jobs;
+        // P1-09：锁内深拷贝快照，UI 线程遍历不可变副本，避免与后台 AppendOutput 并发修改 Chunks
+        IReadOnlyList<JobRecord> jobSnapshots = jobs.SnapshotAllClones();
         string? previousId = SelectedSession?.SessionId;
         var items = new List<AgentSessionItem>();
         foreach (SessionSnapshot s in pool.ListSessions())
         {
-            JobRecord? latest = jobs.SnapshotAll().Where(j => j.SessionId == s.SessionId)
+            JobRecord? latest = jobSnapshots.Where(j => j.SessionId == s.SessionId)
                 .OrderByDescending(j => j.CreatedAt, StringComparer.Ordinal).FirstOrDefault();
             string sub = latest is null
                 ? (s.Error is not null ? $"{s.Error.Code} · 未建立会话" : "暂无作业")
@@ -291,7 +293,7 @@ public sealed class AgentSessionsViewModel : ObservableObject, IDisposable
         JobRecord? current = null;
         if (_selectedSession is not null)
         {
-            current = jobs.SnapshotAll().Where(j => j.SessionId == _selectedSession.SessionId)
+            current = jobSnapshots.Where(j => j.SessionId == _selectedSession.SessionId)
                 .OrderByDescending(j => j.CreatedAt, StringComparer.Ordinal).FirstOrDefault();
         }
         ApplyJob(current);
@@ -299,7 +301,7 @@ public sealed class AgentSessionsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSessionError));
 
         // 最近作业（跨会话最近 8 条）
-        var recent = jobs.SnapshotAll()
+        var recent = jobSnapshots
             .OrderByDescending(j => j.CreatedAt, StringComparer.Ordinal)
             .Take(8)
             .Select(j => new AgentJobRow

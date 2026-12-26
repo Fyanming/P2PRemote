@@ -19,6 +19,11 @@ public partial class HostWindow : Window
         Loaded += OnLoaded;
         Closing += OnClosing;
         Closed += OnClosed;
+        // P2-07：系统关机/注销（SessionEnding）时允许窗口正常关闭，不隐藏到托盘阻断关机
+        if (System.Windows.Application.Current is { } wpfApp)
+        {
+            wpfApp.SessionEnding += (_, _) => _allowClose = true;
+        }
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)

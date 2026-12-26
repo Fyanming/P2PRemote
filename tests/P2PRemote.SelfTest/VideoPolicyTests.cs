@@ -51,6 +51,31 @@ internal static class VideoPolicyTests
         DisplayModeResolution relayHz = VideoStreamPolicy.ResolveDisplayMode("relay", 2560, 1600, 120, 60);
         Assert(relayHz.RefreshHz == 60 && relayHz.Degraded && relayHz.Notice!.Contains("60fps", StringComparison.Ordinal), "中继 SetMode 120fps 应显式降级到 60");
 
+        // P1-08：请求分辨率必须生效（直连 4K 源请求 1080p → 目标 1920×1080；中继同样按请求盒适配）
+        VideoStreamPolicy directReq = VideoStreamPolicy.Resolve("direct", 3840, 2160, 60, 1920, 1080, 60, 20_000);
+        Assert(!directReq.IsRelay && directReq.TargetWidth == 1920 && directReq.TargetHeight == 1080 && directReq.TargetFps == 60, $"直连请求 1080p 未生效: {directReq.TargetWidth}x{directReq.TargetHeight}@{directReq.TargetFps}");
+        Assert(!directReq.Degraded && !string.IsNullOrEmpty(directReq.Notice) && directReq.Notice!.Contains("1920×1080", StringComparison.Ordinal), "直连按请求输出应有提示且不算降级");
+        VideoStreamPolicy relayReq = VideoStreamPolicy.Resolve("relay", 3840, 2160, 60, 1920, 1080, 60, 20_000);
+        Assert(relayReq.TargetWidth == 1920 && relayReq.TargetHeight == 1080 && relayReq.IsRelay && relayReq.Adaptive, $"中继请求 1080p 未生效: {relayReq.TargetWidth}x{relayReq.TargetHeight}");
+
+        // P1-08：unknown 路径 fail-closed，按中继保守上限（4K 源也不得按直连 4K/20Mbps 输出）
+        VideoStreamPolicy unknown4K = VideoStreamPolicy.Resolve("unknown", 3840, 2160, 60);
+        Assert(unknown4K.IsRelay && unknown4K.Adaptive && unknown4K.Path == "relay", "unknown 路径必须按中继策略 fail-closed");
+        Assert(unknown4K.TargetWidth == 2560 && unknown4K.TargetHeight == 1440 && unknown4K.InitialBitrateKbps == 500 && unknown4K.MaxWidth == 2560 && unknown4K.MaxHeight == 1600, $"unknown 4K 未按中继上限: {unknown4K.TargetWidth}x{unknown4K.TargetHeight} bitrate={unknown4K.InitialBitrateKbps}");
+        Assert(unknown4K.Degraded && unknown4K.Notice!.Contains("fail-closed", StringComparison.Ordinal) && unknown4K.DegradeReason!.Contains("fail-closed", StringComparison.Ordinal), "unknown 路径必须显式降级/提示 fail-closed");
+        VideoStreamPolicy unknownSmall = VideoStreamPolicy.Resolve("unknown", 1920, 1080, 60);
+        Assert(unknownSmall.IsRelay && unknownSmall.InitialBitrateKbps == 500 && unknownSmall.Degraded && unknownSmall.Notice!.Contains("fail-closed", StringComparison.Ordinal), "unknown 小分辨率也必须按中继 fail-closed 降级");
+        DisplayModeResolution unknownMode = VideoStreamPolicy.ResolveDisplayMode("unknown", 3840, 2160, 60, 60);
+        Assert(unknownMode.Width == 2560 && unknownMode.Height == 1440 && unknownMode.Degraded && unknownMode.Notice!.Contains("fail-closed", StringComparison.Ordinal), $"unknown SetMode 未按中继 fail-closed 降级: {unknownMode.Width}x{unknownMode.Height} degraded={unknownMode.Degraded}");
+
+        // 路径精确匹配：含 lan 子串的未知路径不得误判为直连
+        Assert(VideoStreamPolicy.NormalizePath("wlan") == "unknown" && VideoStreamPolicy.NormalizePath("plan") == "unknown", "含 lan 子串的未知路径不得按 lan/direct");
+        Assert(VideoStreamPolicy.NormalizePath("da_remote direct") == "direct" && VideoStreamPolicy.NormalizePath("lan direct") == "lan", "路径精确/后缀匹配错误");
+
+        // P2-04：WithSource 合并降级标记与原因（不因新源未超限而丢降级）
+        VideoStreamPolicy retargeted = relay4K.WithSource(1920, 1080, 60, 20_000);
+        Assert(retargeted.Degraded && !string.IsNullOrEmpty(retargeted.DegradeReason) && retargeted.TargetFps == 60 && retargeted.CurrentBitrateKbps == relay4K.CurrentBitrateKbps, $"WithSource 丢降级标记或自适应状态: degraded={retargeted.Degraded} reason={retargeted.DegradeReason}");
+
         // 自适应码率控制器
         var adaptive = new RelayAdaptiveBitrateController();
         Assert(adaptive.CurrentBitrateKbps == 500 && adaptive.CurrentFps == 60, "自适应初始值应为 500kbps/60fps");

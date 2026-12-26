@@ -17,6 +17,7 @@ public static class ControlMessageTypes
     public const string DisplayRequest = "display.request";
     public const string DisplayResult = "display.result";
     public const string VideoPolicy = "video.policy";
+    public const string SetVideoParams = "video.params";
 }
 
 public sealed class ControlMessage

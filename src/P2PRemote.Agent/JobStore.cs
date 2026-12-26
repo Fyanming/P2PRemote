@@ -55,6 +55,9 @@ public sealed class JobSubmission
     public int MaxOutputBytes { get; init; } = 1024 * 1024;
     public string? IdempotencyKey { get; init; }
     public string? Reason { get; init; }
+    /// <summary>P1-11：发起请求的 Harness 归属（审计归因，不存 Token 明文）。</summary>
+    public string? HarnessFingerprint { get; init; }
+    public string? HarnessGrantId { get; init; }
 }
 
 public sealed class JobRecord
@@ -172,6 +175,56 @@ public sealed class JobStore
         {
             return _jobs.Values.ToList();
         }
+    }
+
+    /// <summary>P1-09：返回不可变深拷贝快照（锁内复制 Chunks/状态），供 UI 线程安全遍历。</summary>
+    public IReadOnlyList<JobRecord> SnapshotAllClones()
+    {
+        lock (_gate)
+        {
+            return _jobs.Values.Select(CloneJob).ToList();
+        }
+    }
+
+    public static JobRecord CloneJob(JobRecord src)
+    {
+        var clone = new JobRecord
+        {
+            JobId = src.JobId,
+            SessionId = src.SessionId,
+            DeviceId = src.DeviceId,
+            IdempotencyKey = src.IdempotencyKey,
+            Shell = src.Shell,
+            Command = src.Command,
+            Args = src.Args is null ? null : (string[])src.Args.Clone(),
+            Cwd = src.Cwd,
+            Reason = src.Reason,
+            State = src.State,
+            ExitCode = src.ExitCode,
+            Signal = src.Signal,
+            StartedAt = src.StartedAt,
+            FinishedAt = src.FinishedAt,
+            DurationMs = src.DurationMs,
+            OutputBytes = src.OutputBytes,
+            Truncated = src.Truncated,
+            HostAuditId = src.HostAuditId,
+            Confirm = src.Confirm is null ? null : new JobConfirmInfo { ConfirmId = src.Confirm.ConfirmId, Result = src.Confirm.Result, DecidedAt = src.Confirm.DecidedAt },
+            Error = src.Error is null ? null : new JobErrorInfo { Code = src.Error.Code, Message = src.Error.Message },
+            CreatedAt = src.CreatedAt,
+            TimeoutMs = src.TimeoutMs,
+            MaxOutputBytes = src.MaxOutputBytes,
+            NextSeq = src.NextSeq,
+            Evicted = src.Evicted,
+            CancelRequested = src.CancelRequested,
+            FinishedEventSent = src.FinishedEventSent,
+            WaitingConfirmEventSent = src.WaitingConfirmEventSent,
+            ExecutionStarted = src.ExecutionStarted,
+        };
+        foreach (JobOutputChunk c in src.Chunks)
+        {
+            clone.Chunks.Add(new JobOutputChunk { Seq = c.Seq, Stream = c.Stream, Encoding = c.Encoding, Offset = c.Offset, Data = c.Data });
+        }
+        return clone;
     }
 
     public bool TryGetBySessionIdempotency(string sessionId, string idempotencyKey, out JobRecord? record)

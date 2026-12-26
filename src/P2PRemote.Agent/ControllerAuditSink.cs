@@ -30,6 +30,8 @@ public sealed class AuditQuery
     public string? SessionId { get; set; }
     public string? JobId { get; set; }
     public string? Event { get; set; }
+    /// <summary>P0-01：按设备范围过滤（Harness 作用域），空集合返回空结果。</summary>
+    public IReadOnlyList<string>? DeviceIds { get; set; }
     public int Limit { get; set; } = 50;
     public string? Cursor { get; set; }
 }
@@ -76,10 +78,21 @@ public sealed class ControllerAuditSink
         _retentionDays = retentionDays;
         _time = time ?? TimeProvider.System;
         Directory.CreateDirectory(_directory);
-        lock (_gate)
+        try
         {
-            PruneOldLogsLocked(_time.GetUtcNow());
-            _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+            using IDisposable chainLock = AuditChain.AcquireLock(_directory, "controller");
+            lock (_gate)
+            {
+                PruneOldLogsLocked(_time.GetUtcNow());
+                _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+            }
+        }
+        catch
+        {
+            lock (_gate)
+            {
+                _lastPruneDate = _time.GetUtcNow().UtcDateTime.Date;
+            }
         }
     }
 
@@ -107,12 +120,14 @@ public sealed class ControllerAuditSink
             object fileGate = FileGates.GetOrAdd(Path.GetFullPath(path), _ => new object());
             lock (fileGate)
             {
+                using IDisposable chainLock = AuditChain.AcquireLock(_directory, "controller");
                 lock (_gate)
                 {
                     MaybeDailyPruneLocked(now);
                 }
                 byte[] key = _chainKey ??= AuditChain.LoadOrCreateKey(_directory, "controller", AuditChain.DefaultProtector);
-                AuditChainHead head = AuditChain.ReadHead(_directory, "controller", key, "agent-controller-*.jsonl");
+                AuditChainHead head = AuditChain.ReadHeadForWrite(_directory, "controller", key, "agent-controller-*.jsonl");
+                long firstSeq = head.Seq == 0 ? head.Seq + 1 : head.FirstSeq;
                 entry.Seq = head.Seq + 1;
                 entry.PrevHash = head.Hash;
                 entry.Alg = AuditChain.Algorithm;
@@ -122,7 +137,10 @@ public sealed class ControllerAuditSink
                 entry.Hash = hash;
                 string line = JsonSerializer.Serialize(entry, JsonOptions);
                 AppendLineWithRetry(path, line + "\n");
-                AuditChain.SaveCheckpoint(_directory, "controller", key, entry.Seq, hash);
+                if (!AuditChain.SaveCheckpoint(_directory, "controller", key, firstSeq, entry.Seq, hash))
+                {
+                    Console.Error.WriteLine("[controller-audit] 检查点写入失败（下次写入将按崩溃恢复校验）");
+                }
             }
         }
         catch (Exception ex)
@@ -148,7 +166,7 @@ public sealed class ControllerAuditSink
             {
                 using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 4096, FileOptions.WriteThrough);
                 stream.Write(bytes, 0, bytes.Length);
-                stream.Flush();
+                stream.Flush(flushToDisk: true);
                 return;
             }
             catch (IOException) when (attempt < 4)
@@ -199,7 +217,7 @@ public sealed class ControllerAuditSink
                 return new AuditQueryResult();
             }
             MaybeDailyPruneLocked(_time.GetUtcNow());
-            files = Directory.EnumerateFiles(_directory, "agent-controller-*.jsonl").OrderBy(f => f, StringComparer.Ordinal).ToList();
+            files = Directory.EnumerateFiles(_directory, "agent-controller-*.jsonl").Where(f => !AuditChain.IsExportFile(f)).OrderBy(f => f, StringComparer.Ordinal).ToList();
         }
         foreach (string file in files)
         {
@@ -214,6 +232,11 @@ public sealed class ControllerAuditSink
                     continue;
                 }
                 if (!string.IsNullOrEmpty(query.DeviceId) && !string.Equals(entry.DeviceId, query.DeviceId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (query.DeviceIds is not null &&
+                    (string.IsNullOrEmpty(entry.DeviceId) || !query.DeviceIds.Contains(entry.DeviceId, StringComparer.Ordinal)))
                 {
                     continue;
                 }
@@ -258,49 +281,24 @@ public sealed class ControllerAuditSink
 
     private static IEnumerable<ControllerAuditEntry> EnumerateFile(string file)
     {
-        IEnumerator<string>? enumerator = null;
-        try
+        foreach (string line in AuditChain.ReadLinesShared(file))
         {
-            enumerator = File.ReadLines(file, Encoding.UTF8).GetEnumerator();
-        }
-        catch (IOException)
-        {
-            yield break;
-        }
-        using (enumerator)
-        {
-            while (true)
+            if (string.IsNullOrWhiteSpace(line))
             {
-                string line;
-                try
-                {
-                    if (!enumerator.MoveNext())
-                    {
-                        break;
-                    }
-                    line = enumerator.Current;
-                }
-                catch (IOException)
-                {
-                    break;
-                }
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-                ControllerAuditEntry? entry;
-                try
-                {
-                    entry = JsonSerializer.Deserialize<ControllerAuditEntry>(line, JsonOptions);
-                }
-                catch (JsonException)
-                {
-                    continue;
-                }
-                if (entry is not null)
-                {
-                    yield return entry;
-                }
+                continue;
+            }
+            ControllerAuditEntry? entry;
+            try
+            {
+                entry = JsonSerializer.Deserialize<ControllerAuditEntry>(line, JsonOptions);
+            }
+            catch (JsonException)
+            {
+                continue;
+            }
+            if (entry is not null)
+            {
+                yield return entry;
             }
         }
     }
@@ -312,9 +310,17 @@ public sealed class ControllerAuditSink
 
     public int PruneOldLogs(DateTimeOffset now)
     {
-        lock (_gate)
+        try
         {
-            return PruneOldLogsLocked(now);
+            using IDisposable chainLock = AuditChain.AcquireLock(_directory, "controller");
+            lock (_gate)
+            {
+                return PruneOldLogsLocked(now);
+            }
+        }
+        catch
+        {
+            return 0;
         }
     }
 
@@ -328,6 +334,10 @@ public sealed class ControllerAuditSink
         int deleted = 0;
         foreach (string file in Directory.EnumerateFiles(_directory, "agent-controller-*.jsonl"))
         {
+            if (AuditChain.IsExportFile(file))
+            {
+                continue;
+            }
             try
             {
                 if (File.GetLastWriteTimeUtc(file) < cutoff)
@@ -340,6 +350,18 @@ public sealed class ControllerAuditSink
             {
             }
             catch (UnauthorizedAccessException)
+            {
+            }
+        }
+        if (deleted > 0)
+        {
+            try
+            {
+                byte[] key = _chainKey ?? AuditChain.LoadKey(_directory, "controller", AuditChain.DefaultProtector);
+                _chainKey = key;
+                AuditChain.UpdateCheckpointAfterPruneLocked(_directory, "controller", key, "agent-controller-*.jsonl");
+            }
+            catch
             {
             }
         }

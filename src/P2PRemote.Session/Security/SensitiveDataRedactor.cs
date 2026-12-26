@@ -92,7 +92,11 @@ public static class SensitiveDataRedactor
     public static bool IsSensitiveKey(string key)
     {
         string normalized = key.Replace("-", string.Empty).Replace("_", string.Empty);
-        if (normalized.Equals("idempotencyKey", StringComparison.OrdinalIgnoreCase))
+        if (normalized.Equals("idempotencyKey", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Equals("tokenFingerprint", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Equals("harnessFingerprint", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Equals("harnessGrantId", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Equals("usedRestrictedToken", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

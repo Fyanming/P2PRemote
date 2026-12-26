@@ -335,7 +335,7 @@ internal sealed class TestEnv : IAsyncDisposable
         // events sink 在 AgentApiServer 构造后可用；SessionPool 需要 sink，先构造 server? 需要 pool。用延迟代理。
         var eventSink = new DeferredEventSink();
         var pool = new AgentSessionPool(settings, transport, directory, jobs, auditSink, eventSink);
-        var server = new AgentApiServer(settings, tokenStore, directory, pool, jobs, auditSink);
+        var server = new AgentApiServer(settings, tokenStore, directory, pool, jobs, auditSink, harnessGateDisabled: true);
         eventSink.Target = server;
         server.Start();
         string token = tokenStore.CurrentToken!;

@@ -29,6 +29,9 @@ public partial class AgentConfirmWindow : Window
     public AgentConfirmWindow(HostConfirmRequest? command, HostAdminConfirmRequest? admin)
     {
         InitializeComponent();
+        System.Windows.Automation.AutomationProperties.SetName(this, admin is not null ? "P2PRemote 被控端管理员模式请求" : "P2PRemote 被控端命令确认");
+        System.Windows.Automation.AutomationProperties.SetName(RejectButton, "拒绝执行");
+        System.Windows.Automation.AutomationProperties.SetName(AllowButton, "允许一次");
         _command = command;
         _admin = admin;
         _expiresAt = command?.ExpiresAt ?? admin?.ExpiresAt ?? DateTimeOffset.UtcNow.AddSeconds(60);

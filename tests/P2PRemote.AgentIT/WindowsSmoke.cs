@@ -224,6 +224,38 @@ internal static class WindowsSmoke
                     $"exit={job.GetProperty("exitCode")} out={stdout.Trim()} err={stderr.Trim()}");
             }
 
+            // P0-05：受限令牌/Session 0 回退不得二次执行（命令以 0xC0000142 结束且无输出，副作用只允许一次）
+            {
+                string countFile = Path.Combine(env.TempDir, "p0-05-double-" + Guid.NewGuid().ToString("N") + ".txt");
+                string escaped = countFile.Replace("'", "''");
+                string doubleScript = $"$c = '{escaped}'; Add-Content -LiteralPath $c 'x'; exit -1073741502";
+                var (_, respDouble) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = doubleScript, shell = "powershell", timeoutMs = 10000 });
+                string doubleJobId = respDouble.TryGetProperty("jobId", out var dj) ? dj.GetString() ?? "" : "";
+                await WaitJobFinishedAsync(ws, doubleJobId, 10000).ConfigureAwait(false);
+                await Task.Delay(150).ConfigureAwait(false);
+                int lines = File.Exists(countFile) ? File.ReadAllLines(countFile).Length : -1;
+                string auditAfter = ReadAudit(env.HostAudit.DirectoryPath);
+                bool hasLaunchMode = auditAfter.Contains("\"launchMode\":\"restricted-", StringComparison.Ordinal) ||
+                                     auditAfter.Contains("\"launchMode\":\"admin-full-token\"", StringComparison.Ordinal) ||
+                                     auditAfter.Contains("\"launchMode\":\"standard-user\"", StringComparison.Ordinal);
+                checks.Add("windows-p0-05-no-double-exec-and-launch-audit",
+                    lines == 1 && hasLaunchMode,
+                    $"execCount={lines} launchModeAudited={hasLaunchMode}");
+
+                string missingCwd = Path.Combine(env.TempDir, "p0-05-missing-" + Guid.NewGuid().ToString("N"));
+                var (_, respMissing) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
+                    new { command = "Write-Output 'SHOULD_NOT_RUN'", shell = "powershell", cwd = missingCwd, timeoutMs = 5000 });
+                string missingJobId = respMissing.TryGetProperty("jobId", out var mj) ? mj.GetString() ?? "" : "";
+                JsonElement missingFin = await WaitJobFinishedAsync(ws, missingJobId, 8000).ConfigureAwait(false);
+                await Task.Delay(150).ConfigureAwait(false);
+                string auditMissing = ReadAudit(env.HostAudit.DirectoryPath);
+                checks.Add("windows-p0-05-missing-cwd-fails-once",
+                    missingFin.GetProperty("data").GetProperty("state").GetString() == "failed" &&
+                    auditMissing.Contains("工作目录不存在", StringComparison.Ordinal),
+                    missingFin.GetProperty("data").GetRawText());
+            }
+
             // DEF-02：Windows 中文输出（PowerShell >16KB 多字节 / cmd chcp 65001）与二进制 base64 往返
             {
                 var (_, respCn) = await env.RequestAsync(HttpMethod.Post, $"/v1/sessions/{sessionId}/exec",
@@ -352,6 +384,69 @@ internal static class WindowsSmoke
                 env.HostSettings.MaxOutputBytes = 200_000;
             }
 
+            // P0-03：管理员会话中普通命令仍走受限令牌；关闭 AdminAllowed 立即撤销会话管理员模式
+            {
+                await using TestEnv adminEnv = await TestEnv.StartAsync(new TestEnvOptions
+                {
+                    AdminAllowed = true,
+                    AllowAdminRequest = true,
+                    ConfirmTimeoutMs = 5000,
+                    HostMaxOutputBytes = 200_000,
+                    HostCancelGraceMs = 500,
+                    HostMaxTimeoutMs = 30000,
+                    Trace = msg => Console.WriteLine("TRACE-ADMIN " + msg),
+                });
+                adminEnv.ConfirmPrompt.OnAdmin = (_, _) => Task.FromResult(HostConfirmDecision.Allowed);
+                adminEnv.ConfirmPrompt.OnCommand = (_, _) => Task.FromResult(HostConfirmDecision.Allowed);
+                var (_, adminOpen) = await adminEnv.RequestAsync(HttpMethod.Post, "/v1/sessions", new { deviceId = "222222222", waitMs = 10000 });
+                string adminSid = adminOpen.TryGetProperty("sessionId", out var asid) ? asid.GetString() ?? "" : "";
+                await using var adminWs = await TestWsClient.ConnectAsync(adminEnv.Server.Port, adminEnv.Token);
+                var (adminReqStatus, _) = await adminEnv.RequestAsync(HttpMethod.Post, $"/v1/sessions/{adminSid}/admin-request", new { reason = "winsmoke-p0-03" });
+                await Task.Delay(800).ConfigureAwait(false);
+                string auditAfterAdmin = ReadAudit(adminEnv.HostAudit.DirectoryPath);
+                bool adminEnabled = auditAfterAdmin.Contains("\"event\":\"admin_mode_result\"", StringComparison.Ordinal) &&
+                                    auditAfterAdmin.Contains("\"state\":\"enabled\"", StringComparison.Ordinal);
+                bool adminElevated = HostPrivilege.IsElevated();
+
+                bool normalRoleNotAdmin = true;
+                bool normalAuditOk = true;
+                if (adminElevated)
+                {
+                    string roleScript = "try { $role = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)); Write-Output ('ROLE=' + $role) } catch { Write-Output ('ERR=' + $_.Exception.Message) }; whoami.exe /priv";
+                    var (_, respNormal) = await adminEnv.RequestAsync(HttpMethod.Post, $"/v1/sessions/{adminSid}/exec",
+                        new { command = roleScript, shell = "powershell", timeoutMs = 10000 });
+                    string normalJobId = respNormal.TryGetProperty("jobId", out var nj) ? nj.GetString() ?? "" : "";
+                    await WaitJobFinishedAsync(adminWs, normalJobId, 15000).ConfigureAwait(false);
+                    await Task.Delay(200).ConfigureAwait(false);
+                    var (_, outNormal) = await adminEnv.RequestAsync(HttpMethod.Get, $"/v1/jobs/{normalJobId}/output?afterSeq=0");
+                    var decodedNormal = DecodeOutput(outNormal);
+                    normalRoleNotAdmin = decodedNormal.Stdout.Contains("ROLE=False", StringComparison.OrdinalIgnoreCase) &&
+                                         !decodedNormal.Stdout.Contains("ROLE=True", StringComparison.OrdinalIgnoreCase);
+                    string auditNormal = ReadAudit(adminEnv.HostAudit.DirectoryPath);
+                    normalAuditOk = auditNormal.Contains("\"adminMode\":false", StringComparison.Ordinal) &&
+                                    auditNormal.Contains("\"usedRestrictedToken\":true", StringComparison.Ordinal);
+                }
+
+                adminEnv.HostSettings.AdminAllowed = false;
+                await Task.Delay(800).ConfigureAwait(false);
+                string auditRevoked = ReadAudit(adminEnv.HostAudit.DirectoryPath);
+                bool revokedAudit = !adminElevated ||
+                                    (auditRevoked.Contains("\"event\":\"admin_mode_result\"", StringComparison.Ordinal) &&
+                                     auditRevoked.Contains("\"state\":\"disabled\"", StringComparison.Ordinal) &&
+                                     auditRevoked.Contains("\"reason\":\"policy_changed\"", StringComparison.Ordinal));
+                var (_, respAdminDenied) = await adminEnv.RequestAsync(HttpMethod.Post, $"/v1/sessions/{adminSid}/exec",
+                    new { command = "Set-Service -Name p2ptest -StartupType Disabled", shell = "powershell", timeoutMs = 5000 });
+                string adminDeniedJobId = respAdminDenied.TryGetProperty("jobId", out var aj) ? aj.GetString() ?? "" : "";
+                JsonElement adminDeniedFin = await WaitJobFinishedAsync(adminWs, adminDeniedJobId, 8000).ConfigureAwait(false);
+                bool adminDenied = adminDeniedFin.GetProperty("event").GetString() == "job.denied" &&
+                                   adminDeniedFin.GetProperty("data").GetProperty("code").GetString() == "ADMIN_REQUIRED";
+                checks.Add("windows-p0-03-admin-per-command-and-revoke",
+                    adminReqStatus is 202 or 200 &&
+                    (adminElevated ? adminEnabled && normalRoleNotAdmin && normalAuditOk : true) &&
+                    revokedAudit && adminDenied,
+                    $"elevated={adminElevated} adminStatus={adminReqStatus} enabled={adminEnabled} normalRoleNotAdmin={normalRoleNotAdmin} normalAudit={normalAuditOk} revoked={revokedAudit} adminDenied={adminDenied}");
+            }
+
             // 审计保留期清理（90 天，临时目录）
             {
                 string oldFile = Path.Combine(env.HostAudit.DirectoryPath, "agent-host-202001.jsonl");
@@ -470,6 +565,22 @@ internal static class WindowsSmoke
         {
             return false;
         }
+    }
+
+    private static int CountOf(string text, string needle)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(needle))
+        {
+            return 0;
+        }
+        int count = 0;
+        int index = 0;
+        while ((index = text.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+        return count;
     }
 
     private static string ReadAudit(string directory)

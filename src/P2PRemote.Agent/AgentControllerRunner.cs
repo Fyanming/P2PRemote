@@ -21,6 +21,10 @@ public sealed class AgentControllerRunnerOptions
     public bool RequireHarnessApproval { get; init; } = true;
     public IHarnessProcessResolver? HarnessResolver { get; init; }
     public string? HarnessAuthPath { get; init; }
+    /// <summary>P1-01：与 UI/服务共享的 Harness 授权存储（为空时 runner 自建）。</summary>
+    public AgentHarnessAuthStore? HarnessAuthStore { get; init; }
+    /// <summary>P2-02：设置持久化回调（PATCH /v1/settings 后调用）。</summary>
+    public Action<AgentSettings>? PersistSettings { get; init; }
 }
 
 /// <summary>
@@ -77,9 +81,10 @@ public sealed class AgentControllerRunner : IAsyncDisposable
                 ? Path.Combine(Path.GetDirectoryName(options.TokenPath) ?? Path.GetTempPath(), "harness-auth.json")
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PRemote", "agent", "harness-auth.json");
             string authPath = string.IsNullOrEmpty(options.HarnessAuthPath) ? defaultAuthPath : options.HarnessAuthPath!;
-            _harnessGate = new AgentHarnessGate(new AgentHarnessAuthStore(authPath), options.Settings.ListenPort, options.HarnessResolver, _audit);
+            AgentHarnessAuthStore store = options.HarnessAuthStore ?? new AgentHarnessAuthStore(authPath);
+            _harnessGate = new AgentHarnessGate(store, options.Settings.ListenPort, options.HarnessResolver, _audit, currentTokenProvider: () => _tokens.CurrentToken);
         }
-        _server = new AgentApiServer(options.Settings, _tokens, _directory, _pool, _jobs, _audit, _log, _harnessGate);
+        _server = new AgentApiServer(options.Settings, _tokens, _directory, _pool, _jobs, _audit, _log, _harnessGate, options.PersistSettings, harnessGateDisabled: _harnessGate is null && !options.RequireHarnessApproval);
         _events.Target = _server;
     }
 
@@ -105,7 +110,14 @@ public sealed class AgentControllerRunner : IAsyncDisposable
                 throw new InvalidOperationException("设备身份登记失败，控制端拒绝启动（fail-closed）");
             }
         }
-        _server.Start();
+        // P1-07：端口绑定后、accept 启动前同步 gate.ServerPort，避免 ListenPort=0 启动窗口误解析 Unknown
+        _server.Start(port =>
+        {
+            if (_harnessGate is not null)
+            {
+                _harnessGate.ServerPort = port;
+            }
+        });
         if (_harnessGate is not null)
         {
             _harnessGate.ServerPort = _server.Port;

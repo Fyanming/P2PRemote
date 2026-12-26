@@ -30,9 +30,30 @@ public partial class AgentIndicatorWindow : Window
     {
         try
         {
-            Rect area = SystemParameters.WorkArea;
-            Left = area.Left + (area.Width - ActualWidth) / 2;
-            Top = area.Top + 16;
+            // P1-12：定位到当前鼠标所在屏幕（多显示器/远程桌面），无法判断时回退主屏
+            double left = 0, top = 0, width = SystemParameters.WorkArea.Width;
+            try
+            {
+                var p = System.Windows.Forms.Control.MousePosition;
+                System.Windows.Forms.Screen screen = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(p.X, p.Y));
+                System.Drawing.Rectangle wa = screen.WorkingArea;
+                // WinForms 为物理像素；用 PrimaryScreen 与 WPF WorkArea 比例换算到 DIP
+                System.Drawing.Rectangle primary = System.Windows.Forms.Screen.PrimaryScreen?.WorkingArea ?? wa;
+                double scaleX = SystemParameters.WorkArea.Width / Math.Max(1, primary.Width);
+                double scaleY = SystemParameters.WorkArea.Height / Math.Max(1, primary.Height);
+                left = wa.Left * scaleX + SystemParameters.VirtualScreenLeft * 0;
+                top = wa.Top * scaleY;
+                width = wa.Width * scaleX;
+            }
+            catch
+            {
+                Rect area = SystemParameters.WorkArea;
+                left = area.Left;
+                top = area.Top;
+                width = area.Width;
+            }
+            Left = left + (width - ActualWidth) / 2;
+            Top = top + 16;
         }
         catch
         {
@@ -55,17 +76,25 @@ public partial class AgentIndicatorWindow : Window
         StopButton.IsEnabled = true;
         StopButton.Content = "立即停止并断开";
         SourceText.Text = string.IsNullOrEmpty(peer) ? "" : $"来源设备 {peer}";
-        if (!string.IsNullOrEmpty(risk) && string.Equals(risk, "admin", StringComparison.OrdinalIgnoreCase))
+        bool running = !string.IsNullOrEmpty(summary) && (summary.Contains("执行中", StringComparison.Ordinal) || summary.Contains("running", StringComparison.OrdinalIgnoreCase));
+        bool waiting = !running && !string.IsNullOrEmpty(risk);
+        if (waiting && string.Equals(risk, "admin", StringComparison.OrdinalIgnoreCase))
         {
-            StatusText.Text = "Agent 操作中 · 管理员命令";
+            StatusText.Text = "Agent 操作中 · 管理员命令等待确认";
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0xB2, 0x00));
             DotBorder.Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF6, 0xDE));
         }
-        else if (!string.IsNullOrEmpty(risk))
+        else if (waiting)
         {
             StatusText.Text = "Agent 操作中 · 等待确认";
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0xB2, 0x00));
             DotBorder.Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF6, 0xDE));
+        }
+        else if (running && string.Equals(risk, "admin", StringComparison.OrdinalIgnoreCase))
+        {
+            StatusText.Text = "Agent 操作中 · 管理员命令执行中";
+            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x2C, 0x6B, 0xF2));
+            DotBorder.Background = new SolidColorBrush(Color.FromRgb(0xED, 0xF4, 0xFF));
         }
         else
         {

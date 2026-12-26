@@ -114,6 +114,10 @@ public sealed class SettingsViewModel : ObservableObject
                 {
                     AgentSettings.SelectTab();
                 }
+                else if (value != 2)
+                {
+                    AgentSettings.HideToken();
+                }
             }
         }
     }
