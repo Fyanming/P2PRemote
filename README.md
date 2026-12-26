@@ -3,7 +3,7 @@ P2PRemote —— P2P 直连优先的远程控制软件，内核基于 RustDesk �
 
 本仓库当前包含重新实现的 **.NET 10 客户端核心**（自包含部署），覆盖 M1 传输内核、M2 视频管线与 M2c 视频帧经 mux 信道 1 的端到端回环。
 
-> 验证状态：跨平台部分（ARQ 传输、mux、帧协议、Annex-B、合成视频回环）已在 Linux 与 Windows 实机（SelfTest 全部通过）运行验证；**Windows 媒体管线（DXGI 抓屏、D3D11 BGRA↔NV12、MFT 编解码、D3D11 渲染窗口）已于 2026-12-26 在中继服务器 8.163.29.60（Windows 11 26200 / Intel HD Graphics 6000）的交互桌面会话中完成实机回环验证**；该服务器上 Intel QSV 硬编 MFT 运行失败并触发自动回退软件编码、无硬件 H.264 解码 MFT，因此「硬编可用 / 硬解可用 / 4K60」仍需在具备可用硬件 MFT 的机器上验证。详见 4.4 / 4.5。
+> 验证状态：跨平台部分（ARQ 传输、mux、帧协议、Annex-B、合成视频回环）已在 Linux 与 Windows 实机（SelfTest 全部通过）运行验证；**Windows 媒体管线（DXGI 抓屏、D3D11 BGRA↔NV12、MFT 编解码、D3D11 渲染窗口）已于 2026-12-26 在中继服务器 8.163.29.60（Windows 11 26200 / Intel HD Graphics 6000）的交互桌面会话中完成实机回环验证**；该服务器上 Intel QSV 硬编 MFT 运行失败并触发自动回退软件编码、无硬件 H.264 解码 MFT。**2026-12-26 另在 GPU 验证机（8.163.29.60:32322，Ryzen 7 8845H + Radeon 780M，Windows 11 26300）交互桌面完成硬件编码（AMDh264Encoder，DXGI 表面零拷贝输入）+ D3D11 DXVA 硬件解码（Microsoft H264 Video Decoder MFT 绑定 D3D11 Device Manager，输出 DXGI 表面）的 2560x1600@60 全链路回环：10s 无窗口 59.4 fps / 窗口 58.1 fps、解码均值 4.5 ms、渲染均值 1.65 ms、解码错误 0**；该机虚拟显示器最高仅 2560x1600，**3840x2160@60 模式无法设置，4K60 全链路未验证（不写成通过）**。详见 4.4 / 4.5 / 4.7。
 
 ---
 
@@ -275,22 +275,26 @@ dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- guest \
 
 ```powershell
 # 1) 探测硬件能力：进程 SessionId、HW/SW H.264 编解码 MFT、DXGI 适配器与输出
+#    --types 额外逐个激活硬件 MFT 列出可用输入/输出类型、注册类型与属性，并枚举 D3D11 硬件解码 profile
 dotnet run --project src\P2PRemote.Client -c Release -- probe
+dotnet run --project src\P2PRemote.Client -c Release -- probe --types
 
 # 2) 诊断 D3D11 VideoProcessor BGRA↔NV12 转换与 NV12 读写路径
 dotnet run --project src\P2PRemote.Client -c Release -- vp-test
 
-# 3) 仅验证 DXGI Desktop Duplication 抓屏（打印首帧 BGRA 像素统计）
+# 3) 仅验证 DXGI Desktop Duplication 抓屏（打印第 1/2/30 帧 BGRA 像素统计）
 dotnet run --project src\P2PRemote.Client -c Release -- capture-test --frames 60 --seconds 6
 
-# 4) M2c 无窗口回环校验（推荐先跑，自动化友好；桌面静止时会重复上一帧）
+# 4) M2c 无窗口回环校验（推荐先跑，自动化友好；桌面静止时会重复上一帧并与目标 fps 节流）
 dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --seconds 10
 
 # 5) M2c 窗口预览回环：弹出预览窗口，显示的是经 UDP 回环+解码后的桌面画面
 dotnet run --project src\P2PRemote.Client -c Release -- loopback --seconds 15
 
-# 6) 验证软件编解码路径（跳过硬件 MFT 枚举）
+# 6) 验证软件路径 / 单独隔离硬编或硬解
 dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --software-only --seconds 10
+dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --software-encode --seconds 10
+dotnet run --project src\P2PRemote.Client -c Release -- loopback --no-window --software-decode --seconds 10
 
 # 7) 自包含发布（win-x64，内含 .NET 运行时，无需目标机安装 SDK）
 dotnet publish src\P2PRemote.Client\P2PRemote.Client.csproj -c Release -r win-x64 --self-contained true -o publish\win-x64
@@ -304,8 +308,12 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 `loopback` 通过标准（退出码 0）：渲染帧数 > 0、解码错误 = 0、解码帧数 = 渲染帧数且收到帧数 - 解码帧数 ≤ 4（解码流水线延迟）。输出会打印：
 
 - 编码器 MFT 名称、是否硬件、回退原因；抓屏/输出分辨率；采集/编码帧数、码率与 fps；
-- 解码器 MFT 名称、是否硬件、回退原因；收帧/解码/渲染帧数、关键帧数、平均解码/渲染耗时；
+- 解码器 MFT 名称、是否硬件、后端（`硬件 MFT` / `D3D11 DXVA` / `软件 MFT`）、回退原因；收帧/解码/渲染帧数、关键帧数、平均解码/渲染耗时；
 - ARQ 统计（发送/重传/无效包、RTT、cwnd、消息数）。
+
+解码器硬件优先分两级：先枚举独立硬件解码 MFT（`MFT_ENUM_FLAG_HARDWARE`）；若系统未注册（如本机 AMD 驱动），则把 D3D11 Device Manager 绑定到系统 H.264 解码 MFT，首帧输出 `IMFDXGIBuffer`/DXGI NV12 表面即判定 `D3D11 DXVA` 硬解生效；初始化/运行失败自动回退纯软件 MFT。`--software-encode` / `--software-decode` 可单独强制一侧走软件路径用于隔离测试。
+
+`probe`/`capture-test`/`loopback` 启动时会设置 Per-Monitor V2 DPI 感知（避免 150% 缩放下 DXGI 输出被虚拟化为逻辑分辨率）。实测 AMD Radeon 780M 驱动在 `DuplicateOutput` 后首次 `AcquireNextFrame` 会返回空/黑表面（`capture-test` 第 1 帧回读 `Y mean=0`，第 2 帧起正常）；真实回环中抓屏在编码器初始化后开始，首帧编码画面正常。
 
 若 `probe` 未列出硬件编码器，`loopback` 日志应出现 `[encoder] 硬件编码器不可用... 自动回退软件编码`，且 `hello` 中 `hardware=False`、`fallback=原因`——这也是硬件不可用时自动回退路径的验证方式。若硬件编码器初始化成功但首帧运行失败，则会出现 `硬件编码运行失败... 运行时回退软件编码`。
 
@@ -318,11 +326,11 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 | P2PRemote.Session（Host/Controller/控制/视频信道） | ✅ | ✅ 合成管线回环通过 | ✅ 真实桌面回环通过（见 4.5） |
 | P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ✅ ProtocolIT 本地协议桩+双进程全部通过 | ✅ 公网端点 Auth/Punch/Relay 联调通过（含跨账号密码授权端到端，见 4.6） |
 | P2PRemote.ProtocolIT（协议联调工具） | ✅ | ✅ 本地协议桩+双进程全部通过（含 cross-account 27 项） | ✅ 在 Windows 服务器完成公网跨账号端到端联调（26 项全过，见 4.6） |
-| DXGI Desktop Duplication 抓屏 | ✅ 编译通过 | ❌ 无法运行 | ✅ 交互 Session 1：2560x1600，60 帧/1664ms ≈ 36 fps；Session 0 无输出（不可用） |
-| D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ✅ `vp-test` 合成图校验通过；真实桌面首帧 NV12 亮度均值 43.3（非黑屏） |
-| MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ Intel QSV MFT 可枚举，但运行时报 `E_UNEXPECTED (0x8000FFFF)`（DXGI 表面输入与系统内存输入均失败）→ **自动回退软件 `H264 Encoder MFT` 成功** |
-| MFT H.264 硬件解码 + 软件回退 | ✅ 编译通过 | ❌ | ⚠️ 未发现硬件 H.264 解码 MFT（仅 HW MJPEG/VP8）→ **自动回退软件 `Microsoft H264 Video Decoder MFT` 成功** |
-| D3D11 SwapChain 渲染 + Win32 窗口 | ✅ 编译通过 | ❌ | ✅ 预览窗口 `P2PRemoteRenderWindow` 可见（1296x839），截图确认窗口内显示经回环解码的桌面画面 |
+| DXGI Desktop Duplication 抓屏 | ✅ 编译通过 | ❌ 无法运行 | ✅ Intel 机 Session 1：2560x1600，60 帧/1664ms ≈ 36 fps；✅ GPU 机 Session 8：2560x1600@60，无节流 60 帧/216~449ms（133~277 fps），首帧为空帧、第 2 帧起正常（见 4.7）；Session 0 无输出（不可用） |
+| D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ✅ `vp-test` 合成图校验通过；Intel 机真实桌面首帧 NV12 亮度均值 43.3；GPU 机 vp-test 通过（见 4.7） |
+| MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | Intel 机：⚠️ QSV MFT 运行时报 `E_UNEXPECTED` → **自动回退软件成功**；GPU 机：✅ **`AMDh264Encoder` 硬编成功（DXGI 表面零拷贝输入，无回退）**，见 4.7 |
+| MFT H.264 硬件解码 + 软件回退 | ✅ 编译通过 | ❌ | Intel 机：⚠️ 无硬件 H.264 解码 MFT → **自动回退软件成功**；GPU 机：✅ 无独立硬解 MFT，改用 **`Microsoft H264 Video Decoder MFT` + D3D11 Device Manager（DXVA）输出 DXGI NV12 表面，硬解生效**，软件-only 回退通过，见 4.7 |
+| D3D11 SwapChain 渲染 + Win32 窗口 | ✅ 编译通过 | ❌ | ✅ Intel 机预览窗口可见并显示回环画面；✅ GPU 机窗口回环 10s：58.1 fps、渲染均值 1.65 ms、0 错误，见 4.7 |
 | win-x64 自包含发布 | ✅ `dotnet publish` 成功（约 80MB，含 `P2PRemote.Client.exe`） | ❌ | ✅ 服务器上以 .NET SDK 10.0.403 构建并运行；未单独在服务器上运行 Linux 发布的产物 |
 
 ### 4.5 Windows 实机验证记录（2026-12-26，中继服务器 8.163.29.60）
@@ -380,14 +388,58 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 - 跨账号“设备码+密码”协议层已实现并公网验证；**未实测项**：公网上等待真实 120 秒票据自然过期（过期重取路径由本地协议桩钩子模拟验证）、真实对称型 NAT/CGNAT 下的跨账号打洞/中继、以及 UI 侧密码设置与取票提示接线（另行安排）；
 - 4K60 视频流经公网 Punch/Relay 的带宽、时延与稳定性不在本次范围（仅用 20KB ARQ 消息验证链路连通与可靠性）。
 
+### 4.7 GPU 机硬编硬解与 2560x1600@60 实测记录（2026-12-26，8.163.29.60:32322）
+
+环境：Windows 11 家庭版 10.0.26300，AMD Ryzen 7 8845H + Radeon 780M（驱动 32.0.32031.5009），GameViewer Virtual Display Adapter；.NET SDK 10.0.405 / 运行时 10.0.16。桌面 `\\.\DISPLAY11` 当前 2560x1600@120（缩放 150%），交互会话为 **Session 8（用户 LaoFei）**；SSH 登录在 Session 0（无 DXGI），本次用临时计划任务（Interactive/LaoFei）把进程启动到 Session 8 执行，测完已删除任务与临时目录；未重启、未改永久显示设置。
+
+**probe（`probe --types`，Session 8）**：
+
+- 硬件编码 MFT：`AMDh264Encoder`（HW Async，NV12→H264，枚举到 2 条）；软件编码 MFT：`H264 Encoder MFT`。
+- 硬件解码 MFT（H264→NV12）：**无**。全部硬件解码器仅有 `AMD MFT MJPEG Decoder`（MJPEG）与 `AMD D3D11 Hardware MFT Playback Decoder`（注册输入为 MPEG-4 Part 2：MP4S/M4S2/MP4V/DIVX/XVID，激活返回 `REGDB_E_CLASSNOTREG 0x80040154`）；软件解码 MFT：`Microsoft H264 Video Decoder MFT`。
+- D3D11：`Level_11_1`，DeviceManager 可用；`ID3D11VideoDevice` 枚举到 20 个解码 profile，其中含 **`H264_VLD_NOFGT`（NV12 支持）**。
+- 实际选用（不只看枚举）：编码器 `AMDh264Encoder`（硬件=True，回退=无，DXGI 表面输入零拷贝）；解码器由 `Microsoft H264 Video Decoder MFT` 绑定 D3D11 Device Manager 后输出 **2560x1600 NV12 DXGI 纹理数组（array=9）**，判定为 **D3D11 DXVA 硬件解码生效**。
+
+**实测结果**：
+
+| 步骤 | 命令（Session 8） | 结果 |
+|---|---|---|
+| vp-test | `vp-test` | 通过；BGRA/NV12 往返与 VideoProcessor 转换均值正常 |
+| capture-test | `capture-test --frames 60 --seconds 6` | exit 0；2560x1600@60，60 帧 / 216~449 ms（无节流 ≈133~277 fps）；第 1 帧 BGRA 回读 `Y mean=0.0`（AMD 驱动 DuplicateOutput 后首帧空表面），第 2 帧 `Y mean=93.1 min=0 max=255`、第 30 帧 `91.3`（正常桌面画面） |
+| loopback 硬编+硬解（无窗口 10s） | `loopback --no-window --seconds 10 --fps 60` | exit 0；收/解/渲 = **598/597/597**，解码错误 **0**；**59.4 fps**，**39.68 Mbps**，解码均值 **4.49 ms**，渲染均值 0.00 ms；编码器 `AMDh264Encoder`（硬件=True，回退=无），解码器 `Microsoft H264 Video Decoder MFT [D3D11 DXVA]`（硬件=True，后端 D3D11 DXVA，回退=无）；ARQ retrans=0、invalid=0 |
+| loopback 硬编+硬解（窗口 10s） | `loopback --seconds 10 --fps 60` | exit 0；收/解/渲 = **584/583/583**，解码错误 **0**；**58.1 fps**，**38.83 Mbps**，解码均值 **4.81 ms**，渲染均值 **1.65 ms**；编码/解码同上 |
+| loopback 仅硬编（软解 12s） | `loopback --no-window --seconds 12 --fps 60 --software-decode` | exit 0；61.2 fps，40.85 Mbps，解码均值 9.73 ms；编码器 `AMDh264Encoder`（硬件=True），解码器软件 `Microsoft H264 Video Decoder MFT` |
+| loopback 仅硬解（软编 12s） | `loopback --no-window --seconds 12 --fps 60 --software-encode` | exit 0；101.1 fps（该次为节流前版本），11.06 Mbps，解码均值 7.89 ms；编码器软件 `H264 Encoder MFT`，解码器 `[D3D11 DXVA]`（硬件=True） |
+| loopback 全软件（10s） | `loopback --no-window --seconds 10 --fps 60 --software-only` | exit 0；49.1 fps，5.03 Mbps，解码均值 9.91 ms；编码器 `H264 Encoder MFT`（硬件=False），解码器软件 `Microsoft H264 Video Decoder MFT` |
+| 码率参数验证（6s，目标 5 Mbps） | `loopback --no-window --seconds 6 --fps 60 --bitrate 5000000` | exit 0；实测 8.49 Mbps（目标 20 Mbps 时实测 39.68 Mbps）。`AMDh264Encoder` 接受 `ICodecAPI` MeanBitRate/GOP 与输出类型 AvgBitrate，但 RateControlMode `IsModifiable` 返回 `E_NOTIMPL`、`SetValue` 返回 `0x80040314`，实际码率约为目标的 1.7~2 倍（与桌面内容相关） |
+| GPU 引擎利用率采样 | 12s 无窗口回环期间用 `Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine` 每 400ms 采样 | GPU `Video` 引擎均值 **33.4%**（峰值 40%）、`Compute` 40.4%、`3D` 5.1%、`Copy` 1.5%；进程 CPU 约 1.56%（16 逻辑核）；佐证硬编/硬解在 GPU VCN 上执行（该采样运行因 WMI 开销为 47.2 fps，非性能基准） |
+| SelfTest | `dotnet run --project tests\P2PRemote.SelfTest -c Release` | 10 项通过（首次运行 1 项 ARQ 丢包/乱序/重复测试超时，重跑全部通过；本次未改动 Transport） |
+
+**4K60 尝试与限制**：`\\.\DISPLAY11`（GameViewer Virtual Display Adapter）枚举到 65 个模式，最高 **2560x1600**（48/60/75/100/120 Hz），**没有 3840x2160**；`ChangeDisplaySettingsEx(CDS_TEST)` 测试 3840x2160@60 / @30 均返回 `-2`（`DISP_CHANGE_BADMODE`）。未修改任何永久显示设置。因此 **4K60 全链路（采集-编码-传输-解码-渲染）在本机无法验证，不写成通过**；本机验证上限为 2560x1600@60（上表 59.4 fps 无窗口 / 58.1 fps 窗口）。
+
+**本次发现并修复的客户端问题（见对应源码）**：
+
+1. **`MF_MT_FRAME_SIZE` 宽高写反**（`MftH264Encoder.cs` / `MftH264Decoder.cs`）：原代码把高 32 位当高度，导致 2560x1600 被声明为 1600x2560；AMD 编码器 DXGI 表面输入因尺寸不匹配 `E_FAIL`、解码器输出 1600x2560 转置表面并触发驱动崩溃。修正为高 32 位宽、低 32 位高后，编码器 DXGI 零拷贝输入成功、解码输出 2560x1600。
+2. **AMD 无独立 H.264 硬解 MFT 时的 D3D11 DXVA 硬解路径**（`MftH264Decoder.cs`）：两级硬解选择（独立 HW MFT → 系统解码 MFT + D3D11 Device Manager，以 DXGI 表面输出判定硬解生效）+ 运行失败自动回退软件；`Backend` 输出实际后端。
+3. **DXGI 解码表面回读句柄生命周期**（`MftH264Decoder.cs`）：缓存/正确持有 `IMFDXGIBuffer::GetResource` 返回的纹理包装，修复运行数秒后 `amdxx64.dll` `0xC0000005`（偏移 `0x12478b`）访问冲突。
+4. **异步硬编输入样本生命周期**（`MftH264Encoder.cs`）：`ProcessInput` 后把输入样本保留到本次输出完成（`WaitForHaveOutput` + `DrainOutputs`）再释放，避免异步硬件 MFT 读取已释放的 DXGI 表面。
+5. **帧率节流与 60fps 复现**（`RemoteSessionHost.cs`、`Program.cs`）：按目标 fps 节流（1ms 短等待 + 末尾自旋），避免 120Hz 桌面下无限超频到 90~100fps 拖垮链路；回环重复帧 `AcquireTimeoutMs=2ms`，桌面静止时也能稳定 60fps。
+6. **DPI 感知**（`DpiAwareness.cs`、`Program.cs`、`MftProbe.cs`、`DxgiDesktopCapture.cs`）：启动时设置 Per-Monitor V2；修复 150% 缩放下 DXGI 输出被报告为 1707x1067 的问题。
+7. **ICodecAPI 封装**（`CodecApi.cs`、`MftH264Encoder.cs`）：支持 MeanBitRate / GOP / ForceKeyFrame / RateControlMode 查询设置；AMD 驱动 RateControlMode 不可修改的问题已如实记录。
+8. **诊断增强**（`MftProbe.cs`）：`probe --types` 打印 MFT 激活后的可用输入/输出类型、注册类型、D3D11 解码 profile；`capture-test` 打印第 1/2/30 帧回读，确认 AMD 首帧空表面特性。
+
+**已验证通过 / 未验证或受限（如实区分）**：
+
+- **已验证通过**：`AMDh264Encoder` 硬编（DXGI 表面零拷贝输入、无回退）；`Microsoft H264 Video Decoder MFT` + D3D11 Device Manager 的 DXVA 硬解（输出 DXGI NV12 表面、无回退）；2560x1600@60 无窗口 59.4 fps / 窗口 58.1 fps 闭环 10s，解码错误 0；GPU Video/Compute 引擎有实际负载；软件-only 路径通过；Linux 与 Windows SelfTest 通过。
+- **未验证 / 受限**：4K60 全链路（显示模式不支持，未测）；长时间稳定性（仅 10~12s 多次运行，未做分钟/小时级）；真实网络下的 2560x1600@60/4K 带宽与中继表现；AMD 硬件编码精确码率控制（实际约为目标 1.7~2 倍）；硬解表面到渲染的零拷贝（当前解码器仍回读 CPU NV12 再上传渲染，解码均值 4.5ms 含回读）；`CODECAPI_AVEncVideoForceKeyFrame` 已接线但未单独触发验证；硬件编解码初始化/运行失败自动回退在本机未自然触发（软件-only 与旧 Intel 机回退路径覆盖）。
+
 ---
 
 ## 5. 已知限制 / 后续阶段
 
 - **未包含**：仿 uu 远程的桌面端 UI、输入注入（Win32 SendInput）、远程命令行、文件传输、剪贴板、音频、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
-- **4K60 / 硬件编解码**：管线已按单帧完整分辨率设计（MTU 1200、窗口 2048 包、pacing、GPU 转换、硬编 DXGI 表面输入），但中继服务器上 2560x1600 软件编解码仅约 10~16 fps，且 Intel QSV 硬编 MFT 运行时报 `E_UNEXPECTED`、无硬件 H.264 解码 MFT；**4K60 与硬编/硬解成功路径仍需在具备可用硬件 MFT 的 Windows 机器上实测并调优**（窗口、pacing、GOP、码率、多线程）。
-- **解码输出路径**：硬件解码表面目前在解码器内回读为系统内存 NV12 再上传渲染，逻辑简单但多一次 GPU↔CPU 往返；后续可改为 D3D11 纹理零拷贝直渲（跨解码/渲染设备共享纹理或同设备渲染）。
-- **关键帧强制**：`RequestKeyFrame` 通过样本属性 `MFSampleExtension_VideoEncodePictureType=IDR` 尽力而为，未接入 `ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)`；不支持的编码器会在下一个 GOP（默认 2s）恢复。
+- **4K60 / 硬件编解码**：GPU 验证机（AMD Radeon 780M）已验证 **2560x1600@60 硬编（AMDh264Encoder）+ DXVA 硬解（Microsoft H264 Video Decoder MFT + D3D11 Device Manager）** 闭环（见 4.7）；但该机虚拟显示器最高 2560x1600，**4K60 全链路仍未验证**（硬件编码器/解码 profile 能力未以 4K 桌面实测）。AMD 驱动未注册独立 H.264 硬件解码 MFT，硬解依赖系统解码 MFT 的 D3D11 DXVA 路径；`AMDh264Encoder` 的 `CODECAPI_AVEncCommonRateControlMode` 不可修改且实际码率约为目标 1.7~2 倍（例如目标 20 Mbps 实测约 39.7 Mbps），长时间高负载稳定性仅做 10~12s 级验证。
+- **解码输出路径**：硬件解码（DXVA）表面目前在解码器内回读为系统内存 NV12 再上传渲染，逻辑简单但多一次 GPU↔CPU 往返（2560x1600 实测解码均值约 4.5 ms，含回读）；4K60 前建议改为 D3D11 纹理零拷贝直渲（共享纹理或同设备渲染）。
+- **关键帧强制**：已接入 `ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)`（支持时可靠触发 IDR），并保留样本属性 `MFSampleExtension_VideoEncodePictureType=IDR` 作为兜底；本机硬编场景的单独强制关键帧尚未专项验证，默认 GOP 为 2s。
 - **抓屏细节**：全帧抓取 + 全帧转换，未利用 dirty rects/move rects 优化；未合成硬件鼠标指针（Desktop Duplication 帧默认不含指针，后续需读取 pointer shape 绘制）；已按所有 DXGI 适配器枚举输出并在拥有目标输出的适配器上创建设备（适配虚拟显示器/多显卡）；**DXGI Desktop Duplication 要求交互式桌面会话**，SSH/服务 Session 0 下枚举不到输出。
 - **中继/打洞/认证**：已按线上真实协议完成联调（HTTP 认证 API、Punch `connect`/`punch`/`incoming` 与服务端 session、Relay `0x01/0x02/0x03` 帧协议、跨账号设备密码与一次性授权票据），但仍受限于测试覆盖：更多 NAT 类型、长时心跳/中继空闲清理、多会话并发与真实 4K 视频流经中继的吞吐未验证；同机经 frp 回环的双进程中继测试存在偶发失败（跨网络稳定），需后续复测定位。认证服务端已提供设备连接密码（scrypt 加盐哈希）/authorize 取票/票据校验接口，客户端协议层已对接并验证；UI 侧密码设置与取票提示待另行接线。
 - **传输层**：视频信道按要求采用可靠有序传输（ARQ 信道 1）；弱网高丢包下可能出现队头阻塞影响实时性，后续可增加不可靠/部分可靠模式或帧级丢弃策略（当前由发送端背压自然降帧）。

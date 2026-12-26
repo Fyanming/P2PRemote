@@ -69,9 +69,12 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
             int captured = 0, encoded = 0, keyFrames = 0;
             long encodedBytes = 0;
+            double frameIntervalTicks = Stopwatch.Frequency / (double)Math.Max(1, _capture.Format.FrameRate);
 
             while (!runCts.IsCancellationRequested)
             {
+                // 以帧起始时间为基准节流：抓屏阻塞时间计入帧预算，避免“抓屏超时 + 额外 sleep”叠加掉帧。
+                long frameStartTicks = Stopwatch.GetTimestamp();
                 RawVideoFrame? raw;
                 try
                 {
@@ -117,6 +120,34 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                         keyFrames++;
                     }
                     encodedBytes += frame.WireSize;
+                }
+
+                // 按采集帧率节流，避免高刷新率桌面（如 120Hz）下无限制超频编码拖垮链路。
+                // 用短等待 + 末尾自旋逼近目标时刻，避免 Windows 定时器粒度导致 60fps 掉到 ~55fps。
+                long targetTicks = frameStartTicks + (long)frameIntervalTicks;
+                try
+                {
+                    while (true)
+                    {
+                        long remainTicks = targetTicks - Stopwatch.GetTimestamp();
+                        if (remainTicks <= 0)
+                        {
+                            break;
+                        }
+                        double remainMs = remainTicks * 1000.0 / Stopwatch.Frequency;
+                        if (remainMs > 2.0)
+                        {
+                            await Task.Delay(1, runCts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            Thread.SpinWait(200);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
                 }
             }
         Done:

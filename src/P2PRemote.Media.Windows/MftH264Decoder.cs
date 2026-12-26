@@ -6,8 +6,12 @@ using Vortice.MediaFoundation;
 namespace P2PRemote.Media.Windows;
 
 /// <summary>
-/// H.264 解码器：优先硬件解码 MFT（附带 D3D11 Device Manager，输出 DXGI 表面回读为 NV12），
-/// 初始化或运行时失败自动回退软件 H.264 解码 MFT（NV12 系统内存）。
+/// H.264 解码器：硬件优先、失败自动回退软件。
+/// 硬件路径分两级：
+/// 1) 独立硬件解码 MFT（MFT_ENUM_FLAG_HARDWARE，如 Intel QSV / NVIDIA / AMD 厂商解码器），附带 D3D11 Device Manager；
+/// 2) 若系统未注册独立 H.264 硬件解码 MFT（部分 AMD 驱动即如此），则把 D3D11 Device Manager 绑定到系统 H.264 解码 MFT
+///    （如 Microsoft H264 Video Decoder MFT），由其走 DXVA/D3D11 输出 DXGI NV12 表面；首帧观察到 DXGI 表面即认定为硬件解码。
+/// 初始化或运行时失败均自动回退纯软件 H.264 解码 MFT（NV12 系统内存）。
 /// 踩坑规避：专用线程阻塞 GetEvent、事件计数缓存、ProcessOutput 对提供样本的 MFT 传 pSample=NULL、
 /// 发送解码器 PROVIDES_SAMPLES 消息常量 0x1000（不是 0x1）。
 /// </summary>
@@ -29,6 +33,7 @@ public sealed class MftH264Decoder : IVideoDecoder
     public string Name => _core?.Name ?? (_preferHardware ? "MFT H.264 Decoder (pending)" : "MFT H.264 Decoder [SW]");
     public bool IsHardware => _core?.IsHardware ?? false;
     public string? FallbackReason => _fallbackReason;
+    public string? Backend => _core?.Backend;
 
     public ValueTask<IReadOnlyList<DecodedVideoFrame>> DecodeAsync(EncodedVideoFrame frame, CancellationToken ct)
     {
@@ -44,29 +49,40 @@ public sealed class MftH264Decoder : IVideoDecoder
             {
                 try
                 {
-                    _core = new MftDecoderCore(frame, hardware: true, _log);
+                    _core = new MftDecoderCore(frame, DecoderAccelerationMode.HardwareMft, _log);
                 }
                 catch (Exception ex)
                 {
-                    _hardwareFailed = true;
-                    _fallbackReason = $"硬件解码器不可用: {ex.Message}";
-                    _log?.Invoke("[decoder] " + _fallbackReason + "，自动回退软件解码");
+                    _log?.Invoke($"[decoder] 未找到可用的独立硬件解码 MFT（{ex.Message}），尝试 D3D11 硬件解码路径");
+                }
+
+                if (_core is null)
+                {
+                    try
+                    {
+                        _core = new MftDecoderCore(frame, DecoderAccelerationMode.D3D11Attached, _log);
+                    }
+                    catch (Exception ex)
+                    {
+                        _fallbackReason = $"D3D11 硬件解码不可用: {ex.Message}";
+                        _log?.Invoke("[decoder] " + _fallbackReason + "，自动回退软件解码");
+                    }
                 }
             }
-            _core ??= new MftDecoderCore(frame, hardware: false, _log);
+            _core ??= new MftDecoderCore(frame, DecoderAccelerationMode.Software, _log);
         }
 
         try
         {
             return ValueTask.FromResult(_core.Decode(frame, ct));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && _core.IsHardware && !_hardwareFailed)
+        catch (Exception ex) when (ex is not OperationCanceledException && _core.Mode != DecoderAccelerationMode.Software && !_hardwareFailed)
         {
             _hardwareFailed = true;
             _fallbackReason = $"硬件解码运行失败: {ex.Message}";
             _log?.Invoke("[decoder] " + _fallbackReason + "，运行时回退软件解码");
             _core.Dispose();
-            _core = new MftDecoderCore(frame, hardware: false, _log);
+            _core = new MftDecoderCore(frame, DecoderAccelerationMode.Software, _log);
             return ValueTask.FromResult(_core.Decode(frame, ct));
         }
     }
@@ -83,10 +99,20 @@ public sealed class MftH264Decoder : IVideoDecoder
     }
 }
 
+internal enum DecoderAccelerationMode
+{
+    /// <summary>纯软件 MFT，不绑定 D3D11 Device Manager。</summary>
+    Software,
+    /// <summary>系统 H.264 解码 MFT + D3D11 Device Manager（DXVA 路径，输出 DXGI 表面即硬件解码生效）。</summary>
+    D3D11Attached,
+    /// <summary>独立硬件解码 MFT（MFT_ENUM_FLAG_HARDWARE）+ D3D11 Device Manager。</summary>
+    HardwareMft,
+}
+
 internal sealed class MftDecoderCore : IDisposable
 {
     private readonly Action<string>? _log;
-    private readonly bool _hardware;
+    private readonly DecoderAccelerationMode _mode;
     private readonly int _width;
     private readonly int _height;
     private readonly int _fps;
@@ -95,18 +121,35 @@ internal sealed class MftDecoderCore : IDisposable
     private D3D11VideoResources? _resources;
     private MftTransformSession? _session;
     private ID3D11Texture2D? _staging;
+    private readonly Dictionary<IntPtr, ID3D11Texture2D> _dxgiTextureCache = new();
     private int _stride;
     private bool _producedOutput;
+    private bool _dxgiOutputObserved;
+    private bool _outputKindLogged;
+    private bool _d3dManagerSet;
     private string _name = "uninitialized";
     private int _disposed;
 
-    public bool IsHardware => _hardware;
-    public string Name => _name;
+    public DecoderAccelerationMode Mode => _mode;
+    public bool IsHardware => _mode == DecoderAccelerationMode.HardwareMft || _dxgiOutputObserved;
 
-    public MftDecoderCore(EncodedVideoFrame firstFrame, bool hardware, Action<string>? log)
+    public string Name => _dxgiOutputObserved && _mode != DecoderAccelerationMode.HardwareMft
+        ? $"{_name} [D3D11 DXVA]"
+        : _name;
+
+    public string Backend => _dxgiOutputObserved && _mode != DecoderAccelerationMode.HardwareMft
+        ? "D3D11 DXVA"
+        : _mode switch
+        {
+            DecoderAccelerationMode.HardwareMft => "硬件 MFT",
+            DecoderAccelerationMode.D3D11Attached => "软件 MFT（D3D11 未产出 DXGI 表面）",
+            _ => "软件 MFT",
+        };
+
+    public MftDecoderCore(EncodedVideoFrame firstFrame, DecoderAccelerationMode mode, Action<string>? log)
     {
         _log = log;
-        _hardware = hardware;
+        _mode = mode;
         _width = Math.Max(2, firstFrame.Width);
         _height = Math.Max(2, firstFrame.Height);
         _fps = 60;
@@ -127,9 +170,16 @@ internal sealed class MftDecoderCore : IDisposable
 
     private void Initialize()
     {
-        if (_hardware)
+        if (_mode != DecoderAccelerationMode.Software)
         {
-            _resources = new D3D11VideoResources();
+            try
+            {
+                _resources = new D3D11VideoResources();
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("无法创建 D3D11 资源，硬件解码不可用", ex);
+            }
             if (_resources.DeviceManager is null)
             {
                 throw new InvalidOperationException("无法创建 DXGI Device Manager，硬件解码不可用");
@@ -140,7 +190,7 @@ internal sealed class MftDecoderCore : IDisposable
         Guid nv12 = VideoFormatGuids.NV12;
         Exception? lastError;
 
-        if (_hardware)
+        if (_mode == DecoderAccelerationMode.HardwareMft)
         {
             lastError = TryEnumerateAndActivate(MftEnumerator.EnumFlagHardware, h264, nv12, excludeHardware: false);
         }
@@ -153,11 +203,12 @@ internal sealed class MftDecoderCore : IDisposable
 
         if (_session is null)
         {
-            throw new InvalidOperationException($"未找到可用的 H.264 {(_hardware ? "硬件" : "软件")}解码器 MFT: {lastError?.Message ?? "无候选"}");
+            string kind = _mode == DecoderAccelerationMode.HardwareMft ? "硬件" : "软件";
+            throw new InvalidOperationException($"未找到可用的 H.264 {kind}解码器 MFT: {lastError?.Message ?? "无候选"}");
         }
 
         _name = _session.Name;
-        _log?.Invoke($"[decoder] 使用 MFT: {_name} (hardware={_hardware}, async={_session.IsAsync}, providesSamples={_session.ProvidesSamples})");
+        _log?.Invoke($"[decoder] 使用 MFT: {_name} (mode={_mode}, hardware={IsHardware}, async={_session.IsAsync}, providesSamples={_session.ProvidesSamples}, d3dManager={_d3dManagerSet})");
 
         // 踩坑：解码器 PROVIDES_SAMPLES 消息常量为 0x1000（不是 0x1）；不支持的解码器忽略即可。
         bool sent = _session.TryProcessMessage((TMessageType)MftConstants.DecoderProvidesSamplesMessage, 0);
@@ -203,10 +254,22 @@ internal sealed class MftDecoderCore : IDisposable
                 session = MftTransformSession.ActivateTransform(activate, candidateName);
                 consumed.Add(activate);
 
-                if (_hardware)
+                if (_resources?.DeviceManager is not null)
                 {
                     // 踩坑/文档要求：SET_D3D_MANAGER 必须在设置输入/输出类型之前发送。
-                    session.ProcessMessage(TMessageType.MessageSetD3DManager, (nuint)_resources!.DeviceManager!.NativePointer);
+                    try
+                    {
+                        session.ProcessMessage(TMessageType.MessageSetD3DManager, (nuint)_resources.DeviceManager.NativePointer);
+                        _d3dManagerSet = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (_mode == DecoderAccelerationMode.HardwareMft)
+                        {
+                            throw;
+                        }
+                        _log?.Invoke($"[decoder] 候选 MFT \"{candidateName}\" 设置 D3D Manager 失败（继续软件解码）: {ex.Message}");
+                    }
                 }
                 try
                 {
@@ -419,7 +482,8 @@ internal sealed class MftDecoderCore : IDisposable
 
     private static void ApplyVideoParams(IMFMediaType type, int width, int height, int fps)
     {
-        type.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)(uint)height << 32) | (uint)width);
+        // MF_MT_FRAME_SIZE：高 32 位为宽、低 32 位为高（与 MFSetAttributeSize 一致）。
+        type.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)(uint)width << 32) | (uint)height);
         type.Set(MediaTypeAttributeKeys.FrameRate, ((ulong)(uint)Math.Max(1, fps) << 32) | 1UL);
         type.Set(MediaTypeAttributeKeys.PixelAspectRatio, ((ulong)1 << 32) | 1UL);
         type.Set(MediaTypeAttributeKeys.InterlaceMode, MftConstants.MediaTypeVideoInterlaceProgressive);
@@ -586,16 +650,31 @@ internal sealed class MftDecoderCore : IDisposable
         int height = _height;
         byte[] nv12;
 
-        if (_hardware && TryReadDxgiSurface(sample, out int dxgiWidth, out int dxgiHeight, out byte[] dxgiNv12))
+        if (_resources is not null && TryReadDxgiSurface(sample, out int dxgiWidth, out int dxgiHeight, out byte[] dxgiNv12))
         {
             width = dxgiWidth;
             height = dxgiHeight;
             nv12 = dxgiNv12;
+            if (!_dxgiOutputObserved)
+            {
+                _dxgiOutputObserved = true;
+                string kind = _mode == DecoderAccelerationMode.HardwareMft
+                    ? "硬件解码 MFT"
+                    : "D3D11 DXVA 硬件解码";
+                _log?.Invoke($"[decoder] 输出样本为 DXGI 表面（{kind}生效）");
+            }
         }
         else
         {
             byte[] raw = MftSampleHelper.ReadSampleBytes(sample);
             nv12 = PackNv12(raw, width, height, _stride);
+            if (!_outputKindLogged)
+            {
+                _outputKindLogged = true;
+                _log?.Invoke(_mode == DecoderAccelerationMode.D3D11Attached
+                    ? "[decoder] 输出样本为系统内存：D3D11 路径未产生 DXGI 表面，按软件解码处理"
+                    : "[decoder] 输出样本为系统内存");
+            }
         }
 
         long ptsHns = 0;
@@ -638,9 +717,18 @@ internal sealed class MftDecoderCore : IDisposable
             {
                 return false;
             }
-            using var texture = new ID3D11Texture2D(resourcePtr);
-            int tw = (int)texture.Description.Width;
-            int th = (int)texture.Description.Height;
+            if (!_dxgiTextureCache.TryGetValue(resourcePtr, out var texture))
+            {
+                texture = new ID3D11Texture2D(resourcePtr);
+                _dxgiTextureCache[resourcePtr] = texture;
+            }
+            var td = texture.Description;
+            int tw = (int)td.Width;
+            int th = (int)td.Height;
+            if (tw <= 0 || th <= 0)
+            {
+                return false;
+            }
             if (_staging is null || _staging.Description.Width != (uint)tw || _staging.Description.Height != (uint)th)
             {
                 _staging?.Dispose();
@@ -739,6 +827,11 @@ internal sealed class MftDecoderCore : IDisposable
         }
         _session?.Dispose();
         _session = null;
+        foreach (var texture in _dxgiTextureCache.Values)
+        {
+            try { texture.Dispose(); } catch { }
+        }
+        _dxgiTextureCache.Clear();
         _staging?.Dispose();
         _staging = null;
         _resources?.Dispose();

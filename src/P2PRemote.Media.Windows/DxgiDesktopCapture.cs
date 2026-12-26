@@ -43,6 +43,7 @@ public sealed class DxgiDesktopCapture : IVideoCapture
 
     public DxgiDesktopCapture(DxgiCaptureOptions? options = null)
     {
+        DpiAwareness.EnsurePerMonitorAware();
         _options = options ?? new DxgiCaptureOptions();
         try
         {

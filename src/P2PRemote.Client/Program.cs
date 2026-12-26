@@ -12,6 +12,7 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        DpiAwareness.EnsurePerMonitorAware();
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
             PrintUsage();
@@ -23,7 +24,7 @@ internal static class Program
             switch (args[0].ToLowerInvariant())
             {
                 case "probe":
-                    MftProbe.Run();
+                    MftProbe.Run(args.Contains("--types", StringComparer.OrdinalIgnoreCase));
                     return 0;
                 case "capture-test":
                     return await RunCaptureTestAsync(ParseArgs(args.Skip(1)));
@@ -65,8 +66,9 @@ internal static class Program
             P2PRemote Windows 客户端（M2/M2c 验证工具）
 
             用法:
-              P2PRemote.Client probe
-                  列出 Media Foundation H.264 编码器/解码器 MFT（HW/SW）与 DXGI 输出。
+              P2PRemote.Client probe [--types]
+                  列出 Media Foundation H.264 编码器/解码器 MFT（HW/SW）与 DXGI 输出；
+                  --types 额外逐个激活硬件 MFT 并列出其可用输入/输出媒体类型。
 
               P2PRemote.Client capture-test [--output 0] [--frames 60] [--seconds 5]
                   仅验证 DXGI Desktop Duplication 抓屏（移动鼠标/窗口可产生新帧，并回读首帧 BGRA 像素统计）。
@@ -86,6 +88,8 @@ internal static class Program
                     --fps 60              采集/编码帧率（默认 60）
                     --output -1           DXGI 输出序号（默认 -1 自动选主显示器；多显示器可指定全局序号）
                     --software-only       强制软件编解码（验证软编/软解路径）
+                    --software-encode     仅强制软件编码（解码仍硬解优先）
+                    --software-decode     仅强制软件解码（编码仍硬编优先）
             """);
     }
 
@@ -146,16 +150,16 @@ internal static class Program
             {
                 Console.WriteLine($"  已抓取 {count} 帧, seq={frame.Sequence}, {frame.Width}x{frame.Height}, 耗时 {sw.ElapsedMilliseconds} ms");
             }
-            if (count == 1)
+            if (count == 1 || count == 2 || count == 30)
             {
                 try
                 {
                     byte[] bgra = capture.ReadCurrentBgra();
-                    Console.WriteLine($"  首帧 BGRA 回读: {DescribeBgra(bgra)}");
+                    Console.WriteLine($"  第 {count} 帧 BGRA 回读: {DescribeBgra(bgra)}");
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"  首帧 BGRA 回读失败: {ex.Message}");
+                    Console.WriteLine($"  第 {count} 帧 BGRA 回读失败: {ex.Message}");
                 }
             }
         }
@@ -231,18 +235,21 @@ internal static class Program
         bool noWindow = HasFlag(args, "--no-window");
         bool repeatLast = !HasFlag(args, "--no-repeat-last");
         bool softwareOnly = HasFlag(args, "--software-only");
+        bool softwareEncode = softwareOnly || HasFlag(args, "--software-encode");
+        bool softwareDecode = softwareOnly || HasFlag(args, "--software-decode");
         int bitrate = GetInt(args, "--bitrate", 20_000_000);
         int fps = GetInt(args, "--fps", 60);
         int outputIndex = GetInt(args, "--output", -1);
 
         Console.WriteLine("=== P2PRemote M2c 本机回环（DXGI → GPU NV12 → H.264 MFT → ARQ 信道 1 → H.264 解码 → D3D11 渲染） ===");
-        Console.WriteLine($"模式: {(noWindow ? "无窗口解码校验" : "窗口预览")}, 目标秒数={seconds}, 目标帧数={(targetFrames <= 0 ? "不限" : targetFrames)}, 强制软件编解码={softwareOnly}");
+        Console.WriteLine($"模式: {(noWindow ? "无窗口解码校验" : "窗口预览")}, 目标秒数={seconds}, 目标帧数={(targetFrames <= 0 ? "不限" : targetFrames)}, 强制软件编码={softwareEncode}, 强制软件解码={softwareDecode}");
 
         await using var capture = new DxgiDesktopCapture(new DxgiCaptureOptions
         {
             OutputIndex = outputIndex,
             RepeatLastFrameOnTimeout = repeatLast,
-            AcquireTimeoutMs = 16,
+            // 超时时间远小于帧间隔，桌面静止时重复上一帧也能在 60fps 节流预算内返回。
+            AcquireTimeoutMs = repeatLast ? 2 : 16,
             FrameRate = fps,
         });
         Console.WriteLine($"采集: {capture.Name}");
@@ -255,8 +262,8 @@ internal static class Program
             FrameRate = fps,
             BitRate = bitrate,
             KeyFrameInterval = Math.Max(1, fps * 2),
-            PreferHardwareEncode = !softwareOnly,
-            PreferHardwareDecode = !softwareOnly,
+            PreferHardwareEncode = !softwareEncode,
+            PreferHardwareDecode = !softwareDecode,
         };
 
         await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
@@ -447,7 +454,7 @@ internal static class Program
         Console.WriteLine($"被控端: 采集={hostStats.FramesCaptured} 编码={hostStats.FramesEncoded} 关键帧={hostStats.KeyFrames} 编码字节={hostStats.EncodedBytes} 编码器={hostStats.Encoder} 硬件={hostStats.HardwareEncoder} 回退={hostStats.FallbackReason ?? "无"}");
         Console.WriteLine($"控制端: 收帧={received} 解码={decoded} 渲染={rendered} 关键帧={keyFrames} 解码错误={decodeErrors} 接收字节={receivedBytes}");
         Console.WriteLine($"控制端速率: {rendered / totalSeconds:F1} fps, {receivedBytes * 8 / totalSeconds / 1_000_000.0:F2} Mbps, 解码均值={(decoded > 0 ? decodeMsTotal / decoded : 0):F2} ms, 渲染均值={(rendered > 0 ? renderMsTotal / rendered : 0):F2} ms");
-        Console.WriteLine($"解码器: {decoder.Name} 硬件={decoder.IsHardware} 回退={decoder.FallbackReason ?? "无"}");
+        Console.WriteLine($"解码器: {decoder.Name} 硬件={decoder.IsHardware} 后端={decoder.Backend ?? "未知"} 回退={decoder.FallbackReason ?? "无"}");
         Console.WriteLine($"ARQ(host): sent={hostTransport.PacketsSent} retrans={hostTransport.Retransmits} rtt={hostTransport.RttMs:F1}ms cwnd={hostTransport.Cwnd:F0}");
         Console.WriteLine($"ARQ(ctrl): recv={ctrlTransport.PacketsReceived} msgs={ctrlTransport.MessagesReceived} invalid={ctrlTransport.InvalidPackets}");
 

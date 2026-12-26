@@ -129,6 +129,8 @@ internal sealed class MftEncoderCore : IDisposable
     private bool _forceKeyFrameOnce;
     private bool _producedOutput;
     private bool _loggedInputStats;
+    private bool _codecApiKeyFrameFailed;
+    private IMFSample? _pendingInputSample;
     private int _disposed;
 
     public bool IsHardware => _hardware;
@@ -202,8 +204,93 @@ internal sealed class MftEncoderCore : IDisposable
         _nv12Staging = _resources.CreateStagingTexture(_width, _height, Vortice.DXGI.Format.NV12, CpuAccessFlags.Read);
         _useDxgiInput = _hardware && _preferDxgiInput && _resources.DeviceManager is not null;
 
+        ConfigureCodecApi();
+
         _session.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, 0);
         _session.ProcessMessage(TMessageType.MessageNotifyStartOfStream, 0);
+    }
+
+    /// <summary>通过 ICodecAPI 设置码率控制参数（部分编码器 MFT 仅靠 MF_MT_AVG_BITRATE 不生效）。</summary>
+    private void ConfigureCodecApi()
+    {
+        IntPtr ptr = _session!.Transform.NativePointer;
+        uint targetBitRate = (uint)Math.Max(100_000, _options.BitRate);
+        if (CodecApi.TryIsSupported(ptr, CodecApi.CommonRateControlMode, out bool supported, out string? err))
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 码率控制支持={supported}" + (err is null ? "" : $", err={err}"));
+        }
+        else
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 查询失败（继续使用媒体类型属性）: {err}");
+        }
+
+        if (CodecApi.TrySetUInt32(ptr, CodecApi.CommonMeanBitRate, targetBitRate, out string? e2))
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 设置平均码率={targetBitRate} bps");
+        }
+        else
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 设置平均码率失败: {e2}");
+        }
+
+        // 依次尝试 CBR(0) / PeakConstrainedVBR(1) / UnconstrainedVBR(2) / Quality(3) / LowDelayVBR(4)，
+        // 选择编码器接受的第一种模式（各类硬件 MFT 支持的模式不同）。
+        (uint mode, string name)[] rateModes =
+        {
+            (0u, "CBR"),
+            (1u, "PeakConstrainedVBR"),
+            (2u, "UnconstrainedVBR"),
+            (3u, "Quality"),
+            (4u, "LowDelayVBR"),
+        };
+        if (CodecApi.TryIsModifiable(ptr, CodecApi.CommonRateControlMode, out bool modifiable, out string? eMod))
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 码率控制模式可修改={modifiable}");
+        }
+        else
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 查询码率控制模式可修改性失败: {eMod}");
+        }
+        if (CodecApi.TryGetUInt32(ptr, CodecApi.CommonRateControlMode, out uint currentMode, out string? eGetMode))
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 当前码率控制模式={currentMode}");
+        }
+        else
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 回读码率控制模式失败: {eGetMode}");
+        }
+        string? lastModeError = null;
+        bool modeSet = false;
+        foreach (var (modeValue, modeName) in rateModes)
+        {
+            if (CodecApi.TrySetUInt32(ptr, CodecApi.CommonRateControlMode, modeValue, out string? modeErr)
+                || CodecApi.TrySetInt32(ptr, CodecApi.CommonRateControlMode, (int)modeValue, out modeErr))
+            {
+                _log?.Invoke($"[encoder] ICodecAPI 设置码率控制模式={modeName}({modeValue})");
+                modeSet = true;
+                break;
+            }
+            lastModeError ??= modeErr;
+        }
+        if (!modeSet)
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 设置码率控制模式失败: {lastModeError}");
+        }
+        if (_options.KeyFrameInterval > 0)
+        {
+            if (CodecApi.TrySetUInt32(ptr, CodecApi.MpegGopSize, (uint)_options.KeyFrameInterval, out string? e3))
+            {
+                _log?.Invoke($"[encoder] ICodecAPI 设置 GOP={_options.KeyFrameInterval}");
+            }
+            else
+            {
+                _log?.Invoke($"[encoder] ICodecAPI 设置 GOP 失败: {e3}");
+            }
+        }
+        if (CodecApi.TryGetUInt32(ptr, CodecApi.CommonMeanBitRate, out uint readBack, out _))
+        {
+            _log?.Invoke($"[encoder] ICodecAPI 回读平均码率={readBack} bps");
+        }
     }
 
     private Exception? TryEnumerateAndActivate(uint flags, Guid inputSubtype, Guid outputSubtype, bool excludeHardware)
@@ -439,7 +526,8 @@ internal sealed class MftEncoderCore : IDisposable
 
     private static void ApplyVideoParams(IMFMediaType type, int width, int height, int fps)
     {
-        type.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)(uint)height << 32) | (uint)width);
+        // MF_MT_FRAME_SIZE：高 32 位为宽、低 32 位为高（与 MFSetAttributeSize 一致）。
+        type.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)(uint)width << 32) | (uint)height);
         type.Set(MediaTypeAttributeKeys.FrameRate, ((ulong)(uint)Math.Max(1, fps) << 32) | 1UL);
         type.Set(MediaTypeAttributeKeys.PixelAspectRatio, ((ulong)1 << 32) | 1UL);
         type.Set(MediaTypeAttributeKeys.InterlaceMode, MftConstants.MediaTypeVideoInterlaceProgressive);
@@ -486,6 +574,16 @@ internal sealed class MftEncoderCore : IDisposable
         bool keyRequest = forceKey || _forceKeyFrameOnce;
         forceKey = false;
         _forceKeyFrameOnce = false;
+        if (keyRequest)
+        {
+            // CODECAPI_AVEncVideoForceKeyFrame：对支持 ICodecAPI 的编码器（如 AMDh264Encoder）可靠触发 IDR。
+            if (!CodecApi.TrySetBool(session.Transform.NativePointer, CodecApi.VideoForceKeyFrame, true, out string? kfErr)
+                && !_codecApiKeyFrameFailed)
+            {
+                _codecApiKeyFrameFailed = true;
+                _log?.Invoke($"[encoder] ICodecAPI 强制关键帧不可用（改用样本属性尽力而为）: {kfErr}");
+            }
+        }
 
         bool inputDone = false;
         Exception? lastInputError = null;
@@ -519,6 +617,11 @@ internal sealed class MftEncoderCore : IDisposable
                 session.ProcessInput(sample);
                 inputDone = true;
                 session.ConsumeNeedInput();
+                // 异步硬件 MFT 在 ProcessInput 返回后仍可能异步读取输入样本/表面，
+                // 延迟到本次输出完成（WaitForHaveOutput + DrainOutputs）后再释放，避免驱动访问已释放的 DXGI 表面。
+                _pendingInputSample?.Dispose();
+                _pendingInputSample = sample;
+                sample = null;
             }
             catch (OperationCanceledException)
             {
@@ -552,6 +655,8 @@ internal sealed class MftEncoderCore : IDisposable
             session.WaitForHaveOutput(ct, _producedOutput ? 100 : 500);
         }
         DrainOutputs(session, frame, results);
+        _pendingInputSample?.Dispose();
+        _pendingInputSample = null;
         return results;
     }
 
@@ -753,6 +858,8 @@ internal sealed class MftEncoderCore : IDisposable
         }
         _session?.Dispose();
         _session = null;
+        _pendingInputSample?.Dispose();
+        _pendingInputSample = null;
         _converter?.Dispose();
         _converter = null;
         for (int i = 0; i < _nv12Textures.Length; i++)
