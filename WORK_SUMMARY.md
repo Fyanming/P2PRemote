@@ -10,7 +10,7 @@
 | Punch connect 校验授权 | 完成 | 同账号免密保持；跨账号必须携带有效票据，Punch 回调 Auth `/api/ticket/verify` 校验，另加 connect 限速 |
 | 部署并自测 | 完成 | Auth 部署到 8.163.29.60，Punch 部署到 47.114.87.165；公网 API/UDP 联调与原有功能回归全部通过 |
 | 协议与部署文档 | 完成 | `server/PROTOCOL.md`、`server/README.md`、本总结 |
-| 提交推送 main | 完成 | 见文末提交信息 |
+| 提交推送 main | 完成 | 已推送到 `origin/main`（提交 `af4cc46`，后续文档修订提交紧跟其后） |
 
 ## 2. 仓库新增/修改文件
 
