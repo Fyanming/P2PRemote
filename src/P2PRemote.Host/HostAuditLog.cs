@@ -233,6 +233,9 @@ public sealed class HostAuditLog
         return deleted;
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> AclApplied =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private void TouchDirectory()
     {
         try
@@ -249,6 +252,10 @@ public sealed class HostAuditLog
                 {
                 }
             }
+            else if (AclApplied.TryAdd(_directory, 0))
+            {
+                ApplyWindowsAcl(_directory);
+            }
         }
         catch (Exception ex)
         {
@@ -260,6 +267,63 @@ public sealed class HostAuditLog
             catch
             {
             }
+        }
+    }
+
+    /// <summary>
+    /// DEF-20：Windows 审计目录 ACL —— 关闭继承，SYSTEM/Administrators/当前用户可写，Users 只读（防普通用户篡改审计）。
+    /// 使用 icacls + 明确 SID（避免本地化组名差异）；失败仅记录告警，不阻塞审计写入。
+    /// </summary>
+    private void ApplyWindowsAcl(string directory)
+    {
+        try
+        {
+            string currentUserSid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "icacls.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add(directory);
+            psi.ArgumentList.Add("/inheritance:r");
+            psi.ArgumentList.Add("/grant:r");
+            psi.ArgumentList.Add("*S-1-5-18:(OI)(CI)F");      // SYSTEM
+            psi.ArgumentList.Add("*S-1-5-32-544:(OI)(CI)F"); // Administrators
+            if (!string.IsNullOrEmpty(currentUserSid))
+            {
+                psi.ArgumentList.Add("*" + currentUserSid + ":(OI)(CI)F");
+            }
+            psi.ArgumentList.Add("*S-1-5-32-545:(OI)(CI)R"); // Users 只读
+            using var process = System.Diagnostics.Process.Start(psi);
+            if (process is null)
+            {
+                _onWriteError?.Invoke($"设置审计目录 ACL 失败（无法启动 icacls）: {directory}");
+                return;
+            }
+            if (!process.WaitForExit(5000))
+            {
+                try
+                {
+                    process.Kill(true);
+                }
+                catch
+                {
+                }
+                _onWriteError?.Invoke($"设置审计目录 ACL 超时: {directory}");
+                return;
+            }
+            if (process.ExitCode != 0)
+            {
+                string err = process.StandardError.ReadToEnd();
+                _onWriteError?.Invoke($"设置审计目录 ACL 失败 exit={process.ExitCode}: {err.Trim()}");
+            }
+        }
+        catch (Exception ex)
+        {
+            _onWriteError?.Invoke($"设置审计目录 ACL 异常: {ex.Message}");
         }
     }
 }

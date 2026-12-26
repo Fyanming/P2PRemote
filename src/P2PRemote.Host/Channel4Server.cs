@@ -146,6 +146,8 @@ public sealed class Channel4Server : IAsyncDisposable
     private readonly SemaphoreSlim _adminGate = new(1, 1);
     private volatile bool _adminModeEnabled;
     private int _disposed;
+    private string? _logicalSessionId;
+    private int _logicalSessionBound;
 
     public Channel4Server(
         MuxChannel channel4,
@@ -231,6 +233,7 @@ public sealed class Channel4Server : IAsyncDisposable
                 ["accepted"] = sessionAllowed,
                 ["rejectCode"] = _sessionRejectCode,
                 ["hostElevated"] = HostPrivilege.IsElevated(),
+                ["scope"] = "connection",
             };
         });
         string closeReason = "connection_closed";
@@ -347,14 +350,75 @@ public sealed class Channel4Server : IAsyncDisposable
                 e.PeerIdentityFingerprint = _peerIdentityFingerprint;
                 e.HostVersion = _settings.HostVersion;
                 e.PolicyVersion = _settings.PolicyVersion;
-                e.Detail = new Dictionary<string, object?> { ["reason"] = closeReason };
+                e.Detail = new Dictionary<string, object?> { ["reason"] = closeReason, ["scope"] = "connection" };
             });
+            string? logicalClose;
+            lock (_jobsGate)
+            {
+                logicalClose = _logicalSessionId;
+            }
+            if (logicalClose is not null)
+            {
+                _audit.Write("session_close", e =>
+                {
+                    e.HostAuditId = HostAuditLog.NewAuditId();
+                    e.SessionId = logicalClose;
+                    e.PeerDeviceId = _peerDeviceId;
+                    e.PeerIdentityFingerprint = _peerIdentityFingerprint;
+                    e.HostVersion = _settings.HostVersion;
+                    e.PolicyVersion = _settings.PolicyVersion;
+                    e.Detail = new Dictionary<string, object?>
+                    {
+                        ["reason"] = closeReason,
+                        ["scope"] = "logical",
+                        ["connectionSessionId"] = _sessionId,
+                    };
+                });
+            }
             if (sessionAllowed)
             {
                 _visibility.HideSession(_sessionId);
                 _visibility.UpdateJob(null, null);
             }
         }
+    }
+
+    /// <summary>
+    /// DEF-20：Host 在收到首个携带控制器逻辑 sessionId 的 exec_request 时补写逻辑会话 session_open（带 connectionSessionId 关联），
+    /// 关闭时同时写逻辑/连接两个 scope 的 session_close，使 Host 审计可与控制端 sessionId 对齐。
+    /// </summary>
+    private void BindLogicalSession(string logicalSessionId)
+    {
+        if (string.IsNullOrEmpty(logicalSessionId) || string.Equals(logicalSessionId, _sessionId, StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _logicalSessionBound, 1, 0) != 0)
+        {
+            return;
+        }
+        lock (_jobsGate)
+        {
+            _logicalSessionId = logicalSessionId;
+        }
+        _audit.Write("session_open", e =>
+        {
+            e.HostAuditId = HostAuditLog.NewAuditId();
+            e.SessionId = logicalSessionId;
+            e.PeerDeviceId = _peerDeviceId;
+            e.PeerIdentityFingerprint = _peerIdentityFingerprint;
+            e.HostVersion = _settings.HostVersion;
+            e.PolicyVersion = _settings.PolicyVersion;
+            e.Detail = new Dictionary<string, object?>
+            {
+                ["scope"] = "logical",
+                ["connectionSessionId"] = _sessionId,
+                ["boundOnFirstRequest"] = true,
+                ["sameOwner"] = _peerSameOwner,
+                ["e2e"] = _peerE2e,
+                ["accepted"] = _sessionRejectCode is null,
+            };
+        });
     }
 
     private async Task DispatchAsync(byte[] raw, CancellationToken ct)
@@ -455,6 +519,7 @@ public sealed class Channel4Server : IAsyncDisposable
     {
         string fullCommand = ExecPolicyEngine.BuildFullCommandText(request.Shell ?? Channel4Protocol.ShellPowerShell, request.Command ?? string.Empty, request.Args);
         string logicalSessionId = EffectiveSessionId(_sessionId, request.SessionId);
+        BindLogicalSession(logicalSessionId);
 
         // 0) Host 侧同账号/E2E 强制（DEF-01 纵深防御，不信任控制端校验）
         if (_sessionRejectCode is not null)

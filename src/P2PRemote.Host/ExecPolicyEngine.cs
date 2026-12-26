@@ -27,8 +27,12 @@ public sealed class ExecPolicyEngine
 {
     private readonly HostSettings _settings;
 
+    /// <summary>PowerShell 接受 -EncodedCommand 的唯一前缀缩写（NEW-02/DEF-06）；匹配所有合法前缀，避免 -encoded/-enco/-encod 绕过。</summary>
+    private const string EncodedFlagAlternation =
+        "e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand";
+
     private static readonly Regex EncodedCommandPattern = new(
-        @"(?ix)(?:^|\s)-(?:e|ec|en|enc|encodedcommand)\s+(?<b64>[A-Za-z0-9+/]{8,}={0,2})",
+        @"(?i)(?:^|\s)-(?:" + EncodedFlagAlternation + @")(?:\s+|[=:])(?<b64>[A-Za-z0-9+/]{8,}={0,2})",
         RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(150));
 
     private static readonly (string Name, Regex Pattern)[] AdminPatterns =
@@ -50,7 +54,7 @@ public sealed class ExecPolicyEngine
             @"(?ix)\b(Remove-Item|Remove-ItemProperty|ri|rm|del|erase|rd|rmdir)\b|(?ix)\b(Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition|diskpart|vssadmin\s+delete|wbadmin\s+delete|cipher\s+/w)\b|(?ix)\bformat(\.com|\.exe)?\s+[a-z]:",
             RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(150))),
         ("下载执行/编码命令/绕过执行策略", new Regex(
-            @"(?ix)(\b(iex|Invoke-Expression|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b|-EncodedCommand|\s-(?:e|ec|en|enc)\s+[A-Za-z0-9+/]{8,}|DownloadString|DownloadFile|Start-BitsTransfer|certutil\s+[^\r\n;]*-urlcache|bitsadmin|mshta|regsvr32|rundll32|FromBase64String|ExecutionPolicy\s+(Bypass|Unrestricted)|\|\s*(?:iex|powershell(\.exe)?|cmd(\.exe)?|sh|bash)\b|['""]\s*\+\s*['""])",
+            @"(?ix)(\b(iex|Invoke-Expression|Invoke-WebRequest|iwr|Invoke-RestMethod|irm)\b|(?:^|\s)-(?:" + EncodedFlagAlternation + @")(?:\s+|[=:])[A-Za-z0-9+/]{8,}|DownloadString|DownloadFile|Start-BitsTransfer|certutil\s+[^\r\n;]*-urlcache|bitsadmin|mshta|regsvr32|rundll32|FromBase64String|ExecutionPolicy\s+(Bypass|Unrestricted)|\|\s*(?:iex|powershell(\.exe)?|cmd(\.exe)?|sh|bash)\b|['""]\s*\+\s*['""])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(150))),
         ("脚本文件/进程终止/凭据读取/横向移动", new Regex(
             @"(?ix)(?:^|\s)-(?:f|file)\s+\S+|\.ps1\b|\b(Stop-Process|taskkill)\b|(?ix)\b(mimikatz|secretsdump|procdump|lsass|Get-StoredCredential|cmdkey\s+/list|vaultcmd|psexec|wmic\s+[^\r\n;]*process\s+call\s+create)\b",

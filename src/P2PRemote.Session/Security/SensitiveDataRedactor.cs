@@ -17,6 +17,10 @@ public static class SensitiveDataRedactor
         @"(?<key>\$env:[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASS|KEY)[A-Za-z0-9_]*\s*=\s*)(?<value>""[^""]*""|'[^']*'|\S+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
 
+    private static readonly Regex DigestHeaderPattern = new(
+        @"(?<prefix>\bAuthorization\s*[:=]\s*Digest\s+)(?<value>(?:[A-Za-z0-9_-]+=(?:""[^""]*""|'[^']*'|[^\s,;]+))(?:\s*[,;]?\s*[A-Za-z0-9_-]+=(?:""[^""]*""|'[^']*'|[^\s,;]+))*)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
+
     private static readonly Regex AuthorizationHeaderPattern = new(
         @"(?<key>\bAuthorization\s*[:=]\s*)(?:(?:Bearer|Basic|Digest)\s+)?(?<value>""[^""]*""|'[^']*'|\S+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
@@ -32,6 +36,16 @@ public static class SensitiveDataRedactor
     private static readonly Regex ShortPassFlagPattern = new(
         @"(?<prefix>(?:^|\s)-p\s+)(?<value>""[^""]*""|'[^']*'|\S+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
+
+    /// <summary>NEW-04：curl 等 -u user:pass（保留用户名，密码替换为 ***）。</summary>
+    private static readonly Regex UserInfoPattern = new(
+        @"(?<prefix>(?:^|\s)(?:-u|--user)\s+)(?<user>[^\s:""']+):(?<value>[^\s""']+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
+
+    /// <summary>NEW-04：mysql 等紧贴形式 -p&lt;secret&gt;（区分大小写，避免误伤 PowerShell -Path/-Process 等参数）。</summary>
+    private static readonly Regex AttachedShortPassPattern = new(
+        @"(?<prefix>(?:^|\s)-p)(?<value>(?![\-\s])(?!(?:ath|rocess|rofile|rovider|olicy|ort|ath)\b)[^\s""']+)",
+        RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex SecureStringPattern = new(
         @"(?<prefix>ConvertTo-SecureString\s+)(?<value>""[^""]*""|'[^']*'|\S+)",
@@ -59,10 +73,13 @@ public static class SensitiveDataRedactor
             return command ?? string.Empty;
         }
         string result = EnvSecretPattern.Replace(command, m => m.Groups["key"].Value + "***");
+        result = DigestHeaderPattern.Replace(result, m => m.Groups["prefix"].Value + "***");
         result = AuthorizationHeaderPattern.Replace(result, m => m.Groups["key"].Value + "***");
         result = KeyValuePattern.Replace(result, m => m.Groups["key"].Value + "***");
         result = FlagPattern.Replace(result, m => m.Groups["flag"].Value + "***");
         result = ShortPassFlagPattern.Replace(result, m => m.Groups["prefix"].Value + "***");
+        result = UserInfoPattern.Replace(result, m => m.Groups["prefix"].Value + m.Groups["user"].Value + ":***");
+        result = AttachedShortPassPattern.Replace(result, m => m.Groups["prefix"].Value + "***");
         result = SecureStringPattern.Replace(result, m => m.Groups["prefix"].Value + "***");
         result = BearerBasicPattern.Replace(result, m => m.Groups["prefix"].Value + "***");
         result = SpaceKeySecretPattern.Replace(result, m => m.Groups["prefix"].Value + "***");

@@ -881,6 +881,20 @@ internal static class WindowsNativeLauncher
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         bool useRestricted = restrictedToken != IntPtr.Zero;
         string? cmdScriptFile = null;
+        string workDir = string.IsNullOrWhiteSpace(spec.Cwd)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : spec.Cwd!;
+        if (string.IsNullOrEmpty(workDir) || !Directory.Exists(workDir))
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            return new ExecProcessResult { StartedAt = startedAt, FinishedAt = now, StartError = $"工作目录不存在: {workDir}" };
+        }
+        // NEW-06：启动前取消检查必须在写临时 .cmd 之前，避免取消早退残留临时文件
+        if (sessionCt.IsCancellationRequested)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            return new ExecProcessResult { StartedAt = now, FinishedAt = now, StopKind = ExecStopKind.Cancelled };
+        }
         string commandLine;
         if (spec.Shell == Channel4Protocol.ShellCmd)
         {
@@ -892,19 +906,6 @@ internal static class WindowsNativeLauncher
         else
         {
             commandLine = SystemProcessExecutor.BuildWindowsCommandLine(spec);
-        }
-        string workDir = string.IsNullOrWhiteSpace(spec.Cwd)
-            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            : spec.Cwd!;
-        if (string.IsNullOrEmpty(workDir) || !Directory.Exists(workDir))
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            return new ExecProcessResult { StartedAt = startedAt, FinishedAt = now, StartError = $"工作目录不存在: {workDir}" };
-        }
-        if (sessionCt.IsCancellationRequested)
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            return new ExecProcessResult { StartedAt = now, FinishedAt = now, StopKind = ExecStopKind.Cancelled };
         }
 
         IntPtr outRead = IntPtr.Zero, outWrite = IntPtr.Zero, errRead = IntPtr.Zero, errWrite = IntPtr.Zero;

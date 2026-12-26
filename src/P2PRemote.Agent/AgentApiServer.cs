@@ -110,6 +110,8 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
     {
         string token = _tokens.Rotate();
         _settings.TokenConfigured = true;
+        // NEW-03：token 轮换后旧 token 已建立的 WebSocket 订阅立即失效并关闭
+        CloseAllWsClients(4001, "token rotated");
         _audit.Write("api_request", detail: new Dictionary<string, object?>
         {
             ["action"] = "token_rotated",
@@ -1034,6 +1036,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         public volatile string? SubscribeJobId;
         public long LastInboundTicks = Environment.TickCount64;
         public bool Authenticated;
+        public string RemoteAddress = string.Empty;
         public readonly TcpClient Tcp;
         public readonly Stream Stream;
         public readonly Task WriterTask;
@@ -1111,6 +1114,19 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             _outbound.Writer.TryComplete();
         }
 
+        /// <summary>发送关闭帧后短暂等待刷出，再取消连接级 CTS 强制结束读写循环（NEW-03 轮换踢出）。</summary>
+        public void Kick(int code, string? reason = null)
+        {
+            BeginClose(code, reason);
+            try
+            {
+                Cts.CancelAfter(80);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
         private async Task WriterLoopAsync()
         {
             try
@@ -1160,6 +1176,20 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
             }
             headerAuthenticated = true;
         }
+        // NEW-03/DEF-17：WS 升级同样纳入请求限流（头鉴权按 token 计数；首帧鉴权握手按来源 IP 计数并在首帧认证后再次按 token 计数）
+        if (headerAuthenticated)
+        {
+            if (!CheckRateLimit(authHeader!, request.RemoteAddress, out int wsRetryAfterMs))
+            {
+                await WriteJsonAsync(stream, 429, ErrorBody("RATE_LIMITED", "请求过于频繁", wsRetryAfterMs), _cts.Token).ConfigureAwait(false);
+                return;
+            }
+        }
+        else if (!CheckRateLimit("ws-handshake", request.RemoteAddress, out int handshakeRetryAfterMs))
+        {
+            await WriteJsonAsync(stream, 429, ErrorBody("RATE_LIMITED", "请求过于频繁", handshakeRetryAfterMs), _cts.Token).ConfigureAwait(false);
+            return;
+        }
         if (Interlocked.Increment(ref _wsConnections) > Math.Max(1, _settings.MaxWsConnections))
         {
             Interlocked.Decrement(ref _wsConnections);
@@ -1186,8 +1216,9 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         var ws = new WsClient(client, stream, _settings.WsMaxBufferedBytes)
         {
             Authenticated = headerAuthenticated,
+            RemoteAddress = request.RemoteAddress,
         };
-        using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        using var wsCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, ws.Cts.Token);
         try
         {
             if (headerAuthenticated)
@@ -1355,6 +1386,11 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
                     ws.BeginClose(4001, "unauthorized");
                     return false;
                 }
+                if (!CheckRateLimit(token!, ws.RemoteAddress, out _))
+                {
+                    ws.BeginClose(1008, "rate limited");
+                    return false;
+                }
                 ws.Authenticated = true;
                 RegisterWsClient(ws);
                 ws.SendText("{\"type\":\"auth_ok\"}");
@@ -1440,7 +1476,7 @@ public sealed class AgentApiServer : IAsyncDisposable, IAgentEventSink
         }
         foreach (WsClient ws in clients)
         {
-            ws.BeginClose(code, reason);
+            ws.Kick(code, reason);
         }
     }
 
