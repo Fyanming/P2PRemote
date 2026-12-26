@@ -1,3 +1,4 @@
+using P2PRemote.Transport;
 using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.Input;
@@ -91,4 +92,21 @@ public interface IHostMediaFactory
     IHostDisplayController? CreateDisplayController(IVideoCapture capture);
     IHostClipboardBridge? CreateClipboardBridge();
     IInputInjector? CreateInputInjector();
+}
+
+
+/// <summary>信道 4（Terminal/AgentExec）会话上下文：由 Host 连接层传入已验证的同账号/E2E 信息。</summary>
+public sealed record HostChannel4Context(
+    string ConnectionSessionId,
+    string ControllerDeviceId,
+    string? PeerIdentity,
+    bool SameOwner,
+    bool E2e,
+    string Path,
+    string AuthMode);
+
+/// <summary>由 Host 应用层（P2PRemote.Host）提供的信道 4 处理器；Session 层不直接依赖 Host 库。</summary>
+public interface IHostChannel4Handler
+{
+    Task RunAsync(ArqConnection connection, HostChannel4Context context, CancellationToken ct);
 }

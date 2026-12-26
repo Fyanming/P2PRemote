@@ -86,6 +86,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         SetupRegisterCommand = new HostAsyncRelayCommand(() => SetupAsync(register: true), () => !IsSetupBusy);
         ClearMessageCommand = new HostRelayCommand(() => Message = string.Empty);
 
+        AgentService = new AgentHostService(_config, msg => _log.Write(msg), () => RunOnUi(() => DisconnectSessionCommand.Execute(null)));
         ApplyConfigToProperties();
         if (autoStart && _args.AutoStart && IsProvisioned)
         {
@@ -113,6 +114,100 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
     public event Action<string, string>? NotifyRequested;
 
     public HostConfig Config => _config;
+    public AgentHostService AgentService { get; }
+
+    public void SetAgentEnabled(bool enabled)
+    {
+        if (_config.AgentEnabled == enabled)
+        {
+            return;
+        }
+        _config.AgentEnabled = enabled;
+        if (!enabled)
+        {
+            _config.AgentAdminAllowed = false;
+        }
+        try
+        {
+            _store.Save(_config);
+        }
+        catch (Exception ex)
+        {
+            Message = $"保存 Agent 配置失败: {ex.Message}";
+        }
+        AgentService.UpdateConfig(_config);
+        _log.Write($"[host][ui] Agent 操作总开关={(enabled ? "开" : "关")}");
+        ApplyConfigToProperties();
+        if (!enabled && AgentService.ActiveChannel4Sessions > 0)
+        {
+            // 关闭总开关立即停止当前 Agent 会话/作业并断开连接
+            AgentService.RequestStop();
+        }
+    }
+
+    public void SetAgentAdminAllowed(bool allowed)
+    {
+        _config.AgentAdminAllowed = allowed && _config.AgentEnabled;
+        try
+        {
+            _store.Save(_config);
+        }
+        catch (Exception ex)
+        {
+            Message = $"保存 Agent 配置失败: {ex.Message}";
+        }
+        AgentService.UpdateConfig(_config);
+        _log.Write($"[host][ui] Agent 管理员请求={(allowed ? "允许" : "关闭")}");
+        OnPropertyChanged(nameof(Config));
+    }
+
+    public void SetAgentConfirmTimeout(int seconds)
+    {
+        _config.AgentConfirmTimeoutSec = Math.Clamp(seconds, 5, 600);
+        try
+        {
+            _store.Save(_config);
+        }
+        catch (Exception ex)
+        {
+            Message = $"保存 Agent 配置失败: {ex.Message}";
+        }
+        AgentService.UpdateConfig(_config);
+        _log.Write($"[host][ui] Agent 确认超时={_config.AgentConfirmTimeoutSec}s");
+    }
+
+    public void OpenAgentSettings()
+    {
+        var window = new AgentHostSettingsWindow
+        {
+            DataContext = new AgentHostSettingsViewModel(this),
+        };
+        if (MainHostWindow is { IsVisible: true } owner)
+        {
+            window.Owner = owner;
+        }
+        window.Show();
+    }
+
+    public void OpenAgentAudit()
+    {
+        var window = new HostAuditWindow
+        {
+            DataContext = new HostAuditViewModel(AgentService),
+        };
+        if (MainHostWindow is { IsVisible: true } owner)
+        {
+            window.Owner = owner;
+        }
+        window.Show();
+    }
+
+    public void StopAgentSessionNow()
+    {
+        AgentService.RequestStop();
+    }
+
+    public Window? MainHostWindow { get; set; }
 
     public bool IsProvisioned => _status.Provisioned || (!string.IsNullOrEmpty(_config.DeviceId) && !string.IsNullOrEmpty(_config.DeviceSecret));
 
@@ -552,6 +647,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             Media = new WindowsHostMediaFactory(msg => _log.Write(msg)),
             ApprovalCallback = RequestApprovalAsync,
             ClipboardApprovalCallback = RequestClipboardApprovalAsync,
+            Channel4Handler = AgentService,
             Log = msg => _log.Write(msg),
             StatusChanged = OnAgentStatus,
         });
@@ -872,5 +968,12 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         }
         _disposed = true;
         await StopAgentAsync().ConfigureAwait(false);
+        try
+        {
+            await AgentService.DisposeAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+        }
     }
 }

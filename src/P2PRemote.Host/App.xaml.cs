@@ -75,9 +75,15 @@ public partial class App : System.Windows.Application
             Step("host smoke start");
             Directory.CreateDirectory(tempDir);
             string configPath = Path.Combine(tempDir, "host.json");
-            File.WriteAllText(configPath,
-                "{\"device_id\":\"123456789\",\"device_secret\":\"smoke-secret\",\"connection_password\":\"Smoke#12345\",\"access_policy\":\"ask\"}",
-                Encoding.UTF8);
+            string smokeConfig = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                device_id = "123456789",
+                device_secret = "smoke-secret",
+                connection_password = "Smoke#12345",
+                access_policy = "ask",
+                agent_audit_directory = Path.Combine(tempDir, "agent-audit"),
+            });
+            File.WriteAllText(configPath, smokeConfig, Encoding.UTF8);
             vm1 = new HostViewModel(HostArguments.Parse(new[] { "--config", configPath, "--no-autostart" }), autoStart: false);
             var window1 = new HostWindow { DataContext = vm1 };
             Measure(window1.Content as FrameworkElement, 880, 720);
@@ -92,6 +98,42 @@ public partial class App : System.Windows.Application
             var approval = new ApprovalWindow("测试确认", "来自测试设备的远程连接请求", TimeSpan.FromSeconds(3), CancellationToken.None);
             Measure(approval.Content as FrameworkElement, 470, 260);
             Step("ApprovalWindow OK");
+
+            // Agent 操作 UI：设置窗口/审计窗口/确认弹窗（普通+危险两步）/管理员请求/可见指示器
+            var agentVm = new AgentHostSettingsViewModel(vm1);
+            vm1.Config.AgentEnabled = true;
+            vm1.Config.AgentAdminAllowed = true;
+            vm1.Config.AgentAuditDirectory = Path.Combine(tempDir, "agent-audit");
+            vm1.AgentService.UpdateConfig(vm1.Config);
+            agentVm.Refresh();
+            var agentSettingsWindow = new AgentHostSettingsWindow { DataContext = agentVm };
+            Measure(agentSettingsWindow.Content as FrameworkElement, 760, 700);
+            Step("AgentHostSettingsWindow OK");
+            var auditWindow = new HostAuditWindow { DataContext = new HostAuditViewModel(vm1.AgentService) };
+            Measure(auditWindow.Content as FrameworkElement, 1040, 680);
+            Step("HostAuditWindow OK");
+            var normalReq = new P2PRemote.Host.HostConfirmRequest("cf_smoke", "job_smoke", "ses_smoke", "powershell", "Write-Output smoke", null, null, "smoke", null,
+                P2PRemote.Session.Channel4.Channel4RiskLevels.Normal, "powershell: Write-Output smoke", "111111111", DateTimeOffset.UtcNow.AddSeconds(30));
+            var normalConfirm = new AgentConfirmWindow(normalReq, null);
+            Measure(normalConfirm.Content as FrameworkElement, 580, 520);
+            var dangerReq = normalReq with { RiskLevel = P2PRemote.Session.Channel4.Channel4RiskLevels.Dangerous, Command = "Remove-Item C:\\tmp\\x -Recurse -Force" };
+            var dangerConfirm = new AgentConfirmWindow(dangerReq, null);
+            ((System.Windows.Controls.Button)dangerConfirm.FindName("AllowButton")).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            Measure(dangerConfirm.Content as FrameworkElement, 580, 620);
+            Step("AgentConfirmWindow danger step2 OK");
+            var adminReq = new P2PRemote.Host.HostAdminConfirmRequest("ses_smoke", "111111111", "smoke admin request", DateTimeOffset.UtcNow.AddSeconds(30));
+            var adminConfirm = new AgentConfirmWindow(null, adminReq);
+            Measure(adminConfirm.Content as FrameworkElement, 580, 460);
+            Step("AgentConfirmWindow admin-request OK");
+            var indicator = new AgentIndicatorWindow();
+            indicator.UpdateState(false, "111111111", "powershell: Write-Output smoke", "dangerous", "smoke");
+            Measure(indicator.Content as FrameworkElement, 620, 70);
+            indicator.UpdateState(true, null, null, null, "smoke stopped");
+            Step("AgentIndicatorWindow OK");
+            indicator.ForceClose();
+            normalConfirm.Close();
+            dangerConfirm.Close();
+            adminConfirm.Close();
 
             await vm1.DisposeAsync().ConfigureAwait(true);
             await vm2.DisposeAsync().ConfigureAwait(true);

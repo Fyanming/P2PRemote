@@ -95,13 +95,15 @@
                         <TextBlock Text="设备身份 / 打洞与 LAN 监听 / 会话授权 / 远程控制·文件·剪贴板·端口映射" FontSize="11.5" Foreground="#6E7A86" Margin="0,2,0,0"/>
                     </StackPanel>
                 </StackPanel>
-                <Border HorizontalAlignment="Right" VerticalAlignment="Center" Background="#FFFFFF" CornerRadius="14"
-                        Padding="12,6" BorderBrush="#E4EBF0" BorderThickness="1">
-                    <StackPanel Orientation="Horizontal">
-                        <Ellipse Width="8" Height="8" Fill="{Binding StatusBrush}" VerticalAlignment="Center"/>
-                        <TextBlock Text="{Binding StatusText}" Margin="8,0,0,0" FontSize="12.5" Foreground="#363B42"/>
-                    </StackPanel>
-                </Border>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button Content="Agent 操作…" Style="{StaticResource SecondaryButton}" Height="32" Padding="12,0" Margin="0,0,8,0" Click="OpenAgentSettings_Click"/>
+                    <Border Background="#FFFFFF" CornerRadius="14" Padding="12,6" BorderBrush="#E4EBF0" BorderThickness="1">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Fill="{Binding StatusBrush}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding StatusText}" Margin="8,0,0,0" FontSize="12.5" Foreground="#363B42"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
             </Grid>
 
             <!-- 未绑定设备：登录/注册并绑定 -->

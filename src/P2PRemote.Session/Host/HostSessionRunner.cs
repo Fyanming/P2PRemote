@@ -29,6 +29,8 @@ public sealed class HostSessionOptions
     public PortMappingHostOptions? PortMapping { get; init; }
     public IInputInjector? InputInjector { get; init; }
     public InputHostOptions? Input { get; init; }
+    public IHostChannel4Handler? Channel4Handler { get; init; }
+    public HostChannel4Context? Channel4Context { get; init; }
     public Action<string>? Log { get; init; }
 }
 
@@ -102,8 +104,16 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 tasks.Add(Task.Run(() => portHost.RunAsync(featureCts.Token), CancellationToken.None));
             }
 
-            log?.Invoke($"[host] 会话模块就绪：路径={_options.Path} 认证={_options.AuthMode} 同账号={_options.SameAccount} 剪贴板={(_options.Clipboard is not null)} 文件={(_options.FileTransfer is not null)} 端口映射={(_options.PortMapping is not null)} 输入注入={(_options.InputInjector?.IsAvailable == true)}");
-            log?.Invoke("[host] 信道 4 终端（Terminal/AgentExec）尚未实现，仅保留编号");
+            log?.Invoke($"[host] 会话模块就绪：路径={_options.Path} 认证={_options.AuthMode} 同账号={_options.SameAccount} 剪贴板={(_options.Clipboard is not null)} 文件={(_options.FileTransfer is not null)} 端口映射={(_options.PortMapping is not null)} 输入注入={(_options.InputInjector?.IsAvailable == true)} 信道4={(_options.Channel4Handler is not null)}");
+            if (_options.Channel4Handler is not null && _options.Channel4Context is not null)
+            {
+                HostChannel4Context ctx = _options.Channel4Context;
+                tasks.Add(Task.Run(() => _options.Channel4Handler.RunAsync(_connection, ctx, featureCts.Token), CancellationToken.None));
+            }
+            else
+            {
+                log?.Invoke("[host] 信道 4（Terminal/AgentExec）未配置处理器（仅保留编号）");
+            }
 
             var remoteHost = new RemoteSessionHost(
                 _connection,

@@ -1,0 +1,111 @@
+<Window x:Class="P2PRemote.Host.AgentConfirmWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="P2PRemote 被控端命令确认"
+        Width="580" SizeToContent="Height" MaxHeight="820" ResizeMode="NoResize"
+        WindowStartupLocation="CenterScreen" ShowInTaskbar="False" Topmost="True"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        FontFamily="Microsoft YaHei UI, PingFang SC, Segoe UI">
+    <Border CornerRadius="20" Background="#F8FBFD" BorderBrush="#E4EBF0" BorderThickness="1" Padding="22,20" Margin="12">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="32" ShadowDepth="8" Direction="270" Opacity="0.18" Color="#0D1A2E"/>
+        </Border.Effect>
+        <StackPanel>
+            <Grid>
+                <StackPanel Orientation="Horizontal">
+                    <Border x:Name="RiskIconBorder" Width="34" Height="34" CornerRadius="10" Background="#EDF4FF">
+                        <TextBlock x:Name="RiskIconText" Text="!" FontSize="17" FontWeight="Bold" Foreground="#2C6BF2" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="TitleText" Text="P2PRemote 被控端命令确认" FontSize="17" FontWeight="Bold" Foreground="#18181A"/>
+                        <TextBlock x:Name="SubtitleText" Text="逐条确认 · 默认拒绝" FontSize="11.5" Foreground="#6E7A86"/>
+                    </StackPanel>
+                </StackPanel>
+                <Border x:Name="RiskBadge" HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="8" Padding="9,4" Background="#EDF4FF">
+                    <TextBlock x:Name="RiskBadgeText" Text="普通命令" FontSize="11" FontWeight="SemiBold" Foreground="#0B55CC"/>
+                </Border>
+            </Grid>
+
+            <!-- 步骤条（危险/管理员） -->
+            <StackPanel x:Name="StepBar" Orientation="Horizontal" Margin="0,12,0,0" Visibility="Collapsed">
+                <TextBlock x:Name="Step1Text" Text="① 阅读风险" FontSize="11.5" FontWeight="SemiBold" Foreground="#2C6BF2"/>
+                <TextBlock Text="  —  " FontSize="11.5" Foreground="#9AA5AF"/>
+                <TextBlock x:Name="Step2Text" Text="② 二次确认" FontSize="11.5" FontWeight="SemiBold" Foreground="#9AA5AF"/>
+            </StackPanel>
+
+            <!-- 命令信息 -->
+            <Border x:Name="CommandPanel" Background="#FFFFFF" BorderBrush="#E4EBF0" BorderThickness="1" CornerRadius="12" Padding="12,10" Margin="0,12,0,0">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="来源设备 " FontSize="11.5" Foreground="#6E7A86"/>
+                        <TextBlock x:Name="PeerText" FontSize="11.5" FontWeight="SemiBold" Foreground="#363B42"/>
+                        <TextBlock Text="  ·  Shell " FontSize="11.5" Foreground="#6E7A86"/>
+                        <TextBlock x:Name="ShellText" FontSize="11.5" Foreground="#363B42"/>
+                        <TextBlock Text="  ·  Cwd " FontSize="11.5" Foreground="#6E7A86"/>
+                        <TextBlock x:Name="CwdText" FontSize="11.5" Foreground="#363B42"/>
+                    </StackPanel>
+                    <Border Background="#FBFDFE" BorderBrush="#E4EBF0" BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,8,0,0">
+                        <TextBlock x:Name="CommandText" FontFamily="Cascadia Mono, Consolas" FontSize="12.5" Foreground="#18181A"
+                                   TextWrapping="Wrap" MaxHeight="150" ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+                    </Border>
+                    <TextBlock x:Name="ArgsText" FontSize="11" Foreground="#5A6672" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+                    <TextBlock x:Name="ReasonText" FontSize="11" Foreground="#5A6672" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                    <TextBlock x:Name="RequesterText" FontSize="11" Foreground="#6E7A86" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 风险提示条 -->
+            <Border x:Name="RiskBanner" Background="#EDF4FF" BorderBrush="#B9D2FF" BorderThickness="1" CornerRadius="10" Padding="11,8" Margin="0,10,0,0">
+                <TextBlock x:Name="RiskBannerText" Text="请核对完整命令、参数与路径后再决定是否允许本次执行。" FontSize="11.5" Foreground="#363B42" TextWrapping="Wrap"/>
+            </Border>
+
+            <!-- 管理员模式请求面板 -->
+            <Border x:Name="AdminRequestPanel" Background="#FFF6DE" BorderBrush="#FFE2A3" BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="0,10,0,0" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="开启后本会话可执行管理员级命令，但每条管理员命令仍需逐条确认+二次确认；拒绝或超时通知控制端；会话结束立即失效。" FontSize="11.5" Foreground="#7A5200" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 第二步二次确认面板 -->
+            <StackPanel x:Name="Step2Panel" Margin="0,10,0,0" Visibility="Collapsed">
+                <Border Background="#FDECEC" BorderBrush="#F6C4C6" BorderThickness="1" CornerRadius="10" Padding="11,8">
+                    <TextBlock Text="这是二次确认：请再次确认你已阅读完整命令与风险。确认后仍只允许本次这一条命令。" FontSize="11.5" FontWeight="SemiBold" Foreground="#CC3B40" TextWrapping="Wrap"/>
+                </Border>
+                <CheckBox x:Name="AcknowledgeCheck" Content="我已核对完整命令与路径，确认执行" FontSize="12.5" Foreground="#18181A" Margin="2,12,0,0"
+                          Checked="Acknowledge_Changed" Unchecked="Acknowledge_Changed"/>
+            </StackPanel>
+
+            <!-- 倒计时 -->
+            <Grid Margin="0,14,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock x:Name="CountdownTitle" Text="确认倒计时（默认拒绝；超时自动拒绝）" FontSize="11" Foreground="#6E7A86"/>
+                    <ProgressBar x:Name="CountdownBar" Height="4" Margin="0,6,14,0" Maximum="100" Value="100" Foreground="#FFB200" Background="#EEF3F7" BorderThickness="0"/>
+                </StackPanel>
+                <TextBlock x:Name="CountdownText" Grid.Column="1" FontSize="17" FontWeight="Bold" Foreground="#B27B00" VerticalAlignment="Center"/>
+            </Grid>
+
+            <!-- 按钮 -->
+            <StackPanel x:Name="Step1Buttons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                <Button x:Name="RejectButton" Content="拒绝" Width="104" Height="38" Margin="0,0,10,0" Click="Reject_Click"
+                        Background="#E3E9EE" Foreground="#242424" BorderThickness="0" FontSize="13" Cursor="Hand" IsCancel="True"/>
+                <Button x:Name="AllowButton" Content="允许一次" Width="140" Height="38" Click="Allow_Click"
+                        Background="#242424" Foreground="White" BorderThickness="0" FontSize="13" Cursor="Hand"/>
+            </StackPanel>
+            <StackPanel x:Name="Step2Buttons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0" Visibility="Collapsed">
+                <Button x:Name="BackButton" Content="返回上一步" Width="112" Height="38" Margin="0,0,10,0" Click="Back_Click"
+                        Background="#E3E9EE" Foreground="#242424" BorderThickness="0" FontSize="13" Cursor="Hand"/>
+                <Button x:Name="ConfirmButton" Content="确认执行危险命令" Width="168" Height="38" Click="Confirm_Click" IsEnabled="False"
+                        Background="#E5484D" Foreground="White" BorderThickness="0" FontSize="13" Cursor="Hand"/>
+            </StackPanel>
+            <StackPanel x:Name="AdminRequestButtons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0" Visibility="Collapsed">
+                <Button x:Name="AdminRejectButton" Content="拒绝" Width="104" Height="38" Margin="0,0,10,0" Click="Reject_Click"
+                        Background="#E3E9EE" Foreground="#242424" BorderThickness="0" FontSize="13" Cursor="Hand" IsCancel="True"/>
+                <Button x:Name="AdminAllowButton" Content="允许开启管理员模式" Width="176" Height="38" Click="Allow_Click"
+                        Background="#242424" Foreground="White" BorderThickness="0" FontSize="13" Cursor="Hand"/>
+            </StackPanel>
+            <TextBlock Text="默认拒绝：关闭窗口、按 Esc、点击其他位置或倒计时归零都会拒绝本次请求；不提供「记住/全部允许」。"
+                       FontSize="10.5" Foreground="#9AA5AF" TextWrapping="Wrap" Margin="0,12,0,0"/>
+        </StackPanel>
+    </Border>
+</Window>

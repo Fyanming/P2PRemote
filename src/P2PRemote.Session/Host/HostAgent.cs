@@ -21,6 +21,7 @@ public sealed class HostAgentOptions
     public Func<HostApprovalRequest, CancellationToken, Task<bool>>? ApprovalCallback { get; init; }
     public Func<ClipboardOffer, Task<bool>>? ClipboardApprovalCallback { get; init; }
     public IInputInjector? InputInjector { get; init; }
+    public IHostChannel4Handler? Channel4Handler { get; init; }
     public Action<string>? Log { get; init; }
     public TimeSpan ApprovalTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan AcceptRetryDelay { get; init; } = TimeSpan.FromSeconds(2);
@@ -219,15 +220,22 @@ public sealed class HostAgent : IAsyncDisposable
 
                     LanDirectOptions? lanOptions = BuildLanOptions(cfg);
                     await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lan: lanOptions);
-                    conn = await negotiator.AcceptAsync(cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
-                    string path = negotiator.LastPath ?? pathFromLog ?? "unknown";
+                    NegotiatedConnection negotiated = await negotiator.AcceptWithOfferAsync(cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
+                    conn = negotiated.Connection;
+                    PunchOffer offer = negotiated.Offer;
+                    string path = negotiator.LastPath ?? negotiated.Path ?? pathFromLog ?? "unknown";
+                    string controllerDeviceId = negotiator.LastControllerDeviceId
+                        ?? (string.Equals(offer.PeerDeviceId, cfg.DeviceId, StringComparison.Ordinal) ? string.Empty : offer.PeerDeviceId ?? string.Empty);
                     var info = new HostSessionInfo
                     {
-                        ControllerDeviceId = negotiator.LastControllerDeviceId ?? string.Empty,
+                        ControllerDeviceId = controllerDeviceId,
                         PeerEndPoint = negotiator.LastPeerEndPoint?.ToString(),
                         Path = path,
                         AuthMode = negotiator.LastAuthMode ?? string.Empty,
-                        SameAccount = negotiator.LastSameOwner ?? false,
+                        SameAccount = negotiator.LastSameOwner ?? offer.SameOwner,
+                        E2e = offer.E2e,
+                        PeerIdentity = offer.PeerIdentity,
+                        ConnectionSessionId = "ses_host_" + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
                         StartedAt = DateTimeOffset.UtcNow,
                     };
                     lock (_gate)
@@ -474,6 +482,15 @@ public sealed class HostAgent : IAsyncDisposable
                 Enabled = cfg.InputInjectionEnabled,
                 MaxEventsPerSecond = 4000,
             },
+            Channel4Handler = _options.Channel4Handler,
+            Channel4Context = _options.Channel4Handler is null ? null : new HostChannel4Context(
+                string.IsNullOrEmpty(info.ConnectionSessionId) ? "ses_host_" + Guid.NewGuid().ToString("N")[..12] : info.ConnectionSessionId,
+                string.IsNullOrEmpty(info.ControllerDeviceId) ? "unknown" : info.ControllerDeviceId,
+                info.PeerIdentity,
+                info.SameAccount,
+                info.E2e,
+                info.Path,
+                info.AuthMode),
             Log = _log,
         };
     }

@@ -7,6 +7,8 @@ namespace P2PRemote.Host;
 public partial class HostWindow : Window
 {
     private WinForms.NotifyIcon? _tray;
+    private WinForms.ToolStripMenuItem? _stopAgentMenuItem;
+    private WinForms.ToolStripMenuItem? _agentSettingsMenuItem;
     private HostViewModel? _vm;
     private bool _allowClose;
     private bool _exiting;
@@ -35,6 +37,8 @@ public partial class HostWindow : Window
         if (_vm is not null)
         {
             _vm.NotifyRequested += OnNotifyRequested;
+            _vm.MainHostWindow = this;
+            _vm.AgentService.Visibility.Changed += OnAgentVisibilityChanged;
         }
         if (_tray is null)
         {
@@ -57,6 +61,13 @@ public partial class HostWindow : Window
             var menu = new WinForms.ContextMenuStrip();
             menu.Items.Add("显示主界面", null, (_, _) => ShowFromTray());
             menu.Items.Add("断开当前会话", null, (_, _) => _vm?.DisconnectSessionCommand.Execute(null));
+            _agentSettingsMenuItem = new WinForms.ToolStripMenuItem("Agent 操作设置");
+            _agentSettingsMenuItem.Click += (_, _) => _vm?.OpenAgentSettings();
+            menu.Items.Add(_agentSettingsMenuItem);
+            menu.Items.Add("查看 Agent 审计记录", null, (_, _) => _vm?.OpenAgentAudit());
+            _stopAgentMenuItem = new WinForms.ToolStripMenuItem("立即停止并断开 Agent 会话") { Enabled = false };
+            _stopAgentMenuItem.Click += (_, _) => _vm?.StopAgentSessionNow();
+            menu.Items.Add(_stopAgentMenuItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add("退出", null, (_, _) => ExitApp());
             _tray.ContextMenuStrip = menu;
@@ -85,6 +96,37 @@ public partial class HostWindow : Window
         Hide();
     }
 
+    private void OpenAgentSettings_Click(object sender, RoutedEventArgs e)
+    {
+        _vm?.OpenAgentSettings();
+    }
+
+    private void OnAgentVisibilityChanged(string message)
+    {
+        try
+        {
+            if (_vm is null)
+            {
+                return;
+            }
+            bool active = _vm.AgentService.Visibility.IsVisible;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_tray is not null)
+                {
+                    _tray.Text = active ? "P2PRemote 被控端 Host · Agent 操作进行中" : "P2PRemote 被控端 Host";
+                }
+                if (_stopAgentMenuItem is not null)
+                {
+                    _stopAgentMenuItem.Enabled = active;
+                }
+            }));
+        }
+        catch
+        {
+        }
+    }
+
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (!_allowClose)
@@ -99,6 +141,8 @@ public partial class HostWindow : Window
         if (_vm is not null)
         {
             _vm.NotifyRequested -= OnNotifyRequested;
+            _vm.AgentService.Visibility.Changed -= OnAgentVisibilityChanged;
+            _vm.MainHostWindow = null;
         }
         if (_tray is not null)
         {

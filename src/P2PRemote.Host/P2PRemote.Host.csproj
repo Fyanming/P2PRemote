@@ -28,8 +28,8 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(TargetFramework)'=='net10.0'">
     <!-- 库目标不包含 WPF/WinForms/Windows-only Host App 入口文件 -->
-    <Compile Remove="App.xaml.cs;ApprovalWindow.xaml.cs;HostArguments.cs;HostHeadlessRunner.cs;HostInfrastructure.cs;HostLog.cs;HostViewModel.cs;HostWindow.xaml.cs;Program.cs" />
-    <Page Remove="App.xaml;ApprovalWindow.xaml;HostWindow.xaml" />
+    <Compile Remove="App.xaml.cs;ApprovalWindow.xaml.cs;HostArguments.cs;HostHeadlessRunner.cs;HostInfrastructure.cs;HostLog.cs;HostViewModel.cs;HostWindow.xaml.cs;Program.cs;WpfAgentHostService.cs;AgentHostWindowsViewModels.cs;AgentConfirmWindow.xaml.cs;AgentIndicatorWindow.xaml.cs;AgentHostSettingsWindow.xaml.cs;HostAuditWindow.xaml.cs;HostChoiceDialog.xaml.cs" />
+    <Page Remove="App.xaml;ApprovalWindow.xaml;HostWindow.xaml;AgentConfirmWindow.xaml;AgentIndicatorWindow.xaml;AgentHostSettingsWindow.xaml;HostAuditWindow.xaml;HostChoiceDialog.xaml" />
     <None Remove="app.manifest" />
   </ItemGroup>
   <ItemGroup>

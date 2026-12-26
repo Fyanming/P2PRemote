@@ -149,6 +149,22 @@ public sealed class HostConfig
     [JsonPropertyName("start_minimized")]
     public bool StartMinimized { get; set; }
 
+    /// <summary>Agent 操作总开关（默认关，仅本机可改）。</summary>
+    [JsonPropertyName("agent_enabled")]
+    public bool AgentEnabled { get; set; }
+
+    /// <summary>允许管理员模式请求（默认关，仅本机设置可改；每条管理员命令仍需逐条确认+二次确认）。</summary>
+    [JsonPropertyName("agent_admin_allowed")]
+    public bool AgentAdminAllowed { get; set; }
+
+    /// <summary>单条命令本机确认超时秒数（默认 60s）。</summary>
+    [JsonPropertyName("agent_confirm_timeout_sec")]
+    public int AgentConfirmTimeoutSec { get; set; } = 60;
+
+    /// <summary>Agent 审计目录（为空使用 HostSettings 默认 %ProgramData%\P2PRemote\audit）。</summary>
+    [JsonPropertyName("agent_audit_directory")]
+    public string AgentAuditDirectory { get; set; } = string.Empty;
+
     // 可选服务端端点覆盖（默认线上地址；测试/内网部署可覆盖）
     [JsonPropertyName("auth_host")]
     public string? AuthHost { get; set; }
@@ -288,6 +304,11 @@ public sealed class HostConfigStore
         config.ClipboardPolicy = HostPolicyNames.ToWire(HostPolicyNames.ParseClipboard(config.ClipboardPolicy));
         config.FileTransferRoot = (config.FileTransferRoot ?? string.Empty).Trim();
         config.PortMappingAllowedHosts = config.PortMappingAllowedHosts ?? string.Empty;
+        config.AgentAuditDirectory = (config.AgentAuditDirectory ?? string.Empty).Trim();
+        if (config.AgentConfirmTimeoutSec is < 5 or > 600)
+        {
+            config.AgentConfirmTimeoutSec = config.AgentConfirmTimeoutSec <= 0 ? 60 : Math.Clamp(config.AgentConfirmTimeoutSec, 5, 600);
+        }
         config.LanMode = string.IsNullOrWhiteSpace(config.LanMode) ? "auto" : config.LanMode.Trim().ToLowerInvariant();
         config.LanAdmissionPolicy = string.IsNullOrWhiteSpace(config.LanAdmissionPolicy)
             ? "same_account_and_device_code"
@@ -310,6 +331,9 @@ public sealed class HostSessionInfo
     public bool SameAccount { get; init; }
     public string? PeerEndPoint { get; init; }
     public DateTimeOffset StartedAt { get; init; }
+    public bool E2e { get; init; }
+    public string? PeerIdentity { get; init; }
+    public string ConnectionSessionId { get; init; } = string.Empty;
 
     public string DisplayController =>
         string.IsNullOrEmpty(ControllerDeviceId) || ControllerDeviceId == "未知（WAN）"
