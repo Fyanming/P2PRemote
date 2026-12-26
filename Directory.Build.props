@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Authors>P2PRemote Team</Authors>
+    <Product>P2PRemote</Product>
+    <Version>0.1.0</Version>
+    <!-- 仓库使用 sha256 object format，SDK 自带 Git 任务不支持该扩展；关闭源码版本查询 -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink>false</EnableSourceLink>
+    <!-- 允许在 Linux 上交叉编译 net10.0-windows 工程（仅编译验证，无法运行 Windows API） -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+</Project>
