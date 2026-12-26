@@ -388,7 +388,7 @@ PPE1|v1|<type>|<session>|<initiator_device_id>|<responder_device_id>|<initiator_
 | 客户端验签失败 | — | `PEER_AUTH_FAILED`，不重试同一消息；可重新 `connect` 取新 session |
 | 来源与注册端点不一致（仅 `P2P_PUNCH_BIND_SOURCE=1` 时） | 异源 `heartbeat` 返回 `{"type":"heartbeat_ack","online_devices":N,"need_register":true}`；异源 `connect` 返回 `{"type":"error","code":"SOURCE_MISMATCH","error":"本机未注册或已离线，请先 register"}` | 现有客户端收到 `need_register` 自动重新 `register`；可选携带 `device_secret` 允许异源更新端点 |
 
-> **可用性加固（DEF-22）**：`register` 按来源 IP/设备限速；凭证校验缓存 `verifyCache` 带 TTL（默认 300 秒）与容量上限（默认 4096），每 10 秒清理；Auth 回调全局并发上限（默认 64，超出 fail-closed 返回不可用）。`P2P_PUNCH_BIND_SOURCE=1` 的来源绑定为协议行为变更，**默认关闭且未在线上启用**，启用前需评估对旧客户端的影响并通知客户端。
+> **可用性加固（DEF-22）**：`register` 按来源 IP/设备限速；凭证校验缓存 `verifyCache` 带 TTL（默认 300 秒）与容量上限（默认 4096），每 10 秒清理；Auth 回调全局并发上限（默认 64，超出 fail-closed 返回不可用）。`P2P_PUNCH_BIND_SOURCE=1` 的来源绑定为协议行为变更，代码默认关闭；**线上已于 2026-12-26 17:36 按用户批准启用为 `1`**（验证、观察与关闭/回滚步骤见 README 8.3 与部署报告）。
 
 新旧版本兼容矩阵（D11，不强制升级）：
 

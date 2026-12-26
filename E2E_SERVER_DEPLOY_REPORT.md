@@ -129,7 +129,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$root\watchdog\frp-watchdog
 | DEF-22 | Punch register 无速率限制 | **已修复并上线** | 按来源 IP（默认 120/分）与设备（默认 30/分）限速，超限返回 `请求过于频繁，请稍后再试` 且不回调 Auth；测试覆盖 IP/设备两种限速 |
 | DEF-22 | Punch verifyCache 无清理 | **已修复并上线** | TTL 默认 300s、容量默认 4096，命中检查 TTL，写入淘汰最旧项，每 10s 清理；测试用 mock Auth 校验调用次数验证 TTL 与容量淘汰 |
 | DEF-22 | Auth 回调无并发上限 | **已修复并上线** | 全局并发上限默认 64，超限 fail-closed 返回不可用；测试用延迟 mock Auth 验证第 2 个并发请求失败、首个完成后槽位释放 |
-| DEF-22 | heartbeat/connect 凭证校验与来源覆盖 | **已实现并测试，默认关闭，未启用上线（待批准）** | 新增 `P2P_PUNCH_BIND_SOURCE=1`：异源 `heartbeat` 不更新端点并返回 `need_register:true`（现有客户端会自动带 `device_secret` 重注册）；异源 `connect` 返回 `code:"SOURCE_MISMATCH"` + 既有错误文本；`heartbeat/connect` 可选 `device_secret`，校验通过后允许异源更新端点。默认 `0` 保持既有行为；测试覆盖默认兼容旧客户端与开启后拒绝来源覆盖。影响：开启后旧客户端在 NAT 端口变化窗口内可能一次 connect 失败，需等待自动重注册/重试；启用前需评估并通知客户端 |
+| DEF-22 | heartbeat/connect 凭证校验与来源覆盖 | **已实现并测试；2026-12-26 17:36 已按用户批准在线上启用 `P2P_PUNCH_BIND_SOURCE=1`（见第 6 节）** | 新增 `P2P_PUNCH_BIND_SOURCE=1`：异源 `heartbeat` 不更新端点并返回 `need_register:true`（现有客户端会自动带 `device_secret` 重注册）；异源 `connect` 返回 `code:"SOURCE_MISMATCH"` + 既有错误文本；`heartbeat/connect` 可选 `device_secret`，校验通过后允许异源更新端点。默认 `0` 保持既有行为；测试覆盖默认兼容旧客户端与开启后拒绝来源覆盖。影响：开启后旧客户端在 NAT 端口变化窗口内可能一次 connect 失败，需等待自动重注册/重试 |
 | DEF-23 | 服务端部分 | **已修复/已说明** | ① `P2P_RELAY_PUBLIC_HOST` 非 IP 启动打印告警（测试覆盖）；② 文档明确版本门控（版本头/426）仅为兼容性门控、非安全边界，`P2P_AUTH_ALLOW_HTTP=1` 仅兼容期保留及关闭条件；③ offer `expires` 由服务端固定 `now+120000`（已有测试校验 110~130s 窗口），重放/未来过期上限校验属客户端；其余 DEF-23 项（X25519、PPE1、调试明文链路、allowedDeviceIds、AdminMode、协议校验、状态语义）均为客户端项，服务端无需改动 |
 
 ### 5.2 本轮部署与验证（2026-12-26）
@@ -173,3 +173,105 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$root\watchdog\frp-watchdog
 
 - 本轮无 `data.json` 结构变更；仅测试设备 `243609515` 的 `identity_pub` 被轮换（测试账号，无需回滚）。
 - 来源绑定代码默认关闭，线上未设置 `P2P_PUNCH_BIND_SOURCE`；回滚后行为与修复前一致（DEF-11/部分 DEF-22 防护随旧代码回退）。
+
+## 6. 启用 P2P_PUNCH_BIND_SOURCE=1（2026-12-26 17:36）
+
+### 6.1 配置变更（仅 Punch 主机 47.114.87.165，配置层）
+
+- 备份：`C:\p2p-punch\backup\start-punch.bat.20261226-173551.bak`（启用前版本）
+- 当前 `C:\p2p-punch\start-punch.bat`：
+  ```bat
+  @echo off
+  set P2P_AUTH_TLS_PIN_SHA256=08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c
+  set P2P_PUNCH_BIND_SOURCE=1
+  "C:\Program Files\nodejs\node.exe" C:\p2p-punch\punch-server.js >> C:\p2p-punch\logs\punch.log 2>&1
+  ```
+- 仅重启 `P2P-PunchServer`（旧 PID 6600 → 新 PID 5084，启动 17:36:29）；未改 `punch-server.js`、`data.json`、Auth、Relay、frpmgr、云安全组与 frp 映射。新增 `logs\punch.log` 仅用于观察（无自动轮转）。
+- 启动验证：`P2P-PunchServer` Running；`punch-watchdog.ps1 -CheckOnly` → `udp3478=True nodeProcs=1 task=Running`；`logs\punch.log` 出现 `[PunchServer] listening on 0.0.0.0:3478/udp`。
+
+### 6.2 验证命令与结果
+
+验证使用临时 Node 标准库脚本在 `8.163.29.60` 上执行（读取 `data.json` 中 `e2e_srv_*` 测试设备，仅连接 Punch UDP 3478 与本地 Auth 8080，不打印密钥；执行后已删除）。核心命令形态：
+
+```powershell
+# 查看/备份/切换配置并重启
+Get-Content C:\p2p-punch\start-punch.bat
+Copy-Item C:\p2p-punch\start-punch.bat C:\p2p-punch\backup\start-punch.bat.20261226-173551.bak
+# 写入新 bat 后：
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like '*punch-server.js*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Seconds 2; Start-ScheduledTask -TaskName 'P2P-PunchServer'; Start-Sleep -Seconds 3
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\p2p-punch\watchdog\punch-watchdog.ps1 -CheckOnly
+```
+
+```powershell
+# Punch 日志统计（按观察基线行号截取）
+$all = @(Get-Content C:\p2p-punch\logs\punch.log); $base = 31
+$obs = $all[$base..($all.Count-1)]
+@($obs | Where-Object { $_ -match '\[Punch\] connect session=' }).Count
+@($obs | Where-Object { $_ -match 'connect rejected \(source mismatch\)' }).Count
+@($obs | Where-Object { $_ -match 'heartbeat source mismatch rejected' }).Count
+```
+
+验证结果：
+
+| 验证项 | 结果 |
+|---|---|
+| 异源 heartbeat（无/错 `device_secret`） | `heartbeat_ack.need_register:true`；端点未更新（后续 incoming 仍到原注册端口） |
+| 异源 connect（无凭证） | `{"type":"error","code":"SOURCE_MISMATCH","error":"本机未注册或已离线，请先 register"}`；目标未收到 incoming |
+| 异源 heartbeat 携带正确 `device_secret` | 允许并更新端点（`need_register` 不出现） |
+| 异源 connect 携带正确 `device_secret` | 允许并更新端点，`punch`/`incoming` 正常送达 |
+| 正常注册/心跳/连接 | legacy 与新↔新 E2E（签名验签）均正常 |
+| 旧客户端 NAT 端口变化模拟 | 新源端口首次 connect 得 `SOURCE_MISMATCH` → 心跳得 `need_register:true` → 自动重新 `register` → 重试 connect 成功；心跳优先路径亦成功 |
+| 验证套件客户端侧统计 | `sourceMismatch=2 needRegister=4 connectOk=8 registerFail=0`（均符合预期） |
+
+### 6.3 15 分钟观察日志统计
+
+- 观察窗口：2026-12-26 17:38:41 ～ 17:54:11（905s，90 tick），由临时脚本在 `8.163.29.60` 持续产生正常心跳/连接/E2E 连接/模拟 NAT 端口变化/异源心跳样本（脚本已删除）。
+- 客户端侧汇总：`hbOk=271 hbFail=0 connectOk=37 connectFail=0 e2eOk=15 e2eFail=0 peerAuthFail=0 registerOk=7 registerFail=0 sourceMismatchExpected=7 needRegisterExpected=12 timeout=0 unexpected=0`
+- Punch `logs\punch.log` 统计（基线 31 行 @17:38:41 → 120 行 @17:54:22，观察段 89 行）：
+
+| 指标 | 次数 | 说明 |
+|---|---:|---|
+| `connect session=` 成功 | 52 | 30 次正常 A→C + 15 次 E2E A→B + 7 次 NAT 恢复重试 |
+| `connect rejected (source mismatch)` | 7 | 全部为模拟旧客户端 NAT 变化后的首次 connect（预期） |
+| `heartbeat source mismatch rejected` | 12 | 7 次 NAT 变化心跳 + 5 次异源心跳（均返回 need_register，预期） |
+| `connect denied` | 0 | 无票据/授权类失败 |
+| `connect rate limited` | 0 | 未触发限速 |
+| `register rejected/rate limited` | 0 | 未触发版本/限速拒绝 |
+| handler/socket error | 0 | 无内部错误 |
+| `offline (timeout)` | 3 | 观察结束后测试设备停止心跳导致的正常离线 |
+| `online devices:` | 15 | 每分钟在线状态日志 |
+| 连接日志中出现的设备 | 3 台测试设备 | 无真实客户端异常样本 |
+
+- 同期 `punch-watchdog -CheckOnly` 均为 `udp3478=True nodeProcs=1 task=Running`；`frpmgr` PID 7832/9480 未变，Auth/Relay 未重启；`frp-watchdog -CheckOnly` 正常。
+
+### 6.4 立即关闭/回滚步骤
+
+```powershell
+# 方式 A：仅关闭开关（保留日志重定向）
+$bat = 'C:\p2p-punch\start-punch.bat'
+(Get-Content $bat) -replace 'set P2P_PUNCH_BIND_SOURCE=1', 'set P2P_PUNCH_BIND_SOURCE=0' | Set-Content $bat -Encoding ASCII
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+  Where-Object { $_.CommandLine -like '*punch-server.js*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep -Seconds 2
+Start-ScheduledTask -TaskName 'P2P-PunchServer'
+Start-Sleep -Seconds 3
+powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\p2p-punch\watchdog\punch-watchdog.ps1' -CheckOnly
+
+# 方式 B：恢复启用前备份（同时移除来源绑定与日志重定向）
+Copy-Item 'C:\p2p-punch\backup\start-punch.bat.20261226-173551.bak' 'C:\p2p-punch\start-punch.bat' -Force
+# 然后重复上面的杀进程 + Start-ScheduledTask + watchdog 验证
+```
+
+关闭后验证：`udp3478=True nodeProcs=1 task=Running`；正常 register/heartbeat/connect 可用；异源 heartbeat 恢复旧行为（更新端点），`SOURCE_MISMATCH` 不再出现。未改代码与数据，无需回滚 `punch-server.js`。
+
+### 6.5 剩余风险
+
+- 旧客户端 NAT 端口变化后若立即 connect，首次会收到 `SOURCE_MISMATCH`（错误文本为通用的“本机未注册或已离线，请先 register”），需等下一次 10 秒心跳自动重注册或用户重试；观察中 7 次模拟均恢复成功。
+- 当前客户端未在 `heartbeat/connect` 携带可选 `device_secret`，异源更新只能走 `need_register → register` 路径；后续客户端可增加可选凭证以立即更新。
+- `logs\punch.log` 无内置轮转/时间戳，观察统计基于行号基线；需按需归档清理，长期建议改代码加入轮转与时间戳。
+- `register` 成功/普通凭证失败未逐条记日志（仅限速/版本拒绝有日志）；`PEER_AUTH_FAILED` 属客户端侧错误，服务端日志不可统计（本次通过独立验签统计为 0）；真实客户端仍建议观察客户端日志。
+- 观察窗口内仅测试设备流量（同一公网出口不同端口模拟 NAT 变化），无真实多 NAT 用户样本；若后续真实用户 NAT 重绑定频繁，应关注 `SOURCE_MISMATCH`/`need_register` 日志量并按 6.4 立即关闭。
