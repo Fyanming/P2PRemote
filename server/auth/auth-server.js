@@ -6,6 +6,7 @@ const http = require('http');
 const https = require('https');
 const net = require('net');
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 
@@ -53,10 +54,17 @@ db.tokens = db.tokens || {};
 db.devices = db.devices || {};
 db.connectTickets = db.connectTickets || {}; // sha256(ticket)->{device_id,requester_device_id,created,expires}
 
+// 异步原子写盘（串行队列）：避免 writeFileSync/renameSync 阻塞事件循环；每次调用快照按调用顺序落盘
+let saveChain = Promise.resolve();
 function saveDb() {
-  const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db));
-  fs.renameSync(tmp, DATA_FILE);
+  const payload = JSON.stringify(db);
+  const task = saveChain.then(async () => {
+    const tmp = DATA_FILE + '.tmp';
+    await fsp.writeFile(tmp, payload);
+    await fsp.rename(tmp, DATA_FILE);
+  });
+  saveChain = task.catch(() => {});
+  return task;
 }
 
 // ---------- 内存安全状态（限速/失败锁定；重启后重置，票据仍持久化） ----------
@@ -66,8 +74,14 @@ const identityRate = new Map();     // source -> [ts]
 const socketDeadlines = new Map();  // socket -> { headersAt, requestAt }（手工分流下自行执行 HTTP 读超时）
 
 // ---------- 工具 ----------
+// 异步 scrypt（libuv 线程池，默认参数与 scryptSync 一致，哈希兼容）：不阻塞事件循环
 function scryptHash(password, salt) {
-  return crypto.scryptSync(password, salt, 32).toString('hex');
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(String(password), String(salt), 32, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey.toString('hex'));
+    });
+  });
 }
 
 function sha256Hex(text) {
@@ -175,12 +189,21 @@ function clientSource(req) {
 }
 
 // ---------- 审计（只记录事件与元数据，绝不记录密码/票据/公钥明文） ----------
+// 异步串行追加：避免 appendFileSync 阻塞事件循环；失败不抛异常（沿用原静默容错）
+let auditDirReady = false;
+let auditChain = Promise.resolve();
 function audit(event, fields) {
-  try {
-    fs.mkdirSync(path.dirname(AUDIT_FILE), { recursive: true });
-    const rec = Object.assign({ time: new Date().toISOString(), event }, fields || {});
-    fs.appendFileSync(AUDIT_FILE, JSON.stringify(rec) + '\n');
-  } catch (e) {}
+  const rec = Object.assign({ time: new Date().toISOString(), event }, fields || {});
+  const line = JSON.stringify(rec) + '\n';
+  const task = auditChain.then(async () => {
+    if (!auditDirReady) {
+      await fsp.mkdir(path.dirname(AUDIT_FILE), { recursive: true });
+      auditDirReady = true;
+    }
+    await fsp.appendFile(AUDIT_FILE, line);
+  }).catch(() => {});
+  auditChain = task;
+  return task;
 }
 
 // ---------- 限速与失败锁定 ----------
@@ -279,13 +302,13 @@ setInterval(() => {
   for (const [tk, t] of Object.entries(db.tokens)) {
     if (now > t.expire) { delete db.tokens[tk]; changed = true; }
   }
-  if (changed) saveDb();
+  if (changed) saveDb().catch(() => {});
 }, 3600 * 1000);
 
 // 定期清理过期票据与内存状态
 setInterval(() => {
   const now = Date.now();
-  if (pruneTickets(now)) saveDb();
+  if (pruneTickets(now)) saveDb().catch(() => {});
   for (const [source, arr] of authorizeRate) {
     const kept = arr.filter(t => t > now - AUTHORIZE_RATE_WINDOW_MS);
     if (kept.length) authorizeRate.set(source, kept); else authorizeRate.delete(source);
@@ -338,7 +361,7 @@ async function handleRequest(req, res) {
     // 硬性最低版本门控（P2P_MIN_CLIENT_VERSION 为空时禁用）
     if (MIN_CLIENT_VERSION && pathname.startsWith('/api/') && !isMinVersionExempt(req.method, pathname)) {
       if (versionBelow(clientVersion, MIN_CLIENT_VERSION)) {
-        audit('client_version_rejected', {
+        await audit('client_version_rejected', {
           source, path: pathname, client_version: clientVersion, reason: 'min_client_version'
         });
         return json(res, 426, {
@@ -372,8 +395,8 @@ async function handleRequest(req, res) {
       if (pwd.length < 6) return json(res, 400, { ok: false, error: '密码至少 6 位' });
       if (db.users[name]) return json(res, 409, { ok: false, error: '用户已存在' });
       const salt = crypto.randomBytes(16).toString('hex');
-      db.users[name] = { salt, hash: scryptHash(pwd, salt), created: Date.now() };
-      saveDb();
+      db.users[name] = { salt, hash: await scryptHash(pwd, salt), created: Date.now() };
+      await saveDb();
       return json(res, 200, { ok: true });
     }
 
@@ -384,11 +407,11 @@ async function handleRequest(req, res) {
         return json(res, 400, { ok: false, error: '需要 username 和 password' });
       const u = db.users[String(body.username)];
       if (!u) return json(res, 401, { ok: false, error: '用户名或密码错误' });
-      const hash = scryptHash(String(body.password), u.salt);
+      const hash = await scryptHash(String(body.password), u.salt);
       if (hash !== u.hash) return json(res, 401, { ok: false, error: '用户名或密码错误' });
       const token = crypto.randomBytes(24).toString('hex');
       db.tokens[token] = { user: String(body.username), expire: Date.now() + TOKEN_TTL_MS };
-      saveDb();
+      await saveDb();
       // 顺便返回该用户名下已有的设备列表
       const devices = Object.entries(db.devices)
         .filter(([, d]) => d.owner === String(body.username))
@@ -407,7 +430,7 @@ async function handleRequest(req, res) {
       while (db.devices[deviceId]);
       const deviceSecret = crypto.randomBytes(24).toString('hex');
       db.devices[deviceId] = { secret: deviceSecret, owner: user, created: Date.now() };
-      saveDb();
+      await saveDb();
       return json(res, 200, { ok: true, device_id: deviceId, device_secret: deviceSecret });
     }
 
@@ -450,7 +473,7 @@ async function handleRequest(req, res) {
       if (!isValidIdentityPub(body.identity_pub))
         return json(res, 400, { ok: false, error: 'identity_pub 必须为 32 字节 Ed25519 公钥' });
       if (versionBelow(clientVersion, E2E_MIN_CLIENT_VERSION)) {
-        audit('client_version_rejected', {
+        await audit('client_version_rejected', {
           source, path: pathname, client_version: clientVersion, reason: 'e2e_min_client_version'
         });
         return json(res, 426, {
@@ -472,9 +495,9 @@ async function handleRequest(req, res) {
       if (!hadPub || updated) {
         d.identity_pub = body.identity_pub;
         d.identity_updated = now;
-        saveDb();
+        await saveDb();
       }
-      audit('device_identity_set', {
+      await audit('device_identity_set', {
         device_id: deviceId, owner: d.owner, updated, source
       });
       return json(res, 200, {
@@ -513,12 +536,12 @@ async function handleRequest(req, res) {
         return json(res, 401, { ok: false, error: '设备凭证无效' });
       const salt = crypto.randomBytes(16).toString('hex');
       const hadPassword = !!(d.password && d.password.hash);
-      d.password = { salt, hash: scryptHash(body.password, salt), updated: Date.now() };
+      d.password = { salt, hash: await scryptHash(body.password, salt), updated: Date.now() };
       pruneTickets(Date.now());
       revokeTicketsForDevice(deviceId);
-      saveDb();
+      await saveDb();
       clearPasswordFailures(deviceId);
-      audit('device_password_set', {
+      await audit('device_password_set', {
         device_id: deviceId, owner: d.owner, updated: hadPassword, source
       });
       return json(res, 200, { ok: true, device_id: deviceId, updated: hadPassword });
@@ -529,7 +552,7 @@ async function handleRequest(req, res) {
       const now = Date.now();
       const rate = checkAuthorizeRate(source, now);
       if (!rate.ok) {
-        audit('authorize_fail', { device_id: null, source, reason: 'rate_limited' });
+        await audit('authorize_fail', { device_id: null, source, reason: 'rate_limited' });
         return json(res, 429, { ok: false, error: '请求过于频繁，请稍后再试', retry_after: rate.retryAfter }, { 'Retry-After': String(rate.retryAfter) });
       }
       const body = await readBody(req);
@@ -544,17 +567,17 @@ async function handleRequest(req, res) {
       }
       const lockSec = getDeviceLock(deviceId, now);
       if (lockSec > 0) {
-        audit('authorize_fail', { device_id: deviceId, requester_device_id: requesterId, source, reason: 'locked' });
+        await audit('authorize_fail', { device_id: deviceId, requester_device_id: requesterId, source, reason: 'locked' });
         return json(res, 429, { ok: false, error: '尝试过于频繁，请稍后再试', retry_after: lockSec }, { 'Retry-After': String(lockSec) });
       }
       const d = db.devices[deviceId];
       // 设备不存在或未设置密码时也执行一次 scrypt，降低时序侧信道差异
       const salt = (d && d.password && d.password.salt) ? d.password.salt : DUMMY_SALT;
-      const calc = scryptHash(body.password, salt);
+      const calc = await scryptHash(body.password, salt);
       const ok = !!(d && d.password && d.password.hash && safeEqualHex(calc, d.password.hash));
       if (!ok) {
         const fr = recordPasswordFailure(deviceId, now);
-        audit('authorize_fail', {
+        await audit('authorize_fail', {
           device_id: deviceId, requester_device_id: requesterId, source,
           reason: !d ? 'unknown_device' : !d.password ? 'no_password' : 'bad_password',
           failures: fr.failures, locked: fr.locked
@@ -574,8 +597,8 @@ async function handleRequest(req, res) {
         created: now,
         expires
       };
-      saveDb();
-      audit('authorize_ok', { device_id: deviceId, requester_device_id: requesterId, source });
+      await saveDb();
+      await audit('authorize_ok', { device_id: deviceId, requester_device_id: requesterId, source });
       return json(res, 200, {
         ok: true,
         ticket,
@@ -593,27 +616,27 @@ async function handleRequest(req, res) {
       const key = sha256Hex(body.ticket);
       const rec = db.connectTickets[key];
       if (!rec) {
-        audit('ticket_verify_fail', { device_id: String(body.device_id), reason: 'not_found' });
+        await audit('ticket_verify_fail', { device_id: String(body.device_id), reason: 'not_found' });
         return json(res, 200, { ok: false, error: '票据无效或已过期' });
       }
       if (now > rec.expires) {
         delete db.connectTickets[key];
-        saveDb();
-        audit('ticket_verify_fail', { device_id: String(body.device_id), reason: 'expired' });
+        await saveDb();
+        await audit('ticket_verify_fail', { device_id: String(body.device_id), reason: 'expired' });
         return json(res, 200, { ok: false, error: '票据无效或已过期' });
       }
       if (String(body.device_id) !== rec.device_id) {
-        audit('ticket_verify_fail', { device_id: String(body.device_id), reason: 'target_mismatch' });
+        await audit('ticket_verify_fail', { device_id: String(body.device_id), reason: 'target_mismatch' });
         return json(res, 200, { ok: false, error: '票据与目标设备不匹配' });
       }
       const requesterId = body.requester_device_id ? String(body.requester_device_id) : null;
       if (rec.requester_device_id && rec.requester_device_id !== requesterId) {
-        audit('ticket_verify_fail', { device_id: rec.device_id, requester_device_id: requesterId, reason: 'requester_mismatch' });
+        await audit('ticket_verify_fail', { device_id: rec.device_id, requester_device_id: requesterId, reason: 'requester_mismatch' });
         return json(res, 200, { ok: false, error: '票据与发起设备不匹配' });
       }
       delete db.connectTickets[key];
-      saveDb();
-      audit('ticket_verify_ok', { device_id: rec.device_id, requester_device_id: rec.requester_device_id || requesterId });
+      await saveDb();
+      await audit('ticket_verify_ok', { device_id: rec.device_id, requester_device_id: rec.requester_device_id || requesterId });
       return json(res, 200, { ok: true, device_id: rec.device_id, requester_device_id: rec.requester_device_id || requesterId });
     }
 

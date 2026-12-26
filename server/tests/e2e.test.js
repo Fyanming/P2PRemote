@@ -1527,3 +1527,46 @@ test('DEF-23: Punch RELAY_PUBLIC_HOST 非 IP 启动告警', async () => {
     await punch.stop();
   }
 });
+
+test('事件循环：并发 scrypt 不阻塞 /api/meta（异步 scrypt）', async () => {
+  const auth = await startAuth();
+  try {
+    await createDevice(auth.port, 'block_user');
+    // 30 个并发错误密码登录，每个触发一次 scrypt（同步实现会串行阻塞事件循环）
+    const burst = 30;
+    const logins = [];
+    for (let i = 0; i < burst; i++) {
+      logins.push(api(auth.port, 'POST', '/api/login', {
+        username: 'block_user', password: 'wrong-password'
+      }, { version: '0.3.0' }));
+    }
+    await sleep(10);
+    const t0 = Date.now();
+    const meta = await api(auth.port, 'GET', '/api/meta');
+    const latency = Date.now() - t0;
+    assert.equal(meta.status, 200);
+    const results = await Promise.all(logins);
+    for (const r of results) assert.equal(r.status, 401);
+    assert.ok(latency < 500, 'meta latency under concurrent scrypt too high: ' + latency + 'ms');
+  } finally {
+    await auth.stop();
+  }
+});
+
+test('Auth: 并发注册写入持久化（异步 saveDb 队列）', async () => {
+  const tmp = makeTmp();
+  const auth = await startAuth({ tmp });
+  try {
+    const names = [];
+    for (let i = 0; i < 8; i++) names.push('concur_' + i);
+    const results = await Promise.all(names.map(n =>
+      newApi(auth.port, 'POST', '/api/register', { username: n, password: 'passw0rd!' })
+    ));
+    for (const r of results) assert.equal(r.status, 200);
+    // 响应返回时对应快照应已落盘
+    const db = JSON.parse(fs.readFileSync(auth.dataPath, 'utf8'));
+    for (const n of names) assert.ok(db.users[n], 'user not persisted: ' + n);
+  } finally {
+    await auth.stop();
+  }
+});
