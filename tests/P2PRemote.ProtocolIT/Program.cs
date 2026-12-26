@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using P2PRemote.Crypto;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
+using P2PRemote.Session.Lan;
 using P2PRemote.Session.Punch;
 using P2PRemote.Session.Relay;
 using P2PRemote.Transport;
@@ -82,6 +83,16 @@ internal static class Program
 
               ProtocolIT guest --punch host:port --relay host:port --device-id ID --device-secret SECRET --target TARGET [--auth host:port] [--password PW] [--relay-only] [--timeout 40] [--punch-pubkey KEY] [--punch-key-id ID]
                   发起方：注册打洞 → connect（给定 --password 时先 authorize 取票并携带 ticket）→ punch → 打洞探测/中继回退 → PPE1 → ARQ 收发校验。
+
+              LAN 直连选项（host/guest 通用，单 socket UDP 47820 广播+组播 TTL=1）：
+                --lan                    启用 LAN Direct（优先于 WAN/中继）
+                --lan-bind IP            绑定地址（默认 0.0.0.0；单机双进程可用 127.0.0.1 / 127.0.0.2）
+                --lan-port N             端口（默认 47820）
+                --lan-policy P           host 准入策略 off|same_account_only|same_account_and_device_code
+                --lan-peer ip:port       额外单播发现目标（单机回环测试用）
+                --lan-trust file         TOFU 公钥固定文件
+                --lan-identity file      Ed25519 种子持久化文件（默认临时）
+                --token T                guest 同账号 token（未给 --password 时使用）
             """);
     }
 
@@ -815,13 +826,56 @@ internal static class Program
         string deviceSecret = o.Require("device-secret");
         string? target = initiator ? o.Require("target") : null;
         string? connectionPassword = o.TryGet("password", out string? pw) && !string.IsNullOrEmpty(pw) ? pw : null;
+        string? accountToken = o.TryGet("token", out string? tk) && !string.IsNullOrEmpty(tk) ? tk : null;
         bool relayOnly = o.Has("relay-only");
+        bool useLan = o.Has("lan");
         int timeoutSeconds = o.GetInt("timeout", 45);
         string path = relayOnly ? "relay" : "unknown";
+        bool readyPrinted = false;
+
+        LanDirectOptions? lanOptions = null;
+        if (useLan)
+        {
+            string lanBind = o.TryGet("lan-bind", out string? bind) && !string.IsNullOrEmpty(bind) ? bind : "0.0.0.0";
+            int lanPort = o.GetInt("lan-port", LanConstants.DefaultPort);
+            string policyText = o.TryGet("lan-policy", out string? policyArg) && !string.IsNullOrEmpty(policyArg)
+                ? policyArg
+                : "same_account_and_device_code";
+            string trustPath = o.TryGet("lan-trust", out string? trustArg) && !string.IsNullOrEmpty(trustArg)
+                ? trustArg
+                : Path.Combine(Path.GetTempPath(), $"p2p-protocolit-trust-{deviceId}.json");
+            string identityPath = o.TryGet("lan-identity", out string? idArg) && !string.IsNullOrEmpty(idArg)
+                ? idArg
+                : Path.Combine(Path.GetTempPath(), $"p2p-protocolit-identity-{deviceId}.json");
+            var extraEndpoints = new List<IPEndPoint>();
+            if (o.TryGet("lan-peer", out string? peerText) && !string.IsNullOrEmpty(peerText))
+            {
+                extraEndpoints.Add(ParseEndPoint(peerText));
+            }
+            LanIdentity identity = LanIdentity.LoadOrCreate(identityPath, deviceId);
+            lanOptions = new LanDirectOptions
+            {
+                Enabled = true,
+                BindAddress = IPAddress.Parse(lanBind),
+                Port = lanPort,
+                AdmissionPolicy = LanAdmissionPolicyNames.Parse(policyText),
+                Identity = identity,
+                TrustStore = new LanTrustStore(trustPath),
+                Cache = new LanPeerCache(),
+                Verifier = initiator ? null : new AuthLanAdmissionVerifier(endpoints, deviceId, hostUsername: null, hostDeviceSecret: deviceSecret),
+                AccountToken = accountToken,
+                ExtraDiscoveryEndpoints = extraEndpoints,
+                IncludeLoopbackInterfaces = true,
+            };
+        }
 
         var log = new Action<string>(msg =>
         {
-            if (msg.Contains("打洞成功"))
+            if (msg.Contains("LAN 直连成功"))
+            {
+                path = "lan";
+            }
+            else if (msg.Contains("打洞成功"))
             {
                 path = "direct";
             }
@@ -831,8 +885,9 @@ internal static class Program
             }
             Console.WriteLine("LOG " + msg);
             Console.Out.Flush();
-            if (msg.Contains("打洞注册成功"))
+            if (!readyPrinted && (msg.Contains("打洞注册成功") || (useLan && msg.Contains("统一 UDP socket 已绑定"))))
             {
+                readyPrinted = true;
                 Console.WriteLine($"{role}_READY");
                 Console.Out.Flush();
             }
@@ -859,7 +914,7 @@ internal static class Program
             }
             else
             {
-                var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, identity);
+                var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, identity, lanOptions);
                 connection = initiator
                     ? (connectionPassword is null
                         ? await negotiator.ConnectAsync(deviceId, deviceSecret, target!, cts.Token)

@@ -6,6 +6,7 @@
 > **客户端 mux 信道表（已冻结，D4/D12）**：`0 控制 / 1 视频 / 2 输入 / 3 剪贴板 / 4 Terminal-AgentExec / 5 文件传输 / 6 音频 / 7 端口映射`。
 > 远程终端与 Agent 操作共用信道 4（`src/P2PRemote.Session/Channel4/`）；控制信道 0 不承载 Agent 消息。
 > 本文档仅描述当前服务端已上线协议；Agent 操作 / PPE1 E2E 的服务端扩展契约为 `AGENT_OPERATION_ARCH.md` §9（本仓库服务端代码尚未实施，客户端按契约先行，先以 mock/契约测试验证）。
+> 客户端 ARQ mux 信道分配（3 剪贴板 / 4 终端 / 5 文件传输 / 6 音频保留 / 7 端口映射）与三个功能信道的应用层协议见仓库根 [PROTOCOL.md](../PROTOCOL.md)。
 
 ## 1. 拓扑与端口
 

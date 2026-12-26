@@ -1,0 +1,152 @@
+/* ==========================================================================
+   P2PRemote · Design Tokens v1.0
+   参照基准：网易 UU 远程（冷调浅灰蓝底 / 黑胶囊状态 / 壁纸大卡 / 蓝色聚焦）
+   所有页面只消费变量，不直接写色值。
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* ---------- 品牌蓝 ---------- */
+  --brand-700: #0b55cc;
+  --brand-600: #2c6bf2;
+  --brand-500: #3a7bfc;   /* 主聚焦色：选中态、链接、开关、进度 */
+  --brand-400: #5d93ff;
+  --brand-300: #7ba7ff;
+  --brand-200: #b9d2ff;
+  --brand-100: #dce9ff;
+  --brand-50: #edf4ff;
+
+  /* ---------- 墨色与文本 ---------- */
+  --ink-950: #0d1014;
+  --ink-900: #18181a;     /* 标题、在线胶囊底 */
+  --ink-800: #242424;     /* 正文、主按钮底（UU 官网同款墨黑） */
+  --ink-700: #363b42;
+  --text-2: #5a6672;
+  --text-3: #6e7a86;
+  --text-4: #9aa5af;
+
+  /* ---------- 中性面 ---------- */
+  --canvas: #e8edf2;      /* 窗外预览舞台 */
+  --bg-window: #f0f5f8;   /* 侧栏 / 顶栏（取自 UU 远程） */
+  --bg-panel: #f8fbfd;    /* 内容面板 */
+  --bg-card: #ffffff;
+  --bg-subtle: #f3f7fa;
+  --bg-hover: #e9eff4;
+  --bg-active: #e3e9ee;
+  --bg-pressed: #dce4ea;
+  --line: #e4ebf0;
+  --line-2: #d8e0e7;
+  --line-3: #c8d2dc;
+
+  /* ---------- 语义色 ---------- */
+  --online: #2ed63b;      /* 在线绿（取自 UU 远程状态点） */
+  --online-600: #18b92a;
+  --online-soft: #e8faeb;
+  --warn: #ffb200;
+  --warn-600: #d99400;
+  --warn-soft: #fff6de;
+  --danger: #e5484d;
+  --danger-600: #cc3b40;
+  --danger-soft: #fdecec;
+  --violet: #7b5cff;
+
+  /* ---------- 壁纸遮罩 ---------- */
+  --scrim-card: linear-gradient(180deg, rgba(9, 15, 26, .42) 0%, rgba(9, 15, 26, .04) 34%, rgba(9, 15, 26, .04) 56%, rgba(9, 15, 26, .68) 100%);
+  --scrim-hero: linear-gradient(180deg, rgba(9, 15, 26, .28) 0%, rgba(9, 15, 26, 0) 30%, rgba(9, 15, 26, 0) 62%, rgba(9, 15, 26, .42) 100%);
+  --glass-dark: rgba(15, 23, 36, .40);
+  --glass-dark-strong: rgba(15, 23, 36, .58);
+  --glass-light: rgba(255, 255, 255, .82);
+
+  /* ---------- 字体 ---------- */
+  --font-sans: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+
+  --fs-display: 34px;
+  --fs-h1: 25px;
+  --fs-h2: 19px;
+  --fs-h3: 15px;
+  --fs-body: 14px;
+  --fs-sm: 13px;
+  --fs-xs: 12px;
+  --fs-2xs: 11px;
+
+  --lh-tight: 1.25;
+  --lh-base: 1.55;
+
+  /* ---------- 圆角 ---------- */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 10px;
+  --r-lg: 12px;
+  --r-xl: 14px;
+  --r-2xl: 16px;
+  --r-window: 18px;
+  --r-pill: 999px;
+
+  /* ---------- 阴影 ---------- */
+  --shadow-window: 0 28px 72px rgba(16, 38, 64, .18), 0 4px 14px rgba(16, 38, 64, .06);
+  --shadow-card: 0 1px 2px rgba(20, 41, 68, .04), 0 6px 18px rgba(20, 41, 68, .05);
+  --shadow-card-hover: 0 18px 38px rgba(16, 38, 64, .20), 0 4px 10px rgba(16, 38, 64, .08);
+  --shadow-pop: 0 16px 44px rgba(13, 26, 46, .16), 0 2px 8px rgba(13, 26, 46, .06), 0 0 0 1px rgba(13, 26, 46, .04);
+  --shadow-cta: 0 12px 30px rgba(6, 14, 28, .24);
+  --shadow-brand: 0 8px 22px rgba(58, 123, 252, .28);
+  --shadow-ink: 0 10px 24px rgba(20, 20, 22, .22);
+  --ring: 0 0 0 3px rgba(58, 123, 252, .28);
+
+  /* ---------- 间距（4pt 栅格） ---------- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-7: 28px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+  --sp-14: 56px;
+  --sp-16: 64px;
+
+  /* 布局尺寸 */
+  --sidebar-w: 232px;
+  --titlebar-h: 56px;
+  --content-pad-x: 28px;
+  --content-pad-y: 20px;
+  --hero-h: 302px;
+  --strip-h: 56px;
+
+  /* ---------- 动效 ---------- */
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --ease-std: cubic-bezier(.2, .8, .2, 1);
+  --ease-in: cubic-bezier(.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --dur-press: 90ms;
+  --dur-fast: 160ms;
+  --dur-base: 200ms;
+  --dur-panel: 240ms;
+  --dur-slow: 360ms;
+  --dur-wallpaper: 700ms;
+
+  /* ---------- 层级 ---------- */
+  --z-strip: 10;
+  --z-titlebar: 20;
+  --z-topbar: 40;
+  --z-panel: 50;
+  --z-dropdown: 80;
+  --z-drawer: 90;
+  --z-modal: 100;
+  --z-toast: 120;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-press: 1ms;
+    --dur-fast: 1ms;
+    --dur-base: 1ms;
+    --dur-panel: 1ms;
+    --dur-slow: 1ms;
+    --dur-wallpaper: 1ms;
+  }
+}
