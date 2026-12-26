@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>P2PRemote.App</RootNamespace>
+    <AssemblyName>P2PRemote.App</AssemblyName>
+    <Version>0.2.0</Version>
+    <Product>P2PRemote</Product>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>AnyCPU;x64</Platforms>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />
+    <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
+    <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
+    <ProjectReference Include="..\P2PRemote.Media.Windows\P2PRemote.Media.Windows.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\Wallpapers\*.jpg" />
+  </ItemGroup>
+</Project>

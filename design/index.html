@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>P2PRemote · 视觉规范与高保真稿</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%233A7BFC'/%3E%3Cpath d='M16 6l9 5-7 4-2-9zm1 10l8-4-4 8-8 6 4-10z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/css/tokens.css">
+  <link rel="stylesheet" href="assets/css/app.css">
+  <link rel="stylesheet" href="assets/css/doc.css">
+</head>
+<body class="page-doc page-index" data-page="index">
+
+  <!-- 顶部导航 -->
+  <header class="doc-topbar">
+    <div class="doc-topbar__inner">
+      <a class="brand" href="index.html">
+        <svg class="brand__mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="bmA" x1="6" y1="2" x2="28" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8FD9FF"/><stop offset="1" stop-color="#3A7BFC"/></linearGradient>
+            <linearGradient id="bmB" x1="10" y1="16" x2="26" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#3A7BFC"/><stop offset="1" stop-color="#1451D8"/></linearGradient>
+          </defs>
+          <path d="M16.8 2.4 29.2 9.1 18.4 14.3 16.8 2.4Z" fill="url(#bmA)"/>
+          <path d="M16.8 2.4 18.4 14.3 7.2 20.6 16.8 2.4Z" fill="#6AA5FF"/>
+          <path d="M18.4 14.3 29.2 9.1 22.3 20.4 10.2 29.6 18.4 14.3Z" fill="url(#bmB)"/>
+        </svg>
+        <span class="brand__name">P2PRemote</span>
+        <span class="brand__tag">Design</span>
+      </a>
+      <nav class="doc-nav" aria-label="页面导航">
+        <a class="is-active" href="index.html">交付首页</a>
+        <a href="design-system.html">设计规范</a>
+        <a href="login.html">登录页</a>
+        <a href="devices.html">设备列表</a>
+        <a href="remote.html">远控窗口</a>
+        <a href="settings.html">设置页</a>
+        <span class="doc-nav__sep" aria-hidden="true"></span>
+        <a href="DESIGN_SPEC.md">交付文档</a>
+      </nav>
+    </div>
+  </header>
+
+  <!-- Cover -->
+  <section class="cover-hero">
+    <div class="cover-hero__inner">
+      <div>
+        <span class="doc-kicker">Client UI Delivery · v1.0</span>
+        <h1>P2PRemote 客户端<br><span>视觉规范与高保真稿</span></h1>
+        <p class="cover-hero__lead">以网易 UU 远程桌面端为视觉参照：冷调浅灰蓝底、墨黑主行动、壁纸即设备卡片、克制的跟手动效。覆盖登录、设备列表、远控工具栏与设置四个核心界面，并给到可直接落地的 Token、状态机与壁纸规则。</p>
+        <div class="cover-hero__meta">
+          <span>v1.0</span>
+          <span>2026-12-25</span>
+          <span>桌面端 · 1440 × 900</span>
+          <span>.NET 10 自包含部署</span>
+          <span>参照：网易 UU 远程</span>
+        </div>
+        <div class="cover-actions">
+          <a class="btn btn--ink btn--lg" href="devices.html">
+            从设备列表开始体验
+            <svg class="btn__arrow" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </a>
+          <a class="btn btn--secondary btn--lg" href="design-system.html">查看设计规范</a>
+        </div>
+        <div class="cover-stats">
+          <div class="cover-stat"><strong>06</strong><span>页面与交付文件</span></div>
+          <div class="cover-stat"><strong>04</strong><span>可交互高保真界面</span></div>
+          <div class="cover-stat"><strong>63</strong><span>项原型交互用例通过</span></div>
+          <div class="cover-stat"><strong>100%</strong><span>Token 化样式</span></div>
+        </div>
+      </div>
+
+      <div class="cover-art" aria-hidden="true">
+        <div class="hero-art-card hero-art-card--back">
+          <img src="assets/img/wallpaper-company.jpg" alt="">
+        </div>
+        <div class="hero-art-card">
+          <img src="assets/img/wallpaper-home.jpg" alt="">
+          <span class="glass-chip" style="position:absolute;z-index:2;right:14px;top:14px"><span class="dot"></span>在线</span>
+          <span class="hero-art-card__cta">进入桌面
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </span>
+          <span class="hero-art-card__name">家里电脑 · 2560 × 1600</span>
+        </div>
+        <div class="hero-art-chip">
+          <div class="hero-art-chip__swatches">
+            <i style="background:#F0F5F8"></i><i style="background:#3A7BFC"></i><i style="background:#242424"></i><i style="background:#2ED63B"></i>
+          </div>
+          <div class="hero-art-chip__text">卡片背景 = 被控端壁纸<span>1600×900 JPEG q80 · cover 50% 45%</span></div>
+        </div>
+        <div class="hero-art-float">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg>
+          控制中心 302px · 子菜单 312px
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 高保真稿预览 -->
+  <section class="cover-section" id="screens">
+    <div class="cover-section__head">
+      <div>
+        <h2>高保真稿</h2>
+        <p>点击任意卡片直接进入可交互原型；推荐体验路线：登录 → 设备列表 → 进入桌面 → 控制中心 → 设置。</p>
+      </div>
+      <a class="cover-section__more" href="design-system.html">先看设计规范
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </a>
+    </div>
+
+    <div class="preview-grid">
+      <a class="preview-card-link preview-card-link--wide" href="devices.html">
+        <div class="preview-card-link__shot">
+          <span class="preview-card-link__num">01 · 核心页</span>
+          <img src="assets/img/preview-devices.jpg" alt="设备列表高保真稿预览">
+        </div>
+        <div class="preview-card-link__meta">
+          <div>
+            <div class="preview-card-link__title">设备列表 · 壁纸主卡与六个功能入口
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </div>
+            <div class="preview-card-link__desc">左栏设备随时切换；主卡背景即被控端桌面壁纸；「进入桌面」为玻璃 CTA；下方功能条覆盖 远程控制 / 远程观看 / 远程命令行 / 文件传输 / 虚拟屏 / 关闭被控显示器；离线设备去饱和并禁用远控。</div>
+          </div>
+          <span class="badge badge--brand preview-card-link__tag">壁纸卡片 · 在线/离线 · 设备码连接</span>
+        </div>
+      </a>
+
+      <a class="preview-card-link" href="login.html">
+        <div class="preview-card-link__shot">
+          <span class="preview-card-link__num">02 · 账号入口</span>
+          <img src="assets/img/preview-login.jpg" alt="登录页高保真稿预览" loading="lazy">
+        </div>
+        <div class="preview-card-link__meta">
+          <div>
+            <div class="preview-card-link__title">登录页 · 账号密码 + 设备码协助
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </div>
+            <div class="preview-card-link__desc">深蓝视觉 + 倾斜壁纸卡片；演示账号已预填，含校验、加载与 30 天免登录。</div>
+          </div>
+          <span class="badge badge--neutral preview-card-link__tag">登录</span>
+        </div>
+      </a>
+
+      <a class="preview-card-link" href="remote.html">
+        <div class="preview-card-link__shot">
+          <span class="preview-card-link__num">03 · 沉浸远控</span>
+          <img src="assets/img/preview-remote.jpg" alt="远控窗口工具栏高保真稿预览" loading="lazy">
+        </div>
+        <div class="preview-card-link__meta">
+          <div>
+            <div class="preview-card-link__title">远控窗口 · 工具栏与控制中心
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </div>
+            <div class="preview-card-link__desc">冰白玻璃顶栏 + 302px 控制中心 + 画质子菜单；分辨率、缩放、帧率、画质可直接切换。</div>
+          </div>
+          <span class="badge badge--neutral preview-card-link__tag">默认展开面板</span>
+        </div>
+      </a>
+
+      <a class="preview-card-link" href="settings.html">
+        <div class="preview-card-link__shot">
+          <span class="preview-card-link__num">04 · 显示与画质</span>
+          <img src="assets/img/preview-settings.jpg" alt="设置页高保真稿预览" loading="lazy">
+        </div>
+        <div class="preview-card-link__meta">
+          <div>
+            <div class="preview-card-link__title">设置页 · 分辨率 / 缩放实时预览
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </div>
+            <div class="preview-card-link__desc">左编辑右预览；4K 自动禁用 120fps；缩放本机即时生效；含远控与安全、快捷键、关于。</div>
+          </div>
+          <span class="badge badge--neutral preview-card-link__tag">4 个 Tab</span>
+        </div>
+      </a>
+
+      <a class="preview-card-link" href="design-system.html">
+        <div class="preview-card-link__shot">
+          <span class="preview-card-link__num">05 · 规范</span>
+          <img src="assets/img/preview-design-system.jpg" alt="设计规范页面预览" loading="lazy">
+        </div>
+        <div class="preview-card-link__meta">
+          <div>
+            <div class="preview-card-link__title">设计规范 · Token / 按钮 / 动效 / 壁纸
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </div>
+            <div class="preview-card-link__desc">完整色彩、字号、圆角阴影、间距栅格、按钮状态机、动效参数与壁纸 Do/Don't。</div>
+          </div>
+          <span class="badge badge--neutral preview-card-link__tag">10 个章节</span>
+        </div>
+      </a>
+    </div>
+  </section>
+
+  <!-- 交付与落地 -->
+  <section class="cover-section" id="deliver">
+    <div class="cover-section__head">
+      <div>
+        <h2>交付与落地</h2>
+        <p>全部产物在 <span class="code-inline">/workspace/p2premote-design/</span>；样式只消费 <span class="code-inline">tokens.css</span>。</p>
+      </div>
+      <a class="cover-section__more" href="DESIGN_SPEC.md">打开完整规范 (MD)
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </a>
+    </div>
+
+    <div class="cover-info-grid">
+      <div class="doc-card">
+        <div class="doc-card__title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+          交付文件
+          <span class="doc-card__hint">点击文件名打开</span>
+        </div>
+        <div class="file-list-doc">
+          <a class="file-row" href="design-system.html" style="text-decoration:none">
+            <span class="file-row__ico file-row__ico--html">DS</span>
+            <span><span class="file-row__name">design-system.html</span><span class="file-row__desc" style="display:block">可视化设计规范：色彩、字体、圆角阴影、间距栅格、按钮状态机、动效、壁纸规则与自检清单。</span></span>
+          </a>
+          <a class="file-row" href="DESIGN_SPEC.md" style="text-decoration:none">
+            <span class="file-row__ico file-row__ico--md">MD</span>
+            <span><span class="file-row__name">DESIGN_SPEC.md</span><span class="file-row__desc" style="display:block">完整规范文本：Token 表、组件与页面规则、壁纸采集/裁切/缓存/隐私、功能映射、落地建议与待确认项。</span></span>
+          </a>
+          <a class="file-row" href="devices.html" style="text-decoration:none">
+            <span class="file-row__ico file-row__ico--html">UI</span>
+            <span><span class="file-row__name">devices.html <span class="badge badge--brand" style="margin-left:4px">建议先看</span></span><span class="file-row__desc" style="display:block">设备列表：壁纸主卡、其他设备网格、在线/离线、六入口功能条、设备码弹窗、远程命令行、文件传输抽屉。</span></span>
+          </a>
+          <a class="file-row" href="login.html" style="text-decoration:none">
+            <span class="file-row__ico file-row__ico--html">UI</span>
+            <span><span class="file-row__name">login.html</span><span class="file-row__desc" style="display:block">登录页：深蓝视觉 + 壁纸卡片、账号密码校验、加载状态、30 天免登录、设备码协助入口。</span></span>
+          </a>
+          <a class="file-row" href="remote.html" style="text-decoration:none">
+            <span class="file-row__ico file-row__ico--html">UI</span>
+            <span><span class="file-row__name">remote.html</span><span class="file-row__desc" style="display:block">远控窗口：自动隐藏工具栏、控制中心与 7 个子菜单、画质联动、会话胶囊、网络胶囊、仅观看模式。</span></span>
+          </a>
+          <a class="file-row" href="settings.html" style="text-decoration:none">
+            <span class="file-row__ico file-row__ico--html">UI</span>
+            <span><span class="file-row__name">settings.html</span><span class="file-row__desc" style="display:block">设置页：显示与画质（实时预览）、远控与安全、快捷键、关于；4K/120 约束与临时密码刷新。</span></span>
+          </a>
+          <div class="file-row">
+            <span class="file-row__ico file-row__ico--css">CSS</span>
+            <span><span class="file-row__name">assets/css/tokens.css · app.css · doc.css</span><span class="file-row__desc" style="display:block">唯一 Token 源 + 共享组件/页面样式 + 规范页样式，可直接对照或迁移为 XAML 资源。</span></span>
+          </div>
+          <div class="file-row">
+            <span class="file-row__ico file-row__ico--js">JS</span>
+            <span><span class="file-row__name">assets/js/app.js</span><span class="file-row__desc" style="display:block">无依赖原生交互：设备切换、弹窗、终端、文件进度、设置联动、控制中心、自动隐藏。</span></span>
+          </div>
+          <div class="file-row">
+            <span class="file-row__ico file-row__ico--img">IMG</span>
+            <span><span class="file-row__name">assets/img/wallpaper-*.jpg</span><span class="file-row__desc" style="display:block">演示壁纸 1600×900（Unsplash，仅原型占位）；生产环境由被控端实时提供缩略图。</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="doc-card">
+        <div class="doc-card__title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.6c0 4.4 3.1 7.9 7.5 9.4 4.4-1.5 7.5-5 7.5-9.4V6L12 3Z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>
+          设计要点
+          <span class="doc-card__hint">评审时重点看这 4 件事</span>
+        </div>
+        <div class="highlight-list">
+          <div class="highlight"><span class="highlight__num">01</span><span><strong>配色与层级。</strong> 侧栏 <span class="code-inline">#F0F5F8</span>、内容 <span class="code-inline">#F8FBFD</span>、主按钮墨黑 <span class="code-inline">#242424</span>、焦点蓝 <span class="code-inline">#3A7BFC</span>、在线绿 <span class="code-inline">#2ED63B</span>。蓝色只给选中/开关/链接，绿色只给在线状态点。</span></div>
+          <div class="highlight"><span class="highlight__num">02</span><span><strong>壁纸即设备身份。</strong> 主卡、远控画面、设置预览使用同一张被控端壁纸；缩略图 1600×900 JPEG q80；裁切 <span class="code-inline">cover / 50% 45%</span>；离线去饱和降亮，仍保留辨认度。</span></div>
+          <div class="highlight"><span class="highlight__num">03</span><span><strong>按钮有统一状态机。</strong> Hover 上浮 1px（主卡 CTA 2px 并转白底），Press 90ms 缩到 0.975，箭头右移 4px；主卡 CTA 为玻璃胶囊，登录/应用为墨黑主按钮。</span></div>
+          <div class="highlight"><span class="highlight__num">04</span><span><strong>远控与设置说同一种语言。</strong> 控制中心 302px、子菜单 312px；4K 自动禁用 120fps；缩放本机即时生效，分辨率/帧率/画质在「应用设置」后重新协商码流。</span></div>
+        </div>
+        <div class="cover-note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+          <span><strong>原型说明：</strong>演示账号与数据均为前端模拟，壁纸来自 Unsplash；「虚拟屏」「关闭被控显示器」「远程命令行」「文件传输」的状态与入口已定义，真实能力需按 <span class="code-inline">DESIGN_SPEC.md §6 / §8.6</span> 对接 M2c 与 capability 位。登录仅保留账号密码，匹配现有服务端。</span>
+        </div>
+        <div class="doc-card__title" style="margin:18px 0 10px">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5h9a2 2 0 0 1 2 2v12H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h1Z"/><path d="M8 5V3M9 10h6M9 14h4"/></svg>
+          建议体验路线
+          <span class="doc-card__hint">约 3 分钟</span>
+        </div>
+        <div class="highlight-list">
+          <div class="highlight"><span class="highlight__num">A</span><span>在 <a class="link" href="login.html">登录页</a> 直接点击「登录」→ 进入设备列表；清空输入可查看校验错误。</span></div>
+          <div class="highlight"><span class="highlight__num">B</span><span>在 <a class="link" href="devices.html">设备列表</a> 点击「书房电脑」看离线态，再回到「家里电脑」开启「虚拟屏」「关闭被控显示器」，点头部「进入桌面」。</span></div>
+          <div class="highlight"><span class="highlight__num">C</span><span>在 <a class="link" href="remote.html">远控窗口</a> 试「画质」子菜单：切 4K 看 120fps 禁用；点击面板外关闭控制中心；从设备页进入可看自动隐藏。</span></div>
+          <div class="highlight"><span class="highlight__num">D</span><span>在 <a class="link" href="settings.html">设置页</a> 切分辨率、缩放、画质看右侧预览联动；最后到 <a class="link" href="design-system.html">设计规范</a> 核对 Token。</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="cover-actions" style="margin-top:22px">
+      <a class="btn btn--ink" href="devices.html">
+        打开设备列表
+        <svg class="btn__arrow" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </a>
+      <a class="btn btn--secondary" href="design-system.html">打开设计规范</a>
+      <a class="btn btn--ghost" href="DESIGN_SPEC.md">阅读 DESIGN_SPEC.md</a>
+    </div>
+  </section>
+
+  <footer class="doc-footer">
+    <div class="doc-footer__inner">
+      <span>P2PRemote · 视觉规范与高保真稿 v1.0 · 2026-12-25 · 参照 UU 远程桌面端视觉语言</span>
+      <div class="doc-footer__links">
+        <a href="design-system.html">设计规范</a>
+        <a href="login.html">登录页</a>
+        <a href="devices.html">设备列表</a>
+        <a href="remote.html">远控窗口</a>
+        <a href="settings.html">设置页</a>
+        <a href="DESIGN_SPEC.md">完整规范 .md</a>
+      </div>
+    </div>
+  </footer>
+
+</body>
+</html>

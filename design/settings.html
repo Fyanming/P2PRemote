@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设置 · P2PRemote</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%233A7BFC'/%3E%3Cpath d='M16 6l9 5-7 4-2-9zm1 10l8-4-4 8-8 6 4-10z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/css/tokens.css">
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body class="page-app" data-page="settings">
+  <div class="stage">
+    <div class="app-window">
+
+      <!-- 品牌区 -->
+      <div class="brand-cell">
+        <a class="brand" href="index.html" title="P2PRemote · 设计稿首页">
+          <svg class="brand__mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="bmA" x1="6" y1="2" x2="28" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8FD9FF"/><stop offset="1" stop-color="#3A7BFC"/></linearGradient>
+              <linearGradient id="bmB" x1="10" y1="16" x2="26" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#3A7BFC"/><stop offset="1" stop-color="#1451D8"/></linearGradient>
+            </defs>
+            <path d="M16.8 2.4 29.2 9.1 18.4 14.3 16.8 2.4Z" fill="url(#bmA)"/>
+            <path d="M16.8 2.4 18.4 14.3 7.2 20.6 16.8 2.4Z" fill="#6AA5FF"/>
+            <path d="M18.4 14.3 29.2 9.1 22.3 20.4 10.2 29.6 18.4 14.3Z" fill="url(#bmB)"/>
+          </svg>
+          <span class="brand__name">P2PRemote</span>
+          <span class="brand__tag">远程</span>
+        </a>
+      </div>
+
+      <!-- 窗口顶栏 -->
+      <header class="titlebar">
+        <div class="titlebar__left">
+          <span>偏好</span>
+          <span style="color:var(--line-3)">/</span>
+          <span style="color:var(--ink-800);font-weight:600">设置</span>
+        </div>
+        <button class="icon-btn" type="button" aria-label="帮助" data-toast="帮助中心：显示与画质、远控与安全、快捷键（原型）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 2M12 17h.01"/></svg>
+        </button>
+        <button class="icon-btn" type="button" aria-label="通知" data-toast="没有新的通知">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8.5a6 6 0 0 0-12 0c0 6-2.5 7-2.5 7h17s-2.5-1-2.5-7ZM10 19.5a2.2 2.2 0 0 0 4 0"/></svg>
+        </button>
+        <button class="avatar-btn" type="button" aria-label="账号菜单" data-popover="account-menu" aria-expanded="false">林</button>
+        <button class="icon-btn" type="button" aria-label="返回设备" data-toast="主菜单：设备管理 / 远程协助 / 设置 / 关于（原型）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <span class="titlebar__divider" aria-hidden="true"></span>
+        <button class="win-btn" type="button" aria-label="最小化" data-toast="原型预览：窗口控制由桌面端宿主接管"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 12h14"/></svg></button>
+        <button class="win-btn" type="button" aria-label="最大化" data-toast="原型预览：窗口控制由桌面端宿主接管"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg></button>
+        <button class="win-btn" type="button" aria-label="关闭" data-toast="原型预览：窗口控制由桌面端宿主接管"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+
+        <div class="popover" id="account-menu" hidden>
+          <div class="popover__head">
+            <span class="popover__avatar">林</span>
+            <div>
+              <div class="popover__name">林知远</div>
+              <div class="popover__sub">138****6621 · 4 台设备</div>
+            </div>
+          </div>
+          <div class="menu-sep"></div>
+          <a class="menu-item" href="devices.html">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>
+            返回我的设备
+          </a>
+          <button class="menu-item" type="button" data-toast="账号与安全：修改密码 / 登录设备管理（原型）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+            账号与安全
+          </button>
+          <div class="menu-sep"></div>
+          <a class="menu-item menu-item--danger" href="login.html">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M14 8l4 4-4 4M18 12H9"/></svg>
+            退出登录
+          </a>
+        </div>
+      </header>
+
+      <!-- 侧栏 -->
+      <aside class="sidebar" aria-label="设备与功能导航">
+        <div class="side-group">
+          <button class="side-heading" type="button" data-collapse aria-expanded="true">
+            <svg class="side-heading__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>
+            <span>我的设备</span>
+            <svg class="side-heading__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="side-list">
+            <a class="side-item" href="devices.html#company">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">公司电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">家里电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">工作室主机</span>
+            </a>
+            <a class="side-item is-offline" href="devices.html">
+              <span class="side-item__dot side-item__dot--off" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#AEB9C4"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">书房电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot side-item__dot--off" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3" fill="#3A7BFC"/><circle cx="17" cy="7" r="3" fill="#3A7BFC" opacity=".86"/><circle cx="7" cy="17" r="3" fill="#3A7BFC" opacity=".86"/><circle cx="17" cy="17" r="3" fill="#3A7BFC"/></svg>
+              <span class="side-item__label">全部设备</span>
+              <span class="side-item__count">4</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="side-group">
+          <button class="side-heading" type="button" data-collapse aria-expanded="true">
+            <svg class="side-heading__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4M16 20h2a2 2 0 0 0 2-2v-4"/><path d="M9 12h6m-2.5-2.5L15 12l-2.5 2.5"/></svg>
+            <span>远程协助</span>
+            <svg class="side-heading__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="side-list">
+            <a class="side-item" href="devices.html?assist=1">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5.5" height="5.5" rx="1.3" fill="#fff"/><rect x="13" y="13" width="5.5" height="5.5" rx="1.3" fill="#fff"/><path d="M13 7.5h4M15 5.5l2 2-2 2M11 16.5H7M9 14.5l-2 2 2 2" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+              <span class="side-item__label">开始协助</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><path d="m12 6 1.9 3.9 4.3.6-3.1 3 .7 4.3L12 15.8 8.2 17.8l.7-4.3-3.1-3 4.3-.6L12 6Z" fill="#fff"/></svg>
+              <span class="side-item__label">收藏设备</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><circle cx="12" cy="12" r="6" fill="none" stroke="#fff" stroke-width="1.7"/><path d="M12 8.5V12l2.6 1.7" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="side-item__label">连接记录</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="sidebar__footer">
+          <div class="sidebar__sync">设置已同步到账号 · 刚刚</div>
+          <a class="side-item is-active" href="settings.html" aria-current="page">
+            <svg class="side-assist-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:#3A7BFC"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+            <span class="side-item__label">设置</span>
+          </a>
+        </div>
+      </aside>
+
+      <!-- 内容面板 -->
+      <main class="content-panel">
+        <div class="content">
+
+          <div class="settings-head">
+            <div>
+              <h1>设置</h1>
+              <p>偏好会自动保存并同步到当前账号，下次远控自动生效。</p>
+            </div>
+            <div class="settings-head__actions">
+              <button class="btn btn--ghost btn--sm" type="button" data-toast="设置说明：分辨率与帧率会在下次连接协商时生效；缩放仅影响本机显示">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 2M12 17h.01"/></svg>
+                设置说明
+              </button>
+            </div>
+          </div>
+
+          <div class="tabs" role="tablist" aria-label="设置分类">
+            <button class="tab is-active" type="button" role="tab" data-tab="display" aria-selected="true" aria-controls="panel-display">显示与画质</button>
+            <button class="tab" type="button" role="tab" data-tab="security" aria-selected="false" aria-controls="panel-security">远控与安全</button>
+            <button class="tab" type="button" role="tab" data-tab="shortcuts" aria-selected="false" aria-controls="panel-shortcuts">快捷键</button>
+            <button class="tab" type="button" role="tab" data-tab="about" aria-selected="false" aria-controls="panel-about">关于</button>
+          </div>
+
+          <!-- Tab 1：显示与画质 -->
+          <div class="settings-grid" data-tab-panel="display" id="panel-display" role="tabpanel">
+            <div class="settings-col">
+
+              <section class="settings-card">
+                <div class="settings-card__head">
+                  <div class="settings-card__title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg>
+                    显示
+                  </div>
+                  <span class="settings-card__hint">当前设备：家里电脑 · 2560 × 1600</span>
+                </div>
+
+                <div class="set-row">
+                  <div class="set-row__head">
+                    <div>
+                      <div class="set-row__label">分辨率</div>
+                      <div class="set-row__desc">被控端输出给本机的画面尺寸，变更在码流重新协商后生效</div>
+                    </div>
+                    <span class="badge badge--green"><span style="width:5px;height:5px;border-radius:50%;background:#18b92a"></span>4K 60fps 就绪</span>
+                  </div>
+                  <div class="res-grid set-row__control" role="radiogroup" aria-label="分辨率">
+                    <button class="res-tile is-active" type="button" role="radio" aria-checked="true" data-res="auto">
+                      <span class="res-tile__badge">推荐</span>
+                      <span class="res-tile__top"><span class="res-glyph res-glyph--tall" aria-hidden="true"></span><span class="res-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4.2L19 7"/></svg></span></span>
+                      <span><span class="res-tile__name">自适应</span><br><span class="res-tile__sub">跟随被控端 · 16:10</span></span>
+                    </button>
+                    <button class="res-tile" type="button" role="radio" aria-checked="false" data-res="1080">
+                      <span class="res-tile__top"><span class="res-glyph res-glyph--wide" aria-hidden="true"></span><span class="res-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4.2L19 7"/></svg></span></span>
+                      <span><span class="res-tile__name">1920 × 1080</span><br><span class="res-tile__sub">全高清 · 16:9</span></span>
+                    </button>
+                    <button class="res-tile" type="button" role="radio" aria-checked="false" data-res="1600">
+                      <span class="res-tile__top"><span class="res-glyph res-glyph--tall" aria-hidden="true"></span><span class="res-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4.2L19 7"/></svg></span></span>
+                      <span><span class="res-tile__name">2560 × 1600</span><br><span class="res-tile__sub">2K+ · 16:10</span></span>
+                    </button>
+                    <button class="res-tile" type="button" role="radio" aria-checked="false" data-res="2160">
+                      <span class="res-tile__top"><span class="res-glyph res-glyph--4k" aria-hidden="true"></span><span class="res-check" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4.2L19 7"/></svg></span></span>
+                      <span><span class="res-tile__name">3840 × 2160</span><br><span class="res-tile__sub">4K UHD · 16:9</span></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="set-row">
+                  <div class="set-row__head">
+                    <div>
+                      <div class="set-row__label">画面缩放</div>
+                      <div class="set-row__desc">仅影响本机显示比例，不改变被控端输出分辨率</div>
+                    </div>
+                    <span class="badge badge--neutral">本机即时生效</span>
+                  </div>
+                  <div class="set-row__control">
+                    <div class="seg seg--wide" role="group" aria-label="画面缩放">
+                      <button class="seg__btn is-active" type="button" data-scale="fit">适应窗口</button>
+                      <button class="seg__btn" type="button" data-scale="100">100%</button>
+                      <button class="seg__btn" type="button" data-scale="125">125%</button>
+                      <button class="seg__btn" type="button" data-scale="150">150%</button>
+                      <button class="seg__btn" type="button" data-scale="200">200%</button>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="settings-card">
+                <div class="settings-card__head">
+                  <div class="settings-card__title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.2h5.6L9.2 22l9.3-12.2h-6L13 2Z"/></svg>
+                    画质与性能
+                  </div>
+                  <span class="settings-card__hint">4K 60fps · 硬件加速优先</span>
+                </div>
+
+                <div class="set-row">
+                  <div class="set-row__head">
+                    <div>
+                      <div class="set-row__label">帧率上限</div>
+                      <div class="set-row__desc">4K 下最高 60 fps；120 fps 需被控端与网络同时支持</div>
+                    </div>
+                    <div class="choice-row" role="group" aria-label="帧率">
+                      <button class="choice" type="button" data-choice-group="fps" data-value="30">30</button>
+                      <button class="choice is-active" type="button" data-choice-group="fps" data-value="60">60 <span class="choice__tag">推荐</span></button>
+                      <button class="choice" type="button" data-choice-group="fps" data-value="120">120</button>
+                    </div>
+                  </div>
+                  <div class="set-hint set-hint--warn" id="fps-4k-warn" hidden>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2.8 19h18.4L12 3Z"/><path d="M12 9.5V13M12 16h.01"/></svg>
+                    4K 分辨率下最高支持 60 fps，已自动限制 120 fps 选项。
+                  </div>
+                </div>
+
+                <div class="set-row">
+                  <div class="set-row__head">
+                    <div>
+                      <div class="set-row__label">画质模式</div>
+                      <div class="set-row__desc">自动按带宽调节；真彩为 4:4:4 采样，文字更锐利，适合设计审稿</div>
+                    </div>
+                    <div class="choice-row" role="group" aria-label="画质模式">
+                      <button class="choice" type="button" data-choice-group="quality" data-value="auto">自动</button>
+                      <button class="choice" type="button" data-choice-group="quality" data-value="flow">流畅</button>
+                      <button class="choice is-active" type="button" data-choice-group="quality" data-value="high">高清 <span class="choice__tag">推荐</span></button>
+                      <button class="choice" type="button" data-choice-group="quality" data-value="true">真彩</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="set-row">
+                  <div class="set-row__head">
+                    <div>
+                      <div class="set-row__label">硬件加速</div>
+                      <div class="set-row__desc">优先使用 Media Foundation 硬编 / 硬解，失败时自动回退软编</div>
+                    </div>
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="硬件加速" data-switch-on="已开启硬件加速：优先硬编，自动回退软编" data-switch-off="已关闭硬件加速：将使用软编软解"></button>
+                  </div>
+                </div>
+              </section>
+
+            </div>
+
+            <!-- 实时预览 -->
+            <aside class="settings-col">
+              <section class="settings-card preview-card" aria-label="显示效果实时预览">
+                <div class="preview-card__head">
+                  <div class="settings-card__title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    实时预览
+                  </div>
+                  <span class="preview-live">联动中</span>
+                </div>
+
+                <div class="preview-viewport">
+                  <div class="preview-remote" id="pv-remote" style="--pv-aspect:16 / 10; --pv-scale:1.02" data-quality="高清">
+                    <img src="assets/img/wallpaper-home.jpg" alt="远控画面预览">
+                    <div class="pv-topline" aria-hidden="true"></div>
+                    <span class="pv-chip"><span class="dot"></span><span id="pv-chip-res">2560×1600</span></span>
+                    <span class="pv-scale-tag" id="pv-scale-tag">适应</span>
+                    <div class="pv-bar" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+                  </div>
+                </div>
+
+                <div class="pv-meta">
+                  <div class="pv-meta__row"><span class="pv-meta__label">分辨率</span><span class="pv-meta__value" id="pv-resolution">2560 × 1600 · 自适应</span></div>
+                  <div class="pv-meta__row"><span class="pv-meta__label">本机显示</span><span class="pv-meta__value" id="pv-scale">适应窗口</span></div>
+                  <div class="pv-meta__row"><span class="pv-meta__label">帧率</span><span class="pv-meta__value" id="pv-fps">60 fps</span></div>
+                  <div class="pv-meta__row"><span class="pv-meta__label">画质</span><span class="pv-meta__value" id="pv-quality">高清 · H.264 高码率</span></div>
+                  <div class="pv-meta__row"><span class="pv-meta__label">编码</span><span class="pv-meta__value" id="pv-codec">硬编优先 · Media Foundation</span></div>
+                  <div class="pv-meta__row"><span class="pv-meta__label">预估码率</span><span class="pv-meta__value" id="pv-bitrate">约 12.4 Mbps</span></div>
+                </div>
+
+                <div class="pv-tip">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.6c0 4.4 3.1 7.9 7.5 9.4 4.4-1.5 7.5-5 7.5-9.4V6L12 3Z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>
+                  <span>4K 60fps 需要被控端 GPU 支持 HEVC / H.264 硬编；不支持时自动回退至 60fps 软编或较低分辨率。</span>
+                </div>
+
+                <div class="pv-actions">
+                  <button class="btn btn--secondary" id="reset-display" type="button">恢复推荐</button>
+                  <button class="btn btn--ink" id="apply-display" type="button">
+                    <span>应用设置</span>
+                    <svg class="btn__arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+                  </button>
+                </div>
+              </section>
+            </aside>
+          </div>
+
+          <!-- Tab 2：远控与安全 -->
+          <div data-tab-panel="security" id="panel-security" role="tabpanel" hidden>
+            <div class="settings-body--narrow" style="display:flex;flex-direction:column;gap:14px">
+
+              <section class="settings-card">
+                <div class="settings-card__head">
+                  <div class="settings-card__title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.6c0 4.4 3.1 7.9 7.5 9.4 4.4-1.5 7.5-5 7.5-9.4V6L12 3Z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>
+                    连接与协助
+                  </div>
+                  <span class="settings-card__hint">账号：138****6621</span>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">同账号设备免密远控</div>
+                    <div class="pref-row__desc">同一账号下的在线设备无需输入密码，点击「进入桌面」直接发起远控。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="同账号设备免密远控" data-switch-on="已开启同账号免密远控" data-switch-off="已关闭免密远控：每次远控需输入临时密码"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">跨账号设备码连接</div>
+                    <div class="pref-row__desc">允许他人通过 9 位设备码 + 6 位临时密码发起远程协助。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="跨账号设备码连接" data-switch-on="已允许跨账号设备码连接" data-switch-off="已禁止跨账号设备码连接"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">远控前需本机确认</div>
+                    <div class="pref-row__desc">开启后，任何远控请求都需要被控端点击「允许」才能建立连接。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="false" aria-label="远控前需本机确认" data-switch-on="已开启：远控前需被控端确认" data-switch-off="已关闭：同账号设备可直接连接"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">本机临时密码</div>
+                    <div class="pref-row__desc">跨账号协助时使用，可随时刷新，旧密码立即失效。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <span class="pass-chip">
+                      <span id="temp-password-text">482 917</span>
+                      <button type="button" id="refresh-temp-password" aria-label="刷新临时密码" title="刷新临时密码">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transition:transform .26s var(--ease-out)"><path d="M20 11a8 8 0 0 0-14.7-3.5M4 5v4h4M4 13a8 8 0 0 0 14.7 3.5M20 19v-4h-4"/></svg>
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              <section class="settings-card">
+                <div class="settings-card__head">
+                  <div class="settings-card__title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg>
+                    远控体验
+                  </div>
+                  <span class="settings-card__hint">关闭被控显示器不影响画面</span>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">关闭被控显示器时保持远控画面</div>
+                    <div class="pref-row__desc">仅关闭被控端物理屏幕；远控画面、虚拟屏与声音继续输出，本机看到的内容不变。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="关闭被控显示器时保持远控画面" data-switch-on="已开启：关闭被控显示器后远控画面保持不变" data-switch-off="已关闭：关闭被控显示器将同时暂停画面输出"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">虚拟屏</div>
+                    <div class="pref-row__desc">允许在远控会话中创建一块独立虚拟显示屏，可在控制中心切换。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="虚拟屏" data-switch-on="已允许创建虚拟屏" data-switch-off="已禁止创建虚拟屏"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">设备卡片展示桌面壁纸</div>
+                    <div class="pref-row__desc">从被控端同步 1600×900 低分辨率缩略图作为卡片背景；关闭后回退为品牌渐变占位，不上传任何壁纸数据。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="设备卡片展示桌面壁纸" data-switch-on="已开启：设备卡片将展示被控端桌面壁纸" data-switch-off="已关闭：设备卡片回退为品牌渐变占位，不再上传壁纸"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">文件传输</div>
+                    <div class="pref-row__desc">允许在远控会话中双向传输文件与文件夹，不限大小，支持断点续传。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="文件传输" data-switch-on="已允许文件传输" data-switch-off="已禁止文件传输"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">剪贴板同步</div>
+                    <div class="pref-row__desc">本机与被控端双向同步文本与图片剪贴板。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="true" aria-label="剪贴板同步" data-switch-on="已开启剪贴板同步" data-switch-off="已关闭剪贴板同步"></button>
+                  </div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-row__name">远控结束自动锁定被控端</div>
+                    <div class="pref-row__desc">会话断开后立即锁定被控端 Windows，避免他人直接操作。</div>
+                  </div>
+                  <div class="pref-row__control">
+                    <button class="switch" type="button" role="switch" aria-checked="false" aria-label="远控结束自动锁定被控端" data-switch-on="已开启：远控结束后自动锁定被控端" data-switch-off="已关闭：远控结束后不自动锁定"></button>
+                  </div>
+                </div>
+              </section>
+
+            </div>
+          </div>
+
+          <!-- Tab 3：快捷键 -->
+          <div data-tab-panel="shortcuts" id="panel-shortcuts" role="tabpanel" hidden>
+            <div class="settings-body--narrow">
+              <section class="settings-card">
+                <div class="settings-card__head">
+                  <div class="settings-card__title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+                    远控快捷键
+                  </div>
+                  <span class="settings-card__hint">点击铅笔录制新的组合键</span>
+                </div>
+                <div class="sc-list">
+                  <div class="sc-row">
+                    <span class="sc-row__label">全屏 / 退出全屏</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">F</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改全屏快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                  <div class="sc-row">
+                    <span class="sc-row__label">显示 / 隐藏控制中心</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">C</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改控制中心快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                  <div class="sc-row">
+                    <span class="sc-row__label">切换显示屏</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">→</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改切换显示屏快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                  <div class="sc-row">
+                    <span class="sc-row__label">创建 / 切换虚拟屏</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">V</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改虚拟屏快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                  <div class="sc-row">
+                    <span class="sc-row__label">锁定被控端键鼠</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">L</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改锁定键鼠快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                  <div class="sc-row">
+                    <span class="sc-row__label">静音 / 取消静音</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">M</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改静音快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                  <div class="sc-row">
+                    <span class="sc-row__label">截取远程屏幕</span>
+                    <span class="sc-row__keys"><span class="kbd">Ctrl</span><span class="sc-row__plus">+</span><span class="kbd">Alt</span><span class="sc-row__plus">+</span><span class="kbd">S</span></span>
+                    <button class="sc-edit" type="button" aria-label="修改截屏快捷键"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4.2L19 9.2a2 2 0 0 0 0-2.8l-1.4-1.4a2 2 0 0 0-2.8 0L4 15.8V20Z"/><path d="m13.5 6.5 4 4"/></svg></button>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- Tab 4：关于 -->
+          <div data-tab-panel="about" id="panel-about" role="tabpanel" hidden>
+            <div class="settings-body--narrow">
+              <section class="settings-card about-card">
+                <div class="about-head">
+                  <div class="about-logo" aria-hidden="true">
+                    <svg class="brand__mark" viewBox="0 0 32 32" fill="none">
+                      <defs>
+                        <linearGradient id="bmE" x1="6" y1="2" x2="28" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8FD9FF"/><stop offset="1" stop-color="#3A7BFC"/></linearGradient>
+                        <linearGradient id="bmF" x1="10" y1="16" x2="26" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#3A7BFC"/><stop offset="1" stop-color="#1451D8"/></linearGradient>
+                      </defs>
+                      <path d="M16.8 2.4 29.2 9.1 18.4 14.3 16.8 2.4Z" fill="url(#bmE)"/>
+                      <path d="M16.8 2.4 18.4 14.3 7.2 20.6 16.8 2.4Z" fill="#6AA5FF"/>
+                      <path d="M18.4 14.3 29.2 9.1 22.3 20.4 10.2 29.6 18.4 14.3Z" fill="url(#bmF)"/>
+                    </svg>
+                  </div>
+                  <div>
+                    <div class="about-name">P2PRemote 客户端</div>
+                    <div class="about-sub">基于 RustDesk 内核改造 · .NET 10 自包含部署</div>
+                    <div class="about-chips">
+                      <span class="badge badge--brand">v0.2.0</span>
+                      <span class="badge badge--neutral">M2c 联调</span>
+                      <span class="badge badge--neutral">Windows x64</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="about-info">
+                  <div class="about-info__row"><span>当前版本</span><span>0.2.0 (M2c) · 2026-12-25</span></div>
+                  <div class="about-info__row"><span>传输内核</span><span>ARQ 可靠 UDP · 4 场景测试通过</span></div>
+                  <div class="about-info__row"><span>视频管线</span><span>DXGI → NV12 → H.264（硬编优先）→ 解码渲染</span></div>
+                  <div class="about-info__row"><span>画质能力</span><span>最高 4K 60fps · 真彩 4:4:4</span></div>
+                  <div class="about-info__row"><span>本机设备码</span><span>924 018 573</span></div>
+                  <div class="about-info__row"><span>渲染后端</span><span>Direct3D 11 · 硬件加速</span></div>
+                </div>
+                <div class="about-actions">
+                  <button class="btn btn--ink btn--sm" type="button" id="check-update">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.7-3.5M4 5v4h4M4 13a8 8 0 0 0 14.7 3.5M20 19v-4h-4"/></svg>
+                    检查更新
+                  </button>
+                  <button class="btn btn--secondary btn--sm" type="button" data-toast="已打开日志目录：%APPDATA%\\P2PRemote\\logs（原型）">查看日志</button>
+                  <button class="btn btn--ghost btn--sm" type="button" data-toast="已复制反馈邮箱：support@p2premote.local">反馈问题</button>
+                </div>
+              </section>
+            </div>
+          </div>
+
+        </div>
+      </main>
+    </div>
+  </div>
+  <script src="assets/js/app.js"></script>
+</body>
+</html>

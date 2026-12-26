@@ -1,0 +1,15 @@
+<UserControl x:Class="P2PRemote.App.Controls.WindowButtons"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Orientation="Horizontal">
+        <Button Style="{StaticResource IconButton}" ToolTip="最小化" Click="Minimize_Click">
+            <Path Data="{StaticResource Icon.Minus}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Button>
+        <Button Style="{StaticResource IconButton}" ToolTip="最大化 / 还原" Click="Maximize_Click">
+            <Path Data="{StaticResource Icon.Maximize}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Button>
+        <Button Style="{StaticResource TitleBarCloseButton}" ToolTip="关闭" Click="Close_Click">
+            <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Button>
+    </StackPanel>
+</UserControl>

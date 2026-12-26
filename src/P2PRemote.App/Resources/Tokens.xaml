@@ -1,0 +1,179 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=mscorlib">
+
+    <!-- ===== 设计基线 tokens.css → WPF 资源（唯一 Token 来源，页面只消费这些资源） ===== -->
+
+    <!-- 品牌蓝 -->
+    <Color x:Key="Color.Brand700">#0B55CC</Color>
+    <Color x:Key="Color.Brand600">#2C6BF2</Color>
+    <Color x:Key="Color.Brand500">#3A7BFC</Color>
+    <Color x:Key="Color.Brand400">#5D93FF</Color>
+    <Color x:Key="Color.Brand300">#7BA7FF</Color>
+    <Color x:Key="Color.Brand200">#B9D2FF</Color>
+    <Color x:Key="Color.Brand100">#DCE9FF</Color>
+    <Color x:Key="Color.Brand50">#EDF4FF</Color>
+
+    <!-- 墨色与文本 -->
+    <Color x:Key="Color.Ink950">#0D1014</Color>
+    <Color x:Key="Color.Ink900">#18181A</Color>
+    <Color x:Key="Color.Ink800">#242424</Color>
+    <Color x:Key="Color.Ink700">#363B42</Color>
+    <Color x:Key="Color.Text2">#5A6672</Color>
+    <Color x:Key="Color.Text3">#6E7A86</Color>
+    <Color x:Key="Color.Text4">#9AA5AF</Color>
+
+    <!-- 中性面 -->
+    <Color x:Key="Color.Canvas">#E8EDF2</Color>
+    <Color x:Key="Color.BgWindow">#F0F5F8</Color>
+    <Color x:Key="Color.BgPanel">#F8FBFD</Color>
+    <Color x:Key="Color.BgCard">#FFFFFF</Color>
+    <Color x:Key="Color.BgSubtle">#F3F7FA</Color>
+    <Color x:Key="Color.BgHover">#E9EFF4</Color>
+    <Color x:Key="Color.BgActive">#E3E9EE</Color>
+    <Color x:Key="Color.BgPressed">#DCE4EA</Color>
+    <Color x:Key="Color.Line">#E4EBF0</Color>
+    <Color x:Key="Color.Line2">#D8E0E7</Color>
+    <Color x:Key="Color.Line3">#C8D2DC</Color>
+
+    <!-- 语义色 -->
+    <Color x:Key="Color.Online">#2ED63B</Color>
+    <Color x:Key="Color.Online600">#18B92A</Color>
+    <Color x:Key="Color.OnlineSoft">#E8FAEB</Color>
+    <Color x:Key="Color.Warn">#FFB200</Color>
+    <Color x:Key="Color.WarnSoft">#FFF6DE</Color>
+    <Color x:Key="Color.Danger">#E5484D</Color>
+    <Color x:Key="Color.Danger600">#CC3B40</Color>
+    <Color x:Key="Color.DangerSoft">#FDECEC</Color>
+    <Color x:Key="Color.Violet">#7B5CFF</Color>
+
+    <!-- 画笔 -->
+    <SolidColorBrush x:Key="Brush.Brand700" Color="{StaticResource Color.Brand700}"/>
+    <SolidColorBrush x:Key="Brush.Brand600" Color="{StaticResource Color.Brand600}"/>
+    <SolidColorBrush x:Key="Brush.Brand500" Color="{StaticResource Color.Brand500}"/>
+    <SolidColorBrush x:Key="Brush.Brand400" Color="{StaticResource Color.Brand400}"/>
+    <SolidColorBrush x:Key="Brush.Brand300" Color="{StaticResource Color.Brand300}"/>
+    <SolidColorBrush x:Key="Brush.Brand200" Color="{StaticResource Color.Brand200}"/>
+    <SolidColorBrush x:Key="Brush.Brand100" Color="{StaticResource Color.Brand100}"/>
+    <SolidColorBrush x:Key="Brush.Brand50" Color="{StaticResource Color.Brand50}"/>
+
+    <SolidColorBrush x:Key="Brush.Ink950" Color="{StaticResource Color.Ink950}"/>
+    <SolidColorBrush x:Key="Brush.Ink900" Color="{StaticResource Color.Ink900}"/>
+    <SolidColorBrush x:Key="Brush.Ink800" Color="{StaticResource Color.Ink800}"/>
+    <SolidColorBrush x:Key="Brush.Ink700" Color="{StaticResource Color.Ink700}"/>
+    <SolidColorBrush x:Key="Brush.Text2" Color="{StaticResource Color.Text2}"/>
+    <SolidColorBrush x:Key="Brush.Text3" Color="{StaticResource Color.Text3}"/>
+    <SolidColorBrush x:Key="Brush.Text4" Color="{StaticResource Color.Text4}"/>
+
+    <SolidColorBrush x:Key="Brush.Canvas" Color="{StaticResource Color.Canvas}"/>
+    <SolidColorBrush x:Key="Brush.BgWindow" Color="{StaticResource Color.BgWindow}"/>
+    <SolidColorBrush x:Key="Brush.BgPanel" Color="{StaticResource Color.BgPanel}"/>
+    <SolidColorBrush x:Key="Brush.BgCard" Color="{StaticResource Color.BgCard}"/>
+    <SolidColorBrush x:Key="Brush.BgSubtle" Color="{StaticResource Color.BgSubtle}"/>
+    <SolidColorBrush x:Key="Brush.BgHover" Color="{StaticResource Color.BgHover}"/>
+    <SolidColorBrush x:Key="Brush.BgActive" Color="{StaticResource Color.BgActive}"/>
+    <SolidColorBrush x:Key="Brush.BgPressed" Color="{StaticResource Color.BgPressed}"/>
+    <SolidColorBrush x:Key="Brush.Line" Color="{StaticResource Color.Line}"/>
+    <SolidColorBrush x:Key="Brush.Line2" Color="{StaticResource Color.Line2}"/>
+    <SolidColorBrush x:Key="Brush.Line3" Color="{StaticResource Color.Line3}"/>
+
+    <SolidColorBrush x:Key="Brush.Online" Color="{StaticResource Color.Online}"/>
+    <SolidColorBrush x:Key="Brush.Online600" Color="{StaticResource Color.Online600}"/>
+    <SolidColorBrush x:Key="Brush.OnlineSoft" Color="{StaticResource Color.OnlineSoft}"/>
+    <SolidColorBrush x:Key="Brush.Warn" Color="{StaticResource Color.Warn}"/>
+    <SolidColorBrush x:Key="Brush.WarnSoft" Color="{StaticResource Color.WarnSoft}"/>
+    <SolidColorBrush x:Key="Brush.Danger" Color="{StaticResource Color.Danger}"/>
+    <SolidColorBrush x:Key="Brush.Danger600" Color="{StaticResource Color.Danger600}"/>
+    <SolidColorBrush x:Key="Brush.DangerSoft" Color="{StaticResource Color.DangerSoft}"/>
+    <SolidColorBrush x:Key="Brush.Violet" Color="{StaticResource Color.Violet}"/>
+
+    <SolidColorBrush x:Key="Brush.White" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="Brush.WhiteSoft" Color="#EBFFFFFF"/>
+    <SolidColorBrush x:Key="Brush.GlassDark" Color="#66101724"/>
+    <SolidColorBrush x:Key="Brush.GlassDarkStrong" Color="#940F1724"/>
+    <SolidColorBrush x:Key="Brush.GlassLight" Color="#D1FFFFFF"/>
+    <SolidColorBrush x:Key="Brush.GlassLightStrong" Color="#F5FFFFFF"/>
+    <SolidColorBrush x:Key="Brush.SegmentTrack" Color="#EDF2F6"/>
+    <SolidColorBrush x:Key="Brush.ToggleOff" Color="#CBD5DE"/>
+    <SolidColorBrush x:Key="Brush.OfflineCapsule" Color="#E6EDF2"/>
+    <SolidColorBrush x:Key="Brush.IconDefault" Color="#3F4A55"/>
+    <SolidColorBrush x:Key="Brush.IconButtonHover" Color="#94CFDCE7"/>
+    <SolidColorBrush x:Key="Brush.Placeholder" Color="#9AA5AF"/>
+    <SolidColorBrush x:Key="Brush.KeycapBg" Color="#EAF2FF"/>
+
+    <!-- 渐变 -->
+    <LinearGradientBrush x:Key="Brush.ScrimHero" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#47090F1A" Offset="0"/>
+        <GradientStop Color="#00090F1A" Offset="0.30"/>
+        <GradientStop Color="#00090F1A" Offset="0.62"/>
+        <GradientStop Color="#6B090F1A" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.ScrimCard" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#6B090F1A" Offset="0"/>
+        <GradientStop Color="#0A090F1A" Offset="0.34"/>
+        <GradientStop Color="#0A090F1A" Offset="0.56"/>
+        <GradientStop Color="#AD090F1A" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.LoginOverlay" StartPoint="0,0.1" EndPoint="1,1">
+        <GradientStop Color="#ED05112E" Offset="0"/>
+        <GradientStop Color="#CC0A2C84" Offset="0.44"/>
+        <GradientStop Color="#8F2268FF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.LoginGlow" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#947BA7FF" Offset="0"/>
+        <GradientStop Color="#007BA7FF" Offset="0.45"/>
+        <GradientStop Color="#4004040C" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.BrandGradient" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#0B1E4A" Offset="0"/>
+        <GradientStop Color="#1F5BFF" Offset="0.55"/>
+        <GradientStop Color="#7BA7FF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.AvatarGradient" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#3A7BFC" Offset="0"/>
+        <GradientStop Color="#6B7DFF" Offset="0.55"/>
+        <GradientStop Color="#8B6BFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.LogoGradient" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#3A7BFC" Offset="0"/>
+        <GradientStop Color="#2C6BF2" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.ToolbarGradient" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#EDF9FCFD" Offset="0"/>
+        <GradientStop Color="#D6F3F7FA" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="Brush.PanelGlassGradient" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#F6F9FBFC" Offset="0"/>
+        <GradientStop Color="#F2F3F7F9" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- 字体 -->
+    <FontFamily x:Key="Font.Sans">Microsoft YaHei UI, PingFang SC, Segoe UI</FontFamily>
+    <FontFamily x:Key="Font.Mono">Cascadia Mono, Cascadia Code, Consolas, Microsoft YaHei UI</FontFamily>
+
+    <!-- 圆角 -->
+    <CornerRadius x:Key="R.Xs">6</CornerRadius>
+    <CornerRadius x:Key="R.Sm">8</CornerRadius>
+    <CornerRadius x:Key="R.Md">10</CornerRadius>
+    <CornerRadius x:Key="R.Lg">12</CornerRadius>
+    <CornerRadius x:Key="R.Xl">14</CornerRadius>
+    <CornerRadius x:Key="R.Xxl">16</CornerRadius>
+    <CornerRadius x:Key="R.Window">18</CornerRadius>
+    <CornerRadius x:Key="R.Card">14</CornerRadius>
+    <CornerRadius x:Key="R.Pill">999</CornerRadius>
+
+    <!-- 阴影（WPF DropShadow 近似） -->
+    <DropShadowEffect x:Key="Shadow.Card" BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.08" Color="#142944"/>
+    <DropShadowEffect x:Key="Shadow.Pop" BlurRadius="32" ShadowDepth="10" Direction="270" Opacity="0.16" Color="#0D1A2E"/>
+    <DropShadowEffect x:Key="Shadow.Ink" BlurRadius="14" ShadowDepth="4" Direction="270" Opacity="0.24" Color="#141416"/>
+    <DropShadowEffect x:Key="Shadow.Cta" BlurRadius="24" ShadowDepth="8" Direction="270" Opacity="0.30" Color="#060E1C"/>
+    <DropShadowEffect x:Key="Shadow.Brand" BlurRadius="16" ShadowDepth="5" Direction="270" Opacity="0.26" Color="#3A7BFC"/>
+
+    <!-- 常用时长（毫秒，供 Storyboard 使用） -->
+    <sys:Double x:Key="Dur.Press">90</sys:Double>
+    <sys:Double x:Key="Dur.Fast">160</sys:Double>
+    <sys:Double x:Key="Dur.Base">200</sys:Double>
+    <sys:Double x:Key="Dur.Panel">240</sys:Double>
+    <sys:Double x:Key="Dur.Slow">360</sys:Double>
+    <sys:Double x:Key="Dur.Wallpaper">700</sys:Double>
+</ResourceDictionary>
