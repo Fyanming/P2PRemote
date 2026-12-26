@@ -71,6 +71,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private readonly TransportOptions _directTransportOptions;
     private readonly Action<string>? _log;
 
+    /// <summary>最近一次连接/接受时服务端下发的同账号标记（同账号免密=true，跨账号授权=false），未知为 null。</summary>
+    public bool? LastSameOwner { get; private set; }
+
     public ConnectionNegotiator(ServerEndpoints? endpoints = null, TransportOptions? transportOptions = null, Action<string>? log = null)
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
@@ -265,6 +268,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         string deviceId,
         CancellationToken ct)
     {
+        LastSameOwner = offer.SameOwner;
         if (offer.Direct && offer.PeerEndPoint is not null)
         {
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");

@@ -1,0 +1,128 @@
+# P2PRemote 客户端 mux 信道与功能协议
+
+本文档描述 ARQ 连接上的 mux 信道分配及 3 个功能信道的应用层协议（剪贴板、文件传输、端口映射）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
+
+底层 ARQ 提供按信道独立序号、可靠有序、自动分片/重传/去重；应用层消息大小不超过 32 MiB。同一信道上并发发送时，`ArqConnection.SendMessageAsync` 按信道串行化整条消息，避免分片交错。
+
+## 1. 已批准信道表
+
+| 信道 | 名称 | 状态 |
+|---|---|---|
+| 0 | Control（JSON 控制消息） | 已实现 |
+| 1 | Video（H.264 Annex-B / 合成帧） | 已实现 |
+| 2 | Input（输入事件） | 协议定义，注入待后续 |
+| 3 | Clipboard（剪贴板同步） | 已实现 |
+| 4 | Terminal / AgentExec | 预留（WPF 占位 TODO） |
+| 5 | FileTransfer（文件传输） | 已实现 |
+| 6 | Audio | 保留 |
+| 7 | PortMapping（端口映射） | 已实现 |
+
+代码以 `P2PRemote.Transport.MuxChannelIds` 为准。
+
+## 2. 剪贴板协议（信道 3）
+
+实现：`P2PRemote.Session.Clipboard`（`ClipboardSession`、`ClipboardWire`、`ClipboardDeduplicator`、`ClipboardSensitiveDetector`）。
+
+### 2.1 帧格式
+
+所有帧 21 字节公共头：
+
+```
+magic(2)="CL" | version(1)=1 | type(1) | flags(1) | clipboardId(16, Guid bytes)
+```
+
+`flags bit0 = sensitive`（仅 Offer 有效）。随后负载：
+
+| type | 名称 | 负载 |
+|---|---|---|
+| 1 | Offer | `sourceLen(u16 LE) + sourceDeviceId(UTF8) + kind(u8:1文本/2PNG) + totalLength(i32) + chunkSize(i32) + chunkCount(i32) + sha256(32) + width(i32) + height(i32)` |
+| 2 | Chunk | `chunkIndex(i32) + data(1..65536)` |
+| 3 | Ack | `status(u8:0接受/1重复/2拒绝) + reasonLen(u16 LE) + reason(UTF8)` |
+| 4 | Complete | `status(u8:0校验通过/1哈希不符/2超时)` |
+| 5 | Cancel | 无 |
+
+### 2.2 流程与限制
+
+1. 发送方发 Offer；接收方校验结构/大小/像素限制与策略，回 Ack。
+2. 接受后发送方按 64 KiB（固定 `chunkSize=65536`）顺序发 Chunk（最后一片可更短）；接收方可接收乱序分片。
+3. 收齐后校验总长度与 SHA-256，回 Complete；哈希不符回 `1` 且不投递。
+4. 限制：文本 ≤ 1 MiB；PNG ≤ 8 MiB、≤ 16,000,000 像素、单边 ≤ 8192；最多 2 个并发重组；重组 10 秒无活动超时清理并回 `Complete(2)`。
+5. 去重：`clipboardId + SHA-256 + sourceDeviceId`，LRU 256 条、10 分钟过期；重复 Offer 回 `Ack(1)`。
+6. 主机策略 `Off/Ask/Allow`：默认同账号 `Allow`、跨账号 `Ask`；`Ask` 无确认回调时拒绝（`approval_required`）。
+7. 敏感内容：自动发送默认跳过（`SkippedSensitive`）；显式手动发送或设置页开关允许；仅在内存处理，不落盘、不记录内容日志。
+
+## 3. 文件传输协议（信道 5）
+
+实现：`P2PRemote.Session.FileTransfer`（`FileTransferHost`、`FileTransferClient`、`FileTransferWire`、`FileTransferPathSafety`）。
+
+### 3.1 帧格式
+
+| 帧 | 头部 | 负载 |
+|---|---|---|
+| Control | `0x01` + UTF-8 JSON | 字段：`type, requestId, transferId, path, offset, size, overwrite, resume, sha256, error, errorCode, entries, bytes`（snake/camel 与 DTO 一致：实际 JSON 字段为 camelCase，如 `requestId`、`transferId`） |
+| Data | `0x02 + transferId(i32 LE) + offset(i64 LE)` | 文件数据 1..64 KiB（`FileTransferLimits.ChunkSize`） |
+
+### 3.2 控制消息
+
+客户端 → 被控端：
+
+- `list {requestId, path}`：列目录（相对根目录的 `/` 路径，空串为根）。
+- `mkdir {requestId, path}`：创建目录（上级需存在）。
+- `download_open {requestId, path, offset}`：请求下载/断点续传。
+- `upload_open {requestId, path, size, overwrite, resume}`：请求上传；被控端返回实际续传偏移。
+- `upload_commit {transferId, sha256}`：完成上传并校验整文件哈希。
+- `ack {transferId, bytes}`：下载方向收端累计确认绝对偏移（流控窗口）。
+- `cancel {transferId}`：显式取消（被控端删除上传 `.p2premote-part`）。
+
+被控端 → 客户端：
+
+- `list_result {requestId, path, entries[{name,isDir,size,modified}], error, errorCode}`
+- `mkdir_result {requestId, path, error, errorCode}`
+- `download_opened {requestId, transferId, path, size, offset, error, errorCode}`
+- `download_end {transferId, sha256, error, errorCode}`
+- `upload_opened {requestId, transferId, offset, error, errorCode}`（目标已存在且未确认覆盖返回 `errorCode="exists"`）
+- `upload_result {transferId, ok/error, errorCode}`（提交结果）
+- `ack {transferId, bytes}`：上传方向被控端累计确认绝对偏移。
+
+### 3.3 传输与安全
+
+- 64 KiB 分片 + 2 MiB 发送窗口（收端每 ≥1 MiB 回 ack）；ARQ 负责丢包重传；整文件 SHA-256 校验。
+- 断点：客户端本地/被控端目标旁使用 `<文件名>.p2premote-part`；下载按本地 part 长度请求偏移，上传由被控端返回已有 part 长度；显式取消删除 part，连接断开保留 part。
+- 覆盖确认：目标存在且 `overwrite=false` 返回 `exists`，不写入/覆盖。
+- 路径安全：拒绝绝对路径、盘符/UNC/ADS、`..`/`.`、非法字符、过深路径；逐段检查符号链接/重解析点；最终路径必须位于 `RootDirectory` 内；列表跳过符号链接。
+- 限额/权限：`FileTransferHostOptions` 的 `Enabled / AllowUpload / AllowDownload / AllowMkdir / MaxFileSizeBytes(4GiB) / MaxListingEntries(10000) / MaxConcurrentTransfers(4) / MaxPathDepth(32)`。
+- 错误码示例：`disabled, no_root, root_missing, absolute_path, path_traversal, path_escape, symlink_not_allowed, invalid_path, invalid_segment, segment_too_long, path_too_deep, not_found, not_directory, is_directory, too_large, too_many_entries, busy, invalid_offset, invalid_size, parent_not_found, exists, hash_mismatch, incomplete, io_error, protocol_error, timeout`。
+
+## 4. 端口映射协议（信道 7）
+
+实现：`P2PRemote.Session.PortMapping`（`PortMappingClient`、`PortMappingHost`、`PortMappingWire`、`TunnelStream`）。
+
+### 4.1 帧格式
+
+| 帧 | 头部 | 负载 |
+|---|---|---|
+| Control | `0x01` + UTF-8 JSON | `type, requestId, mappingId, targetHost, targetPort, enabled, nonLoopbackAuthorized, streamId, credit, reason, ok, error, errorCode` |
+| Data | `0x02 + streamId(i32 LE) + length(i32 LE)` | TCP 数据 1..16 KiB（`PortMappingLimits.MaxChunkBytes`） |
+
+### 4.2 控制消息
+
+- `map_register {requestId, mappingId, targetHost, targetPort, enabled, nonLoopbackAuthorized}` → `map_result {requestId, mappingId, ok, error, errorCode}`
+- `map_update {mappingId, enabled}`（停用时两端关闭该映射活动流）
+- `map_unregister {mappingId}`
+- `stream_open {mappingId, streamId}` → `stream_open_result {streamId, ok, error, errorCode}`
+- `stream_data`（Data 帧）
+- `stream_window {streamId, credit}`（接收方写入本地 TCP 后归还窗口额度）
+- `stream_close {streamId, reason}`（`eof` 半关闭或 `error/...` 直接关闭）
+
+### 4.3 限额与安全
+
+- 16 映射/会话、16 流/映射、64 流/会话、16 KiB 分片、256 KiB 流窗口、目标连接超时 5000 ms（`PortMappingLimits`）。
+- 两端默认 `127.0.0.1`；非回环监听需 `PortMappingClientOptions.AllowNonLoopbackListen + AllowedListenHosts` 且映射 `ExplicitNonLoopbackAuthorization=true`；非回环目标需 `PortMappingHostOptions.AllowNonLoopbackTargets + AllowedTargetHosts` 且映射显式授权；否则拒绝（`non_loopback_not_authorized / non_loopback_disabled / listen_not_whitelisted / target_not_whitelisted`）。
+- 流打开失败码：`mapping_not_found, mapping_disabled, stream_limit, session_stream_limit, mapping_stream_limit, protocol_error, connect_timeout, connect_failed`。
+- EOF 使用半关闭传播，错误/停用/删除主动发 `stream_close`；发送窗口由对端消费额度驱动，目标写阻塞会反压到本地 TCP 读取。
+
+## 5. 预留/未实现
+
+- 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
+- 信道 6 音频：保留编号。
+- 剪贴板/文件传输/端口映射的被控端宿主（Agent）不在 WPF 控制端内；WPF 控制端已接线三功能面板与设置策略。

@@ -1,13 +1,18 @@
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Windows;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
+using P2PRemote.Session.Clipboard;
+using P2PRemote.Session.FileTransfer;
+using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -44,6 +49,30 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private Task? _monitorTask;
     private bool _started;
     private bool _disposed;
+
+    // 功能模块（信道 3 剪贴板 / 信道 5 文件传输 / 信道 7 端口映射）
+    private bool _sameAccount = true;
+    private ClipboardSession? _clipboardSession;
+    private ClipboardSyncService? _clipboardSync;
+    private Task? _clipboardRunTask;
+    private bool _clipboardSyncEnabled;
+    private FileTransferClient? _fileClient;
+    private Task? _fileRunTask;
+    private CancellationTokenSource? _fileCts;
+    private PortMappingClient? _portClient;
+    private Task? _portRunTask;
+    private bool _isFileTransferOpen;
+    private string _fileRemotePath = string.Empty;
+    private string _fileTransferStatusText = "选择远端文件下载，或上传本地文件/目录";
+    private double _fileTransferProgress;
+    private bool _isFileTransferBusy;
+    private RemoteFileEntryModel? _selectedFileEntry;
+    private bool _isPortMapOpen;
+    private string _newMapLocalPort = string.Empty;
+    private string _newMapTargetHost = "127.0.0.1";
+    private string _newMapTargetPort = string.Empty;
+    private bool _newMapNonLoopbackAuth;
+    private string _portMapMessage = string.Empty;
 
     private bool _isConnecting;
     private bool _isConnected;
@@ -124,15 +153,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         RetryCommand = new AsyncRelayCommand(RetryAsync, () => !IsConnecting);
         SetControlModeCommand = new RelayCommand(() => SetMode(viewOnly: false));
         SetViewModeCommand = new RelayCommand(() => SetMode(viewOnly: true));
-        OpenFileTransferCommand = new RelayCommand(() => ShowPlaceholder(
-            "文件传输",
-            "文件传输通道（分块流、断点续传、校验）尚未接入被控端与控制信道；当前为入口占位（TODO），不会读取或上传任何文件。"));
+        OpenFileTransferCommand = new AsyncRelayCommand(OpenFileTransferAsync);
         OpenTerminalCommand = new RelayCommand(() => ShowPlaceholder(
             "远程命令行",
             "shell 消息类型与被控端 agent 执行/回传 stdout 尚未接入；当前为入口占位（TODO），不会在受控端执行命令。"));
-        OpenPortMapCommand = new RelayCommand(() => ShowPlaceholder(
-            "端口映射",
-            "端口映射信道（TCP 隧穿）尚未接入；当前为入口占位（TODO），不会建立任何端口转发。"));
+        OpenPortMapCommand = new AsyncRelayCommand(OpenPortMapAsync);
         CaptureScreenCommand = new RelayCommand(() => ShowPlaceholder(
             "截取远程屏幕",
             "当前版本未保留可导出的 RGB 帧缓冲，截屏保存尚未接入（TODO）；已建立的视频流不受影响。"));
@@ -140,6 +165,24 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             "配置快捷键",
             "快捷键录制与自定义尚未接入（TODO）；当前使用默认组合键。"));
         ClosePlaceholderCommand = new RelayCommand(() => IsPlaceholderOpen = false);
+
+        // 文件传输面板命令（信道 5）
+        FileRefreshCommand = new AsyncRelayCommand(() => RefreshFileListAsync(FileRemotePath));
+        FileGoCommand = new AsyncRelayCommand(() => RefreshFileListAsync(FileRemotePath));
+        FileGoUpCommand = new AsyncRelayCommand(FileGoUpAsync);
+        FileOpenEntryCommand = new AsyncRelayCommand(p => OpenFileEntryAsync(p as RemoteFileEntryModel ?? SelectedFileEntry));
+        FileDownloadSelectedCommand = new AsyncRelayCommand(DownloadSelectedAsync, () => !IsFileTransferBusy);
+        FileUploadFilesCommand = new AsyncRelayCommand(() => UploadFromDialogAsync(folder: false), () => !IsFileTransferBusy);
+        FileUploadFolderCommand = new AsyncRelayCommand(() => UploadFromDialogAsync(folder: true), () => !IsFileTransferBusy);
+        FileCancelCommand = new RelayCommand(CancelFileTransfer);
+        CloseFileTransferCommand = new RelayCommand(CloseFileTransfer);
+
+        // 端口映射面板命令（信道 7）
+        RefreshPortMapsCommand = new RelayCommand(RefreshPortMappings);
+        AddPortMappingCommand = new AsyncRelayCommand(AddPortMappingAsync);
+        TogglePortMappingCommand = new AsyncRelayCommand(p => TogglePortMappingAsync(p as PortMappingRow));
+        DeletePortMappingCommand = new AsyncRelayCommand(p => DeletePortMappingAsync(p as PortMappingRow));
+        ClosePortMapCommand = new RelayCommand(() => IsPortMapOpen = false);
 
         NotifyDerived();
     }
@@ -168,6 +211,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public string ModeStatusText => IsViewOnly ? "仅观看 · 只读模式" : "鼠标控制";
 
     public ObservableCollection<string> Logs { get; } = new();
+    public ObservableCollection<RemoteFileEntryModel> FileEntries { get; } = new();
+    public ObservableCollection<PortMappingRow> PortMappings { get; } = new();
 
     public RelayCommand ToggleControlCenterCommand { get; }
     public RelayCommand OpenSubmenuCommand { get; }
@@ -180,12 +225,26 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public AsyncRelayCommand RetryCommand { get; }
     public RelayCommand SetControlModeCommand { get; }
     public RelayCommand SetViewModeCommand { get; }
-    public RelayCommand OpenFileTransferCommand { get; }
+    public AsyncRelayCommand OpenFileTransferCommand { get; }
     public RelayCommand OpenTerminalCommand { get; }
-    public RelayCommand OpenPortMapCommand { get; }
+    public AsyncRelayCommand OpenPortMapCommand { get; }
     public RelayCommand CaptureScreenCommand { get; }
     public RelayCommand ConfigureShortcutsCommand { get; }
     public RelayCommand ClosePlaceholderCommand { get; }
+    public AsyncRelayCommand FileRefreshCommand { get; }
+    public AsyncRelayCommand FileGoCommand { get; }
+    public AsyncRelayCommand FileGoUpCommand { get; }
+    public AsyncRelayCommand FileOpenEntryCommand { get; }
+    public AsyncRelayCommand FileDownloadSelectedCommand { get; }
+    public AsyncRelayCommand FileUploadFilesCommand { get; }
+    public AsyncRelayCommand FileUploadFolderCommand { get; }
+    public RelayCommand FileCancelCommand { get; }
+    public RelayCommand CloseFileTransferCommand { get; }
+    public RelayCommand RefreshPortMapsCommand { get; }
+    public AsyncRelayCommand AddPortMappingCommand { get; }
+    public AsyncRelayCommand TogglePortMappingCommand { get; }
+    public AsyncRelayCommand DeletePortMappingCommand { get; }
+    public RelayCommand ClosePortMapCommand { get; }
 
     // ===== 连接状态 =====
     public bool IsConnecting
@@ -444,6 +503,88 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         private set => SetProperty(ref _placeholderDescription, value);
     }
 
+    // ===== 文件传输面板（信道 5） =====
+    public bool IsFileTransferOpen
+    {
+        get => _isFileTransferOpen;
+        set => SetProperty(ref _isFileTransferOpen, value);
+    }
+
+    public string FileRemotePath
+    {
+        get => _fileRemotePath;
+        set => SetProperty(ref _fileRemotePath, value ?? string.Empty);
+    }
+
+    public string FileTransferStatusText
+    {
+        get => _fileTransferStatusText;
+        private set => SetProperty(ref _fileTransferStatusText, value);
+    }
+
+    public double FileTransferProgress
+    {
+        get => _fileTransferProgress;
+        private set => SetProperty(ref _fileTransferProgress, value);
+    }
+
+    public bool IsFileTransferBusy
+    {
+        get => _isFileTransferBusy;
+        private set
+        {
+            if (SetProperty(ref _isFileTransferBusy, value))
+            {
+                FileDownloadSelectedCommand.RaiseCanExecuteChanged();
+                FileUploadFilesCommand.RaiseCanExecuteChanged();
+                FileUploadFolderCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public RemoteFileEntryModel? SelectedFileEntry
+    {
+        get => _selectedFileEntry;
+        set => SetProperty(ref _selectedFileEntry, value);
+    }
+
+    // ===== 端口映射面板（信道 7） =====
+    public bool IsPortMapOpen
+    {
+        get => _isPortMapOpen;
+        set => SetProperty(ref _isPortMapOpen, value);
+    }
+
+    public string NewMapLocalPort
+    {
+        get => _newMapLocalPort;
+        set => SetProperty(ref _newMapLocalPort, value ?? string.Empty);
+    }
+
+    public string NewMapTargetHost
+    {
+        get => _newMapTargetHost;
+        set => SetProperty(ref _newMapTargetHost, value ?? string.Empty);
+    }
+
+    public string NewMapTargetPort
+    {
+        get => _newMapTargetPort;
+        set => SetProperty(ref _newMapTargetPort, value ?? string.Empty);
+    }
+
+    public bool NewMapNonLoopbackAuth
+    {
+        get => _newMapNonLoopbackAuth;
+        set => SetProperty(ref _newMapNonLoopbackAuth, value);
+    }
+
+    public string PortMapMessage
+    {
+        get => _portMapMessage;
+        private set => SetProperty(ref _portMapMessage, value);
+    }
+
     // ===== 会话内显示/控制偏好 =====
     public int ResolutionIndex
     {
@@ -555,7 +696,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     public string QualitySummary => $"{QualityNames[QualityIndex]} · {QualityDetails[QualityIndex]}";
     public string SoundSummary => "被控端输出";
-    public string SecuritySummary => "本次会话";
+    public string SecuritySummary => ClipboardSync ? "剪贴板同步已开启" : "本次会话";
     public string PeripheralSummary => "键盘与鼠标";
     public string ToolsSummary => "经 ARQ 加密信道";
     public string MoreSummary => "界面与状态";
@@ -641,14 +782,38 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     public bool ClipboardSync
     {
-        get => false;
+        get => _clipboardSyncEnabled;
         set
         {
+            if (value == _clipboardSyncEnabled)
+            {
+                return;
+            }
             if (value)
             {
-                _toast.Show("剪贴板同步：控制信道 5 尚未接入（TODO）", ToastKind.Info, 2800);
+                if (!IsConnected || _clipboardSession is null)
+                {
+                    _toast.Show("剪贴板同步需先建立远控连接（信道 3）", ToastKind.Info, 2400);
+                    OnPropertyChanged();
+                    return;
+                }
+                if (!_settings.Current.ClipboardSyncEnabled)
+                {
+                    _toast.Show("已在设置中关闭剪贴板同步，请先在设置页开启", ToastKind.Info, 2600);
+                    OnPropertyChanged();
+                    return;
+                }
+                if (ResolveClipboardPolicy() == ClipboardHostPolicy.Off)
+                {
+                    _toast.Show("设置页的剪贴板接收策略为「关闭」，无法开启同步", ToastKind.Info, 2600);
+                    OnPropertyChanged();
+                    return;
+                }
             }
-            OnPropertyChanged();
+            SetClipboardSyncState(value);
+            _toast.Show(value
+                ? "剪贴板同步已开启（信道 3；敏感内容默认不自动发送）"
+                : "剪贴板同步已关闭", ToastKind.Info, 2400);
         }
     }
 
@@ -769,6 +934,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
 
             _connection = conn;
+            _sameAccount = negotiator.LastSameOwner ?? !_request.IsAssist;
             _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, true);
             if (ConnectionTypeText == "连接中")
             {
@@ -778,6 +944,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             IsConnected = true;
             StatusText = "已连接，等待视频流…";
             HandleLog($"[ui] ARQ 会话已建立，会话号 0x{conn.SessionId:X8}，开始协商视频流");
+            StartFeatureModules(conn, session.DeviceId, ct);
 
             _decoder = new MftH264Decoder(_settings.Current.HardwareAcceleration, HandleLog);
             _renderer = new RemoteVideoRenderer(() => VideoHwnd, OnFirstVideoFrame, OnRenderError);
@@ -856,6 +1023,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsControlCenterOpen = false;
         ActiveSubmenu = string.Empty;
         IsChromeVisible = true;
+        IsFileTransferOpen = false;
+        IsPortMapOpen = false;
+        FileEntries.Clear();
+        PortMappings.Clear();
+        SelectedFileEntry = null;
+        FileTransferProgress = 0;
+        IsFileTransferBusy = false;
+        FileTransferStatusText = "选择远端文件下载，或上传本地文件/目录";
+        PortMapMessage = string.Empty;
         NotifyDisplayChanged();
         NotifyConnectionFlags();
         OnPropertyChanged(nameof(ResolutionHeaderText));
@@ -1270,10 +1446,39 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
             }
         }
+        try
+        {
+            _fileCts?.Cancel();
+        }
+        catch
+        {
+        }
+        _fileCts = null;
+        try
+        {
+            _clipboardSync?.Dispose();
+        }
+        catch
+        {
+        }
+        _clipboardSync = null;
+        _clipboardSyncEnabled = false;
+        OnPropertyChanged(nameof(ClipboardSync));
+        OnPropertyChanged(nameof(SecuritySummary));
+        if (_portClient is not null)
+        {
+            _portClient.Changed -= OnPortMappingsChanged;
+        }
         var runTask = _runTask;
         var monitorTask = _monitorTask;
+        var fileRunTask = _fileRunTask;
+        var portRunTask = _portRunTask;
+        var clipboardRunTask = _clipboardRunTask;
         _runTask = null;
         _monitorTask = null;
+        _fileRunTask = null;
+        _portRunTask = null;
+        _clipboardRunTask = null;
         if (runTask is not null)
         {
             try
@@ -1294,6 +1499,22 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
             }
         }
+        foreach (Task? featureTask in new[] { fileRunTask, portRunTask, clipboardRunTask })
+        {
+            if (featureTask is not null)
+            {
+                try
+                {
+                    await featureTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+        }
+        _fileClient = null;
+        _portClient = null;
+        _clipboardSession = null;
         try
         {
             _renderer?.Dispose();
@@ -1326,6 +1547,637 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _connection = null;
         _controller = null;
         cts?.Dispose();
+    }
+
+    // ===== 功能模块：剪贴板（3）/ 文件传输（5）/ 端口映射（7） =====
+    private ClipboardHostPolicy ResolveClipboardPolicy()
+    {
+        return _settings.Current.ClipboardHostPolicy switch
+        {
+            1 => ClipboardHostPolicy.Allow,
+            2 => ClipboardHostPolicy.Ask,
+            3 => ClipboardHostPolicy.Off,
+            _ => _sameAccount ? ClipboardHostPolicy.Allow : ClipboardHostPolicy.Ask,
+        };
+    }
+
+    private void SetClipboardSyncState(bool enabled)
+    {
+        _clipboardSyncEnabled = enabled;
+        if (_clipboardSession is not null)
+        {
+            _clipboardSession.Policy = enabled ? ResolveClipboardPolicy() : ClipboardHostPolicy.Off;
+            _clipboardSession.AllowSensitiveAutoSend = _settings.Current.ClipboardAllowSensitiveContent;
+        }
+        if (enabled)
+        {
+            _clipboardSync?.Start();
+        }
+        else
+        {
+            _clipboardSync?.Stop();
+        }
+        OnPropertyChanged(nameof(ClipboardSync));
+        OnPropertyChanged(nameof(SecuritySummary));
+    }
+
+    private void StartFeatureModules(ArqConnection conn, string localDeviceId, CancellationToken ct)
+    {
+        var s = _settings.Current;
+        ClipboardHostPolicy policy = ResolveClipboardPolicy();
+        _clipboardSession = new ClipboardSession(
+            conn,
+            string.IsNullOrEmpty(localDeviceId) ? "local" : localDeviceId,
+            new ClipboardSessionOptions
+            {
+                Policy = policy,
+                SameAccount = _sameAccount,
+            });
+        _clipboardSession.AllowSensitiveAutoSend = s.ClipboardAllowSensitiveContent;
+        _clipboardSession.ApprovalCallback = ConfirmClipboardOfferAsync;
+        _clipboardSync = new ClipboardSyncService(_clipboardSession,
+            message => _toast.Show(message, ToastKind.Info, 2200));
+        _clipboardRunTask = Task.Run(() => _clipboardSession.RunAsync(ct), CancellationToken.None);
+        SetClipboardSyncState(s.ClipboardSyncEnabled && policy != ClipboardHostPolicy.Off);
+
+        _fileClient = new FileTransferClient(conn, HandleLog);
+        _fileRunTask = Task.Run(() => _fileClient.RunAsync(ct), CancellationToken.None);
+
+        _portClient = new PortMappingClient(
+            conn,
+            new PortMappingClientOptions
+            {
+                AllowNonLoopbackListen = s.PortMappingAllowNonLoopback,
+                AllowedListenHosts = ParseHostList(s.PortMappingAllowedHosts),
+            },
+            HandleLog);
+        _portClient.Changed += OnPortMappingsChanged;
+        _portRunTask = Task.Run(() => _portClient.RunAsync(ct), CancellationToken.None);
+        HandleLog("[ui] 功能信道就绪：剪贴板(3) / 文件传输(5) / 端口映射(7)");
+    }
+
+    private static IReadOnlyList<string> ParseHostList(string? text)
+    {
+        return (text ?? string.Empty)
+            .Split(new[] { ',', ';', '\n', '\r', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
+    }
+
+    private Task<bool> ConfirmClipboardOfferAsync(ClipboardOffer offer)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null)
+        {
+            return Task.FromResult(false);
+        }
+        if (dispatcher.CheckAccess())
+        {
+            return Task.FromResult(ConfirmClipboardOfferCore(offer));
+        }
+        return dispatcher.InvokeAsync(() => ConfirmClipboardOfferCore(offer)).Task;
+    }
+
+    private static bool ConfirmClipboardOfferCore(ClipboardOffer offer)
+    {
+        string preview = offer.Preview ?? $"{offer.SizeBytes} 字节";
+        string source = string.IsNullOrEmpty(offer.SourceDeviceId) ? "对端设备" : offer.SourceDeviceId;
+        return MessageBox.Show(
+            $"收到来自设备 {source} 的剪贴板内容：\n{preview}\n\n是否接收并应用到本机剪贴板？",
+            "剪贴板同步确认",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question) == MessageBoxResult.Yes;
+    }
+
+    private void OnPortMappingsChanged()
+    {
+        OnUi(() =>
+        {
+            if (!_disposed)
+            {
+                RefreshPortMappings();
+            }
+        });
+    }
+
+    // ----- 文件传输 -----
+    private async Task OpenFileTransferAsync()
+    {
+        if (!IsConnected || _fileClient is null)
+        {
+            _toast.Show("文件传输需先建立远控连接（信道 5）", ToastKind.Info, 2600);
+            return;
+        }
+        if (!_settings.Current.FileTransferEnabled)
+        {
+            _toast.Show("已在设置中关闭文件传输，请在设置页开启", ToastKind.Info, 2600);
+            return;
+        }
+        IsControlCenterOpen = false;
+        ActiveSubmenu = string.Empty;
+        IsFileTransferOpen = true;
+        KeepChromeAlive();
+        await RefreshFileListAsync(FileRemotePath).ConfigureAwait(true);
+    }
+
+    private void CloseFileTransfer()
+    {
+        try
+        {
+            _fileCts?.Cancel();
+        }
+        catch
+        {
+        }
+        IsFileTransferOpen = false;
+    }
+
+    private void CancelFileTransfer()
+    {
+        try
+        {
+            _fileCts?.Cancel();
+        }
+        catch
+        {
+        }
+        FileTransferStatusText = "正在取消传输…";
+    }
+
+    private async Task RefreshFileListAsync(string path)
+    {
+        var client = _fileClient;
+        if (client is null || !IsConnected)
+        {
+            FileTransferStatusText = "未连接，无法浏览远端目录";
+            return;
+        }
+        try
+        {
+            FileTransferStatusText = "正在读取远端目录…";
+            FileListResult result = await client.ListAsync(path).ConfigureAwait(true);
+            if (!result.Ok)
+            {
+                FileEntries.Clear();
+                SelectedFileEntry = null;
+                FileTransferStatusText = $"打开目录失败：{result.Error}";
+                return;
+            }
+            FileRemotePath = result.Path;
+            FileEntries.Clear();
+            foreach (FileTransferEntry entry in result.Entries)
+            {
+                FileEntries.Add(new RemoteFileEntryModel
+                {
+                    Name = entry.Name,
+                    RelativePath = entry.RelativePath,
+                    IsDirectory = entry.IsDirectory,
+                    Size = entry.Size,
+                    ModifiedUnixMs = entry.ModifiedUnixMs,
+                });
+            }
+            SelectedFileEntry = null;
+            FileTransferStatusText = $"远端目录 /{FileRemotePath} · {FileEntries.Count} 项";
+        }
+        catch (Exception ex)
+        {
+            FileTransferStatusText = $"读取远端目录失败：{ex.Message}";
+        }
+    }
+
+    private async Task FileGoUpAsync()
+    {
+        await RefreshFileListAsync(FileTransferPaths.Parent(FileRemotePath)).ConfigureAwait(true);
+    }
+
+    private async Task OpenFileEntryAsync(RemoteFileEntryModel? entry)
+    {
+        if (entry is null)
+        {
+            return;
+        }
+        if (entry.IsDirectory)
+        {
+            await RefreshFileListAsync(entry.RelativePath).ConfigureAwait(true);
+            return;
+        }
+        SelectedFileEntry = entry;
+        FileTransferStatusText = $"已选择 {entry.Name}，点击「下载选中」保存到本机";
+    }
+
+    private IProgress<FileTransferProgress> CreateFileProgress()
+    {
+        return new Progress<FileTransferProgress>(p => OnUi(() =>
+        {
+            FileTransferProgress = p.Percent;
+            string verb = p.Direction == FileTransferDirection.Upload ? "上传" : "下载";
+            FileTransferStatusText =
+                $"{verb} {FileTransferPaths.FileName(p.Path)} · {RemoteFileEntryModel.FormatSize(p.BytesTransferred)} / {RemoteFileEntryModel.FormatSize(p.TotalBytes)}（{p.Percent:F0}%）";
+        }));
+    }
+
+    private static bool ConfirmOverwrite(string target)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+        {
+            return dispatcher.Invoke(() => ConfirmOverwriteCore(target));
+        }
+        return ConfirmOverwriteCore(target);
+    }
+
+    private static bool ConfirmOverwriteCore(string target)
+    {
+        return MessageBox.Show(
+            $"目标已存在：\n{target}\n\n是否覆盖？",
+            "覆盖确认",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning) == MessageBoxResult.Yes;
+    }
+
+    private async Task DownloadSelectedAsync()
+    {
+        var client = _fileClient;
+        RemoteFileEntryModel? entry = SelectedFileEntry;
+        if (client is null || !IsConnected)
+        {
+            _toast.Show("未连接，无法下载", ToastKind.Info, 2200);
+            return;
+        }
+        if (entry is null)
+        {
+            _toast.Show("请先选择远端文件或目录", ToastKind.Info, 2200);
+            return;
+        }
+        if (IsFileTransferBusy)
+        {
+            return;
+        }
+        var cts = new CancellationTokenSource();
+        _fileCts = cts;
+        IsFileTransferBusy = true;
+        FileTransferProgress = 0;
+        try
+        {
+            IProgress<FileTransferProgress> progress = CreateFileProgress();
+            if (entry.IsDirectory)
+            {
+                var dialog = new OpenFolderDialog { Title = "选择目录下载位置" };
+                if (dialog.ShowDialog() != true)
+                {
+                    return;
+                }
+                string target = Path.Combine(dialog.FolderName, entry.Name);
+                try
+                {
+                    await client.DownloadPathAsync(entry.RelativePath, target, overwrite: false, progress, cts.Token).ConfigureAwait(true);
+                }
+                catch (FileTransferException ex) when (ex.Code == "exists")
+                {
+                    if (!ConfirmOverwrite(target))
+                    {
+                        FileTransferStatusText = "已取消覆盖下载";
+                        return;
+                    }
+                    await client.DownloadPathAsync(entry.RelativePath, target, overwrite: true, progress, cts.Token).ConfigureAwait(true);
+                }
+                FileTransferStatusText = $"目录下载完成：{entry.Name} → {target}";
+            }
+            else
+            {
+                var dialog = new SaveFileDialog
+                {
+                    Title = "保存远端文件",
+                    FileName = entry.Name,
+                    OverwritePrompt = false,
+                };
+                if (dialog.ShowDialog() != true)
+                {
+                    return;
+                }
+                string target = dialog.FileName;
+                try
+                {
+                    await client.DownloadAsync(entry.RelativePath, target, overwrite: false, progress, cts.Token).ConfigureAwait(true);
+                }
+                catch (FileTransferException ex) when (ex.Code == "exists")
+                {
+                    if (!ConfirmOverwrite(target))
+                    {
+                        FileTransferStatusText = "已取消覆盖下载";
+                        return;
+                    }
+                    await client.DownloadAsync(entry.RelativePath, target, overwrite: true, progress, cts.Token).ConfigureAwait(true);
+                }
+                FileTransferStatusText = $"下载完成：{entry.Name} → {target}";
+            }
+            FileTransferProgress = 100;
+        }
+        catch (OperationCanceledException)
+        {
+            FileTransferStatusText = "已取消下载";
+        }
+        catch (Exception ex)
+        {
+            FileTransferStatusText = $"下载失败：{ex.Message}";
+            _toast.Show($"下载失败：{ex.Message}", ToastKind.Error, 3200);
+        }
+        finally
+        {
+            if (ReferenceEquals(_fileCts, cts))
+            {
+                _fileCts = null;
+            }
+            cts.Dispose();
+            IsFileTransferBusy = false;
+        }
+    }
+
+    private async Task UploadFromDialogAsync(bool folder)
+    {
+        var client = _fileClient;
+        if (client is null || !IsConnected)
+        {
+            _toast.Show("未连接，无法上传", ToastKind.Info, 2200);
+            return;
+        }
+        if (!_settings.Current.FileTransferEnabled)
+        {
+            _toast.Show("已在设置中关闭文件传输，请在设置页开启", ToastKind.Info, 2400);
+            return;
+        }
+        if (IsFileTransferBusy)
+        {
+            return;
+        }
+        string[] paths;
+        if (folder)
+        {
+            var dialog = new OpenFolderDialog { Title = "选择要上传的目录" };
+            if (dialog.ShowDialog() != true)
+            {
+                return;
+            }
+            paths = new[] { dialog.FolderName };
+        }
+        else
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "选择要上传的文件",
+                Multiselect = true,
+            };
+            if (dialog.ShowDialog() != true)
+            {
+                return;
+            }
+            paths = dialog.FileNames;
+        }
+
+        var cts = new CancellationTokenSource();
+        _fileCts = cts;
+        IsFileTransferBusy = true;
+        FileTransferProgress = 0;
+        try
+        {
+            IProgress<FileTransferProgress> progress = CreateFileProgress();
+            foreach (string localPath in paths)
+            {
+                cts.Token.ThrowIfCancellationRequested();
+                try
+                {
+                    await UploadOneAsync(client, localPath, FileRemotePath, progress, cts.Token).ConfigureAwait(true);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    FileTransferStatusText = $"上传失败：{ex.Message}";
+                    _toast.Show($"上传失败：{ex.Message}", ToastKind.Error, 3200);
+                }
+            }
+            FileTransferProgress = 100;
+            await RefreshFileListAsync(FileRemotePath).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            FileTransferStatusText = "已取消上传";
+        }
+        finally
+        {
+            if (ReferenceEquals(_fileCts, cts))
+            {
+                _fileCts = null;
+            }
+            cts.Dispose();
+            IsFileTransferBusy = false;
+        }
+    }
+
+    private async Task UploadOneAsync(
+        FileTransferClient client,
+        string localPath,
+        string remoteDirectory,
+        IProgress<FileTransferProgress> progress,
+        CancellationToken ct)
+    {
+        bool isDirectory = Directory.Exists(localPath);
+        try
+        {
+            if (isDirectory)
+            {
+                await client.UploadPathAsync(localPath, remoteDirectory, overwrite: false, progress, ct).ConfigureAwait(true);
+            }
+            else
+            {
+                await client.UploadAsync(localPath, remoteDirectory, overwrite: false, progress, ct).ConfigureAwait(true);
+            }
+        }
+        catch (FileTransferException ex) when (ex.Code == "exists")
+        {
+            string trimmed = localPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string name = Path.GetFileName(trimmed);
+            string remotePath = FileTransferPaths.Combine(remoteDirectory, name);
+            if (!ConfirmOverwrite(remotePath))
+            {
+                FileTransferStatusText = $"已跳过覆盖：{remotePath}";
+                return;
+            }
+            if (isDirectory)
+            {
+                await client.UploadPathAsync(localPath, remoteDirectory, overwrite: true, progress, ct).ConfigureAwait(true);
+            }
+            else
+            {
+                await client.UploadAsync(localPath, remoteDirectory, overwrite: true, progress, ct).ConfigureAwait(true);
+            }
+        }
+    }
+
+    // ----- 端口映射 -----
+    private async Task OpenPortMapAsync()
+    {
+        if (!IsConnected || _portClient is null)
+        {
+            _toast.Show("端口映射需先建立远控连接（信道 7）", ToastKind.Info, 2600);
+            return;
+        }
+        IsControlCenterOpen = false;
+        ActiveSubmenu = string.Empty;
+        IsPortMapOpen = true;
+        KeepChromeAlive();
+        RefreshPortMappings();
+        await Task.CompletedTask;
+    }
+
+    private void RefreshPortMappings()
+    {
+        var client = _portClient;
+        if (client is null)
+        {
+            return;
+        }
+        var infos = client.GetMappings();
+        PortMappings.Clear();
+        foreach (PortMappingInfo info in infos)
+        {
+            bool enabled = info.Status != PortMappingStatus.Disabled;
+            string status = info.Status switch
+            {
+                PortMappingStatus.Listening => "监听中",
+                PortMappingStatus.Disabled => "已停用",
+                _ => "错误",
+            };
+            int localPort = info.BoundLocalPort > 0 ? info.BoundLocalPort : info.Definition.LocalPort;
+            string label = string.IsNullOrWhiteSpace(info.Definition.Label) ? string.Empty : info.Definition.Label + " · ";
+            string stats = $"流 {info.ActiveStreams}（累计 {info.TotalStreams}）· ↑{RemoteFileEntryModel.FormatSize(info.BytesUp)} ↓{RemoteFileEntryModel.FormatSize(info.BytesDown)}";
+            PortMappings.Add(new PortMappingRow
+            {
+                MappingId = info.MappingId,
+                Enabled = enabled,
+                LocalText = $"{label}{info.Definition.LocalHost}:{localPort}",
+                TargetText = $"{info.Definition.TargetHost}:{info.Definition.TargetPort}",
+                StatusText = status,
+                StatsText = stats,
+                ErrorText = info.Error ?? string.Empty,
+            });
+        }
+    }
+
+    private async Task AddPortMappingAsync()
+    {
+        var client = _portClient;
+        if (client is null || !IsConnected)
+        {
+            _toast.Show("端口映射需先建立远控连接（信道 7）", ToastKind.Info, 2400);
+            return;
+        }
+        if (!int.TryParse(NewMapLocalPort.Trim(), out int localPort) || localPort < 0 || localPort > 65535)
+        {
+            PortMapMessage = "本地端口需为 0-65535（0 表示自动分配）";
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(NewMapTargetHost))
+        {
+            PortMapMessage = "目标主机不能为空（默认 127.0.0.1）";
+            return;
+        }
+        if (!int.TryParse(NewMapTargetPort.Trim(), out int targetPort) || targetPort < 1 || targetPort > 65535)
+        {
+            PortMapMessage = "目标端口需为 1-65535";
+            return;
+        }
+        try
+        {
+            PortMappingInfo info = await client.AddMappingAsync(new PortMappingDefinition
+            {
+                LocalHost = PortMappingLimits.DefaultLoopbackHost,
+                LocalPort = localPort,
+                TargetHost = NewMapTargetHost.Trim(),
+                TargetPort = targetPort,
+                Enabled = true,
+                ExplicitNonLoopbackAuthorization = NewMapNonLoopbackAuth,
+            }).ConfigureAwait(true);
+            if (info.Status == PortMappingStatus.Error)
+            {
+                PortMapMessage = $"添加失败：{info.Error}";
+                _toast.Show(PortMapMessage, ToastKind.Warning, 3200);
+            }
+            else
+            {
+                PortMapMessage = $"已添加映射：127.0.0.1:{(info.BoundLocalPort > 0 ? info.BoundLocalPort : info.Definition.LocalPort)} → {info.Definition.TargetHost}:{info.Definition.TargetPort}";
+                NewMapLocalPort = string.Empty;
+                NewMapTargetPort = string.Empty;
+                RefreshPortMappings();
+            }
+        }
+        catch (PortMappingException ex)
+        {
+            PortMapMessage = $"添加失败：{ex.Message}";
+            _toast.Show(PortMapMessage, ToastKind.Warning, 3200);
+        }
+        catch (Exception ex)
+        {
+            PortMapMessage = $"添加失败：{ex.Message}";
+            _toast.Show(PortMapMessage, ToastKind.Warning, 3200);
+        }
+    }
+
+    private async Task TogglePortMappingAsync(PortMappingRow? row)
+    {
+        var client = _portClient;
+        if (row is null || client is null || !IsConnected)
+        {
+            return;
+        }
+        PortMappingInfo? current = client.GetMappings().FirstOrDefault(m => m.MappingId == row.MappingId);
+        if (current is null)
+        {
+            RefreshPortMappings();
+            return;
+        }
+        bool currentlyEnabled = current.Status != PortMappingStatus.Disabled;
+        try
+        {
+            PortMappingInfo? updated = await client.SetEnabledAsync(row.MappingId, !currentlyEnabled).ConfigureAwait(true);
+            if (updated is null)
+            {
+                PortMapMessage = "映射不存在";
+            }
+            else if (updated.Status == PortMappingStatus.Error)
+            {
+                PortMapMessage = $"操作失败：{updated.Error}";
+            }
+            else
+            {
+                PortMapMessage = currentlyEnabled ? "已停用映射" : "已启用映射";
+            }
+        }
+        catch (Exception ex)
+        {
+            PortMapMessage = $"操作失败：{ex.Message}";
+        }
+        RefreshPortMappings();
+    }
+
+    private async Task DeletePortMappingAsync(PortMappingRow? row)
+    {
+        var client = _portClient;
+        if (row is null || client is null || !IsConnected)
+        {
+            return;
+        }
+        try
+        {
+            bool removed = await client.RemoveMappingAsync(row.MappingId).ConfigureAwait(true);
+            PortMapMessage = removed ? "已删除映射" : "映射不存在";
+        }
+        catch (Exception ex)
+        {
+            PortMapMessage = $"删除失败：{ex.Message}";
+        }
+        RefreshPortMappings();
     }
 
     public async ValueTask DisposeAsync()

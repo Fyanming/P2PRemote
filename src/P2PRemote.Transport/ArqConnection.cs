@@ -72,6 +72,7 @@ public sealed class ArqConnection : IAsyncDisposable
     private readonly Dictionary<byte, SendChannel> _sendChannels = new();
     private readonly Dictionary<byte, RecvChannel> _recvChannels = new();
     private readonly Dictionary<byte, MuxChannel> _muxChannels = new();
+    private readonly Dictionary<byte, SemaphoreSlim> _sendGates = new();
     private readonly TransportCounters _counters = new();
     private readonly TaskCompletionSource _connectedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly AsyncSignal _windowSignal = new();
@@ -315,54 +316,73 @@ public sealed class ArqConnection : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(message), $"消息长度 {message.Length} 超过上限 {TransportConstants.MaxMessageSize}");
         }
 
-        int offset = 0;
-        bool first = true;
-        while (true)
+        // 同一信道上并发调用 SendMessageAsync 时，分片必须整条消息连续入队，否则
+        // 多个消息的 First/Last/序号交错会导致接收端重组损坏。按信道串行化整条消息。
+        SemaphoreSlim sendGate;
+        lock (_gate)
         {
-            bool isLast = offset + Math.Min(TransportConstants.MaxPayloadSize, message.Length - offset) >= message.Length;
-            bool enqueued = false;
-            long version;
-
-            while (!enqueued)
+            if (!_sendGates.TryGetValue(channel, out sendGate!))
             {
-                version = _windowSignal.Version;
-                lock (_gate)
+                sendGate = new SemaphoreSlim(1, 1);
+                _sendGates[channel] = sendGate;
+            }
+        }
+        await sendGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            int offset = 0;
+            bool first = true;
+            while (true)
+            {
+                bool isLast = offset + Math.Min(TransportConstants.MaxPayloadSize, message.Length - offset) >= message.Length;
+                bool enqueued = false;
+                long version;
+
+                while (!enqueued)
                 {
-                    ThrowIfNotConnectedLocked();
-                    var sc = GetOrCreateSendChannelLocked(channel);
-                    if (sc.Unacked < _options.MaxUnackedPerChannel)
+                    version = _windowSignal.Version;
+                    lock (_gate)
                     {
-                        int fragLen = Math.Min(TransportConstants.MaxPayloadSize, message.Length - offset);
-                        bool last = offset + fragLen >= message.Length;
-                        var flags = PacketFlags.None;
-                        if (first) flags |= PacketFlags.FirstFragment;
-                        if (last) flags |= PacketFlags.LastFragment;
-
-                        uint seq = sc.NextSeq++;
-                        byte[] packet = PacketCodec.BuildDataPacket(_sessionId, channel, seq, flags, message.Span.Slice(offset, fragLen));
-                        sc.Ready.Enqueue(new OutPacket { Seq = seq, Packet = packet });
-                        enqueued = true;
-
-                        offset += fragLen;
-                        first = false;
-                        if (last)
+                        ThrowIfNotConnectedLocked();
+                        var sc = GetOrCreateSendChannelLocked(channel);
+                        if (sc.Unacked < _options.MaxUnackedPerChannel)
                         {
-                            _counters.MessageSent();
+                            int fragLen = Math.Min(TransportConstants.MaxPayloadSize, message.Length - offset);
+                            bool last = offset + fragLen >= message.Length;
+                            var flags = PacketFlags.None;
+                            if (first) flags |= PacketFlags.FirstFragment;
+                            if (last) flags |= PacketFlags.LastFragment;
+
+                            uint seq = sc.NextSeq++;
+                            byte[] packet = PacketCodec.BuildDataPacket(_sessionId, channel, seq, flags, message.Span.Slice(offset, fragLen));
+                            sc.Ready.Enqueue(new OutPacket { Seq = seq, Packet = packet });
+                            enqueued = true;
+
+                            offset += fragLen;
+                            first = false;
+                            if (last)
+                            {
+                                _counters.MessageSent();
+                            }
                         }
+                    }
+
+                    if (!enqueued)
+                    {
+                        await WaitForWindowAsync(version, ct).ConfigureAwait(false);
                     }
                 }
 
-                if (!enqueued)
+                WakePump();
+                if (isLast)
                 {
-                    await WaitForWindowAsync(version, ct).ConfigureAwait(false);
+                    break;
                 }
             }
-
-            WakePump();
-            if (isLast)
-            {
-                break;
-            }
+        }
+        finally
+        {
+            sendGate.Release();
         }
     }
 

@@ -19,6 +19,11 @@ public sealed class AppSettings
     public bool ShowDesktopWallpaperOnCards { get; set; } = true;
     public bool FileTransferEnabled { get; set; } = true;
     public bool ClipboardSyncEnabled { get; set; } = true;
+    // 0 自动（同账号允许/跨账号询问） / 1 始终允许 / 2 始终询问 / 3 关闭
+    public int ClipboardHostPolicy { get; set; }
+    public bool ClipboardAllowSensitiveContent { get; set; }
+    public bool PortMappingAllowNonLoopback { get; set; }
+    public string PortMappingAllowedHosts { get; set; } = string.Empty;
     public bool AutoLockOnDisconnect { get; set; }
     public bool ShowNetworkStatus { get; set; } = true;
     public bool HideFloatingOrbOnFullscreen { get; set; }

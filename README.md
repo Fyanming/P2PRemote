@@ -36,6 +36,9 @@ P2PRemote.sln
 │   │   ├── Relay/RelayDatagramLink.cs 中继封装链路（UDP 63187）
 │   │   ├── Auth/AuthClient.cs      注册/登录/设备申领/设备列表/设备密码/授权票据（TCP 10163）
 │   │   ├── Input/InputEvent.cs     输入事件协议定义（mux 信道 2，Win32 注入留待后续阶段）
+│   │   ├── Clipboard/              信道 3：文本/PNG 同步、64KiB 分片、2 并发重组、10s 超时、去重 LRU、Off/Ask/Allow、敏感内容保护
+│   │   ├── FileTransfer/           信道 5：目录浏览/mkdir、上传下载、64KiB 分片、断点续传、取消、覆盖确认、路径安全/权限/限额
+│   │   ├── PortMapping/            信道 7：本地 TCP 监听→隧道→目标 TCP，多映射管理、16/16/64 限额、16KiB 分片/256KiB 窗口、非回环授权白名单
 │   │   └── ServerEndpoints.cs      服务端地址配置
 │   ├── P2PRemote.Media.Windows/    M2 Windows 媒体实现（net10.0-windows，Vortice 3.9.0）
 │   │   ├── DxgiDesktopCapture.cs   DXGI Desktop Duplication 抓屏（全适配器输出选择、ACCESS_LOST 重建、可选重复上一帧）
@@ -51,8 +54,12 @@ P2PRemote.sln
 │   │   ├── MftProbe.cs             Windows 能力探测输出（会话/硬件与软件 MFT/DXGI 输出）
 │   │   ├── VideoProcessorSelfTest.cs 诊断命令 vp-test：BGRA↔NV12 转换与 NV12 读写自检
 │   │   └── MediaFoundationRuntime.cs MFStartup/Shutdown 与常量（含解码器 PROVIDES_SAMPLES=0x1000）
-│   └── P2PRemote.Client/           Windows 可执行程序（net10.0-windows，win-x64 自包含）
-│       └── Program.cs              probe / capture-test / vp-test / loopback 命令
+│   ├── P2PRemote.Client/           Windows 可执行程序（net10.0-windows，win-x64 自包含）
+│   │   └── Program.cs              probe / capture-test / vp-test / loopback 命令
+│   └── P2PRemote.App/              WPF 桌面端（登录/设备/远控/设置；远控工具栏已接线文件传输/剪贴板/端口映射）
+│       ├── ViewModels/RemoteViewModel.cs   真实连接、视频、剪贴板同步、文件传输面板、端口映射面板
+│       ├── Services/ClipboardSyncService.cs 本机剪贴板↔ClipboardSession 桥接（不落盘/不记内容日志）
+│       └── Views/RemoteWindow.xaml / SettingsView.xaml  远控 Popup 面板与设置页策略接线
 └── tests/
     ├── P2PRemote.SelfTest/         跨平台自测控制台（net10.0）
     │   └── Program.cs              M1/协议/中继/丢包/合成 M2c 回环测试
@@ -78,12 +85,20 @@ P2PRemote.sln
 
 ### mux 信道编号
 
+已批准信道表（`MuxChannelIds` 已对齐，旧编号 4=文件/5=终端已修正）：
+
 | 信道 | 用途 | 本阶段状态 |
 |---|---|---|
 | 0 | 控制（JSON：hello / start_video / request_keyframe / bye） | 已实现并参与回环 |
 | 1 | 视频帧（H.264 Annex-B / 合成） | 已实现，M2c 回环验证 |
 | 2 | 输入事件 | 仅协议定义（`InputEvent`），注入待后续 |
-| 3/4/5/6 | 剪贴板 / 文件传输 / 终端 / 音频 | 预留编号 |
+| 3 | 剪贴板同步（文本/PNG，64KiB 分片） | 已实现（`ClipboardSession`），WPF 远控接线 |
+| 4 | 终端（Terminal / AgentExec） | 预留编号，客户端待接入（WPF 占位 TODO） |
+| 5 | 文件传输（上传/下载/浏览/断点） | 已实现（`FileTransferHost/Client`），WPF 远控接线 |
+| 6 | 音频 | 保留编号 |
+| 7 | 端口映射（TCP 隧穿） | 已实现（`PortMappingHost/Client`），WPF 远控接线 |
+
+三个功能信道的线格式、错误码与限额详见仓库根 [PROTOCOL.md](PROTOCOL.md)。
 
 ---
 
@@ -124,6 +139,29 @@ P2PRemote.sln
 - `RemoteSessionHost`：发送 `hello` → 等 `start_video` → 循环采集/编码/`VideoFrameChannel.SendAsync`；收到 `request_keyframe` 调用编码器请求关键帧。
 - `RemoteSessionController`：发 `start_video` → 收 `hello` → 循环收帧/解码/渲染；解码异常时限流发送 `request_keyframe` 并继续。
 - 跨平台自测用 `SyntheticVideoSource/Encoder/Decoder` 走同一套 `RemoteSessionHost + RemoteSessionController + VideoFrameChannel + ArqConnection`，并加入丢包/乱序/重复装饰链路验证。
+
+### 2.4 剪贴板同步（`P2PRemote.Session.Clipboard`，mux 信道 3）
+
+- **内容与限制**：双向文本（UTF-8，≤ 1 MiB）与 PNG（≤ 8 MiB、≤ 1600 万像素、单边 ≤ 8192，校验 PNG 签名与 IHDR 宽高）。
+- **分片/重组**：64 KiB 分片（Offer → Ack → Chunk… → Complete 握手），接收端最多 2 个并发重组，10 秒（自最近分片活动）超时清理并回 `Complete(timeout)`。
+- **去重**：`clipboardId + SHA-256 + sourceDeviceId` 三元组，LRU 256 条、10 分钟过期（`ClipboardDeduplicator`）；重复 Offer 回 `Ack(duplicate)` 不重组。
+- **主机策略**：`ClipboardHostPolicy Off / Ask / Allow`，默认同账号 `Allow`、跨账号 `Ask`；`Ask` 需要外接确认回调（WPF 用本机确认弹窗），未提供回调时拒绝，绝不自动冒充确认。
+- **敏感内容**：`ClipboardSensitiveDetector` 识别口令赋值、私钥块、JWT、Luhn 校验通过的银行卡号，并支持调用方显式标记（WPF 读取 Windows 剪贴板 `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory=0`）；`SendAsync(automatic:true)` 默认跳过敏感内容（`SkippedSensitive`），显式手动发送与设置页开关可放行。
+- **隐私**：仅在内存处理，不落盘；模块内不记录剪贴板内容日志，回调异常静默处理，状态提示仅显示类型/大小。
+
+### 2.5 文件传输（`P2PRemote.Session.FileTransfer`，mux 信道 5）
+
+- **能力**：双向目录浏览（含隐藏符号链接过滤）、创建目录、文件/目录上传下载；上传/下载进度回调、取消（显式取消删除 `.p2premote-part`；连接断开保留 part 供断点续传）、断点续传（按 part 长度/被控端已有偏移续传）、覆盖确认（已存在且未 `overwrite` 返回 `exists`，不覆盖）。
+- **可靠性与窗口**：ARQ 保证分片重传；应用层 64 KiB 分片 + 2 MiB 发送窗口（收端按 ≥1 MiB 回 `ack` 累计字节），整文件 SHA-256 校验（下载完成后落盘、上传 commit 时校验）。
+- **路径安全**：`FileTransferPathSafety` 拒绝绝对路径、盘符/UNC/ADS（`:`）、`..`/`.` 段、非法字符、过长/过深路径；逐段检查符号链接/重解析点并做根目录前缀校验，防目录穿越与符号链接逃逸；列表跳过符号链接项。
+- **权限与限额**：`FileTransferHostOptions`：`Enabled`、`RootDirectory`、`AllowUpload/AllowDownload/AllowMkdir`、`MaxFileSizeBytes`（默认 4 GiB）、`MaxListingEntries`（默认 10000）、`MaxConcurrentTransfers`（默认 4）、`MaxPathDepth`（默认 32）。
+
+### 2.6 端口映射（`P2PRemote.Session.PortMapping`，mux 信道 7）
+
+- **链路**：控制端本地 `TcpListener` 接受连接 → 分配 streamId → `stream_open` → 被控端校验映射并连接目标 TCP（默认 5 秒超时）→ 双向数据隧穿（`stream_data` 16 KiB 分片、`stream_window` 256 KiB 流窗口、EOF 半关闭 / 错误关闭）。
+- **管理**：多映射新增/启用/停用/删除/状态（监听/停用/错误、绑定端口、活动流/累计流、上下行字节）；停用/删除会关闭监听与活动流并通知被控端。
+- **限额**：16 映射/会话、16 流/映射、64 流/会话、16 KiB 分片、256 KiB 流窗口、目标连接超时 5 秒；两端均校验并在超限时拒绝新映射/流。
+- **安全**：默认两端 127.0.0.1；非回环监听需 `PortMappingClientOptions.AllowNonLoopbackListen + AllowedListenHosts + 映射显式授权`；非回环目标需 `PortMappingHostOptions.AllowNonLoopbackTargets + AllowedTargetHosts + 显式授权`，任一缺失即拒绝（不同错误码区分）。
 
 ---
 
@@ -233,9 +271,15 @@ dotnet run --project tests/P2PRemote.SelfTest -c Release
 5. 8% 丢包 + 3% 重复 + 5% 乱序下 200 条消息（最大 45KB）+ 并发信道 1 消息可靠传输（校验重传计数 > 0、无重复/丢失/错序、无无效包）；
 6. 3MB 单消息（> 每信道窗口 2048 分片）背压与重组；
 7. `RelayDatagramLink` + 本地假中继服务承载 ARQ；
-8. 合成视频管线回环（无丢包 20 帧 / 3% 丢包 + 乱序 + 重复 25 帧）：`RemoteSessionHost → 信道 1 → RemoteSessionController`，逐帧校验 NV12 像素与帧头，断言解码错误 0、帧序完整。
+8. 合成视频管线回环（无丢包 20 帧 / 3% 丢包 + 乱序 + 重复 25 帧）：`RemoteSessionHost → 信道 1 → RemoteSessionController`，逐帧校验 NV12 像素与帧头，断言解码错误 0、帧序完整；
+9. mux 信道表（0..7）与同信道并发消息原子性（验证发送门串行化）；
+10. 剪贴板校验/去重/敏感识别（文本 1MiB、PNG 8MiB/1600 万像素/单边 8192、LRU 256/10 分钟、敏感模式）；
+11. 剪贴板会话（双向文本/PNG、64KiB 分片、乱序重组、2 并发 + 第 3 个 busy、超时清理、三元组去重、Off/Ask/Allow、敏感自动跳过）；
+12. 文件传输端到端（浏览、目录、下载/上传、>2MiB 窗口、断点续传、覆盖确认、取消清理、目录递归传输、符号链接逃逸/目录穿越/绝对路径拒绝、原始协议路径校验）；
+13. 文件传输权限与限额（大小上限、目录项上限、上传/下载/创建目录开关、整体禁用、路径安全单测）；
+14. 端口映射端到端（多映射、600KB 回环跨 256KiB 窗口、启用/停用/删除、目标连接失败、16 流/映射与 64 流/会话上限、16 映射上限、非回环授权/白名单、协议 16KiB 分片校验）。
 
-当前环境实测结果：全部 10 项 PASS（详见最后一次运行输出）。
+当前环境实测结果：全部 16 项 PASS（详见最后一次运行输出）。
 
 ### 4.2.1 服务端协议联调工具（`tests/P2PRemote.ProtocolIT`）
 
@@ -326,6 +370,8 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 | P2PRemote.Session（Host/Controller/控制/视频信道） | ✅ | ✅ 合成管线回环通过 | ✅ 真实桌面回环通过（见 4.5） |
 | P2PRemote.Session（Auth/Punch/Relay 服务端对接） | ✅ | ✅ ProtocolIT 本地协议桩+双进程全部通过 | ✅ 公网端点 Auth/Punch/Relay 联调通过（含跨账号密码授权端到端，见 4.6） |
 | P2PRemote.ProtocolIT（协议联调工具） | ✅ | ✅ 本地协议桩+双进程全部通过（含 cross-account 27 项） | ✅ 在 Windows 服务器完成公网跨账号端到端联调（26 项全过，见 4.6） |
+| 剪贴板 / 文件传输 / 端口映射（Session 核心） | ✅ | ✅ SelfTest 6 项新增全部通过（见 4.2） | ✅ 8.163.29.60:22266 交互桌面功能验证（见 4.8） |
+| WPF 远控面板与设置页接线 | ✅ 交叉编译 0 警告 | ❌ 无法运行 | ✅ 冒烟 + 交互桌面（见 4.8） |
 | DXGI Desktop Duplication 抓屏 | ✅ 编译通过 | ❌ 无法运行 | ✅ Intel 机 Session 1：2560x1600，60 帧/1664ms ≈ 36 fps；✅ GPU 机 Session 8：2560x1600@60，无节流 60 帧/216~449ms（133~277 fps），首帧为空帧、第 2 帧起正常（见 4.7）；Session 0 无输出（不可用） |
 | D3D11 VideoProcessor BGRA→NV12 / NV12→BGRA | ✅ 编译通过 | ❌ | ✅ `vp-test` 合成图校验通过；Intel 机真实桌面首帧 NV12 亮度均值 43.3；GPU 机 vp-test 通过（见 4.7） |
 | MFT H.264 硬件编码 + 软件回退 | ✅ 编译通过 | ❌ | Intel 机：⚠️ QSV MFT 运行时报 `E_UNEXPECTED` → **自动回退软件成功**；GPU 机：✅ **`AMDh264Encoder` 硬编成功（DXGI 表面零拷贝输入，无回退）**，见 4.7 |
@@ -432,11 +478,37 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 - **已验证通过**：`AMDh264Encoder` 硬编（DXGI 表面零拷贝输入、无回退）；`Microsoft H264 Video Decoder MFT` + D3D11 Device Manager 的 DXVA 硬解（输出 DXGI NV12 表面、无回退）；2560x1600@60 无窗口 59.4 fps / 窗口 58.1 fps 闭环 10s，解码错误 0；GPU Video/Compute 引擎有实际负载；软件-only 路径通过；Linux 与 Windows SelfTest 通过。
 - **未验证 / 受限**：4K60 全链路（显示模式不支持，未测）；长时间稳定性（仅 10~12s 多次运行，未做分钟/小时级）；真实网络下的 2560x1600@60/4K 带宽与中继表现；AMD 硬件编码精确码率控制（实际约为目标 1.7~2 倍）；硬解表面到渲染的零拷贝（当前解码器仍回读 CPU NV12 再上传渲染，解码均值 4.5ms 含回读）；`CODECAPI_AVEncVideoForceKeyFrame` 已接线但未单独触发验证；硬件编解码初始化/运行失败自动回退在本机未自然触发（软件-only 与旧 Intel 机回退路径覆盖）。
 
+### 4.8 剪贴板 / 文件传输 / 端口映射功能验证记录（2026-12-26，8.163.29.60:22266）
+
+环境：Windows 联调机 `8.163.29.60:22266`（Windows 10.0.26200，.NET SDK 10.0.405/运行时 10.0.14），交互桌面会话为 **Session 1（用户 laofei）**；通过 SSH 经 127.0.0.1:18080 HTTP CONNECT 执行命令，用临时计划任务（`laofei`/Interactive）在 Session 1 内运行验证，验证结束后已注销临时任务并删除 `C:\tmp\p2p-feat` 与临时打包文件；未重启机器、未修改任何服务进程/Auth/Relay/frp/看门狗/防火墙/永久显示设置。该机硬件编码不可用，本次仅做功能验证（不涉及 DXGI/MFT 硬编硬解与 4K60）。
+
+| 项目 | 命令/方式 | 结果 |
+|---|---|---|
+| Linux 完整构建（不含 WPF 的运行时 RID 限制；App 单独 `-r win-x64`） | `dotnet build src/P2PRemote.App/P2PRemote.App.csproj -c Release -r win-x64`；各 net10.0 工程/测试 | ✅ 0 警告 0 错误 |
+| Windows 完整解决方案构建 | `dotnet build P2PRemote.sln -c Release` | ✅ 0 警告 0 错误 |
+| Linux SelfTest | `dotnet run --project tests/P2PRemote.SelfTest -c Release` | ✅ 16/16 PASS（新增 6 项 + 原 10 项；ARQ 丢包测试偶发一次 30s 超时，连续复跑 3 次均通过，未改动 Transport 语义，仅增加同信道发送串行化） |
+| Linux ProtocolIT | `ProtocolIT cross-account`（进程内本地桩） | ✅ 27/27 PASS（`CROSS_ACCOUNT_RESULT PASS`） |
+| Windows SelfTest | Session 0 与交互 Session 1（`laofei`）各跑一遍 | ✅ 16/16 PASS（`全部自测通过`；交互会话单独日志 `SELFTEST_EXIT=0`） |
+| Windows ProtocolIT | `ProtocolIT cross-account` | ✅ 27/27 PASS（`CROSS_ACCOUNT_RESULT PASS`） |
+| WPF 运行时冒烟（交互 Session 1） | `P2PRemote.App.exe --smoke-test C:\tmp\p2p-feat\smoke.log` | ✅ `SMOKE PASS`（LoginView/ShellView/DevicesView/Settings 4 Tab/ConnectDialog/RemoteWindow；`SMOKE_EXIT=0`） |
+| WPF 正常启动存活（交互 Session 1） | 启动 App 6 秒检查进程存活后结束 | ✅ `NORMAL_ALIVE=True` |
+| 现场清理 | 注销 `P2PFeatVerify`，删除临时目录/压缩包，检查残留任务 | ✅ 临时任务/目录/文件均不存在；原 `P2P-AuthServer`/`P2P-RelayServer`/`P2P-FrpWatchdog` 保持不变 |
+
+**未验证/受限（不写成通过）**：
+
+- WPF 端仅作为控制端接线，未内置被控端 Agent；真实“控制端 WPF ↔ 被控端 Host Agent”端到端（含文件面板选择真实文件、系统剪贴板跨端回放、端口映射面板点击转发）未在两台真机间联调，核心链路已由 SelfTest 的 Host/Client 双端在 Windows/Linux 实测；
+- 非回环监听/目标的白名单授权与端口映射 TCP 高并发（超过限额压力）仅做逻辑/限额用例验证，未跨公网真实目标实测；
+- 剪贴板 Windows 敏感标记读取与 WPF 图片剪贴板应用尚未在交互桌面做人工视觉/剪贴板回放验收（仅通过核心会话与冒烟覆盖）；端口映射与文件传输在真实公网/高延迟丢包下的吞吐与断线续传未做专项长稳测试。
+
 ---
 
 ## 5. 已知限制 / 后续阶段
 
-- **未包含**：仿 uu 远程的桌面端 UI、输入注入（Win32 SendInput）、远程命令行、文件传输、剪贴板、音频、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
+- **已实现（本轮）**：剪贴板同步（信道 3）、文件传输（信道 5）、端口映射（信道 7）核心协议与 Host/Controller 两端模块、SelfTest 覆盖；WPF 远控工具栏（工具→文件传输、端口映射；安全→剪贴板同步）与设置页（文件传输/剪贴板策略与敏感内容/端口映射非回环与白名单）已接线。WPF 端目前仍是控制端（未内置被控端 Agent 宿主进程），被控端需由后续 Host Agent 实例化 `ClipboardSession` / `FileTransferHost` / `PortMappingHost` 并接入策略与根目录配置。
+- **未包含**：输入注入（Win32 SendInput）、远程命令行（信道 4 仍为占位 TODO）、音频（信道 6 保留）、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
+- **剪贴板限制**：WPF 端采用 600ms 轮询（文本/PNG），非事件驱动；敏感内容识别为启发式（口令赋值/私钥/JWT/银行卡 + Windows 敏感标记），不能覆盖所有业务敏感格式；PNG 经 WPF 解码→再编码可能改变字节，本地图片回环靠一次性忽略标记避免回声，跨端图片内容语义以像素为准。剪贴板内容不落盘、不记日志；主机 `Ask` 弹窗未配置回调时拒绝。
+- **文件传输限制**：`.p2premote-part` 临时文件在显式取消时删除，连接异常断开时保留供断点续传；断点仅按长度续传，若源文件变化则由最终 SHA-256 校验拒绝并清理 part；默认单文件 4 GiB、并发 4、目录项 10000；目录上传/下载为客户端递归逐文件实现（无单独打包协议）；WPF 仅提供基础浏览/下载/上传/取消/覆盖确认面板，暂无拖拽与多选队列并发控制。
+- **端口映射限制**：默认仅回环；非回环需客户端白名单+显式授权且被控端允许并在目标白名单内；WPF 面板本地监听固定为 127.0.0.1（非回环监听仅核心 API 支持，设置页白名单用于目标/未来监听配置）；活跃流为每流 256KiB 窗口，目标写入阻塞会经窗口反压到对端 TCP；当前无 UDP 映射。
 - **4K60 / 硬件编解码**：GPU 验证机（AMD Radeon 780M）已验证 **2560x1600@60 硬编（AMDh264Encoder）+ DXVA 硬解（Microsoft H264 Video Decoder MFT + D3D11 Device Manager）** 闭环（见 4.7）；但该机虚拟显示器最高 2560x1600，**4K60 全链路仍未验证**（硬件编码器/解码 profile 能力未以 4K 桌面实测）。AMD 驱动未注册独立 H.264 硬件解码 MFT，硬解依赖系统解码 MFT 的 D3D11 DXVA 路径；`AMDh264Encoder` 的 `CODECAPI_AVEncCommonRateControlMode` 不可修改且实际码率约为目标 1.7~2 倍（例如目标 20 Mbps 实测约 39.7 Mbps），长时间高负载稳定性仅做 10~12s 级验证。
 - **解码输出路径**：硬件解码（DXVA）表面目前在解码器内回读为系统内存 NV12 再上传渲染，逻辑简单但多一次 GPU↔CPU 往返（2560x1600 实测解码均值约 4.5 ms，含回读）；4K60 前建议改为 D3D11 纹理零拷贝直渲（共享纹理或同设备渲染）。
 - **关键帧强制**：已接入 `ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)`（支持时可靠触发 IDR），并保留样本属性 `MFSampleExtension_VideoEncodePictureType=IDR` 作为兜底；本机硬编场景的单独强制关键帧尚未专项验证，默认 GOP 为 2s。

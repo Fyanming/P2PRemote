@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         xmlns:ctrl="clr-namespace:P2PRemote.App.Controls"
+        xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure"
         Title="远控窗口 · P2PRemote"
         Width="1280" Height="800" MinWidth="920" MinHeight="560"
         WindowStyle="None" ResizeMode="CanResize" WindowStartupLocation="CenterScreen"
@@ -712,12 +713,17 @@
                             </Grid>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
-                                    <TextBlock Text="剪贴板同步" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                    <TextBlock Text="双向同步文本与图片剪贴板（信道 5）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="剪贴板同步" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                        <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                            <TextBlock Text="信道 3" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock Text="双向同步文本与 PNG（≤1MiB / ≤8MiB）；敏感内容默认不自动发送，不落盘不记日志" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding ClipboardSync, Mode=TwoWay}"/>
                             </Grid>
-                            <TextBlock Style="{StaticResource SubNote}" Text="隐私屏 / 锁定输入 / 剪贴板同步的信令均待控制信道接入（TODO），当前不会伪造开启状态。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="隐私屏 / 锁定被控端键鼠仍待控制信道接入（TODO）；剪贴板同步经信道 3 真实传输，受设置页主机策略 Off/Ask/Allow 约束。"/>
                         </StackPanel>
 
                         <!-- 外设 -->
@@ -752,12 +758,14 @@
                         <!-- 工具 -->
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=tools}">
                             <TextBlock Text="工具" Style="{StaticResource SubTitle}"/>
-                            <TextBlock Text="经 ARQ 加密信道 · 入口占位（TODO）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
+                            <TextBlock Text="经 ARQ 加密信道 · 文件/剪贴板/端口映射已接入" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
                             <Button Style="{StaticResource CcItemButton}" Height="38" Command="{Binding OpenFileTransferCommand}">
                                 <StackPanel Orientation="Horizontal">
                                     <Path Data="{StaticResource Icon.Folder}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                     <TextBlock Text="文件传输" Margin="9,0,0,0" VerticalAlignment="Center"/>
-                                    <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                    <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="信道 5" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
                                 </StackPanel>
                             </Button>
                             <Button Style="{StaticResource CcItemButton}" Height="38" Command="{Binding OpenTerminalCommand}">
@@ -771,7 +779,9 @@
                                 <StackPanel Orientation="Horizontal">
                                     <Path Data="{StaticResource Icon.Port}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                     <TextBlock Text="端口映射" Margin="9,0,0,0" VerticalAlignment="Center"/>
-                                    <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                    <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="信道 7" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
                                 </StackPanel>
                             </Button>
                             <Button Style="{StaticResource CcItemButton}" Height="38" Command="{Binding CaptureScreenCommand}">
@@ -783,7 +793,7 @@
                                     <TextBlock Text="Ctrl+Alt+S" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                 </Grid>
                             </Button>
-                            <TextBlock Style="{StaticResource SubNote}" Text="文件传输、远程命令行（shell）与端口映射（TCP 隧穿）均尚未接入被控端与控制信道，点击仅展示占位说明。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="远程命令行（信道 4）与截屏尚未接入（TODO）；文件传输（信道 5）与端口映射（信道 7）真实走 ARQ 信道。"/>
                         </StackPanel>
 
                         <!-- 更多 -->
@@ -839,6 +849,245 @@
                     </Border>
                     <Button Style="{StaticResource BtnInk}" Height="36" Content="知道了" HorizontalAlignment="Right" Margin="0,16,0,0" Padding="20,0" Command="{Binding ClosePlaceholderCommand}"/>
                 </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- ===== 文件传输面板（信道 5） ===== -->
+        <Popup x:Name="FileTransferPopup" IsOpen="{Binding IsFileTransferOpen, Mode=TwoWay}" StaysOpen="False" AllowsTransparency="True"
+               PlacementTarget="{Binding ElementName=Root}" Placement="Relative" HorizontalOffset="360" VerticalOffset="120">
+            <Border Width="580" Height="520" Background="White" CornerRadius="18" Padding="20" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Effect="{StaticResource Shadow.Pop}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0">
+                        <StackPanel Orientation="Horizontal">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="{StaticResource Brush.Brand50}">
+                                <Path Data="{StaticResource Icon.Folder}" Width="18" Height="18" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="文件传输" FontSize="17" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                                    <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="7,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="信道 5 · ARQ 加密" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="分片/重传/断点续传 · 覆盖确认 · 路径安全（防穿越/符号链接逃逸）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+                        <Button Style="{StaticResource IconButtonSmall}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding CloseFileTransferCommand}">
+                            <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                    </Grid>
+
+                    <Grid Grid.Row="1" Margin="0,14,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Button Grid.Column="0" Style="{StaticResource BtnSecondary}" Height="34" Padding="10,0" Content="上一级" Command="{Binding FileGoUpCommand}"/>
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}" Height="34" Margin="8,0,8,0" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                 Text="{Binding FileRemotePath, UpdateSourceTrigger=PropertyChanged}"
+                                 infra:TextBoxHelper.Placeholder="远端目录相对路径（留空为根目录）"/>
+                        <Button Grid.Column="2" Style="{StaticResource BtnSecondary}" Height="34" Padding="10,0" Content="前往" Command="{Binding FileGoCommand}"/>
+                        <Button Grid.Column="3" Style="{StaticResource BtnSecondary}" Height="34" Padding="10,0" Margin="6,0,0,0" Content="刷新" Command="{Binding FileRefreshCommand}"/>
+                    </Grid>
+
+                    <Border Grid.Row="2" Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="12">
+                        <Grid>
+                            <ListBox x:Name="FileList" ItemsSource="{Binding FileEntries}" SelectedItem="{Binding SelectedFileEntry, Mode=TwoWay}"
+                                     Background="Transparent" BorderThickness="0" Padding="4" MouseDoubleClick="FileList_MouseDoubleClick"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                        <Setter Property="Padding" Value="0"/>
+                                        <Setter Property="Margin" Value="0,1"/>
+                                        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Padding="8,7" Background="White" CornerRadius="8" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Background="{StaticResource Brush.Brand50}" CornerRadius="6" Padding="6,2" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding KindText}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}"/>
+                                                </Border>
+                                                <StackPanel Grid.Column="1" Margin="9,0,8,0" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding SizeText}" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                                <TextBlock Grid.Column="2" Text="{Binding ModifiedText}" FontSize="10.5" Foreground="{StaticResource Brush.Text4}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                <Button Grid.Column="3" Style="{StaticResource BtnSecondary}" Height="28" Padding="10,0" FontSize="11.5" Content="打开"
+                                                        Command="{Binding DataContext.FileOpenEntryCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                        CommandParameter="{Binding}"/>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock Text="正在加载远端目录…" FontSize="12" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding FileEntries.Count}" Value="0">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </Border>
+
+                    <StackPanel Grid.Row="3" Margin="0,12,0,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Button Style="{StaticResource BtnInk}" Height="34" Padding="14,0" Content="下载选中" Command="{Binding FileDownloadSelectedCommand}"/>
+                            <Button Style="{StaticResource BtnSecondary}" Height="34" Padding="12,0" Margin="8,0,0,0" Content="上传文件" Command="{Binding FileUploadFilesCommand}"/>
+                            <Button Style="{StaticResource BtnSecondary}" Height="34" Padding="12,0" Margin="6,0,0,0" Content="上传目录" Command="{Binding FileUploadFolderCommand}"/>
+                            <Button Style="{StaticResource BtnSecondary}" Height="34" Padding="12,0" Margin="6,0,0,0" Content="取消传输" Command="{Binding FileCancelCommand}"/>
+                        </StackPanel>
+                        <ProgressBar Height="4" Margin="0,10,0,0" Minimum="0" Maximum="100" Value="{Binding FileTransferProgress, Mode=OneWay}"
+                                     Foreground="{StaticResource Brush.Brand500}" Background="{StaticResource Brush.BgSubtle}" BorderThickness="0"/>
+                        <TextBlock Text="{Binding FileTransferStatusText}" FontSize="11.5" Foreground="{StaticResource Brush.Text2}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Popup>
+
+        <!-- ===== 端口映射面板（信道 7） ===== -->
+        <Popup x:Name="PortMapPopup" IsOpen="{Binding IsPortMapOpen, Mode=TwoWay}" StaysOpen="False" AllowsTransparency="True"
+               PlacementTarget="{Binding ElementName=Root}" Placement="Relative" HorizontalOffset="340" VerticalOffset="110">
+            <Border Width="620" Height="520" Background="White" CornerRadius="18" Padding="20" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Effect="{StaticResource Shadow.Pop}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0">
+                        <StackPanel Orientation="Horizontal">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="{StaticResource Brush.Brand50}">
+                                <Path Data="{StaticResource Icon.Port}" Width="18" Height="18" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="端口映射" FontSize="17" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                                    <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="7,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="信道 7 · ARQ 加密" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="本机 TCP 监听 → E2E 隧道 → 被控端连接目标（默认两端 127.0.0.1）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+                        <Button Style="{StaticResource IconButtonSmall}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding ClosePortMapCommand}">
+                            <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                    </Grid>
+
+                    <Border Grid.Row="1" Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,12,0,10">
+                        <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="90"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="76"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" Style="{StaticResource InputBox}" Height="34" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                         Text="{Binding NewMapLocalPort, UpdateSourceTrigger=PropertyChanged}"
+                                         infra:TextBoxHelper.Placeholder="本地端口"/>
+                                <TextBlock Grid.Column="1" Text="→" Margin="8,0" VerticalAlignment="Center" Foreground="{StaticResource Brush.Text3}"/>
+                                <TextBox Grid.Column="2" Style="{StaticResource InputBox}" Height="34" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                         Text="{Binding NewMapTargetHost, UpdateSourceTrigger=PropertyChanged}"
+                                         infra:TextBoxHelper.Placeholder="目标主机（默认 127.0.0.1）"/>
+                                <TextBlock Grid.Column="3" Text=":" Margin="6,0" VerticalAlignment="Center" Foreground="{StaticResource Brush.Text3}"/>
+                                <TextBox Grid.Column="4" Style="{StaticResource InputBox}" Height="34" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                         Text="{Binding NewMapTargetPort, UpdateSourceTrigger=PropertyChanged}"
+                                         infra:TextBoxHelper.Placeholder="目标端口"/>
+                                <Button Grid.Column="5" Style="{StaticResource BtnInk}" Height="34" Padding="14,0" Margin="8,0,0,0" Content="添加" Command="{Binding AddPortMappingCommand}"/>
+                            </Grid>
+                            <CheckBox Margin="2,9,0,0" IsChecked="{Binding NewMapNonLoopbackAuth, Mode=TwoWay}" Content="显式授权非回环目标（仍需被控端允许并在白名单内）" FontSize="11.5" Foreground="{StaticResource Brush.Text2}"/>
+                            <TextBlock Text="{Binding PortMapMessage}" FontSize="11.5" Foreground="{StaticResource Brush.Text2}" Margin="2,8,0,0" TextWrapping="Wrap"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="2" Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="12">
+                        <Grid>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="6">
+                                <ItemsControl ItemsSource="{Binding PortMappings}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="White" CornerRadius="9" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Padding="10,8" Margin="0,0,0,6">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0">
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <TextBlock Text="{Binding LocalText}" FontSize="12.5" FontWeight="SemiBold" FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Ink900}"/>
+                                                            <TextBlock Text=" → " FontSize="12" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center"/>
+                                                            <TextBlock Text="{Binding TargetText}" FontSize="12.5" FontWeight="SemiBold" FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Ink900}"/>
+                                                        </StackPanel>
+                                                        <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
+                                                            <TextBlock Text="{Binding StatusText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}"/>
+                                                            <TextBlock Text=" · " FontSize="11" Foreground="{StaticResource Brush.Text4}"/>
+                                                            <TextBlock Text="{Binding StatsText}" FontSize="11" Foreground="{StaticResource Brush.Text3}"/>
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding ErrorText}" FontSize="11" Foreground="{StaticResource Brush.Danger}" Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                   Visibility="{Binding HasError, Converter={StaticResource BoolToVis}}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Button Style="{StaticResource BtnSecondary}" Height="30" Padding="10,0" FontSize="11.5" Content="{Binding ToggleText}"
+                                                                Command="{Binding DataContext.TogglePortMappingCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                CommandParameter="{Binding}"/>
+                                                        <Button Style="{StaticResource BtnSecondary}" Height="30" Padding="10,0" FontSize="11.5" Margin="6,0,0,0" Content="删除"
+                                                                Command="{Binding DataContext.DeletePortMappingCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                CommandParameter="{Binding}"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                            <TextBlock Text="尚未添加端口映射" FontSize="12" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding PortMappings.Count}" Value="0">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </Border>
+
+                    <TextBlock Grid.Row="3" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="2,10,0,0" TextWrapping="Wrap"
+                               Text="上限：16 映射/会话 · 16 流/映射 · 64 流/会话 · 16KiB 分片 · 256KiB 流窗口 · 目标连接超时 5 秒。非回环监听/目标需显式授权 + 白名单（设置页配置），未授权一律拒绝。"/>
+                </Grid>
             </Border>
         </Popup>
 

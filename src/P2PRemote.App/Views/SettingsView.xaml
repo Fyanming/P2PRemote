@@ -1,6 +1,7 @@
 <UserControl x:Class="P2PRemote.App.Views.SettingsView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure"
              FontFamily="{StaticResource Font.Sans}"
              Background="{StaticResource Brush.BgPanel}"
              TextOptions.TextFormattingMode="Display">
@@ -429,8 +430,8 @@
                                     <StackPanel Orientation="Horizontal">
                                         <Path Data="{StaticResource Icon.Shield}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                         <TextBlock Text="远控体验" Style="{StaticResource CardTitle}" Margin="8,0,0,0"/>
-                                        <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.WarnSoft}" Margin="10,0,0,0">
-                                            <TextBlock Text="部分能力后端待接入（TODO）" FontSize="10" FontWeight="SemiBold" Foreground="#B27B00"/>
+                                        <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.OnlineSoft}" Margin="10,0,0,0">
+                                            <TextBlock Text="文件传输 / 剪贴板 / 端口映射已接线；虚拟屏等仍为 TODO" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
                                         </Border>
                                     </StackPanel>
 
@@ -461,7 +462,7 @@
                                     <Grid Margin="0,12,0,0">
                                         <StackPanel Margin="0,0,70,0">
                                             <TextBlock Text="文件传输" Style="{StaticResource RowTitle}"/>
-                                            <TextBlock Text="允许在远控会话中双向传输文件与文件夹，不限大小，支持断点续传。" Style="{StaticResource RowDesc}"/>
+                                            <TextBlock Text="经 ARQ 信道 5 双向浏览/传输文件与目录，支持分片重传、断点续传、覆盖确认与路径安全；单文件默认上限 4 GiB。关闭后远控工具栏入口不可用。" Style="{StaticResource RowDesc}"/>
                                         </StackPanel>
                                         <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding FileTransferEnabled, Mode=TwoWay}"/>
                                     </Grid>
@@ -469,9 +470,51 @@
                                     <Grid Margin="0,12,0,0">
                                         <StackPanel Margin="0,0,70,0">
                                             <TextBlock Text="剪贴板同步" Style="{StaticResource RowTitle}"/>
-                                            <TextBlock Text="本机与被控端双向同步文本与图片剪贴板（信道 5，规划）。" Style="{StaticResource RowDesc}"/>
+                                            <TextBlock Text="经 ARQ 信道 3 双向同步文本/PNG（文本≤1MiB，PNG≤8MiB、1600 万像素、单边 8192）；64KiB 分片、10 秒重组超时、去重；不落盘、不记日志。" Style="{StaticResource RowDesc}"/>
                                         </StackPanel>
                                         <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding ClipboardSyncEnabled, Mode=TwoWay}"/>
+                                    </Grid>
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+                                    <Grid Margin="0,12,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="剪贴板接收策略" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="自动：同账号默认允许、跨账号默认询问；询问需本机确认后才接收；关闭则拒绝所有远端剪贴板。" Style="{StaticResource RowDesc}"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                                <RadioButton Style="{StaticResource PillRadio}" GroupName="ClipboardPolicyGroup" Content="自动" Height="30" Padding="12,0" Margin="0,0,6,0"
+                                                             IsChecked="{Binding ClipboardHostPolicy, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
+                                                <RadioButton Style="{StaticResource PillRadio}" GroupName="ClipboardPolicyGroup" Content="始终允许" Height="30" Padding="12,0" Margin="0,0,6,0"
+                                                             IsChecked="{Binding ClipboardHostPolicy, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
+                                                <RadioButton Style="{StaticResource PillRadio}" GroupName="ClipboardPolicyGroup" Content="始终询问" Height="30" Padding="12,0" Margin="0,0,6,0"
+                                                             IsChecked="{Binding ClipboardHostPolicy, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
+                                                <RadioButton Style="{StaticResource PillRadio}" GroupName="ClipboardPolicyGroup" Content="关闭" Height="30" Padding="12,0"
+                                                             IsChecked="{Binding ClipboardHostPolicy, Converter={StaticResource NumberEquals}, ConverterParameter=3, Mode=TwoWay}"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Grid>
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+                                    <Grid Margin="0,12,0,0">
+                                        <StackPanel Margin="0,0,70,0">
+                                            <TextBlock Text="自动发送敏感剪贴板内容" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="默认关闭：检测到口令/私钥/JWT/银行卡号等敏感内容时不自动发送；开启后自动同步也会发送。不记录内容日志。" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding ClipboardAllowSensitiveContent, Mode=TwoWay}"/>
+                                    </Grid>
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+                                    <Grid Margin="0,12,0,0">
+                                        <StackPanel Margin="0,0,70,0">
+                                            <TextBlock Text="端口映射允许非回环" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="默认仅监听/访问 127.0.0.1；非回环需在远控面板显式授权，并同时命中下方白名单与被控端策略，否则拒绝。" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding PortMappingAllowNonLoopback, Mode=TwoWay}"/>
+                                    </Grid>
+                                    <Grid Margin="0,10,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="端口映射白名单" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="允许的非回环地址，逗号/分号分隔（例如 192.168.1.20,10.0.0.5）；为空表示不允许任何非回环地址。限额：16 映射/会话、16 流/映射、64 流/会话、16KiB 分片、256KiB 窗口、连接超时 5 秒。" Style="{StaticResource RowDesc}"/>
+                                            <TextBox Style="{StaticResource InputBox}" Height="38" Margin="0,8,0,0" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                                     Text="{Binding PortMappingAllowedHosts, UpdateSourceTrigger=PropertyChanged}"
+                                                     infra:TextBoxHelper.Placeholder="192.168.1.20,10.0.0.5"/>
+                                        </StackPanel>
                                     </Grid>
                                     <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
                                     <Grid Margin="0,12,0,0">

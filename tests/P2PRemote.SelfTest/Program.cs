@@ -38,6 +38,12 @@ internal static class Program
         await Run("中继承载（RelayDatagramLink + 假中继服务）", TestRelayLoopback);
         await Run("合成视频管线回环（无丢包）", () => TestSyntheticPipeline(lossRate: 0, frames: quick ? 8 : 20));
         await Run("合成视频管线回环（3% 丢包 + 乱序 + 重复）", () => TestSyntheticPipeline(lossRate: 0.03, frames: quick ? 10 : 25));
+        await Run("mux 信道表与并发消息原子性", FeatureTests.TestChannelTableAndConcurrentSend);
+        await Run("剪贴板校验/去重/敏感识别", FeatureTests.TestClipboardValidationAndDedup);
+        await Run("剪贴板会话（双向文本/PNG/策略/分片/超时/去重）", FeatureTests.TestClipboardSession);
+        await Run("文件传输端到端（浏览/断点/覆盖/取消/路径安全）", FeatureTests.TestFileTransferEndToEnd);
+        await Run("文件传输权限与大小/数量限额", FeatureTests.TestFileTransferLimits);
+        await Run("端口映射端到端（多映射/限额/非回环授权）", FeatureTests.TestPortMappingEndToEnd);
 
         Console.WriteLine();
         if (_failed == 0)

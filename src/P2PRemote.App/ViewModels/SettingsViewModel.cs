@@ -284,6 +284,65 @@ public sealed class SettingsViewModel : ObservableObject
         set { if (_settings.Current.ClipboardSyncEnabled != value) { _settings.Current.ClipboardSyncEnabled = value; _settings.Save(); OnPropertyChanged(); } }
     }
 
+    /// <summary>0 自动（同账号允许/跨账号询问）/ 1 始终允许 / 2 始终询问 / 3 关闭。</summary>
+    public int ClipboardHostPolicy
+    {
+        get => Math.Clamp(_settings.Current.ClipboardHostPolicy, 0, 3);
+        set
+        {
+            int normalized = Math.Clamp(value, 0, 3);
+            if (_settings.Current.ClipboardHostPolicy != normalized)
+            {
+                _settings.Current.ClipboardHostPolicy = normalized;
+                _settings.Save();
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public bool ClipboardAllowSensitiveContent
+    {
+        get => _settings.Current.ClipboardAllowSensitiveContent;
+        set
+        {
+            if (_settings.Current.ClipboardAllowSensitiveContent != value)
+            {
+                _settings.Current.ClipboardAllowSensitiveContent = value;
+                _settings.Save();
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public bool PortMappingAllowNonLoopback
+    {
+        get => _settings.Current.PortMappingAllowNonLoopback;
+        set
+        {
+            if (_settings.Current.PortMappingAllowNonLoopback != value)
+            {
+                _settings.Current.PortMappingAllowNonLoopback = value;
+                _settings.Save();
+                OnPropertyChanged();
+            }
+        }
+    }
+
+    public string PortMappingAllowedHosts
+    {
+        get => _settings.Current.PortMappingAllowedHosts;
+        set
+        {
+            string normalized = value ?? string.Empty;
+            if (_settings.Current.PortMappingAllowedHosts != normalized)
+            {
+                _settings.Current.PortMappingAllowedHosts = normalized;
+                _settings.Save();
+                OnPropertyChanged();
+            }
+        }
+    }
+
     public bool AutoLockOnDisconnect
     {
         get => _settings.Current.AutoLockOnDisconnect;

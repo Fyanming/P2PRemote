@@ -177,6 +177,10 @@ public partial class RemoteWindow : Window
         SessionPopup.VerticalOffset = 60;
         PlaceholderPopup.HorizontalOffset = Math.Max(8, (width - 480) / 2);
         PlaceholderPopup.VerticalOffset = Math.Max(76, (height - 320) / 2);
+        FileTransferPopup.HorizontalOffset = Math.Max(8, (width - 580) / 2);
+        FileTransferPopup.VerticalOffset = Math.Max(70, (height - 520) / 2);
+        PortMapPopup.HorizontalOffset = Math.Max(8, (width - 620) / 2);
+        PortMapPopup.VerticalOffset = Math.Max(70, (height - 520) / 2);
         ToastRootHost.Width = Math.Max(1, width);
         ToastPopup.VerticalOffset = Math.Max(60, height - 92);
     }
@@ -274,6 +278,14 @@ public partial class RemoteWindow : Window
     private void Hotspot_MouseEnter(object sender, MouseEventArgs e)
     {
         _vm?.ShowChrome();
+    }
+
+    private void FileList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (_vm?.SelectedFileEntry is not null)
+        {
+            _vm.FileOpenEntryCommand.Execute(_vm.SelectedFileEntry);
+        }
     }
 
     private void TopBar_MouseDown(object sender, MouseButtonEventArgs e)

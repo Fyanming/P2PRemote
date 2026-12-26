@@ -43,14 +43,18 @@ public static class TransportConstants
     public const int MaxMessageSize = 32 * 1024 * 1024;
 }
 
-/// <summary>mux 信道编号，对齐 RustDesk / P2PRemote 约定。</summary>
+/// <summary>
+/// mux 信道编号（已批准信道表）：0 控制 / 1 视频 / 2 输入 / 3 剪贴板 / 4 终端 /
+/// 5 文件传输 / 6 音频（保留） / 7 端口映射。
+/// </summary>
 public static class MuxChannelIds
 {
     public const byte Control = 0;
     public const byte Video = 1;
     public const byte Input = 2;
     public const byte Clipboard = 3;
-    public const byte FileTransfer = 4;
-    public const byte Terminal = 5;
+    public const byte Terminal = 4;
+    public const byte FileTransfer = 5;
     public const byte Audio = 6;
+    public const byte PortMapping = 7;
 }
