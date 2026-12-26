@@ -22,9 +22,15 @@
 const dgram = require('dgram');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+
+function envInt(name, def) {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : def;
+}
 
 // ---------- 配置 ----------
 const PORT = Number(process.env.P2P_PUNCH_PORT || 3478);
@@ -36,6 +42,12 @@ const STALE_MS = 30 * 1000; // 设备超过 30 秒无心跳视为离线
 const CONNECT_WINDOW_MS = 60 * 1000;
 const CONNECT_RATE_MAX_IP = Number(process.env.P2P_CONNECT_RATE_MAX_IP || 60);       // 每来源 IP 每分钟 connect 上限
 const CONNECT_RATE_MAX_DEVICE = Number(process.env.P2P_CONNECT_RATE_MAX_DEVICE || 30); // 每设备每分钟 connect 上限
+const REGISTER_RATE_MAX_IP = envInt('P2P_REGISTER_RATE_MAX_IP', 120);       // 每来源 IP 每分钟 register 上限
+const REGISTER_RATE_MAX_DEVICE = envInt('P2P_REGISTER_RATE_MAX_DEVICE', 30); // 每设备每分钟 register 上限
+const VERIFY_CACHE_TTL_MS = envInt('P2P_VERIFY_CACHE_TTL_MS', 300 * 1000); // 凭证校验缓存 TTL
+const VERIFY_CACHE_MAX = envInt('P2P_VERIFY_CACHE_MAX', 4096);             // 凭证校验缓存容量上限
+const AUTH_MAX_CONCURRENCY = envInt('P2P_AUTH_MAX_CONCURRENCY', 64);       // Auth 回调并发上限
+const BIND_SOURCE = process.env.P2P_PUNCH_BIND_SOURCE === '1';             // 默认关闭：heartbeat/connect 来源绑定（协议行为变更，待批准后启用）
 
 // ---------- E2E / Auth 回调配置（架构文档 §9.2） ----------
 const AUTH_USE_TLS = process.env.P2P_AUTH_USE_TLS !== '0'; // 默认 1
@@ -53,9 +65,15 @@ let sock = null;
 const devices = new Map();
 // verifyCache: "id|secret" -> { ok, owner, identity_pub, time }
 const verifyCache = new Map();
-// connectRate: key -> [ts]
+// connectRate / registerRate: key -> [ts]
 const connectRateIp = new Map();
 const connectRateDevice = new Map();
+const registerRateIp = new Map();
+const registerRateDevice = new Map();
+
+if (net.isIP(RELAY_HOST) === 0) {
+  console.warn(`[Punch] WARN: P2P_RELAY_PUBLIC_HOST is not an IP address: ${RELAY_HOST}`);
+}
 
 // 启动时加载 Punch 签名私钥（失败仅告警；e2e connect 时 fail-closed 返回 E2E_SIGNING_UNAVAILABLE）
 let signingKey = null;
@@ -124,10 +142,16 @@ function normalizeCaps(caps) {
 }
 
 // ---------- Auth 回调（HTTPS + 证书指纹固定 / CA） ----------
+let authInflight = 0;
 function authRequest(pathname, bodyObj, timeoutMs) {
   return new Promise(resolve => {
+    if (authInflight >= AUTH_MAX_CONCURRENCY) {
+      console.warn('[Punch] Auth callback concurrency limit reached; failing closed');
+      return resolve({ unavailable: true });
+    }
+    authInflight++;
     let settled = false;
-    const finish = r => { if (!settled) { settled = true; resolve(r); } };
+    const finish = r => { if (!settled) { settled = true; authInflight--; resolve(r); } };
     const isGet = bodyObj === null || bodyObj === undefined;
     const payload = isGet ? null : Buffer.from(JSON.stringify(bodyObj));
     const headers = isGet ? {} : { 'Content-Type': 'application/json', 'Content-Length': payload.length };
@@ -189,11 +213,24 @@ function authRequest(pathname, bodyObj, timeoutMs) {
   });
 }
 
+function pruneVerifyCache(now) {
+  for (const [k, v] of verifyCache) {
+    if (now - v.time > VERIFY_CACHE_TTL_MS) verifyCache.delete(k);
+  }
+  while (verifyCache.size > VERIFY_CACHE_MAX) {
+    const oldest = verifyCache.keys().next().value;
+    if (oldest === undefined) break;
+    verifyCache.delete(oldest);
+  }
+}
+
 function verifyDevice(deviceId, deviceSecret) {
   return new Promise(resolve => {
     const cacheKey = deviceId + '|' + deviceSecret;
+    const now = Date.now();
     const cached = verifyCache.get(cacheKey);
-    if (cached && Date.now() - cached.time < 300 * 1000) return resolve(cached);
+    if (cached && now - cached.time < VERIFY_CACHE_TTL_MS) return resolve(cached);
+    if (cached) verifyCache.delete(cacheKey);
     authRequest('/api/device/verify', { device_id: deviceId, device_secret: deviceSecret }, 5000).then(r => {
       if (r.unavailable) return resolve({ ok: false });
       const j = r.json || {};
@@ -203,7 +240,9 @@ function verifyDevice(deviceId, deviceSecret) {
         identity_pub: (typeof j.identity_pub === 'string' && j.identity_pub) ? j.identity_pub : null,
         time: Date.now()
       };
+      verifyCache.delete(cacheKey);
       verifyCache.set(cacheKey, result);
+      pruneVerifyCache(Date.now());
       resolve(result);
     });
   });
@@ -233,6 +272,10 @@ function getIdentity(deviceId) {
     const pub = (typeof j.identity_pub === 'string' && j.identity_pub) ? j.identity_pub : null;
     return { unavailable: false, identity_pub: pub };
   });
+}
+
+function identityFp(pub) {
+  return pub ? crypto.createHash('sha256').update(pub).digest('hex').slice(0, 12) : 'none';
 }
 
 // ---------- E2E 签名规范（§9.2.4，逐字节） ----------
@@ -274,9 +317,25 @@ async function handleMessage(buf, rinfo) {
   try {
     // 心跳：刷新 NAT 映射记录（保留 clientVersion/caps/identityPub 等字段）
     if (msg.type === 'heartbeat') {
-      const d = devices.get(String(msg.device_id));
+      const deviceId = String(msg.device_id);
+      const d = devices.get(deviceId);
       if (!d) return send({ type: 'heartbeat_ack', online_devices: 0, need_register: true }, rinfo);
-      d.addr = rinfo.address; d.port = rinfo.port; d.lastSeen = Date.now();
+      const now = Date.now();
+      if (BIND_SOURCE) {
+        const sameSource = d.addr === rinfo.address && d.port === rinfo.port;
+        if (!sameSource) {
+          let authorized = false;
+          if (typeof msg.device_secret === 'string' && msg.device_secret) {
+            const v = await verifyDevice(deviceId, msg.device_secret);
+            authorized = v.ok;
+          }
+          if (!authorized) {
+            console.log(`[Punch] heartbeat source mismatch rejected device=${deviceId} ip=${rinfo.address} need_register`);
+            return send({ type: 'heartbeat_ack', online_devices: devices.size, need_register: true }, rinfo);
+          }
+        }
+      }
+      d.addr = rinfo.address; d.port = rinfo.port; d.lastSeen = now;
       return send({ type: 'heartbeat_ack', online_devices: devices.size }, rinfo);
     }
 
@@ -285,6 +344,15 @@ async function handleMessage(buf, rinfo) {
       const deviceId = String(msg.device_id || '');
       const deviceSecret = String(msg.device_secret || '');
       if (!deviceId || !deviceSecret) return send({ type: 'error', error: '缺少 device_id/device_secret' }, rinfo);
+      const regNow = Date.now();
+      if (!rateAllow(registerRateIp, rinfo.address, REGISTER_RATE_MAX_IP, regNow)) {
+        console.log(`[Punch] register rate limited (ip) device=${deviceId} ip=${rinfo.address}`);
+        return send({ type: 'error', error: '请求过于频繁，请稍后再试' }, rinfo);
+      }
+      if (!rateAllow(registerRateDevice, deviceId, REGISTER_RATE_MAX_DEVICE, regNow)) {
+        console.log(`[Punch] register rate limited (device) device=${deviceId} ip=${rinfo.address}`);
+        return send({ type: 'error', error: '请求过于频繁，请稍后再试' }, rinfo);
+      }
       const clientVersion = typeof msg.client_version === 'string' ? msg.client_version.trim() : null;
       if (MIN_CLIENT_VERSION && versionBelow(clientVersion, MIN_CLIENT_VERSION)) {
         console.log(`[Punch] register rejected (version too old) device=${deviceId} version=${clientVersion || 'none'}`);
@@ -323,6 +391,24 @@ async function handleMessage(buf, rinfo) {
         return send({ type: 'error', error: '本机未注册或已离线，请先 register' }, rinfo);
       if (!dst || Date.now() - dst.lastSeen > STALE_MS)
         return send({ type: 'error', error: '目标设备不在线' }, rinfo);
+      // 可选来源绑定（默认关闭；开启后异源 connect 需携带有效 device_secret，防止端点覆盖/配额冒用）
+      if (BIND_SOURCE) {
+        const sameSource = src.addr === rinfo.address && src.port === rinfo.port;
+        if (!sameSource) {
+          let authorized = false;
+          if (typeof msg.device_secret === 'string' && msg.device_secret) {
+            const v = await verifyDevice(srcId, msg.device_secret);
+            authorized = v.ok;
+          }
+          if (!authorized) {
+            console.log(`[Punch] connect rejected (source mismatch) src=${srcId} ip=${rinfo.address}`);
+            return send({
+              type: 'error', code: 'SOURCE_MISMATCH',
+              error: '本机未注册或已离线，请先 register'
+            }, rinfo);
+          }
+        }
+      }
       // 确保使用最新的端点（发起方本次发包的映射可能已变化）
       src.addr = rinfo.address; src.port = rinfo.port; src.lastSeen = Date.now();
       const sameOwner = !!src.owner && src.owner === dst.owner;
@@ -343,33 +429,25 @@ async function handleMessage(buf, rinfo) {
       }
 
       // E2E 判定（仅在双方均声明 e2e 能力且版本达标时才查询/要求身份公钥；legacy 路径不受影响）
+      // 候选 E2E 连接每次都向 Auth 取最新公钥，避免设备轮换后 Punch 使用陈旧缓存（DEF-11）
       let e2e = false;
-      let srcIdentity = src.identityPub || null;
-      let dstIdentity = dst.identityPub || null;
+      let srcIdentity = null;
+      let dstIdentity = null;
       const srcCaps = Array.isArray(src.caps) ? src.caps : [];
       const dstCaps = Array.isArray(dst.caps) ? dst.caps : [];
       const candidate = srcCaps.includes('e2e') && dstCaps.includes('e2e') &&
         !versionBelow(src.clientVersion, E2E_MIN_CLIENT_VERSION) &&
         !versionBelow(dst.clientVersion, E2E_MIN_CLIENT_VERSION);
       if (candidate) {
-        if (!srcIdentity) {
-          const r = await getIdentity(srcId);
-          if (r.unavailable) {
-            console.log(`[Punch] connect denied (identity lookup failed) src=${srcId} dst=${dstId}`);
-            return send({ type: 'error', code: 'AUTH_UNAVAILABLE', error: '授权服务暂不可用' }, rinfo);
-          }
-          srcIdentity = r.identity_pub || null;
-          src.identityPub = srcIdentity;
+        const [rs, rd] = await Promise.all([getIdentity(srcId), getIdentity(dstId)]);
+        if (rs.unavailable || rd.unavailable) {
+          console.log(`[Punch] connect denied (identity lookup failed) src=${srcId} dst=${dstId}`);
+          return send({ type: 'error', code: 'AUTH_UNAVAILABLE', error: '授权服务暂不可用' }, rinfo);
         }
-        if (!dstIdentity) {
-          const r = await getIdentity(dstId);
-          if (r.unavailable) {
-            console.log(`[Punch] connect denied (identity lookup failed) src=${srcId} dst=${dstId}`);
-            return send({ type: 'error', code: 'AUTH_UNAVAILABLE', error: '授权服务暂不可用' }, rinfo);
-          }
-          dstIdentity = r.identity_pub || null;
-          dst.identityPub = dstIdentity;
-        }
+        srcIdentity = rs.identity_pub || null;
+        dstIdentity = rd.identity_pub || null;
+        src.identityPub = srcIdentity;
+        dst.identityPub = dstIdentity;
         e2e = !!(srcIdentity && dstIdentity);
       }
 
@@ -434,7 +512,8 @@ async function handleMessage(buf, rinfo) {
 
       send(punchMsg, rinfo);
       send(incomingMsg, { address: dst.addr, port: dst.port });
-      console.log(`[Punch] connect session=${session.slice(0, 8)}... src=${srcId}(${src.addr}:${src.port}) dst=${dstId}(${dst.addr}:${dst.port}) auth=${sameOwner ? 'same_owner' : 'ticket'} e2e=${e2e}`);
+      const idInfo = e2e ? ` idfp=${identityFp(srcIdentity)}/${identityFp(dstIdentity)}` : '';
+      console.log(`[Punch] connect session=${session.slice(0, 8)}... src=${srcId}(${src.addr}:${src.port}) dst=${dstId}(${dst.addr}:${dst.port}) auth=${sameOwner ? 'same_owner' : 'ticket'} e2e=${e2e}${idInfo}`);
       return;
     }
   } catch (e) {
@@ -457,12 +536,13 @@ function start() {
         console.log(`[Punch] device ${id} offline (timeout)`);
       }
     }
-    for (const map of [connectRateIp, connectRateDevice]) {
+    for (const map of [connectRateIp, connectRateDevice, registerRateIp, registerRateDevice]) {
       for (const [key, arr] of map) {
         const kept = arr.filter(t => t > now - CONNECT_WINDOW_MS);
         if (kept.length) map.set(key, kept); else map.delete(key);
       }
     }
+    pruneVerifyCache(now);
   }, 10 * 1000);
 
   // 在线状态日志

@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
+const tls = require('node:tls');
 const dgram = require('node:dgram');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -1094,5 +1095,435 @@ test('Punch: 硬性版本门控与 e2e_min 门控（兼容矩阵）', async () =
       for (const p of peers) p.close();
       await stack.stop();
     }
+  }
+});
+
+// ===================== 缺陷修复回归（DEF-11 / DEF-22 / DEF-23） =====================
+
+function writePunchKey(dir) {
+  const keyPath = path.join(dir, 'punch-signing-key.pem');
+  fs.writeFileSync(keyPath, crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  return keyPath;
+}
+
+function rawConnect(port) {
+  return new Promise((resolve, reject) => {
+    const s = net.connect({ host: '127.0.0.1', port });
+    s.once('connect', () => resolve(s));
+    s.once('error', reject);
+  });
+}
+
+function waitSocketClosed(socket, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    if (socket.destroyed) return resolve();
+    const timer = setTimeout(() => {
+      try { socket.destroy(); } catch (e) {}
+      reject(new Error('socket not closed within ' + timeoutMs + 'ms'));
+    }, timeoutMs);
+    const done = () => { clearTimeout(timer); resolve(); };
+    socket.once('close', done);
+    socket.once('error', done);
+  });
+}
+
+function startMockAuth(opts = {}) {
+  return new Promise(resolve => {
+    const state = { verifyCalls: 0, delayMs: opts.delayMs || 0 };
+    const server = https.createServer({
+      cert: CERT_PEM, key: fs.readFileSync(FIXTURE_KEY)
+    }, (req, res) => {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        const respond = (code, obj) => {
+          res.writeHead(code, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(obj));
+        };
+        if (req.method === 'POST' && req.url === '/api/device/verify') {
+          state.verifyCalls++;
+          const send = () => respond(200, { ok: true, owner: 'mock_owner', identity_pub: null });
+          if (state.delayMs) setTimeout(send, state.delayMs); else send();
+        } else if (req.method === 'GET' && req.url.startsWith('/api/device/identity')) {
+          respond(200, { ok: true, device_id: '000000000', identity_pub: null });
+        } else if (req.method === 'POST' && req.url === '/api/ticket/verify') {
+          respond(200, { ok: true });
+        } else {
+          respond(404, { ok: false, error: '未知接口' });
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        server, port: server.address().port, state,
+        close: () => new Promise(r => server.close(r))
+      });
+    });
+  });
+}
+
+test('DEF-11: Punch 身份公钥轮换后 connect 立即使用新公钥', async () => {
+  const stack = await startStack();
+  const peers = [];
+  try {
+    const d1 = await createDevice(stack.auth.port, 'rot_user');
+    const d2 = await createDevice(stack.auth.port, 'rot_user');
+    const pub1 = newIdentityPub();
+    const pub1b = newIdentityPub();
+    const pub2 = newIdentityPub();
+    await registerIdentity(stack.auth.port, d1, pub1);
+    await registerIdentity(stack.auth.port, d2, pub2);
+
+    const p1 = await new UdpPeer(stack.punch.port).bind();
+    const p2 = await new UdpPeer(stack.punch.port).bind();
+    peers.push(p1, p2);
+    assert.equal((await registerPeer(p1, d1, { client_version: '0.3.0', caps: ['e2e'] })).type, 'registered');
+    assert.equal((await registerPeer(p2, d2, { client_version: '0.3.0', caps: ['e2e'] })).type, 'registered');
+
+    // 初始连接使用 pub1/pub2
+    p1.send({ type: 'connect', device_id: d1.device_id, dst_id: d2.device_id });
+    let punch = await p1.next();
+    let incoming = await p2.next();
+    let ctx = { srcId: d1.device_id, dstId: d2.device_id, srcPub: pub1, dstPub: pub2 };
+    assert.equal(incoming.peer_identity, pub1);
+    assert.equal(verifyOfferSignature(punch, ctx, stack.signing.publicKey), true);
+    assert.equal(verifyOfferSignature(incoming, ctx, stack.signing.publicKey), true);
+
+    // 轮换 d1 公钥，不重新 register / 不心跳，立即 connect 必须使用 pub1b
+    const rot = await registerIdentity(stack.auth.port, d1, pub1b);
+    assert.equal(rot.updated, true);
+    p1.send({ type: 'connect', device_id: d1.device_id, dst_id: d2.device_id });
+    punch = await p1.next();
+    incoming = await p2.next();
+    ctx = { srcId: d1.device_id, dstId: d2.device_id, srcPub: pub1b, dstPub: pub2 };
+    assert.equal(punch.e2e, true);
+    assert.equal(incoming.peer_identity, pub1b);
+    assert.equal(verifyOfferSignature(punch, ctx, stack.signing.publicKey), true);
+    assert.equal(verifyOfferSignature(incoming, ctx, stack.signing.publicKey), true);
+
+    // 即使 verifyCache 仍可能命中旧值，重新 register 后 connect 也必须取最新公钥
+    assert.equal((await registerPeer(p1, d1, { client_version: '0.3.0', caps: ['e2e'] })).type, 'registered');
+    p1.send({ type: 'connect', device_id: d1.device_id, dst_id: d2.device_id });
+    punch = await p1.next();
+    incoming = await p2.next();
+    assert.equal(incoming.peer_identity, pub1b);
+    assert.equal(verifyOfferSignature(punch, ctx, stack.signing.publicKey), true);
+    assert.equal(verifyOfferSignature(incoming, ctx, stack.signing.publicKey), true);
+
+    // 心跳后仍使用最新公钥
+    assert.equal((await p1.request({ type: 'heartbeat', device_id: d1.device_id })).type, 'heartbeat_ack');
+    p1.send({ type: 'connect', device_id: d1.device_id, dst_id: d2.device_id });
+    punch = await p1.next();
+    incoming = await p2.next();
+    assert.equal(incoming.peer_identity, pub1b);
+    assert.equal(verifyOfferSignature(punch, ctx, stack.signing.publicKey), true);
+  } finally {
+    for (const p of peers) p.close();
+    await stack.stop();
+  }
+});
+
+test('DEF-22: Auth 首字节/请求头/请求体读超时与连接上限', async () => {
+  const auth = await startAuth({
+    env: {
+      P2P_AUTH_FIRST_BYTE_TIMEOUT_MS: '250',
+      P2P_AUTH_HEADERS_TIMEOUT_MS: '350',
+      P2P_AUTH_REQUEST_TIMEOUT_MS: '700'
+    }
+  });
+  try {
+    // 1) 首字节超时（建连后不发任何数据）
+    let s = await rawConnect(auth.port);
+    try { await waitSocketClosed(s, 1500); } finally { s.destroy(); }
+
+    // 2) 请求头不完整（headersTimeout）
+    s = await rawConnect(auth.port);
+    try {
+      s.write('GET /api/meta HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+      await waitSocketClosed(s, 1800);
+    } finally { s.destroy(); }
+
+    // 3) 请求体不完整（requestTimeout）
+    s = await rawConnect(auth.port);
+    try {
+      s.write('POST /api/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{');
+      await waitSocketClosed(s, 1800);
+    } finally { s.destroy(); }
+
+    // 4) HTTPS 路径同样受请求头超时保护
+    const tlsSock = await new Promise((resolve, reject) => {
+      const ts = tls.connect({ host: '127.0.0.1', port: auth.port, rejectUnauthorized: false });
+      ts.once('secureConnect', () => resolve(ts));
+      ts.once('error', reject);
+    });
+    try {
+      tlsSock.write('GET /api/meta HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+      await waitSocketClosed(tlsSock, 1800);
+    } finally { tlsSock.destroy(); }
+
+    // 正常请求不受影响
+    const meta = await api(auth.port, 'GET', '/api/meta');
+    assert.equal(meta.status, 200);
+    const metaHttp = await api(auth.port, 'GET', '/api/meta', null, { http: true });
+    assert.equal(metaHttp.status, 200);
+  } finally {
+    await auth.stop();
+  }
+
+  // 4) 并发连接上限：超过上限的新连接被快速关闭
+  const auth2 = await startAuth({
+    env: { P2P_AUTH_MAX_CONNECTIONS: '2', P2P_AUTH_FIRST_BYTE_TIMEOUT_MS: '5000' }
+  });
+  const held = [];
+  try {
+    held.push(await rawConnect(auth2.port));
+    held.push(await rawConnect(auth2.port));
+    await sleep(100);
+    const thirdClosed = await new Promise(resolve => {
+      const s3 = net.connect({ host: '127.0.0.1', port: auth2.port });
+      let settled = false;
+      const done = v => { if (!settled) { settled = true; try { s3.destroy(); } catch (e) {} resolve(v); } };
+      s3.once('close', () => done(true));
+      s3.once('error', () => done(true));
+      setTimeout(() => done(false), 1500);
+    });
+    assert.equal(thirdClosed, true);
+  } finally {
+    for (const s of held) { try { s.destroy(); } catch (e) {} }
+    await auth2.stop();
+  }
+});
+
+test('DEF-22: Punch register 限速与 verifyCache TTL/容量清理', async () => {
+  // register 按来源 IP 限速
+  {
+    const mock = await startMockAuth();
+    const keyPath = writePunchKey(makeTmp());
+    let punch = null;
+    const peers = [];
+    try {
+      punch = await startPunch({
+        authPort: mock.port, keyPath,
+        env: { P2P_REGISTER_RATE_MAX_IP: '2', P2P_REGISTER_RATE_MAX_DEVICE: '10' }
+      });
+      const p = await new UdpPeer(punch.port).bind();
+      peers.push(p);
+      const reg = id => p.request({ type: 'register', device_id: id, device_secret: 'a'.repeat(48) });
+      assert.equal((await reg('111111111')).type, 'registered');
+      assert.equal((await reg('222222222')).type, 'registered');
+      const limited = await reg('333333333');
+      assert.equal(limited.type, 'error');
+      assert.equal(limited.error, '请求过于频繁，请稍后再试');
+      assert.equal(mock.state.verifyCalls, 2); // 被限速的请求不回调 Auth
+    } finally {
+      for (const p of peers) p.close();
+      if (punch) await punch.stop();
+      await mock.close();
+    }
+  }
+
+  // register 按设备限速
+  {
+    const mock = await startMockAuth();
+    const keyPath = writePunchKey(makeTmp());
+    let punch = null;
+    const peers = [];
+    try {
+      punch = await startPunch({
+        authPort: mock.port, keyPath,
+        env: { P2P_REGISTER_RATE_MAX_IP: '10', P2P_REGISTER_RATE_MAX_DEVICE: '1' }
+      });
+      const p = await new UdpPeer(punch.port).bind();
+      peers.push(p);
+      assert.equal((await p.request({ type: 'register', device_id: '444444444', device_secret: 'b'.repeat(48) })).type, 'registered');
+      const limited = await p.request({ type: 'register', device_id: '444444444', device_secret: 'b'.repeat(48) });
+      assert.equal(limited.type, 'error');
+      assert.equal(limited.error, '请求过于频繁，请稍后再试');
+      assert.equal(mock.state.verifyCalls, 1);
+    } finally {
+      for (const p of peers) p.close();
+      if (punch) await punch.stop();
+      await mock.close();
+    }
+  }
+
+  // verifyCache TTL 与容量上限
+  {
+    const mock = await startMockAuth();
+    const keyPath = writePunchKey(makeTmp());
+    let punch = null;
+    const peers = [];
+    try {
+      punch = await startPunch({
+        authPort: mock.port, keyPath,
+        env: {
+          P2P_REGISTER_RATE_MAX_IP: '100', P2P_REGISTER_RATE_MAX_DEVICE: '100',
+          P2P_VERIFY_CACHE_TTL_MS: '250', P2P_VERIFY_CACHE_MAX: '2'
+        }
+      });
+      const p = await new UdpPeer(punch.port).bind();
+      peers.push(p);
+      const reg = id => p.request({ type: 'register', device_id: id, device_secret: 'c'.repeat(48) });
+      assert.equal((await reg('555555555')).type, 'registered');
+      assert.equal(mock.state.verifyCalls, 1);
+      assert.equal((await reg('555555555')).type, 'registered');
+      assert.equal(mock.state.verifyCalls, 1); // 缓存命中
+      await sleep(400);
+      assert.equal((await reg('555555555')).type, 'registered');
+      assert.equal(mock.state.verifyCalls, 2); // TTL 过期后重新校验
+      assert.equal((await reg('666666666')).type, 'registered');
+      assert.equal(mock.state.verifyCalls, 3);
+      assert.equal((await reg('777777777')).type, 'registered');
+      assert.equal(mock.state.verifyCalls, 4); // 容量 2，555 被淘汰
+      assert.equal((await reg('555555555')).type, 'registered');
+      assert.equal(mock.state.verifyCalls, 5);
+    } finally {
+      for (const p of peers) p.close();
+      if (punch) await punch.stop();
+      await mock.close();
+    }
+  }
+});
+
+test('DEF-22: Punch Auth 回调并发上限 fail-closed', async () => {
+  const mock = await startMockAuth({ delayMs: 400 });
+  const keyPath = writePunchKey(makeTmp());
+  let punch = null;
+  const peers = [];
+  try {
+    punch = await startPunch({
+      authPort: mock.port, keyPath,
+      env: {
+        P2P_REGISTER_RATE_MAX_IP: '100', P2P_REGISTER_RATE_MAX_DEVICE: '100',
+        P2P_AUTH_MAX_CONCURRENCY: '1'
+      }
+    });
+    const p1 = await new UdpPeer(punch.port).bind();
+    const p2 = await new UdpPeer(punch.port).bind();
+    const p3 = await new UdpPeer(punch.port).bind();
+    peers.push(p1, p2, p3);
+    p1.send({ type: 'register', device_id: '811111111', device_secret: 'd'.repeat(48) });
+    await waitUntil(() => mock.state.verifyCalls === 1, 2000, 'first verify call');
+    p2.send({ type: 'register', device_id: '822222222', device_secret: 'd'.repeat(48) });
+    const r2 = await p2.next();
+    assert.equal(r2.type, 'error');
+    assert.equal(r2.error, '设备凭证校验失败');
+    const r1 = await p1.next();
+    assert.equal(r1.type, 'registered');
+    assert.equal(mock.state.verifyCalls, 1);
+    // 第一个请求完成后并发槽位释放
+    p3.send({ type: 'register', device_id: '833333333', device_secret: 'd'.repeat(48) });
+    const r3 = await p3.next();
+    assert.equal(r3.type, 'registered');
+    assert.equal(mock.state.verifyCalls, 2);
+  } finally {
+    for (const p of peers) p.close();
+    if (punch) await punch.stop();
+    await mock.close();
+  }
+});
+
+test('DEF-22: heartbeat/connect 来源绑定默认兼容旧客户端、启用后拒绝来源覆盖', async () => {
+  // 默认关闭：旧客户端跨源（NAT 端口变化）heartbeat 仍更新端点并正常连接
+  {
+    const stack = await startStack();
+    const peers = [];
+    try {
+      const a = await createDevice(stack.auth.port, 'bind_default');
+      const b = await createDevice(stack.auth.port, 'bind_default');
+      const p1 = await new UdpPeer(stack.punch.port).bind();
+      const p2 = await new UdpPeer(stack.punch.port).bind();
+      const p3 = await new UdpPeer(stack.punch.port).bind();
+      peers.push(p1, p2, p3);
+      assert.equal((await registerPeer(p1, a)).type, 'registered');
+      assert.equal((await registerPeer(p2, b)).type, 'registered');
+      const hb = await p3.request({ type: 'heartbeat', device_id: a.device_id });
+      assert.equal(hb.type, 'heartbeat_ack');
+      assert.equal(hb.need_register, undefined);
+      p2.send({ type: 'connect', device_id: b.device_id, dst_id: a.device_id });
+      const punch = await p2.next();
+      const incoming = await p3.next();
+      assert.equal(punch.type, 'punch');
+      assert.equal(incoming.type, 'incoming');
+      assert.equal(incoming.peer_port, p2.port);
+    } finally {
+      for (const p of peers) p.close();
+      await stack.stop();
+    }
+  }
+
+  // 启用 P2P_PUNCH_BIND_SOURCE=1
+  {
+    const stack = await startStack({}, { env: { P2P_PUNCH_BIND_SOURCE: '1' } });
+    const peers = [];
+    try {
+      const a = await createDevice(stack.auth.port, 'bind_on');
+      const b = await createDevice(stack.auth.port, 'bind_on');
+      const p1 = await new UdpPeer(stack.punch.port).bind();
+      const p2 = await new UdpPeer(stack.punch.port).bind();
+      const p3 = await new UdpPeer(stack.punch.port).bind();
+      const p4 = await new UdpPeer(stack.punch.port).bind();
+      peers.push(p1, p2, p3, p4);
+      assert.equal((await registerPeer(p1, a)).type, 'registered');
+      assert.equal((await registerPeer(p2, b)).type, 'registered');
+
+      // 异源 heartbeat 不更新端点，返回 need_register 让旧客户端重新 register（携带凭证）
+      let r = await p3.request({ type: 'heartbeat', device_id: a.device_id });
+      assert.equal(r.type, 'heartbeat_ack');
+      assert.equal(r.need_register, true);
+      // 错误凭证同样拒绝
+      r = await p3.request({ type: 'heartbeat', device_id: a.device_id, device_secret: '0'.repeat(48) });
+      assert.equal(r.type, 'heartbeat_ack');
+      assert.equal(r.need_register, true);
+      // 端点仍为 p1
+      p2.send({ type: 'connect', device_id: b.device_id, dst_id: a.device_id });
+      let punch = await p2.next();
+      let incoming = await p1.next();
+      assert.equal(incoming.type, 'incoming');
+      assert.equal(incoming.peer_port, p2.port);
+      await assert.rejects(() => p3.next(300));
+
+      // 携带正确凭证的异源 heartbeat 可更新端点
+      r = await p3.request({ type: 'heartbeat', device_id: a.device_id, device_secret: a.device_secret });
+      assert.equal(r.type, 'heartbeat_ack');
+      assert.equal(r.need_register, undefined);
+      p2.send({ type: 'connect', device_id: b.device_id, dst_id: a.device_id });
+      punch = await p2.next();
+      incoming = await p3.next();
+      assert.equal(incoming.type, 'incoming');
+
+      // 异源 connect（无凭证）被拒，且不更新端点、不通知目标
+      p4.send({ type: 'connect', device_id: a.device_id, dst_id: b.device_id });
+      const err = await p4.next();
+      assert.equal(err.type, 'error');
+      assert.equal(err.code, 'SOURCE_MISMATCH');
+      assert.equal(err.error, '本机未注册或已离线，请先 register');
+      await assert.rejects(() => p2.next(300));
+
+      // 携带正确凭证的异源 connect 放行并更新端点
+      p4.send({ type: 'connect', device_id: a.device_id, dst_id: b.device_id, device_secret: a.device_secret });
+      punch = await p4.next();
+      incoming = await p2.next();
+      assert.equal(punch.type, 'punch');
+      assert.equal(incoming.type, 'incoming');
+      assert.equal(incoming.peer_port, p4.port);
+    } finally {
+      for (const p of peers) p.close();
+      await stack.stop();
+    }
+  }
+});
+
+test('DEF-23: Punch RELAY_PUBLIC_HOST 非 IP 启动告警', async () => {
+  const keyPath = writePunchKey(makeTmp());
+  const punch = await startPunch({
+    authPort: 9, keyPath,
+    env: { P2P_RELAY_PUBLIC_HOST: 'relay.example.com' }
+  });
+  try {
+    await sleep(100);
+    assert.ok(punch.logs.join('').includes('P2P_RELAY_PUBLIC_HOST is not an IP'));
+  } finally {
+    await punch.stop();
   }
 });

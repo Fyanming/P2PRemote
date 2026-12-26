@@ -82,8 +82,14 @@ server/
 | `P2P_AUTH_TLS_MIN_VERSION` | `TLSv1.2` | 最低 TLS 版本 |
 | `P2P_MIN_CLIENT_VERSION` | 空（禁用） | 硬性最低客户端版本；空=不拒绝旧客户端（D11 不强制升级） |
 | `P2P_E2E_MIN_CLIENT_VERSION` | `0.3.0` | E2E 功能门控版本（`POST /api/device/identity` 与 Punch E2E 判定） |
+| `P2P_AUTH_FIRST_BYTE_TIMEOUT_MS` | `3000` | 建连后等待首字节超时（抗 slowloris，超时销毁连接） |
+| `P2P_AUTH_HEADERS_TIMEOUT_MS` | `10000` | 请求头接收超时（手工双栈分流下由内置扫描定时器执行） |
+| `P2P_AUTH_REQUEST_TIMEOUT_MS` | `15000` | 单请求（含请求体）接收超时 |
+| `P2P_AUTH_MAX_CONNECTIONS` | `1024` | 最大并发 TCP 连接数（超出由 Node 直接丢弃新连接） |
 
 > 证书缺失时：`P2P_AUTH_ALLOW_HTTP=1` 仅告警并退回 HTTP-only；`P2P_AUTH_ALLOW_HTTP=0` 则启动失败（拒绝启动）。
+>
+> 版本门控（`X-P2P-Client-Version` / 426）是**兼容性门控而非安全边界**：版本头由客户端自报，可被伪造；不要依赖它做鉴权或防旧客户端。`P2P_AUTH_ALLOW_HTTP=1` 仅为兼容旧客户端保留，待旧客户端退役并经用户确认后关闭（关闭前应确认无旧客户端调用；关闭后旧 HTTP 客户端不可用，Punch 回调仍走 HTTPS）。
 
 ### PunchServer
 
@@ -96,6 +102,12 @@ server/
 | `P2P_RELAY_PUBLIC_PORT` | `63187` | 下发给客户端的中继端口 |
 | `P2P_CONNECT_RATE_MAX_IP` | `60` | 每来源 IP 每分钟 `connect` 上限 |
 | `P2P_CONNECT_RATE_MAX_DEVICE` | `30` | 每发起设备每分钟 `connect` 上限 |
+| `P2P_REGISTER_RATE_MAX_IP` | `120` | 每来源 IP 每分钟 `register` 上限（超出返回 `请求过于频繁，请稍后再试`） |
+| `P2P_REGISTER_RATE_MAX_DEVICE` | `30` | 每设备每分钟 `register` 上限 |
+| `P2P_VERIFY_CACHE_TTL_MS` | `300000` | 设备凭证校验缓存 TTL（毫秒） |
+| `P2P_VERIFY_CACHE_MAX` | `4096` | 设备凭证校验缓存容量上限（超出淘汰最旧项） |
+| `P2P_AUTH_MAX_CONCURRENCY` | `64` | Auth 回调并发上限（超出 fail-closed 按不可用处理） |
+| `P2P_PUNCH_BIND_SOURCE` | `0` | 默认关闭。设为 `1` 启用 heartbeat/connect 来源绑定（协议行为变更，需评估/批准后再启用，见下方说明） |
 | `P2P_AUTH_USE_TLS` | `1` | Punch 回调 Auth 使用 HTTPS |
 | `P2P_AUTH_TLS_PIN_SHA256` | 空 | Auth 证书 DER SHA-256 固定指纹（64 位小写 hex）；自签时必填（与 `P2P_AUTH_TLS_CA` 二选一） |
 | `P2P_AUTH_TLS_CA` | 空 | 备选：Auth 证书 PEM 路径（需 IP SAN）；与固定指纹二选一 |
@@ -105,6 +117,14 @@ server/
 | `P2P_E2E_MIN_CLIENT_VERSION` | `0.3.0` | E2E 能力所需最低版本（与 Auth 保持一致） |
 
 > 回调 TLS 校验失败或未配置指纹/CA 时按不可用 fail-closed 处理（`verifyDevice` 失败、`verifyTicket`/`getIdentity` 返回不可用）；签名私钥缺失仅告警，e2e 连接返回 `E2E_SIGNING_UNAVAILABLE`。Punch 的 `start-punch.bat` 默认不注入环境变量，部署时需在服务器本机该 bat 中设置 `P2P_AUTH_TLS_PIN_SHA256`（见 4.2）。
+>
+> `P2P_RELAY_PUBLIC_HOST` 应为 IP（默认 `8.163.29.60`）；非 IP 时启动打印告警（客户端对 `relay_host` 非 IP 会按 fail-closed 拒绝，避免静默回退）。
+>
+> 候选 E2E 连接（双方 `caps` 含 `e2e` 且版本达标）每次 `connect` 都会通过 Auth `GET /api/device/identity` 重新获取双方最新公钥，因此设备轮换身份公钥后立即生效，不受 `verifyCache` 旧值影响。
+>
+> **来源绑定（DEF-22，默认关闭，未在线上启用）**：`P2P_PUNCH_BIND_SOURCE=1` 时，异源 `heartbeat` 不更新端点并返回 `need_register:true`（现有客户端收到后会自动带 `device_secret` 重新 `register`）；异源 `connect` 返回 `code:"SOURCE_MISMATCH"` 与既有错误文本 `本机未注册或已离线，请先 register`。`heartbeat`/`connect` 可选携带 `device_secret`，校验通过后允许异源更新端点（用于 NAT 映射/IP 变化场景）。该行为可能影响旧客户端（NAT 端口变化窗口内的一次连接失败，需重试/等待自动重注册），启用前需评估并通知客户端；默认 `0` 保持现有兼容行为。
+
+### RelayServer
 
 RelayServer 端口/空闲超时为源码常量：监听 UDP 3479，session 空闲 120 秒清理。E2E 后 Relay 无代码改动，仅透传客户端密文 payload。
 

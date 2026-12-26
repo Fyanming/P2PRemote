@@ -24,7 +24,8 @@
 - 成功响应至少包含 `"ok": true`；失败响应为 `{"ok":false,"error":"..."}`，并配合 HTTP 状态码。
 - 账号级接口使用 `Authorization: Bearer <token>` 鉴权（登录返回的 30 天 token）。
 - 设备级接口使用创建设备时返回的 `device_id` + `device_secret` 认证。
-- 新客户端每个 Auth 请求携带 `X-P2P-Client-Version: <major.minor.patch>` 与 `X-P2P-Client-Protocol: 2`；旧客户端不携带时按 legacy 处理（`P2P_MIN_CLIENT_VERSION` 默认空，不强制升级）。
+- 新客户端每个 Auth 请求携带 `X-P2P-Client-Version: <major.minor.patch>` 与 `X-P2P-Client-Protocol: 2`；旧客户端不携带时按 legacy 处理（`P2P_MIN_CLIENT_VERSION` 默认空，不强制升级）。版本头由客户端自报，426 版本门控仅为兼容性门控，**不是安全边界**（可被伪造头绕过）；不要依赖它做鉴权。
+- 可用性限制（DEF-22）：首字节超时 `P2P_AUTH_FIRST_BYTE_TIMEOUT_MS`（默认 3000）、请求头超时 `P2P_AUTH_HEADERS_TIMEOUT_MS`（默认 10000）、请求体/请求超时 `P2P_AUTH_REQUEST_TIMEOUT_MS`（默认 15000）、最大并发连接 `P2P_AUTH_MAX_CONNECTIONS`（默认 1024）；超时连接被直接销毁。
 - 服务端日志与审计不记录密码明文、设备密钥明文、token、票据明文或设备身份公钥。
 
 ### 2.1 既有接口（行为保持不变）
@@ -261,6 +262,8 @@
 - **E2E 功能门控** `P2P_E2E_MIN_CLIENT_VERSION`（默认 `0.3.0`）：旧接口按 legacy 正常服务；仅 `POST /api/device/identity` 在版本缺失/低于该版本时返回 `426 E2E_CLIENT_VERSION_REQUIRED`。
 - 版本比较为 `major.minor.patch` 逐段数字比较；无法解析视为低于已配置门控。
 - 被拒绝时写审计 `client_version_rejected`（`source, path, client_version, reason`），不记录请求体。
+- **安全边界说明**：版本头由客户端自报，可伪造；上述门控仅用于兼容/提示，不得作为鉴权或防旧客户端手段。
+- **明文 HTTP 兼容期**：`P2P_AUTH_ALLOW_HTTP=1` 仅为旧客户端保留；关闭条件为旧客户端退役并经用户确认（关闭后旧 HTTP 客户端不可用，Punch 回调仍走 HTTPS）。
 
 ### 2.4 AuthServer 审计日志
 
@@ -297,9 +300,9 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `register` | `device_id, device_secret[, client_version, caps]` | 上线登记，服务端回调 Auth `/api/device/verify` 校验并记录公网端点；`client_version` 为 semver，`caps` 为能力字符串数组（已知值仅保留 `e2e`，去重，≤16 项、每项 ≤32 字符） |
-| `heartbeat` | `device_id` | 心跳保活；服务端 30 秒无心跳判离线；保留注册时的 `clientVersion/caps/identityPub` |
-| `connect` | `device_id, dst_id[, ticket]` | 发起连接；**跨账号必须携带 `ticket`**，同账号可省略 |
+| `register` | `device_id, device_secret[, client_version, caps]` | 上线登记，服务端回调 Auth `/api/device/verify` 校验并记录公网端点；`client_version` 为 semver，`caps` 为能力字符串数组（已知值仅保留 `e2e`，去重，≤16 项、每项 ≤32 字符）。按来源 IP（默认 120/分）与设备（默认 30/分）限速，超出返回 `{"type":"error","error":"请求过于频繁，请稍后再试"}` |
+| `heartbeat` | `device_id[, device_secret]` | 心跳保活；服务端 30 秒无心跳判离线；保留注册时的 `clientVersion/caps/identityPub`。`device_secret` 仅在启用来源绑定（`P2P_PUNCH_BIND_SOURCE=1`，默认关闭）时用于异源端点更新鉴权 |
+| `connect` | `device_id, dst_id[, ticket][, device_secret]` | 发起连接；**跨账号必须携带 `ticket`**，同账号可省略；`device_secret` 同上仅来源绑定开启时用于异源鉴权 |
 
 ### 3.2 服务端 → 客户端
 
@@ -335,11 +338,12 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
      - 校验失败：返回 `{"type":"error","error":"连接授权无效或已过期"}`。
      - Auth 不可达/超时（3 秒）/TLS 指纹不符：返回 `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`（保留原错误文本）。
      - 校验通过：继续下一步。
-6. **E2E 判定**：仅当双方均满足 `caps` 含 `"e2e"`、`client_version >= P2P_E2E_MIN_CLIENT_VERSION` 时才作为候选；候选时若本地在线记录缺少 `identity_pub`，调用 Auth `GET /api/device/identity?device_id=`（HTTPS，超时 2 秒）获取双方公钥：
+6. **E2E 判定**：仅当双方均满足 `caps` 含 `"e2e"`、`client_version >= P2P_E2E_MIN_CLIENT_VERSION` 时才作为候选；候选时**每次 `connect` 都调用 Auth `GET /api/device/identity?device_id=`（HTTPS，超时 2 秒，并行查询双方）获取最新公钥**（不信任本地/凭证校验缓存中的旧公钥，设备轮换后立即生效，DEF-11）：
    - 查询失败（超时/5xx/TLS 指纹不符）→ `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`。
    - 旧 Auth 返回 404（回滚场景）或设备未登记公钥（`identity_pub:null`）→ 视为公钥为空，`e2e=false`。
    - 双方公钥均非空 → `e2e=true`；否则 `e2e=false`（走 legacy 消息）。
    - 任一方不满足能力/版本（旧客户端）时直接 `e2e=false`，**不调用身份查询**，legacy 链路不受 Auth 状态影响。
+   - connect 日志记录使用的公钥指纹（`idfp`，SHA-256 前 12 位），便于轮换排障。
 7. 生成 `session`（16 字节随机 hex，32 位）。
 8. 若 `e2e=true`：使用 Punch Ed25519 私钥按 3.4 规范分别签发 `punch`（发起方视角）与 `incoming`（被控方视角）；私钥不可用/签名失败 → `{"type":"error","code":"E2E_SIGNING_UNAVAILABLE","error":"端到端认证服务暂不可用"}`（fail-closed，不降级、不下发任何 offer）。
 9. 分别向双方下发 `punch` / `incoming`；`e2e=false` 时为原字段 + `"e2e": false`，不含 `peer_device_id/peer_identity/expires/sig_alg/sig_key_id/server_sig`。
@@ -382,6 +386,9 @@ PPE1|v1|<type>|<session>|<initiator_device_id>|<responder_device_id>|<initiator_
 | 签名密钥不可用 | `{"type":"error","code":"E2E_SIGNING_UNAVAILABLE","error":"端到端认证服务暂不可用"}` | 中止并提示服务端异常 |
 | Auth 不可达/超时/指纹不符 | `{"type":"error","code":"AUTH_UNAVAILABLE","error":"授权服务暂不可用"}`（跨账号票据校验与身份查询失败均适用） | 按现有 `AuthUnavailable` 分类 |
 | 客户端验签失败 | — | `PEER_AUTH_FAILED`，不重试同一消息；可重新 `connect` 取新 session |
+| 来源与注册端点不一致（仅 `P2P_PUNCH_BIND_SOURCE=1` 时） | 异源 `heartbeat` 返回 `{"type":"heartbeat_ack","online_devices":N,"need_register":true}`；异源 `connect` 返回 `{"type":"error","code":"SOURCE_MISMATCH","error":"本机未注册或已离线，请先 register"}` | 现有客户端收到 `need_register` 自动重新 `register`；可选携带 `device_secret` 允许异源更新端点 |
+
+> **可用性加固（DEF-22）**：`register` 按来源 IP/设备限速；凭证校验缓存 `verifyCache` 带 TTL（默认 300 秒）与容量上限（默认 4096），每 10 秒清理；Auth 回调全局并发上限（默认 64，超出 fail-closed 返回不可用）。`P2P_PUNCH_BIND_SOURCE=1` 的来源绑定为协议行为变更，**默认关闭且未在线上启用**，启用前需评估对旧客户端的影响并通知客户端。
 
 新旧版本兼容矩阵（D11，不强制升级）：
 

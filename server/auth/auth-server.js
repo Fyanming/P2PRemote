@@ -9,6 +9,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+function envInt(name, def) {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? Math.floor(v) : def;
+}
+
 // ---------- 配置 ----------
 const PORT = Number(process.env.P2P_AUTH_PORT || 8080);
 const DATA_FILE = process.env.P2P_AUTH_DATA || path.join(__dirname, 'data.json');
@@ -34,6 +39,11 @@ const ALLOW_HTTP = process.env.P2P_AUTH_ALLOW_HTTP !== '0';
 const TLS_MIN_VERSION = process.env.P2P_AUTH_TLS_MIN_VERSION || 'TLSv1.2';
 const MIN_CLIENT_VERSION = (process.env.P2P_MIN_CLIENT_VERSION || '').trim(); // 空=不强制升级
 const E2E_MIN_CLIENT_VERSION = (process.env.P2P_E2E_MIN_CLIENT_VERSION || '0.3.0').trim();
+// 抗 slowloris / 连接耗尽（DEF-22）：首字节超时、请求头/请求体超时、最大并发连接数
+const FIRST_BYTE_TIMEOUT_MS = envInt('P2P_AUTH_FIRST_BYTE_TIMEOUT_MS', 3000);
+const HEADERS_TIMEOUT_MS = envInt('P2P_AUTH_HEADERS_TIMEOUT_MS', 10000);
+const REQUEST_TIMEOUT_MS = envInt('P2P_AUTH_REQUEST_TIMEOUT_MS', 15000);
+const MAX_CONNECTIONS = envInt('P2P_AUTH_MAX_CONNECTIONS', 1024);
 
 // ---------- 存储层 ----------
 let db = { users: {}, tokens: {}, devices: {} }; // users: name->{salt,hash,created}; tokens: token->{user,expire}; devices: id->{secret,owner,created,password?,identity_pub?,identity_updated?}
@@ -53,6 +63,7 @@ function saveDb() {
 const passwordFailures = new Map(); // device_id -> { failures:[ts], lockedUntil }
 const authorizeRate = new Map();    // source -> [ts]
 const identityRate = new Map();     // source -> [ts]
+const socketDeadlines = new Map();  // socket -> { headersAt, requestAt }（手工分流下自行执行 HTTP 读超时）
 
 // ---------- 工具 ----------
 function scryptHash(password, salt) {
@@ -300,6 +311,23 @@ function isMinVersionExempt(method, pathname) {
 
 // ---------- 路由 ----------
 async function handleRequest(req, res) {
+  const sock = req.socket;
+  // HTTPS 的 req.socket 是 TLSSocket，超时表记录在底层 net.Socket 上
+  const rawSock = sock && !socketDeadlines.has(sock) && sock._parent ? sock._parent : sock;
+  const deadline = rawSock ? socketDeadlines.get(rawSock) : null;
+  if (deadline) {
+    deadline.headersAt = 0;
+    deadline.requestAt = Date.now() + REQUEST_TIMEOUT_MS;
+  }
+  if (res && res.once) {
+    res.once('finish', () => {
+      const e = rawSock && socketDeadlines.get(rawSock);
+      if (e) {
+        e.requestAt = 0;
+        e.headersAt = Date.now() + HEADERS_TIMEOUT_MS; // keep-alive 下一请求头超时
+      }
+    });
+  }
   let pathname;
   try { pathname = new URL(req.url, 'http://localhost').pathname; }
   catch (e) { pathname = req.url.split('?')[0]; }
@@ -605,20 +633,63 @@ async function handleRequest(req, res) {
 }
 
 // ---------- 双栈监听：同端口按首字节分流 TLS(0x16) 与明文 HTTP ----------
-const httpServer = http.createServer(handleRequest);
+const httpOptions = {
+  headersTimeout: HEADERS_TIMEOUT_MS,
+  requestTimeout: REQUEST_TIMEOUT_MS
+};
+const httpServer = http.createServer(httpOptions, handleRequest);
 let httpsServer = null;
-if (tlsOptions) httpsServer = https.createServer(tlsOptions, handleRequest);
+if (tlsOptions) httpsServer = https.createServer(Object.assign({}, tlsOptions, httpOptions), handleRequest);
+httpServer.headersTimeout = HEADERS_TIMEOUT_MS;
+httpServer.requestTimeout = REQUEST_TIMEOUT_MS;
+if (httpsServer) {
+  httpsServer.headersTimeout = HEADERS_TIMEOUT_MS;
+  httpsServer.requestTimeout = REQUEST_TIMEOUT_MS;
+}
+
+function armHttpTimeouts(socket) {
+  const now = Date.now();
+  socketDeadlines.set(socket, {
+    headersAt: now + HEADERS_TIMEOUT_MS,
+    requestAt: now + REQUEST_TIMEOUT_MS
+  });
+  socket.once('close', () => socketDeadlines.delete(socket));
+}
+
+// 手工分流下 http/https server 未 listen，Node 内置 connectionsCheckingInterval 不生效；
+// 由本定时器执行请求头/请求体超时销毁（抗 slowloris）
+const timeoutSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [socket, e] of socketDeadlines) {
+    if ((e.headersAt && now > e.headersAt) || (e.requestAt && now > e.requestAt)) {
+      socketDeadlines.delete(socket);
+      try { socket.destroy(); } catch (err) {}
+    }
+  }
+}, Math.max(50, Math.min(500, HEADERS_TIMEOUT_MS, REQUEST_TIMEOUT_MS)));
+timeoutSweep.unref();
 
 const tcpServer = net.createServer({ pauseOnConnect: true }, socket => {
   socket.on('error', () => {});
-  socket.once('readable', () => {
+  // 首字节阶段读超时：防止 slowloris 建连后不发数据长期占用连接
+  let firstByteTimer = setTimeout(() => {
+    try { socket.destroy(); } catch (e) {}
+  }, FIRST_BYTE_TIMEOUT_MS);
+  const clearFirstByteTimer = () => {
+    if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
+  };
+  socket.once('close', clearFirstByteTimer);
+  const onReadable = () => {
     let first;
     try { first = socket.read(1); } catch (e) { socket.destroy(); return; }
     if (!first) {
       if (socket.readableEnded) socket.destroy();
+      else socket.once('readable', onReadable); // 尚无数据：继续等待，超时由 firstByteTimer 兜底
       return;
     }
+    clearFirstByteTimer();
     socket.unshift(first);
+    armHttpTimeouts(socket);
     try {
       if (first[0] === 0x16 && httpsServer) {
         httpsServer.emit('connection', socket);
@@ -632,9 +703,11 @@ const tcpServer = net.createServer({ pauseOnConnect: true }, socket => {
     } catch (e) {
       socket.destroy();
     }
-  });
+  };
+  socket.once('readable', onReadable);
 });
 
+tcpServer.maxConnections = MAX_CONNECTIONS;
 tcpServer.on('error', e => console.error('[AuthServer] server error:', e.message));
 tcpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`[AuthServer] listening on 0.0.0.0:${PORT} (https=${!!httpsServer}, http=${ALLOW_HTTP})`);
