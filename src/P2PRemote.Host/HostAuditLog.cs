@@ -276,6 +276,10 @@ public sealed class HostAuditLog
     /// </summary>
     private void ApplyWindowsAcl(string directory)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
         try
         {
             string currentUserSid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? string.Empty;

@@ -44,15 +44,19 @@ P2PRemote.sln
 │   │   ├── Auth/DeviceIdentityRegistrar.cs 设备公钥登记（幂等/指数退避/426 停止，登记前 fail-closed）
 │   │   ├── Channel4/Channel4Protocol.cs 信道 4（Terminal/AgentExec）JSON 消息与编解码（pty_* 预留）
 │   │   ├── Channel4/AgentExecClient.cs  控制端信道 4 作业客户端（MuxChannel4 适配）
-│   │   ├── Input/InputEvent.cs     输入事件协议定义（mux 信道 2，Win32 注入留待后续阶段）
+│   │   ├── Input/                  信道 2 输入：InputEvent（20B 协议/校验）、InputChannel、InputSender（移动合并限速）、InputController（控制/暂停闸门与按键释放）、InputHostSession（被控端接收/暂停/限额/不记内容）、IInputInjector
+│   │   ├── Clipboard/              信道 3：文本/PNG 同步、64KiB 分片、2 并发重组、10s 超时、去重 LRU、Off/Ask/Allow、敏感内容保护
+│   │   ├── FileTransfer/           信道 5：目录浏览/mkdir、上传下载、64KiB 分片、断点续传、取消、覆盖确认、路径安全/权限/限额
+│   │   ├── PortMapping/            信道 7：本地 TCP 监听→隧道→目标 TCP，多映射管理、16/16/64 限额、16KiB 分片/256KiB 窗口、非回环授权白名单
 │   │   └── ServerEndpoints.cs      服务端地址/HTTPS 指纹/Punch 签名公钥/E2E 配置
 │   ├── P2PRemote.Host/             被控端（Windows 语义，net10.0，Linux 可注入测试 shell 验证逻辑）
 │   │   ├── Channel4Server.cs       agent_hello / exec_* 作业状态机 / 逐条确认 / 取消超时 / 断线清理 / 历史
 │   │   ├── ExecPolicyEngine.cs     危险/管理员命令规则、并发与超时/输出上限策略（权威判定）
 │   │   ├── CommandExecutor.cs      SystemProcessExecutor（PowerShell/cmd；进程树终止；流式输出；默认非提权）
-│   │   ├── HostConfirmPrompt.cs    本机逐条确认接口 + 控制台/脚本化实现（WPF 弹窗后续）
-│   │   ├── HostAuditLog.cs         本机 JSONL 审计（脱敏/命令 SHA-256/不存输出全文/90 天清理）
+│   │   ├── HostConfirmPrompt.cs    本机逐条确认接口 + 控制台/脚本化实现（危险/管理员两步二次确认；单读线程防取消吞输入；WPF 弹窗后续）
+│   │   ├── HostAuditLog.cs         本机 JSONL 审计（脱敏/命令 SHA-256/不存输出全文/90 天清理/Windows 目录 ACL）
 │   │   ├── HostVisibility.cs       常驻可见指示器抽象 + 控制台实现 + 一键停止令牌
+│   │   ├── AgentHostRunner.cs      生产 Host runner：指纹/身份登记 → 真实 Punch+PPE1 入连 → Channel4Server（注入 offer.SameOwner/E2e、HostJobHistory.Shared）
 │   │   └── HostSettings.cs / HostJobHistory.cs
 │   ├── P2PRemote.Agent/            控制端本机 Agent API（net10.0）
 │   │   ├── AgentApiServer.cs       127.0.0.1 HTTP REST + WebSocket /v1/events（Bearer token/Host 校验/限流）
@@ -61,11 +65,9 @@ P2PRemote.sln
 │   │   ├── JobStore.cs             作业状态/输出缓冲（afterSeq 补拉/淘汰 410）
 │   │   ├── AgentTokenStore.cs      token 生成/轮换/DPAPI 保护/常量时间比较
 │   │   ├── ControllerAuditSink.cs  控制端 JSONL 审计与查询（过滤/分页/脱敏/90 天）
+│   │   ├── AgentControllerRunner.cs 生产控制端启动编排：Auth 设备目录 + 身份登记 + NegotiatorAgentTransport + SessionPool + AgentApiServer + DPAPI token
 │   │   └── AgentSettings.cs / WebSocketProtocol.cs
-│   │   ├── Input/                  信道 2 输入：InputEvent（20B 协议/校验）、InputChannel、InputSender（移动合并限速）、InputController（控制/暂停闸门与按键释放）、InputHostSession（被控端接收/暂停/限额/不记内容）、IInputInjector
-│   │   ├── Clipboard/              信道 3：文本/PNG 同步、64KiB 分片、2 并发重组、10s 超时、去重 LRU、Off/Ask/Allow、敏感内容保护
-│   │   ├── FileTransfer/           信道 5：目录浏览/mkdir、上传下载、64KiB 分片、断点续传、取消、覆盖确认、路径安全/权限/限额
-│   │   ├── PortMapping/            信道 7：本地 TCP 监听→隧道→目标 TCP，多映射管理、16/16/64 限额、16KiB 分片/256KiB 窗口、非回环授权白名单
+│   ├── P2PRemote.AgentCli/         生产 CLI（net10.0）：host（被控端 runner）/ controller（控制端编排）/ run（模拟 Harness）
 │   ├── P2PRemote.Media.Windows/    M2 Windows 媒体实现（net10.0-windows，Vortice 3.9.0）
 │   │   ├── DxgiDesktopCapture.cs   DXGI Desktop Duplication 抓屏（全适配器输出选择、ACCESS_LOST 重建、可选重复上一帧）
 │   │   ├── DxgiOutputEnumerator.cs 枚举所有 DXGI 适配器输出（虚拟显示器/多显卡环境选择输出所属适配器）
@@ -99,6 +101,8 @@ P2PRemote.sln
     └── P2PRemote.AgentIT/          Agent 操作客户端集成测试 + 模拟 Harness（net10.0）
         ├── Program.cs              selftest + serve-demo
         ├── TestEnv.cs              回环 ARQ Host 传输注入、HTTP/WS 测试客户端
+        ├── DefectRegressionTests.cs DEF-01~23 + NEW-01~05 回归（两步确认/单读线程/前缀缩写/脱敏/WS 轮换与限流/审计关联）
+        ├── FullChainTests.cs       生产全链路 E2E（Harness→API→Punch+PPE1→信道4→Host 确认/执行→双端审计；直连+强制中继）
         └── HarnessCli.cs           仅通过本机 HTTP/WS API 驱动 P2PRemote 的模拟 Harness CLI
 tests/contracts/                   契约夹具（punch_offer_fixture.json / api_contracts.json / verify-contracts.mjs）
 ```
@@ -621,8 +625,9 @@ P2PRemote.Client.exe agent --direct-port 47830 --no-video --once --seconds 20
 | E2E 与对端认证（PPE1） | `src/P2PRemote.Crypto/`、`AuthClient`、`PunchClient`、`ConnectionNegotiator`、`DeviceIdentityRegistrar` | Ed25519 设备身份（DPAPI 存取）、X25519 临时密钥、HKDF-SHA256 + AES-256-GCM、128 位重放窗口；Auth HTTPS 自签证书 SHA-256 指纹固定（**默认内置线上指纹 `08a92066…c392c9c`**；不匹配 `AUTH_TLS_PIN_MISMATCH`，**不回退 HTTP**）、`/api/meta`、`/api/device/identity` 登记/查询、请求头 `X-P2P-Client-Version: 0.3.0` / `X-P2P-Client-Protocol: 2` 与 426 处理；Punch `register` 带 `client_version/caps`，`punch/incoming` 校验 `server_sig/peer_device_id/peer_identity/expires/session/initiator`（按 §9.2.4 规范化串，**默认内置线上 `sig_key_id=k1` 公钥 `X4iVGYl6…ZxTxQ`**），伪造/篡改/过期/未知 `sig_key_id` → `PEER_AUTH_FAILED`，`e2e:false` → `PEER_E2E_UNAVAILABLE`（新↔新加密；新↔旧 fail-closed）；直连/中继均先 PPE1 后 ARQ，直连失败/超时回退中继重试一次。 |
 | 本机接口 | `src/P2PRemote.Agent/AgentApiServer.cs` 等 | `127.0.0.1:47821` HTTP + WebSocket `/v1/events`；仅回环绑定、`Host` 头校验、无 CORS 通配；Bearer token（32 字节 hex、DPAPI 保护、可轮换、常量时间比较、禁止 query）；`GET /v1/health`、`/v1/devices`、`/v1/sessions`（POST/GET/GET id/DELETE）、`/v1/sessions/{id}/exec`、`/v1/jobs/{id}`、`/v1/jobs/{id}/cancel`、`/v1/jobs/{id}/output?afterSeq=`、`/v1/audit`、`/v1/settings`（GET/PATCH 仅允许字段）、`/v1/devices/{deviceId}/policy`、`/v1/sessions/{id}/admin-request`；WS 头鉴权或首帧 `auth`（5s 超时 4001）、`subscribe`、`ping/pong`、慢消费缓冲上限断开（1013）、`job.*`/`session.*` 事件；限流 120 req/min；错误码按 §4.5。 |
 | 信道 4 | `src/P2PRemote.Session/Channel4/` | `agent_hello / exec_request / exec_waiting_confirm / exec_accepted / exec_output / exec_exit / exec_denied / exec_cancel / job_status_query / job_status / admin_mode_request / admin_mode_result / agent_error`；`pty_*` 仅预留常量；单消息 ≤64KiB、输出块 ≤32KiB、UTF-8/base64 编码字段。 |
-| 被控端执行器 | `src/P2PRemote.Host/` | 逐条本机确认（默认拒绝、超时拒绝、关闭/EOF 拒绝）、危险命令规则（破坏性/递归强删/下载执行/凭据读取 → `dangerous`；服务/注册表/账户/关机等 → `admin`）、默认非提权、管理员需 `HostSettings.AdminAllowed=true` **且**当前会话 `admin_mode` 已由本机确认开启（会话结束失效）、仍逐条确认；并发上限/超时/输出上限由 Host 裁剪；取消先优雅（Ctrl+C/SIGINT，宽限 3s 默认）后强杀进程树；断线终止运行作业并杀进程树；`job_status_query`/幂等键去重（同 jobId/idempotencyKey 重发既有回执不重复执行）；常驻可见指示器抽象 + 控制台实现 + 一键停止令牌（WPF 后续）；本机 JSONL 审计（`%ProgramData%\P2PRemote\audit\agent-host-YYYYMM.jsonl`，命令脱敏 + SHA-256，默认不存输出全文，90 天清理）。 |
+| 被控端执行器 | `src/P2PRemote.Host/` | 逐条本机确认（默认拒绝、超时拒绝、关闭/EOF 拒绝；**危险/管理员命令两步二次确认**：第一步 y 进入二次确认，第二步须输入确认词 `CONFIRM`，支持 `b` 返回上一步且倒计时不重置，对齐 UI 设计 K4；单读线程保证取消/超时后遗留读取不吞下一次确认）、危险命令规则（含 PowerShell `-EncodedCommand` 全部合法前缀缩写；破坏性/递归强删/下载执行/凭据读取 → `dangerous`；服务/注册表/账户/关机等 → `admin`）、默认非提权、管理员需 `HostSettings.AdminAllowed=true` **且**当前会话 `admin_mode` 已由本机确认开启（会话结束失效）、仍逐条确认；并发上限/超时/输出上限由 Host 裁剪；取消先优雅（Ctrl+C/SIGINT，宽限 3s 默认）后强杀进程树；断线终止运行作业并杀进程树；`job_status_query`/幂等键去重（同 jobId/idempotencyKey 重发既有回执不重复执行）；常驻可见指示器抽象 + 控制台实现 + 一键停止令牌（WPF 后续）；本机 JSONL 审计（`%ProgramData%\P2PRemote\audit\agent-host-YYYYMM.jsonl`，命令脱敏 + SHA-256，默认不存输出全文，90 天清理）。 |
 | 控制端会话/作业 | `AgentSessionPool` / `JobStore` / `ControllerAuditSink` | 每设备 1 会话（同设备复用）、仅同账号（Auth 设备列表校验，非本账号 `CROSS_ACCOUNT_NOT_ALLOWED`）、本地允许设备（空=不允许任何设备）、按会话串行队列、断线重连（1s/2s/4s/8s 退避，新建 PPE1 握手）后 `job_status_query` 对账：终态补回执、`running` 只允许取消、`unknown` 标记「结果未知，人工核查」且不自动重跑、绝不重发 `exec_request`（at-most-once）；本机控制端审计 `%LocalAppData%\P2PRemote\audit\agent-controller-YYYYMM.jsonl`（`/v1/audit` 过滤/分页/脱敏/90 天）。 |
+| 生产启动编排 / 全链路 | `src/P2PRemote.Host/AgentHostRunner.cs`、`src/P2PRemote.Agent/AgentControllerRunner.cs`、`src/P2PRemote.AgentCli/`、`tests/P2PRemote.AgentIT/FullChainTests.cs` | **已接线**：Host runner（身份登记 → Punch/PPE1 → Channel4Server，注入 offer.SameOwner/E2e 与 `HostJobHistory.Shared`）+ 控制端 runner（Auth 设备目录 + 身份登记 + NegotiatorAgentTransport + SessionPool + AgentApiServer + DPAPI token）+ 生产 CLI（`host`/`controller`/`run`）；全链路 E2E 使用生产代码在真实 Punch+PPE1 加密会话上串通 Harness→API→信道4→Host 确认（含危险命令两步二次确认）→执行→输出→双端审计。 |
 | 模拟 Harness / 测试 | `tests/P2PRemote.AgentIT/`、`tests/P2PRemote.SelfTest/CryptoPpe1Tests.cs`、`tests/P2PRemote.ProtocolIT/E2eContractTests.cs`、`tests/contracts/` | 见 6.2 命令与结果。 |
 
 ### 6.2 运行与验证命令
@@ -638,9 +643,10 @@ dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- e2e
 # 3) 既有跨账号/票据与 Auth 回归（本地 mock）
 dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- cross-account
 
-# 4) Agent 操作客户端集成测试（103 项）：本机 API 鉴权/WS、会话与执行全链路、
-#    逐条确认/拒绝/超时、危险与管理员策略、取消/超时/截断、串行队列、幂等、
-#    审计脱敏与查询、设置只读限制、输出淘汰 410、慢消费断开、重连对账、信道 4 直连、Harness CLI
+# 4) Agent 操作客户端集成测试（158 项）：本机 API 鉴权/WS、会话与执行全链路、
+#    逐条确认（危险/管理员两步二次确认）/拒绝/超时、危险与管理员策略、取消/超时/截断、串行队列、幂等、
+#    审计脱敏与查询、设置只读限制、输出淘汰 410、慢消费断开、重连对账、信道 4 直连、Harness CLI、
+#    DEF-01~23 + NEW-01~05 回归、生产全链路 E2E（Harness→API→Punch+PPE1→信道4→Host 确认→输出→审计，直连+强制中继）
 dotnet run --project tests/P2PRemote.AgentIT -c Release
 
 # 5) 契约夹具脚本（Node 标准库，无依赖）
@@ -653,13 +659,31 @@ dotnet run --project tests/P2PRemote.ProtocolIT -c Release -- live --timeout 180
 # 7) Windows 实机验证（真实 PowerShell/cmd 执行器、DPAPI、逐条确认、可见性、审计、Harness；仅 Windows 可跑）
 dotnet run --project tests/P2PRemote.AgentIT -c Release -- winsmoke
 
-# 8) 手动演示（启动本机 API + 回环 Host 真实执行路径，打印 token；另开终端用 curl 或 harness CLI 调用）
+# 8) 手动演示（回环 Host，仅用于快速 UI/CLI 演示；真实加密链路请使用下方生产 CLI）
 dotnet run --project tests/P2PRemote.AgentIT -c Release -- serve-demo --port 47821
 dotnet run --project tests/P2PRemote.AgentIT -c Release -- harness \
   --url http://127.0.0.1:47821 --token <token> --device 222222222 --command "echo hello"
+
+# 9) 生产 CLI（真实 Auth/Punch/PPE1 全链路，两实例 + Harness；默认内置线上 Auth 指纹与 Punch k1 公钥）
+#    构建在 Linux 完成并 publish/copy 到目标机，勿在同时承载 Auth/Relay 的服务器上编译或跑重负载测试：
+#      dotnet publish src/P2PRemote.AgentCli -c Release -r win-x64 --self-contained false -o out/agentcli
+#    被控端实例（设备 B，本机逐条确认；危险/管理员命令需两步输入 y 然后 CONFIRM）：
+#      P2PRemote.AgentCli.exe host --device <hostDeviceId> --secret <hostSecret>
+#        [--identity <keyPath>] [--audit-dir <dir>] [--confirm-timeout-sec 60] [--admin-allowed]
+#    控制端实例（设备 A，同账号；允许操作 B；--user/--password 登录 Auth 或 --account-token）：
+#      P2PRemote.AgentCli.exe controller --device <controllerDeviceId> --secret <controllerSecret> \
+#        --allowed <hostDeviceId> --user <账号> --password <密码> [--port 47821] [--allow-admin-request]
+#      → 打印 AGENT_API_READY url=http://127.0.0.1:47821 token=<64位hex>
+#    Harness（第三终端，仅通过本机 HTTP API 驱动）：
+#      P2PRemote.AgentCli.exe run --url http://127.0.0.1:47821 --token <token> \
+#        --device <hostDeviceId> --command "Write-Output hello" [--shell powershell] [--timeout-ms 60000]
+#    也可用模拟 Harness：AgentIT harness --url ... --token ... --device ... --command "..."
+#    远程 CLI 覆盖服务端地址：--auth host:port --punch host:port --relay host:port
 ```
 
-Linux 实测结果（2026-12-26 缺陷修复后）：SelfTest 18/18 PASS；ProtocolIT `e2e` 33/33 PASS（新增 Punch relay_host/有效期上界/session 重放/meta e2e=false 等回归）；`cross-account` 30/30 PASS；`auth` PASS；`AgentIT` 138/138 PASS（含 DEF 回归）；Node 契约脚本 PASS；真实环境 `live --auth-only` 16/16 PASS。Windows GPU 机（SSH Session 0）：`AgentIT winsmoke` 20/20 PASS（补充 DEF-02 中文/二进制、DEF-05 降权、DEF-18 子进程树）。
+Linux 实测结果（2026-12-26 验收修复后，合并 origin/main 2f7d1f8）：解决方案（含 WPF App 交叉编译）Release 构建 0 警告 0 错误；SelfTest 34/34 PASS；ProtocolIT `e2e` 33/33 PASS；`cross-account` 28/28 PASS；`AgentIT` 158/158 PASS（含 DEF 回归、NEW-01~05 回归、生产全链路 E2E 直连+强制中继 16 项）；Node 契约脚本 36/36 PASS。
+
+Windows GPU 机（`8.163.29.60:32322`，SSH Session 0，仅拷贝 Linux 构建产物运行，不编译）：`AgentIT winsmoke` 20/20 PASS；生产 CLI 真实公网全链路两实例（`AgentCli host` + `AgentCli controller` + `AgentCli run`，Auth `8.163.29.60:10163` / Punch `47.114.87.165:3478`，同账号）通过：`PPE1 握手成功（直连）`（双端）、Host/Controller 两实例、危险命令（因命令含 `' + '` 命中危险规则）**两步确认**（需 `y` + `CONFIRM`）→ 执行成功 `HARNESS_RESULT PASS state=exited exitCode=0`、输出 `full-chain-real-ok`、Host 审计含逻辑 `sessionId`/`scope=logical`/`exec_finished`、双端审计无口令/无输出全文；测试后已清理 Windows 临时目录与进程。
 
 真实环境与 Windows 实机实测结果（2026-12-26，服务端 `feat/e2e-server` 0df26ea/00e8af3 已部署）：
 
@@ -686,14 +710,17 @@ Linux 实测结果（2026-12-26 缺陷修复后）：SelfTest 18/18 PASS；Proto
 - **`PATCH /v1/settings` 只读/未知字段**：出现即 `400 VALIDATION_ERROR`（不静默忽略）；`allowAdminRequest` 仅设置页/进程内可改。
 - **版本/配置默认值**：`P2PClientInfo.ClientVersion = "0.3.0"`、`Protocol = 2`；`ServerEndpoints` 默认已内置线上配置：`AuthUseTls=true`、`AuthCertSha256Pins=[08a92066276fc2f7a25e4a7bda687c664918a1cc73e493954c9db2465c392c9c]`、`PunchSigningPublicKeys={"k1":"X4iVGYl6f3xS93YWskmJO6imsc2SHBMwTdlf-2ZxTxQ"}`、`RequireE2E=true`（指纹不匹配/未配置公钥时 fail-closed）；本地 mock 测试显式覆盖指纹/公钥；旧服务端调试需显式 `AuthUseTls=false` / `RequireE2E=false`（`ProtocolIT` 的 `--legacy`、`--punch-pubkey`、`--auth-pin` 选项）。
 - **管理员命令分类**：协议 `exec_request` 无 `admin` 字段；Host 以命令文本规则判定管理员级（服务/注册表/账户权限/网络/电源等），`exec_waiting_confirm.riskLevel="admin"`；`adminAllowed=false` 或会话未开启 `admin_mode` 时直接 `exec_denied(ADMIN_REQUIRED)`。执行器不做 UAC 自动提权（默认继承 Host 进程令牌，属非提权；管理员模式仅做策略门控）。
-- **Host 确认/可见性 UI**：未实现 WPF（按任务要求后续 UI 设计师给方案再落地）；MVP 提供控制台 `HostConfirmPrompt` / `ConsoleHostVisibility` 与可注入接口。
+- **Host 确认/可见性 UI**：WPF Agent 操作界面未实现（设计稿 `design/AGENT_OPERATION_UI.md` 已有，本阶段不做 WPF UI）；当前提供控制台 `ConsoleHostConfirmPrompt`（危险/管理员两步二次确认、确认词 `CONFIRM`、`b` 返回上一步、倒计时不重置）与 `ConsoleHostVisibility` 及可注入接口。
 
 **未验证项与剩余风险（不写成通过）**：
 
 - **Windows 交互桌面/WPF 未验证**：Windows 实机验证在 SSH 用户 `root`、Session 0 下完成（PowerShell/cmd 执行、进程树终止、DPAPI CurrentUser、控制台确认语义、审计均通过）；未在交互桌面会话（用户 LaoFei，Session 8）验证 WPF 确认弹窗/托盘悬浮条/一键停止按钮，DPAPI 密钥落在 `root` 用户配置而非 LaoFei 配置；Ctrl+Break 优雅停止为 best-effort，实际取消路径以宽限后强杀进程树验证（`leftover=0`）。
 - **中继回环偶发超时**：Windows GPU 机（同时是 Relay 宿主机）经公网中转的 3 次 `live` 运行中 1 次出现 PPE1 握手成功后中继数据阶段 20s 超时（2 个中继用例同时失败），其余 2 次 29/29 全绿；与团队档案记录的「同机 frp 回环强制中继偶发超时」现象一致，未根因（跨网络中继待复测）。另观察到 Auth 公网端点一次约 10~15s 瞬时不可达后自恢复。
 - **非 ASCII 输出编码**：Windows 实机只用 ASCII 验证了 PowerShell/cmd 的 stdout/stderr 流式回传与 UTF-8 解码；中文/非 UTF-8（GBK/UTF-16）控制台输出可能出现替换字符，需后续按编码探测或 base64 回传处理。
-- **客户端启动编排/UI 未接线**：`/api/meta` 启动检查与 identity 登记退避循环、设置页 API 开关/token 显示/复制/轮换/允许设备/审计查看、被控端 WPF 确认弹窗与托盘/悬浮条尚未接入（相关 API/类已提供）；不提供 AI 面板/内置模型（D1）。
+- **客户端启动编排已接线（CLI/库层）**：`AgentHostRunner`/`AgentControllerRunner`/`P2PRemote.AgentCli` 已接入 `/api/meta` 检查、identity 登记退避（426/TLS 指纹 fail-closed）、真实 Punch+PPE1 会话、Host `Channel4Server`（`offer.SameOwner/E2e` + `HostJobHistory.Shared`）与 DPAPI token/设备身份；**WPF 内的 Agent 设置页/会话页/确认弹窗/托盘悬浮条/审计查看器仍未实现**（设计稿已有，本次明确不做 WPF UI）；不提供 AI 面板/内置模型（D1）。
+- **`HARNESS_APPROVAL_REQUIRED` 首次接入门控未实现（明确降级）**：设计稿 `design/AGENT_OPERATION_UI.md` §5.6/K6/Q1 定义语义为控制在控制端本地授权层：Token 校验后按进程指纹（可执行文件路径 + 启动时间/PID + Token 指纹，不含 Token 明文）检查授权记录，未授权返回 `403 HARNESS_APPROVAL_REQUIRED`（或挂起首个请求 ≤20s，建议 403 + Harness 重试）；授权记录存储与弹窗属 WPF/控制端设置页范围。本阶段未实现该门控，维持 Bearer token 门控（拒绝/轮换均审计），需在 WPF 阶段按上述语义实现 `AgentHarnessAuthStore` 与拦截。
+- **DEF-05（Session 0 降级限制）**：受控 Host 以管理员身份运行时，普通命令先尝试完整 UAC 过滤受限令牌；在 SSH/服务 Session 0 窗口站 ACL 下完整受限令牌初始化失败（0xC0000142），自动降级为“仅移除特权”受限令牌（特权已剥离，但 Administrators 组仍可见 `roleAdmin=True`）。生产应**以标准用户运行 Host**（无需降权即天然非提权）；交互桌面 Session 完整受限令牌未验证；WPF 权限提示待 UI 阶段。
+- **真实全链路覆盖范围**：真实公网两实例已验证同账号直连（PPE1+ARQ）与两步确认/执行/审计；强制中继全链路与跨网络弱网/长稳仅在进程内协议桩（MockPunch directFail 强制 Relay + MockRelay）验证，真实公网强制中继全链路待复测（既有 ProtocolIT live 中继测试偶发超时记录仍在）。
 - **长时/并发压测**：断线重连仅验证终态/unknown 两种对账与 1~2 次退避；多会话并发上限、长时间运行、大输出与 WS 慢消费仅在单测级验证；PPE1 在真实弱网丢包/限速链路上的握手重传（ClientAuth 仅 3 次连发，无独立确认帧）未验证。
 - **测试数据**：真实联调在线上创建了 `live_host_*` / `live_guest_*` 测试账号与对应设备（无删除接口），需按既有测试数据清理流程处理。
 
@@ -709,9 +736,9 @@ Linux 实测结果（2026-12-26 缺陷修复后）：SelfTest 18/18 PASS；Proto
 | DEF-01 | ✅ 已修复 | `Channel4Server` 构造显式传入 Punch 校验后的 `sameOwner/e2e`；跨账号或非 E2E 会话直接拒绝（`AgentError`+所有 `exec_request`→`ExecDenied(CROSS_ACCOUNT_NOT_ALLOWED/PEER_E2E_UNAVAILABLE)`）并写 `session_open(accepted=false)`/`exec_denied` 审计；`ConnectionNegotiator.AcceptWithOfferAsync` 返回已验证 offer；API 403/502 |
 | DEF-02 | ✅ 已修复 | Host 有状态 UTF-8 流式编码（跨块拼多字节字符、截断不产生 U+FFFD），非 UTF-8/二进制分块 `base64`；PowerShell 使用 `-EncodedCommand`+UTF-8 前缀、cmd 使用 `chcp 65001` UTF-8 批处理文件；Controller `JobStore` 按 encoding 计长/截断；Harness 解码 base64；Linux 二进制/30KB 中文/截断边界 + Windows 中文/二进制回归通过 |
 | DEF-03 | ✅ 已修复 | 作业注册即创建 `JobCts`（链接会话取消），确认/执行 CTS 均链接它；等待确认取消 3ms 中断；accepted 后取消/进程启动前再次检查取消（工厂前后+原生启动前）不启动进程；Linux/Windows 取消回归通过 |
-| DEF-04 | ✅ 已修复 | 新增 `SensitiveDataRedactor` 统一脱敏（Authorization/Bearer/Basic、key=value、开关、环境变量、ConvertTo-SecureString、空格形式；`idempotencyKey` 不误掩码），Host/Controller 共用；回归覆盖 12 类样本 |
-| DEF-05 | ⚠️ 部分修复（明确降级） | 检测 Host 令牌提权并在 `agent_hello.capabilities.elevated/restrictedToken` 与审计上报；原生 Windows 启动器普通命令先尝试完整 UAC 过滤受限令牌（Administrators deny-only + 特权移除），在 SSH Session 0 服务窗口站 ACL 下该令牌出现 `0xC0000142` 初始化失败时自动回退到"仅移除特权"受限令牌（`SeDebugPrivilege`/`SeTakeOwnershipPrivilege` 等已剥离；但 Administrators 组仍可见 `roleAdmin=True`）；已开启会话管理员模式才使用 Host 自身令牌；建议生产以标准用户运行 Host；交互桌面（LaoFei Session 8）完整过滤令牌行为未验证 |
-| DEF-06 | ✅ 已修复 | 规则扩展覆盖 Remove-Item/ri/rm/del/rd/rmdir 同义与 `-r -fo` 变体、format/diskpart/vssadmin、IEX/iwr/下载执行、字符串拼接、`.ps1`/`-File`、Stop-Process/taskkill、注册表 HKLM/HKCR/HKU、服务/账户/ACL/计划任务/提权、编码命令解码（UTF-16LE/UTF-8）参与判定；回归 22 条命令 |
+| DEF-04 | ✅ 已修复（含 NEW-04 残余） | 新增 `SensitiveDataRedactor` 统一脱敏（Authorization/Bearer/Basic/Digest、key=value、开关、环境变量、ConvertTo-SecureString、空格形式；`idempotencyKey` 不误掩码），Host/Controller 共用；NEW-04 补齐 `-u user:pass`（保留 user 掩码 pass）、紧贴 `-p<secret>`（区分大小写避免误伤 `-path/-Process`）、`Authorization: Digest` 参数整体掩码；回归覆盖 16 类样本 + `-path/-Process` 反例 |
+| DEF-05 | ⚠️ 部分修复（明确降级，未能在 Session 0 修复） | 检测 Host 令牌提权并在 `agent_hello.capabilities.elevated/restrictedToken` 与审计上报；原生 Windows 启动器普通命令先尝试完整 UAC 过滤受限令牌（Administrators deny-only + 特权移除），在 SSH Session 0 服务窗口站 ACL 下该令牌出现 `0xC0000142` 初始化失败时自动回退到"仅移除特权"受限令牌（`SeDebugPrivilege`/`SeTakeOwnershipPrivilege` 等已剥离；但 Administrators 组仍可见 `roleAdmin=True`，2026-12-26 重跑 winsmoke 复现 `hostElevated=True restricted=True roleAdminFirst=True roleAdminFallback=True (Session=0)`）；已开启会话管理员模式才使用 Host 自身令牌；**明确限制：生产必须建议以标准用户运行 Host（天然非提权，不触发降级）；交互桌面（LaoFei Session 8）与标准用户 Host 未验证** |
+| DEF-06 | ✅ 已修复（含 NEW-02） | 规则扩展覆盖 Remove-Item/ri/rm/del/rd/rmdir 同义与 `-r -fo` 变体、format/diskpart/vssadmin、IEX/iwr/下载执行、字符串拼接、`.ps1`/`-File`、Stop-Process/taskkill、注册表 HKLM/HKCR/HKU、服务/账户/ACL/计划任务/提权、编码命令解码（UTF-16LE/UTF-8）参与判定；NEW-02 覆盖 PowerShell `-EncodedCommand` 全部合法唯一前缀缩写（`-e/-ec/-en/-enc/-enco/-encod/-encode/-encoded/-encodedc/.../-encodedcommand`，含 `=`/`:` 形式）并参与解码与危险/管理员分级；回归 22 条 + 前缀缩写 9 组 |
 | DEF-07 | ✅ 已修复 | 直连 `EncryptedDatagramLink(ownsInner:true)`；Dispose 释放底层 UDP 并清零会话密钥；所有权释放回归通过 |
 | DEF-08 | ✅ 已修复 | 信道 4 `exec_request/job_status_query` 携带控制器逻辑 `sessionId`；`HostJobHistory` 幂等键按 `(sessionId,idempotencyKey)` 作用域，跨会话同键独立执行，同会话重放重写 `jobId`；Controller 忽略未知 jobId 消息并审计 |
 | DEF-09 | ✅ 已修复 | `Channel4Server` 必需 `HostJobHistory` 注入（无默认 new），提供 `HostJobHistory.Shared` 进程级单例；共享历史重连对账回归通过 |
@@ -721,10 +748,17 @@ Linux 实测结果（2026-12-26 缺陷修复后）：SelfTest 18/18 PASS；Proto
 | DEF-14 | ✅ 已修复 | 确认提示展示完整命令/args/cwd/reason（仅控制字符转义，不脱敏）；可见性与 `exec_waiting_confirm.summary` 同样转义；回归通过 |
 | DEF-15 | ✅ 已修复 | 共用 `CommandTextBuilder`：PowerShell 单引号转义（`'`→`''`）且命令经 `-EncodedCommand`；cmd 参数 `"`→`""`、`%`→`%%` 且脚本经 UTF-8 `.cmd` 批处理执行；回归通过 |
 | DEF-16 | ✅ 已修复 | 连接建立先创建并赋值 `ExecClient` 再置 `connected`，`Close` 与 `Connect` 竞态保持 `closed`；`DispatchNext` 在 `ExecClient` 为空时不出队丢作业；关闭中连接回归通过 |
-| DEF-17 | ✅ 已修复 | 拒绝带 `Origin` 请求（403）、`Transfer-Encoding`（400）、非 JSON `Content-Type`、请求体 >64KiB；15s 读取超时；WS 连接上限（默认 32，超限 429）、单帧/续帧 64KiB、慢消费断开；安全响应头；token 轮换/清除审计（不记值）；回归通过 |
+| DEF-17 | ✅ 已修复（含 NEW-03） | 拒绝带 `Origin` 请求（403）、`Transfer-Encoding`（400）、非 JSON `Content-Type`、请求体 >64KiB；15s 读取超时；WS 连接上限（默认 32，超限 429）、单帧/续帧 64KiB、慢消费断开；安全响应头；token 轮换/清除审计（不记值）；NEW-03：`RotateToken()` 立即关闭并踢出既有 WS（4001，旧订阅不再收到事件），WS 头鉴权升级按 token 纳入限流、首帧鉴权握手按来源 IP 限流且认证后按 token 限流；回归通过 |
 | DEF-18 | ✅ 已修复 | Windows 原生启动器 + Job Object（KILL_ON_JOB_CLOSE）终止整棵进程树（含 Start-Process 子进程）+ `CREATE_NEW_PROCESS_GROUP` + 检查 `GenerateConsoleCtrlEvent` 返回值；Linux 优雅取消失败后按 `/proc` 后代 PID 清理；`cleanupFailed` 写审计；Linux/Windows 子进程树回归通过 |
 | DEF-19 | ✅ 已修复 | `waitMs` 上限 60s、`idempotencyKey` ≤256、args 数与长度、主题/路径上限、历史容量 512、JobStore 最多 2048 作业、已关闭会话 prune、限流桶过期清理；回归通过 |
-| DEF-20 | ⚠️ 已修复（两处降级） | Controller 审计补 `commandSha256/args/confirmId` 且 `idempotencyKey` 不误脱敏；Host 作业级事件使用控制器 `sessionId`（与 API 一致）；重连/对账/token 轮换审计补齐；**降级**：Host `session_open/close` 仍为连接级 session id（首条 exec 前无法获知控制器 sessionId）；**未做** Windows 审计目录 ACL 设置（受权限包/部署约束） |
+| DEF-20 | ✅ 已修复（哈希链仍降级） | Controller 审计补 `commandSha256/args/confirmId` 且 `idempotencyKey` 不误脱敏；Host 作业级事件使用控制器 `sessionId`（与 API 一致）；重连/对账/token 轮换审计补齐；Host 首个携带控制器逻辑 `sessionId` 的 `exec_request` 触发补写逻辑 `session_open`（`scope=logical` + `connectionSessionId`）并在关闭时同时写逻辑/连接两 scope `session_close`，与控制器 `ses_*` 对齐；Windows 审计目录通过 `icacls` 设置 ACL（关闭继承：SYSTEM/Administrators/当前用户完全控制、Users 只读）；**仍降级**：未实现审计哈希链/防篡改，本机管理员仍可修改文件 |
 | DEF-21 | ✅ 已修复 | 审计启动时及每日写入自动清理 90 天前文件（可注入 TimeProvider）；单文件超 64MiB（可配）按唯一文件名轮转；回归通过 |
-| UI `HARNESS_APPROVAL_REQUIRED` | ⚠️ 未实现（明确降级） | 当前输入与工作区未找到 UI 方案中关于 `HARNESS_APPROVAL_REQUIRED` 首次接入门控（403 或挂起首个请求 ≤20s）及进程指纹来源（PID/可执行路径哈希/签名主体等）的规格文档，未自行发明语义；维持 Bearer token 门控，待 UI 方案明确后再接入 |
+| UI `HARNESS_APPROVAL_REQUIRED` | ⚠️ 未实现（明确降级） | 设计稿 `design/AGENT_OPERATION_UI.md` §5.6/K6/Q1 已明确语义：Token 校验后按进程指纹（可执行文件路径 + 启动时间/PID + Token 指纹，不含 Token 明文）检查本地授权记录，未授权返回 `403 HARNESS_APPROVAL_REQUIRED`（或挂起首个请求 ≤20s，建议 403 + Harness 重试）；因授权存储与弹窗属 WPF/设置页范围，本次未实现，维持 Bearer token 门控并审计，需在 WPF 阶段按语义实现 `AgentHarnessAuthStore` 与拦截 |
+| NEW-01 | ✅ 已修复 | `ConsoleHostConfirmPrompt` 改为单后台读线程按需读取（仅在有等待者时调用 `ReadLine`），取消/超时后遗留读取结果投递给当前最新等待者或丢弃；回归 `new01-cancel-no-stale-readline-swallow`（取消 A 后旧行丢弃，B 单次 `y` 立即允许） |
+| NEW-02 | ✅ 已修复 | 见 DEF-06（`-encoded/-enco/-encod/-encode` 等前缀缩写不再绕过危险/管理员分类与 `ADMIN_REQUIRED` 门控） |
+| NEW-03 | ✅ 已修复 | 见 DEF-17（token 轮换踢出既有 WS、WS 升级/首帧接入限流）；回归 `new03-rotation-kicks-existing-ws`（4001 + 无事件）、`new03-ws-upgrade-rate-limited`（429） |
+| NEW-04 | ✅ 已修复 | 见 DEF-04（`-u user:pass`、`-p<secret>`、Digest）；回归 `new04-redaction-attached-and-digest` |
+| NEW-05 | ✅ 已修复 | 危险/管理员命令两步二次确认（对齐 K4）：步骤 ①/② 阅读风险 → 步骤 ②/② 输入确认词 `CONFIRM`；`b` 返回上一步；默认拒绝/EOF 拒绝；倒计时不重置（同一 CTS）；普通命令保持单步 y/yes，管理员模式请求保持单步；回归 `new05-dangerous-two-step-confirm`、`new05-two-step-timeout-keeps-countdown`；Windows 真实公网全链路中危险命令（`' + '` 拼接命中危险规则）实测需 `y` + `CONFIRM` 才执行 |
+| NEW-06 | ✅ 已修复 | `RunAttemptAsync` 启动前取消检查/工作目录校验移到创建临时 `.cmd` 之前，取消早退不再残留 `%TEMP%\p2prm-cmd-*.cmd` |
 | DEF-11/22、DEF-23 服务端部分 | ⏭ 未改（按分工） | 服务端归属，已另派服务器构建师 |
+| 分支集成 | ✅ 已完成 | `feat/agent-operation-client` 合并 `origin/main`（`2f7d1f8`，含 `f285d1c` WPF App、剪贴板/文件传输/端口映射、LAN 直连/显示控制、输入注入）；解决 `P2PRemote.sln`/`README.md`/`server/PROTOCOL.md`/`AuthClient.cs`/`ConnectionNegotiator.cs`（LAN 单 socket + PPE1/WAN 融合，`UnifiedUdpTransport` 路由 PPE1 帧）/`TransportConstants.cs`/`ProtocolIT Program.cs` 冲突；`P2PRemote.App.csproj` 增加非 Windows 构建显式 `RuntimeIdentifier=win-x64` 以支持 Linux 交叉编译；`dotnet build P2PRemote.sln -c Release` 0 警告 0 错误；WPF UI 未新增 Agent 页面（本次不实现 UI），现有 WPF 构建不回归 |

@@ -62,6 +62,7 @@ internal static class Program
         await RunTest("信道 4 直连协议（幂等去重/job_status/版本与错误）", TestChannel4DirectAsync);
         await RunTest("模拟 Harness CLI 端到端", TestHarnessCliAsync);
         await RunTest("缺陷报告回归（DEF-01~DEF-23 客户端归属项）", () => DefectRegressionTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
+        await RunTest("生产全链路 E2E（Harness→API→PPE1 加密会话→信道4→Host 确认→输出→审计）", () => FullChainTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
 
         Console.WriteLine();
         int failed = Checks.Count(c => !c.Ok);

@@ -1,0 +1,271 @@
+using System.Diagnostics;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using P2PRemote.Agent;
+using P2PRemote.Crypto;
+using P2PRemote.Host;
+using P2PRemote.ProtocolIT;
+using P2PRemote.Session;
+using P2PRemote.Session.Auth;
+using P2PRemote.Session.Channel4;
+using P2PRemote.Transport;
+
+namespace P2PRemote.AgentIT;
+
+/// <summary>
+/// 生产全链路 E2E（真实代码路径，仅服务端端点使用进程内协议桩）：
+/// Harness(HTTP/WS) → AgentApiServer → AgentSessionPool → NegotiatorAgentTransport →
+/// Punch 签名 offer + PPE1 加密会话 + ARQ → Host AgentHostRunner → Channel4Server →
+/// 本机确认（ConsoleHostConfirmPrompt）→ 执行器 → 流式输出 → Host/Controller 审计。
+/// </summary>
+internal static class FullChainTests
+{
+    public static async Task RunAsync(Action<string, bool, string?> check)
+    {
+        await RunScenarioAsync(check, forceRelay: false).ConfigureAwait(false);
+        await RunScenarioAsync(check, forceRelay: true).ConfigureAwait(false);
+    }
+
+    private static string ReadAuditFiles(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+        {
+            return string.Empty;
+        }
+        var sb = new StringBuilder();
+        foreach (string file in Directory.EnumerateFiles(dir, "*.jsonl").OrderBy(f => f))
+        {
+            sb.AppendLine(File.ReadAllText(file));
+        }
+        return sb.ToString();
+    }
+
+    private static async Task WaitForAsync(Func<bool> condition, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition() && sw.ElapsedMilliseconds < timeoutMs)
+        {
+            await Task.Delay(50).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task RunScenarioAsync(Action<string, bool, string?> check, bool forceRelay)
+    {
+        string tag = forceRelay ? "relay" : "direct";
+        string tempRoot = Path.Combine(Path.GetTempPath(), "p2prm-fullchain-" + tag + "-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        var hostLogs = new List<string>();
+        var controllerLogs = new List<string>();
+        object logGate = new();
+        void HostLog(string m)
+        {
+            lock (logGate) hostLogs.Add(m);
+            Console.WriteLine($"[fullchain-{tag} host] {m}");
+        }
+        void ControllerLog(string m)
+        {
+            lock (logGate) controllerLogs.Add(m);
+            Console.WriteLine($"[fullchain-{tag} controller] {m}");
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            await using var relay = new MockRelayServer();
+            var authState = new MockAuthState();
+            await using var authServer = new MockAuthServer(authState, new MockAuthOptions { UseTls = true, E2eMinClientVersion = "0.3.0" });
+            await using var punchServer = new MockPunchServer(authState, authServer.Port, relay.EndPoint, directFail: forceRelay, asymmetricProbe: false);
+            var endpoints = new ServerEndpoints
+            {
+                AuthHost = "127.0.0.1",
+                AuthPort = authServer.Port,
+                PunchHost = "127.0.0.1",
+                PunchPort = punchServer.EndPoint.Port,
+                RelayHost = "127.0.0.1",
+                RelayPort = relay.EndPoint.Port,
+                AuthUseTls = true,
+                AuthCertSha256Pins = [authServer.CertPinSha256!],
+                PunchSigningPublicKeys = new Dictionary<string, string> { [punchServer.SigningKeyId] = punchServer.SigningPublicKeyBase64Url },
+                RequireE2E = true,
+            };
+
+            await using var auth = new AuthClient(endpoints);
+            string suffix = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+            string username = "chain_" + suffix;
+            var reg = await auth.RegisterAsync(username, "test123456", cts.Token).ConfigureAwait(false);
+            var login = await auth.LoginAsync(username, "test123456", cts.Token).ConfigureAwait(false);
+            if (!reg.Ok || !login.Ok || string.IsNullOrEmpty(login.Token))
+            {
+                check($"fullchain-{tag}-setup", false, $"register={reg.Ok} login={login.Ok} {login.Error}");
+                return;
+            }
+            var hostDev = await auth.CreateDeviceAsync(login.Token!, cts.Token).ConfigureAwait(false);
+            var controllerDev = await auth.CreateDeviceAsync(login.Token!, cts.Token).ConfigureAwait(false);
+            if (!hostDev.Ok || !controllerDev.Ok)
+            {
+                check($"fullchain-{tag}-setup", false, $"create devices failed: {hostDev.Error} {controllerDev.Error}");
+                return;
+            }
+            string hostId = hostDev.DeviceId!;
+            string controllerId = controllerDev.DeviceId!;
+            DeviceIdentity hostIdentity = DeviceIdentity.Create();
+            DeviceIdentity controllerIdentity = DeviceIdentity.Create();
+
+            var hostSettings = new HostSettings
+            {
+                HostId = hostId,
+                AgentEnabled = true,
+                AdminAllowed = false,
+                ConfirmTimeoutMs = 10_000,
+                AuditDirectory = Path.Combine(tempRoot, "host-audit"),
+            };
+            var hostAudit = new HostAuditLog(hostSettings.AuditDirectory);
+            var visibility = new HostVisibilityTracker();
+            var promptOutput = new StringWriter();
+            var hostPrompt = new ConsoleHostConfirmPrompt(new StringReader("y\n"), promptOutput);
+            Func<ExecProcessSpec, ProcessStartInfo> factory = LoopbackHostTransport.CreateTestStartInfo;
+            var executor = new SystemProcessExecutor(factory, HostLog);
+            var hostRunner = new AgentHostRunner(new AgentHostRunnerOptions
+            {
+                HostSettings = hostSettings,
+                DeviceId = hostId,
+                DeviceSecret = hostDev.DeviceSecret!,
+                Endpoints = endpoints,
+                Identity = hostIdentity,
+                ConfirmPrompt = hostPrompt,
+                Visibility = visibility,
+                Audit = hostAudit,
+                Executor = executor,
+                History = HostJobHistory.Shared,
+                Log = HostLog,
+            });
+            await using var hostRunnerDisposable = hostRunner;
+            using var hostCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            Task hostTask = Task.Run(() => hostRunner.RunAsync(hostCts.Token));
+
+            await WaitForAsync(() =>
+            {
+                lock (logGate) return hostLogs.Any(m => m.Contains("打洞注册成功", StringComparison.Ordinal));
+            }, 15_000).ConfigureAwait(false);
+            bool hostReady = false;
+            lock (logGate)
+            {
+                hostReady = hostLogs.Any(m => m.Contains("打洞注册成功", StringComparison.Ordinal));
+            }
+            check($"fullchain-{tag}-host-ready-registered", hostReady && hostRunner.Registered,
+                $"registered={hostRunner.Registered} hostLogs={hostLogs.Count}");
+
+            var agentSettings = new AgentSettings
+            {
+                ListenHost = "127.0.0.1",
+                ListenPort = 0,
+                AllowedDeviceIds = [hostId],
+                CurrentDeviceId = controllerId,
+                MaxConcurrentSessions = 2,
+                DefaultTimeoutMs = 15_000,
+                MaxOutputBytes = 1024 * 1024,
+                AllowAdminRequest = false,
+                RateLimitPerRequestMinute = 1000,
+                AuditDirectory = Path.Combine(tempRoot, "controller-audit"),
+            };
+            var controllerRunner = new AgentControllerRunner(new AgentControllerRunnerOptions
+            {
+                Settings = agentSettings,
+                DeviceId = controllerId,
+                DeviceSecret = controllerDev.DeviceSecret!,
+                AccountToken = login.Token!,
+                Identity = controllerIdentity,
+                Endpoints = endpoints,
+                TokenProtector = new PassThroughProtector(),
+                TokenPath = Path.Combine(tempRoot, "agent", "api-token.dat"),
+                Log = ControllerLog,
+            });
+            await using var controllerRunnerDisposable = controllerRunner;
+            await controllerRunner.StartAsync(cts.Token).ConfigureAwait(false);
+            check($"fullchain-{tag}-controller-started", controllerRunner.Registrar.Registered && controllerRunner.Port > 0,
+                $"port={controllerRunner.Port} registered={controllerRunner.Registrar.Registered}");
+
+            string command = OperatingSystem.IsWindows()
+                ? "Write-Output ('full-' + 'chain-ok') token=hostchainsecret"
+                : "printf 'full-%s\\n' chain-ok token=hostchainsecret";
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            HarnessResult result = await HarnessCli.ExecuteAsync(new HarnessOptions
+            {
+                Url = $"http://127.0.0.1:{controllerRunner.Port}",
+                Token = controllerRunner.Token,
+                DeviceId = hostId,
+                Command = command,
+                Shell = "powershell",
+                TimeoutMs = 15_000,
+                WaitTimeoutMs = 25_000,
+                Out = stdout,
+                Err = stderr,
+            }, cts.Token).ConfigureAwait(false);
+            check($"fullchain-{tag}-harness-exec", result.Ok && result.State == "exited" && result.ExitCode == 0 &&
+                result.Output.Contains("full-chain-ok", StringComparison.Ordinal) &&
+                result.Output.Contains("hostchainsecret", StringComparison.Ordinal),
+                $"ok={result.Ok} state={result.State} exit={result.ExitCode} out={result.Output.Replace("\n", "\\n")} err={result.Error}");
+
+            bool hostPpe1;
+            bool controllerPpe1;
+            bool relayUsed;
+            lock (logGate)
+            {
+                hostPpe1 = hostLogs.Any(m => m.Contains("PPE1 握手成功", StringComparison.Ordinal));
+                controllerPpe1 = controllerLogs.Any(m => m.Contains("PPE1 握手成功", StringComparison.Ordinal));
+                relayUsed = hostLogs.Any(m => m.Contains("PPE1 握手成功（中继）", StringComparison.Ordinal)) ||
+                            controllerLogs.Any(m => m.Contains("PPE1 握手成功（中继）", StringComparison.Ordinal));
+            }
+            check($"fullchain-{tag}-ppe1-encrypted", hostPpe1 && controllerPpe1 && (!forceRelay || relayUsed),
+                $"hostPpe1={hostPpe1} controllerPpe1={controllerPpe1} relayUsed={relayUsed}");
+
+            bool promptShown = promptOutput.ToString().Contains("命令确认", StringComparison.Ordinal);
+            check($"fullchain-{tag}-host-confirm-path", promptShown && visibility.ActiveSessionCount >= 0,
+                $"promptShown={promptShown}");
+
+            // 等待会话关闭落审计
+            await Task.Delay(400, cts.Token).ConfigureAwait(false);
+            string hostAuditText = ReadAuditFiles(hostAudit.DirectoryPath);
+            string controllerAuditText = ReadAuditFiles(agentSettings.AuditDirectory);
+            string sid = result.SessionId ?? string.Empty;
+            bool hostAuditOk = hostAuditText.Contains("\"event\":\"session_open\"", StringComparison.Ordinal) &&
+                               hostAuditText.Contains($"\"sessionId\":\"{sid}\"", StringComparison.Ordinal) &&
+                               hostAuditText.Contains("\"scope\":\"logical\"", StringComparison.Ordinal) &&
+                               hostAuditText.Contains("\"event\":\"exec_requested\"", StringComparison.Ordinal) &&
+                               hostAuditText.Contains("\"event\":\"confirm_result\"", StringComparison.Ordinal) &&
+                               hostAuditText.Contains("\"event\":\"exec_finished\"", StringComparison.Ordinal) &&
+                               hostAuditText.Contains("\"e2e\":true", StringComparison.Ordinal) &&
+                               hostAuditText.Contains("\"sameOwner\":true", StringComparison.Ordinal) &&
+                               !hostAuditText.Contains("hostchainsecret", StringComparison.Ordinal) &&
+                               !hostAuditText.Contains("full-chain-ok", StringComparison.Ordinal);
+            bool controllerAuditOk = controllerAuditText.Contains("\"event\":\"exec_requested\"", StringComparison.Ordinal) &&
+                                     controllerAuditText.Contains("\"event\":\"exec_finished\"", StringComparison.Ordinal) &&
+                                     controllerAuditText.Contains(sid, StringComparison.Ordinal) &&
+                                     !controllerAuditText.Contains("hostchainsecret", StringComparison.Ordinal);
+            check($"fullchain-{tag}-audit-both-sides", hostAuditOk && controllerAuditOk,
+                $"hostOk={hostAuditOk} controllerOk={controllerAuditOk} hostLen={hostAuditText.Length} ctrlLen={controllerAuditText.Length} sid={sid}");
+
+            // 清理：Host runner 取消等待
+            hostCts.Cancel();
+            try
+            {
+                await hostTask.WaitAsync(TimeSpan.FromSeconds(8)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempRoot, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+    }
+}

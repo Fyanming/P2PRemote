@@ -11,7 +11,7 @@ using P2PRemote.Transport;
 namespace P2PRemote.Session;
 
 /// <summary>一次协商的结果：ARQ 连接 + Punch 下发的（已验证的）offer 信息。</summary>
-public sealed record NegotiatedConnection(ArqConnection Connection, PunchOffer Offer);
+public sealed record NegotiatedConnection(ArqConnection Connection, PunchOffer Offer, string Path = "unknown");
 
 /// <summary>跨账号连接授权失败的分类，供调用方区分密码错误、限速锁定、票据被拒与服务不可用。</summary>
 public enum ConnectionAuthorizationFailure
@@ -147,7 +147,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                         {
                             handedOff = true;
                             LastSameOwner = true;
-                            return new NegotiatedConnection(lanConnection, LanPunchOffer(peer.DeviceId, peer.EndPoint, initiator: true, peer.PublicKeyBase64));
+                            return new NegotiatedConnection(lanConnection, LanPunchOffer(peer.DeviceId, peer.EndPoint, initiator: true, peer.PublicKeyBase64), "lan");
                         }
                         _log?.Invoke("[negotiate] LAN 直连建链超时/失败，回退 WAN 打洞");
                     }
@@ -373,7 +373,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                                 ArqConnection lanConn = await AcceptLanArqAsync(transport, las, ct).ConfigureAwait(false);
                                 handedOff = true;
                                 LastSameOwner = true;
-                                return new NegotiatedConnection(lanConn, LanPunchOffer(las.ControllerDeviceId, las.PeerEndPoint, initiator: false, las.ControllerPublicKey));
+                                return new NegotiatedConnection(lanConn, LanPunchOffer(las.ControllerDeviceId, las.PeerEndPoint, initiator: false, las.ControllerPublicKey), "lan");
                             }
                             catch
                             {
@@ -500,7 +500,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                     directLink.TakeTransportOwnership();
                     markHandedOff();
                     _log?.Invoke("[negotiate] 打洞成功，建立直连 ARQ");
-                    return new NegotiatedConnection(direct, offer);
+                    return new NegotiatedConnection(direct, offer, "direct");
                 }
                 catch (PeerE2eUnavailableException)
                 {
@@ -581,7 +581,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 : await ArqConnection.AcceptAsync(effective, _transportOptions, ct).ConfigureAwait(false);
             relayInner.TakeTransportOwnership();
             markHandedOff();
-            return new NegotiatedConnection(relayConn, offer);
+            return new NegotiatedConnection(relayConn, offer, "relay");
         }
         catch
         {

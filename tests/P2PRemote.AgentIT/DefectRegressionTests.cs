@@ -29,6 +29,7 @@ internal static class DefectRegressionTests
         await TestApiHardeningAndRolesAsync(check).ConfigureAwait(false);
         await TestAuditRobustnessAsync(check).ConfigureAwait(false);
         await TestTokenStoreCorruptAsync(check).ConfigureAwait(false);
+        await TestNewFixesAsync(check).ConfigureAwait(false);
     }
 
     private static bool IsEvent(JsonElement e, string? eventName = null, string? jobId = null)
@@ -755,5 +756,167 @@ internal static class DefectRegressionTests
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
         return Task.CompletedTask;
+    }
+
+    // ---------- 验收报告 NEW-01 / NEW-02 / NEW-03 / NEW-04 / DEF-20 ----------
+    private sealed class ManualLineReader : TextReader
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<string?> _lines = new();
+        private readonly ManualResetEventSlim _started = new(false);
+
+        public override string? ReadLine()
+        {
+            _started.Set();
+            return _lines.Take();
+        }
+
+        public bool WaitReadStarted(int timeoutMs) => _started.Wait(timeoutMs);
+
+        public void Push(string? line) => _lines.Add(line);
+    }
+
+    private static HostConfirmRequest MakeConfirmRequest(string riskLevel) => new(
+        "cf_new", "job_new", "ses_new", "powershell", "Remove-Item C:\\data -Recurse -Force", null, "C:\\tmp", null, null,
+        riskLevel, "powershell: Remove-Item C:\\data -Recurse -Force", "111111111", DateTimeOffset.UtcNow.AddSeconds(60));
+
+    private static async Task TestNewFixesAsync(Action<string, bool, string?> check)
+    {
+        // NEW-02：PowerShell -EncodedCommand 合法前缀缩写
+        var engine = new ExecPolicyEngine(new HostSettings());
+        string b64Iex = Convert.ToBase64String(Encoding.Unicode.GetBytes("IEX 'calc'"));
+        string b64Svc = Convert.ToBase64String(Encoding.Unicode.GetBytes("Set-Service -Name x -StartupType Disabled"));
+        var abbrevMismatch = new List<string>();
+        foreach (string flag in new[] { "-encoded", "-enco", "-encod", "-encode", "-enc", "-en", "-e", "-ec", "-encodedc" })
+        {
+            string danger = engine.ClassifyRisk($"powershell {flag} {b64Iex}");
+            string admin = engine.ClassifyRisk($"powershell {flag} {b64Svc}");
+            if (danger != "dangerous" || admin != "admin")
+            {
+                abbrevMismatch.Add($"{flag}: danger={danger} admin={admin}");
+            }
+        }
+        Check("new02-encoded-command-prefix-abbreviations", abbrevMismatch.Count == 0, string.Join("; ", abbrevMismatch));
+
+        // NEW-04：-u user:pass / 紧贴 -p<secret> / Digest
+        (string Input, string Secret, string Expected)[] redactCases =
+        [
+            ("mysql -u root -pMyPassword123", "MyPassword123", "-p***"),
+            ("curl -u admin:BasicPwd99 https://x", "BasicPwd99", "admin:***"),
+            ("curl -H \"Authorization: Digest username=u, response=DigestResp99\" https://x", "DigestResp99", "Authorization: ***"),
+            ("curl --user alice:AlicePass77 https://x", "AlicePass77", "alice:***"),
+        ];
+        var leaks = new List<string>();
+        foreach (var (input, secret, expected) in redactCases)
+        {
+            string red = SensitiveDataRedactor.Redact(input);
+            if (red.Contains(secret, StringComparison.Ordinal) || !red.Contains(expected, StringComparison.Ordinal))
+            {
+                leaks.Add($"{input} => {red}");
+            }
+        }
+        string normalPath = SensitiveDataRedactor.Redact("Get-ChildItem -path C:\\Windows -Process abc");
+        Check("new04-redaction-attached-and-digest", leaks.Count == 0 && normalPath == "Get-ChildItem -path C:\\Windows -Process abc",
+            string.Join("; ", leaks) + $" normal={normalPath}");
+
+        // NEW-01：取消后遗留 ReadLine 不得吞掉下一次确认输入
+        {
+            var reader = new ManualLineReader();
+            var prompt = new ConsoleHostConfirmPrompt(reader, new StringWriter());
+            HostConfirmRequest req = MakeConfirmRequest("normal");
+            using var ctsA = new CancellationTokenSource(5000);
+            Task<HostConfirmDecision> taskA = prompt.RequestConfirmationAsync(req, ctsA.Token);
+            bool started = reader.WaitReadStarted(3000);
+            ctsA.Cancel();
+            HostConfirmDecision a = await taskA.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            // 取消后、“下一次确认”开始前输入的旧行应被丢弃
+            reader.Push("y");
+            await Task.Delay(150).ConfigureAwait(false);
+            Task<HostConfirmDecision> taskB = prompt.RequestConfirmationAsync(req, CancellationToken.None);
+            await Task.Delay(100).ConfigureAwait(false);
+            reader.Push("y");
+            HostConfirmDecision b = await taskB.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            Check("new01-cancel-no-stale-readline-swallow", started && a == HostConfirmDecision.TimedOut && b == HostConfirmDecision.Allowed,
+                $"started={started} A={a} B={b}");
+        }
+
+        // NEW-05 / UI K4：危险与管理员命令两步二次确认（确认词 CONFIRM、返回上一步、默认拒绝、倒计时不重置）
+        {
+            async Task<(HostConfirmDecision Decision, string Output)> RunAsync(string risk, string input, CancellationToken ct = default)
+            {
+                var output = new StringWriter();
+                var prompt = new ConsoleHostConfirmPrompt(new StringReader(input), output);
+                HostConfirmDecision d = await prompt.RequestConfirmationAsync(MakeConfirmRequest(risk), ct).ConfigureAwait(false);
+                return (d, output.ToString());
+            }
+            var (d1, o1) = await RunAsync("dangerous", "y\nCONFIRM\n").ConfigureAwait(false);
+            var (d2, o2) = await RunAsync("dangerous", "y\nno\n").ConfigureAwait(false);
+            var (d3, o3) = await RunAsync("dangerous", "n\n").ConfigureAwait(false);
+            var (d4, _) = await RunAsync("dangerous", "y\nb\ny\nCONFIRM\n").ConfigureAwait(false);
+            var (d5, o5) = await RunAsync("admin", "y\nCONFIRM\n").ConfigureAwait(false);
+            var (d6, _) = await RunAsync("dangerous", "y\n").ConfigureAwait(false);
+            var (d7, o7) = await RunAsync("normal", "CONFIRM\n").ConfigureAwait(false);
+            Check("new05-dangerous-two-step-confirm",
+                d1 == HostConfirmDecision.Allowed && o1.Contains("步骤 ①/②") && o1.Contains("步骤 ②/②") &&
+                d2 == HostConfirmDecision.Rejected && d3 == HostConfirmDecision.Rejected && !o3.Contains("步骤 ②/②") &&
+                d4 == HostConfirmDecision.Allowed && d5 == HostConfirmDecision.Allowed && d6 == HostConfirmDecision.Rejected &&
+                d7 == HostConfirmDecision.Rejected && o7.Contains("允许执行？"),
+                $"confirm={d1} wrongWord={d2} rejectStep1={d3} back={d4} admin={d5} eofStep2={d6} normalConfirmWord={d7}");
+
+            // 第二步等待期间取消 → TimedOut（同一倒计时令牌，不重置）
+            var reader = new ManualLineReader();
+            var prompt = new ConsoleHostConfirmPrompt(reader, new StringWriter());
+            using var cts = new CancellationTokenSource();
+            Task<HostConfirmDecision> timely = prompt.RequestConfirmationAsync(MakeConfirmRequest("dangerous"), cts.Token);
+            reader.WaitReadStarted(3000);
+            reader.Push("y");
+            await Task.Delay(200).ConfigureAwait(false);
+            cts.Cancel();
+            HostConfirmDecision timedOut = await timely.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            Check("new05-two-step-timeout-keeps-countdown", timedOut == HostConfirmDecision.TimedOut, $"decision={timedOut}");
+        }
+
+        // NEW-03：token 轮换踢出既有 WS；WS 升级纳入限流
+        {
+            await using TestEnv env = await TestEnv.StartAsync(new TestEnvOptions());
+            int port = env.Server.Port;
+            await using var oldWs = await TestWsClient.ConnectAsync(port, env.Token);
+            string oldToken = env.Token;
+            string newToken = env.Server.RotateToken();
+            bool kicked = await oldWs.WaitClosedAsync(2000).ConfigureAwait(false);
+            env.Server.Publish("job.finished", "ses_x", "job_x", new { state = "exited" });
+            await Task.Delay(150).ConfigureAwait(false);
+            bool gotEvent = oldWs.Events.Any(e => e.TryGetProperty("event", out var ev) && ev.GetString() == "job.finished");
+            Check("new03-rotation-kicks-existing-ws", kicked && !gotEvent && newToken != oldToken,
+                $"kicked={kicked} gotEvent={gotEvent} status={oldWs.CloseStatus}");
+        }
+        {
+            await using TestEnv env = await TestEnv.StartAsync(new TestEnvOptions { RateLimitPerRequestMinute = 2 });
+            int port = env.Server.Port;
+            await env.RequestAsync(HttpMethod.Get, "/v1/health").ConfigureAwait(false);
+            await env.RequestAsync(HttpMethod.Get, "/v1/health").ConfigureAwait(false);
+            string wsRaw = await RawHttpAsync(port,
+                $"GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {env.Token}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            Check("new03-ws-upgrade-rate-limited", wsRaw.StartsWith("HTTP/1.1 429", StringComparison.Ordinal) && wsRaw.Contains("RATE_LIMITED"),
+                wsRaw.Split('\n')[0].Trim());
+        }
+
+        // DEF-20：Host 审计逻辑 session_open/close 与控制器 sessionId 对齐
+        {
+            await using TestEnv env = await TestEnv.StartAsync(new TestEnvOptions { ConfirmTimeoutMs = 3000 });
+            env.ConfirmPrompt.OnCommand = (_, _) => Task.FromResult(HostConfirmDecision.Allowed);
+            var (_, open) = await env.RequestAsync(HttpMethod.Post, "/v1/sessions", new { deviceId = "222222222", waitMs = 10000 }).ConfigureAwait(false);
+            string sid = Str(open, "sessionId");
+            await using var ws = await TestWsClient.ConnectAsync(env.Server.Port, env.Token);
+            var (status, _, _) = await RunJobAsync(env, ws, sid, new { command = "echo logical-session", timeoutMs = 5000 }).ConfigureAwait(false);
+            await env.RequestAsync(HttpMethod.Delete, $"/v1/sessions/{sid}").ConfigureAwait(false);
+            await Task.Delay(400).ConfigureAwait(false);
+            string hostAudit = ReadAuditFiles(env.HostAudit.DirectoryPath);
+            bool logicalOpen = hostAudit.Contains("\"event\":\"session_open\"") &&
+                               hostAudit.Contains($"\"sessionId\":\"{sid}\"") &&
+                               hostAudit.Contains("\"scope\":\"logical\"");
+            bool logicalClose = hostAudit.Contains("\"event\":\"session_close\"") && hostAudit.Contains($"\"sessionId\":\"{sid}\"");
+            Check("def20-host-logical-session-open-close", status == 202 && logicalOpen && logicalClose,
+                $"status={status} open={logicalOpen} close={logicalClose}");
+        }
     }
 }
