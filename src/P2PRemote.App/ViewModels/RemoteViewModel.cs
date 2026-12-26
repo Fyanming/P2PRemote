@@ -152,7 +152,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _hideOrbOnFullscreen = s.HideFloatingOrbOnFullscreen;
         _isViewOnly = request.IsViewOnly;
         _fpsChipText = $"{_fps}fps";
-        _networkFpsText = $"{_fps} fps";
+        _networkFpsText = "-- fps";
 
         _hideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _hideTimer.Tick += (_, _) => OnHideTimerTick();
@@ -254,17 +254,41 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public bool HasBackdropWallpaper => !string.IsNullOrEmpty(_request.Device.WallpaperUri) && !_request.IsAssist;
     public string? BackdropWallpaperUri => _request.IsAssist ? null : _request.Device.WallpaperUri;
     public string SessionUser => _auth.Session?.Username ?? "本机";
-    public string ModeShortLabel => IsViewOnly ? "仅观看" : IsInputPaused ? "控制已暂停" : "鼠标控制";
+    public string ModeShortLabel => !IsConnected || IsFailed
+        ? "未连接"
+        : IsViewOnly
+            ? "仅观看"
+            : !HasVideoFrame || !IsStreaming
+                ? "等待首帧"
+                : IsInputPaused ? "控制已暂停" : "鼠标控制";
     public string SessionCapsuleText => $"{SessionUser} · {ModeShortLabel}";
     public string DisconnectText => IsViewOnly ? "结束观看" : "断开";
-    public string ModeStatusText => IsViewOnly ? "仅观看 · 只读模式" : IsInputPaused ? "鼠标控制 · 已暂停" : "鼠标控制 · 输入已开启";
+    public string ModeStatusText
+    {
+        get
+        {
+            if (!IsConnected || IsFailed)
+            {
+                return "未连接";
+            }
+            if (IsViewOnly)
+            {
+                return "仅观看 · 只读模式";
+            }
+            if (!HasVideoFrame || !IsStreaming)
+            {
+                return "等待首帧 · 输入未启用";
+            }
+            return IsInputPaused ? "鼠标控制 · 已暂停" : "鼠标控制 · 输入已开启";
+        }
+    }
 
     public bool IsInputPaused => _isInputPaused;
     public bool IsStreaming => _waitMachine?.State == FirstFrameWaitState.Streaming;
     public bool IsWaitActive => _waitMachine is { IsOverlayVisible: true };
     public bool IsTimedOut => _waitMachine?.State == FirstFrameWaitState.TimedOut;
     public bool IsRetrying => _retryInProgress;
-    public bool CanPauseControl => IsConnected && !IsFailed && IsControlMode;
+    public bool CanPauseControl => IsConnected && !IsFailed && IsControlMode && HasVideoFrame && IsStreaming;
     public bool CanSendInput => IsConnected && !IsFailed && IsControlMode && !IsInputPaused
         && _inputController is not null && HasVideoFrame && IsStreaming;
     public bool IsInputActive => CanSendInput;
@@ -282,6 +306,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (IsViewOnly)
             {
                 return "仅观看";
+            }
+            if (!HasVideoFrame || !IsStreaming)
+            {
+                return "等待首帧";
             }
             if (IsInputPaused)
             {
@@ -302,6 +330,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (IsViewOnly)
             {
                 return "仅观看模式：不发送键盘鼠标事件（信道 2 输入已禁用）";
+            }
+            if (!HasVideoFrame || !IsStreaming)
+            {
+                return "已建立连接，等待首帧呈现并淡出完成后启用输入（信道 2）";
             }
             if (IsInputPaused)
             {
@@ -587,8 +619,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    public bool ShowNetworkCapsule => ShowNetworkStatus && IsChromeVisible;
-    public bool ShowSessionCapsule => IsChromeVisible && !(IsFullscreen && HideOrbOnFullscreen);
+    // 首帧淡出完成进入 Streaming 前不显示浮动胶囊，避免误报“输入已开启/绿色信号”及遮挡等待层（FFW-04）。
+    public bool ShowNetworkCapsule => ShowNetworkStatus && IsChromeVisible && IsConnected && !IsFailed && HasVideoFrame && IsStreaming;
+    public bool ShowSessionCapsule => IsChromeVisible && !(IsFullscreen && HideOrbOnFullscreen) && IsConnected && !IsFailed && HasVideoFrame && IsStreaming;
 
     public bool IsPlaceholderOpen
     {
@@ -1310,7 +1343,23 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _waitMachine.ReportProgress(progress);
+        // 顶栏连接类型与等待层路径 chip 使用同一快照：候选阶段显示“LAN Direct · 连接中”等，避免只显示“连接中”（FFW-09）。
+        FirstFrameWaitSnapshot snapshot = _waitMachine.Snapshot;
+        if (progress.Sequence > 0)
+        {
+            ConnectionTypeText = ResolveConnectionTypeText(snapshot);
+        }
         PublishWaitState(attemptId);
+    }
+
+    /// <summary>顶层工具栏连接类型与等待层路径 chip 同源映射（FFW-09）。</summary>
+    internal static string ResolveConnectionTypeText(FirstFrameWaitSnapshot snapshot)
+    {
+        if (snapshot.ConfirmedPath is ConnectionPath confirmed && confirmed != ConnectionPath.Unknown)
+        {
+            return confirmed.ToConnectionTypeText();
+        }
+        return FirstFrameWaitViewModel.PathDisplayText(snapshot);
     }
 
     private void ApplyHostHello(int attemptId, ControlMessage hello)
@@ -1426,6 +1475,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         int attemptId = _attemptId;
+        // 先隐藏预显示的原生视频子窗口，再关闭覆盖层/关闭窗口，避免黑窗先暴露（FFW-07）。
+        HasVideoFrame = false;
+        ShowVideoSurface = false;
         _waitMachine.Cancel();
         PublishWaitState(attemptId);
         HandleLog("[ui] 用户取消等待首帧，关闭远控窗口");
@@ -1541,7 +1593,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         RenderErrorText = string.Empty;
         ConnectionTypeText = "连接中";
         LatencyText = "-- ms";
-        NetworkFpsText = $"{Fps} fps";
+        NetworkFpsText = "-- fps";
         ResolutionChipText = "—";
         HostEncoderText = string.Empty;
         _hostWidth = 0;
@@ -1652,6 +1704,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
 
         HandleLog($"[错误] {ex.GetType().Name}: {ex.Message}");
+        // 先隐藏预显示的视频子窗口，再关闭覆盖层/显示错误卡片（FFW-07）。
+        HasVideoFrame = false;
+        ShowVideoSurface = false;
         FailWaitAttempt(attemptId, title, message, hint);
         SetFailed(title, message, hint);
     }
@@ -1662,14 +1717,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
+        // 先隐藏预显示的原生视频子窗口，再切换覆盖层/显示错误卡片，避免黑窗暴露一帧（FFW-07）。
+        HasVideoFrame = false;
+        ShowVideoSurface = false;
         if (_waitMachine is { IsOverlayVisible: true })
         {
             _waitMachine.Fail(title, message, hint);
             PublishWaitState(attemptId);
         }
         IsConnected = false;
-        HasVideoFrame = false;
-        ShowVideoSurface = false;
         _monitorOff = false;
         _virtualDisplayOn = false;
         OnPropertyChanged(nameof(MonitorOffOn));
@@ -1681,9 +1737,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         IsConnecting = false;
         IsConnected = false;
-        IsFailed = true;
         HasVideoFrame = false;
         ShowVideoSurface = false;
+        IsFailed = true;
         ErrorTitle = title;
         ErrorMessage = message;
         ErrorHint = hint;
@@ -1692,6 +1748,25 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _hideTimer.Stop();
         NotifyConnectionFlags();
         UpdateInputGate();
+        // 首帧前/后失败均立即异步清理连接、控制器与功能模块任务，避免错误卡片背后会话继续存活（FFW-03）。
+        BeginFailureCleanup();
+    }
+
+    private void BeginFailureCleanup()
+    {
+        _ = CleanupAfterFailureAsync();
+    }
+
+    private async Task CleanupAfterFailureAsync()
+    {
+        try
+        {
+            await CleanupSessionAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            HandleLog($"[ui] 失败后清理异常已忽略: {ex.Message}");
+        }
     }
 
     private void OnFirstFramePresented(int attemptId, int width, int height)
@@ -1702,7 +1777,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
                 return;
             }
-            if (_waitMachine.State is FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled or FirstFrameWaitState.Streaming)
+            if (IsFailed || !string.IsNullOrEmpty(RenderErrorText))
+            {
+                return;
+            }
+            if (_waitMachine.State is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
             {
                 return;
             }
@@ -1728,7 +1807,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
                 return;
             }
-            if (_waitMachine.State is FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled)
+            // 首帧后失败（会话结束/渲染错误）时迟到尺寸回调不得把 HasVideoFrame/分辨率重新置真（FFW-08）。
+            if (IsFailed || !string.IsNullOrEmpty(RenderErrorText))
+            {
+                return;
+            }
+            if (_waitMachine.State is not (FirstFrameWaitState.Fading or FirstFrameWaitState.Streaming))
             {
                 return;
             }
@@ -1751,9 +1835,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
             bool preFirstFrame = _waitMachine is { IsOverlayVisible: true };
-            RenderErrorText = message;
+            // 先隐藏预显示的视频子窗口，再关闭覆盖层/显示错误卡片（FFW-07）。
             HasVideoFrame = false;
             ShowVideoSurface = false;
+            RenderErrorText = message;
             StatusText = "视频渲染不可用";
             HandleLog($"[渲染] D3D11 视频表面初始化/渲染失败: {message}");
             _toast.Show($"视频渲染不可用：{message}", ToastKind.Error, 3600);
@@ -1767,6 +1852,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             IsFailed = true;
             NotifyConnectionFlags();
             UpdateInputGate();
+            // 渲染错误后立即清理旧会话与功能任务，避免背景帧循环/端口映射继续运行（FFW-03）。
+            BeginFailureCleanup();
         });
     }
 
@@ -1838,7 +1925,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void HandleLog(string message)
+    internal void HandleLog(string message)
     {
         string timestamp = DateTime.Now.ToString("HH:mm:ss");
         OnUi(() =>
@@ -2070,6 +2157,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(ShowFailedOverlay));
         OnPropertyChanged(nameof(ShowRenderError));
         OnPropertyChanged(nameof(ShowBackdrop));
+        OnPropertyChanged(nameof(ShowNetworkCapsule));
+        OnPropertyChanged(nameof(ShowSessionCapsule));
+        OnPropertyChanged(nameof(ModeShortLabel));
+        OnPropertyChanged(nameof(SessionCapsuleText));
+        OnPropertyChanged(nameof(ModeStatusText));
         OnPropertyChanged(nameof(HasVideoFrame));
         OnPropertyChanged(nameof(IsConnected));
         OnPropertyChanged(nameof(IsConnecting));
@@ -2197,8 +2289,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         _clipboardSync = null;
         _clipboardSyncEnabled = false;
-        OnPropertyChanged(nameof(ClipboardSync));
-        OnPropertyChanged(nameof(SecuritySummary));
+        OnUi(() =>
+        {
+            OnPropertyChanged(nameof(ClipboardSync));
+            OnPropertyChanged(nameof(SecuritySummary));
+        });
         if (_portClient is not null)
         {
             _portClient.Changed -= OnPortMappingsChanged;

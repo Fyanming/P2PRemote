@@ -128,6 +128,14 @@ public partial class App : Application
             {
                 SuppressAutoStart = true,
             };
+            if (remoteVm.ShowSessionCapsule || remoteVm.ShowNetworkCapsule)
+            {
+                throw new InvalidOperationException("首帧前不应显示会话/网络胶囊（FFW-04 回归）");
+            }
+            if (remoteVm.InputStatusText != "未连接" || remoteVm.ModeStatusText != "未连接" || remoteVm.CanPauseControl)
+            {
+                throw new InvalidOperationException("未连接时输入状态误报（FFW-04 回归）");
+            }
             var remote = new RemoteWindow
             {
                 DataContext = remoteVm,
@@ -198,6 +206,75 @@ public partial class App : Application
                 Measure(reducedContent, 920, 512);
             }
             Step("FirstFrameWaitOverlay OK");
+
+            // FFW-01/05/06/09 回归：覆盖层关闭转发判定、Fading 保内容、慢网路径/继续等待文案、候选路径显示。
+            if (!FirstFrameWaitOverlayWindow.ShouldForwardOverlayClose(false, false, false, true)
+                || FirstFrameWaitOverlayWindow.ShouldForwardOverlayClose(true, false, false, true)
+                || FirstFrameWaitOverlayWindow.ShouldForwardOverlayClose(false, true, false, true)
+                || FirstFrameWaitOverlayWindow.ShouldForwardOverlayClose(false, false, true, true)
+                || FirstFrameWaitOverlayWindow.ShouldForwardOverlayClose(false, false, false, false))
+            {
+                throw new InvalidOperationException("覆盖层外部关闭转发判定错误（FFW-01 回归）");
+            }
+            var regVm = new FirstFrameWaitViewModel(
+                "设备 4321", "987 654 321", "设", null,
+                () => { }, () => Task.CompletedTask, () => { }, () => true, reducedMotion: true);
+            regVm.Apply(10, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame,
+                ConnectionPath.WanDirect, ConnectionPath.WanDirect,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(9), true, false, null, null, null));
+            if (!regVm.ShowSlowHint || !regVm.ShowWaitingPanel || regVm.PathText != "WAN Direct"
+                || regVm.SlowHintSubtitle != "大帧编码与传输可能需要更久")
+            {
+                throw new InvalidOperationException("WAN Direct 慢网文案/路径回归失败（FFW-09/S1）");
+            }
+            regVm.Apply(10, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame,
+                ConnectionPath.WanDirect, ConnectionPath.WanDirect,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(9.2), true, false, null, null, null));
+            if (!regVm.ShowSlowHint || !regVm.ShowWaitingPanel || regVm.CancelCommand.CanExecute(null))
+            {
+                throw new InvalidOperationException("Fading 应保留慢网提示且禁用取消（FFW-05 回归）");
+            }
+            regVm.Apply(10, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.TimedOut, ConnectionStage.WaitingFirstFrame,
+                ConnectionPath.Relay, ConnectionPath.Relay,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(16), true, false, null, null, null));
+            regVm.Apply(10, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.Fading, ConnectionStage.WaitingFirstFrame,
+                ConnectionPath.Relay, ConnectionPath.Relay,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(16.2), true, false, null, null, null));
+            if (!regVm.ShowTimeoutPanel || regVm.ShowSlowHint || regVm.ShowWaitingPanel || regVm.CancelCommand.CanExecute(null))
+            {
+                throw new InvalidOperationException("超时进入 Fading 应保持超时面板且不可取消（FFW-05/M2 回归）");
+            }
+            regVm.Apply(10, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame,
+                ConnectionPath.Relay, ConnectionPath.Relay,
+                "已收到被控端信息，等待视频首帧…", TimeSpan.FromSeconds(21), true, true, null, null, null));
+            if (regVm.SlowHintTitle != "仍在等待首帧，网络较慢…"
+                || regVm.SlowHintSubtitle != "已确认继续等待，本实例不再自动超时")
+            {
+                throw new InvalidOperationException("继续等待后慢网文案回归失败（S2）");
+            }
+            regVm.Apply(10, new FirstFrameWaitSnapshot(
+                FirstFrameWaitState.Connecting, ConnectionStage.Direct,
+                ConnectionPath.LanDirect, null,
+                "正在发现局域网设备…", TimeSpan.FromSeconds(1), false, false, null, null, null));
+            if (regVm.PathText != "LAN Direct · 连接中" || regVm.ShowSlowHint)
+            {
+                throw new InvalidOperationException("候选路径显示回归失败（FFW-09）");
+            }
+            if (RemoteViewModel.ResolveConnectionTypeText(new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null,
+                    "正在发现局域网设备…", TimeSpan.FromSeconds(1), false, false, null, null, null)) != "LAN Direct · 连接中"
+                || RemoteViewModel.ResolveConnectionTypeText(new FirstFrameWaitSnapshot(
+                    FirstFrameWaitState.WaitingFirstFrame, ConnectionStage.WaitingFirstFrame, ConnectionPath.Relay, ConnectionPath.Relay,
+                    "连接已建立，等待被控端响应…", TimeSpan.FromSeconds(2), false, false, null, null, null)) != "Relay")
+            {
+                throw new InvalidOperationException("顶栏连接类型路径映射回归失败（FFW-09）");
+            }
+            Step("FirstFrameWaitRegression OK");
 
             await auth.DisposeAsync().ConfigureAwait(true);
             Step("SMOKE PASS");

@@ -22,6 +22,7 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
     private ImageSource? _wallpaperSource;
     private bool _hasWallpaper;
     private bool _fadeKeepsTimeoutPanel;
+    private bool _fadeKeepsSlowHint;
 
     public FirstFrameWaitViewModel(
         string deviceNameText,
@@ -78,7 +79,12 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         || (State == FirstFrameWaitState.Fading && _fadeKeepsTimeoutPanel);
 
     public bool ShowWaitingPanel => IsVisible && !ShowTimeoutPanel;
-    public bool ShowSlowHint => _snapshot.IsSlow && State is FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame;
+
+    /// <summary>慢网提示：Fading 期间保持淡出前最后一帧内容（不立即折叠，FFW-05）。</summary>
+    public bool ShowSlowHint => State == FirstFrameWaitState.Fading
+        ? _fadeKeepsSlowHint
+        : _snapshot.IsSlow && State is FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame;
+
     public bool IsRetrying => _isRetrying;
 
     public string WindowTitle => State switch
@@ -152,10 +158,13 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
             if (snapshot.State == FirstFrameWaitState.Fading)
             {
                 _fadeKeepsTimeoutPanel = previous.State == FirstFrameWaitState.TimedOut;
+                _fadeKeepsSlowHint = previous.IsSlow
+                    && previous.State is FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame;
             }
             else if (snapshot.State != FirstFrameWaitState.TimedOut)
             {
                 _fadeKeepsTimeoutPanel = false;
+                _fadeKeepsSlowHint = false;
             }
         }
         _attemptId = attemptId;

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -123,12 +124,18 @@ public partial class RemoteWindow : Window
     private FirstFrameWaitOverlayWindow? _waitOverlay;
     private int _waitFadeAttemptId = -1;
     private bool _windowClosed;
+    private bool _pendingTimeoutFocus;
+    private bool _lastTimedOut;
+    private bool _wasFailed;
+    private bool _focusWaitDefaultOnShow;
 
     public RemoteWindow()
     {
         InitializeComponent();
         Loaded += OnLoaded;
+        Closing += OnWindowClosing;
         Closed += OnClosed;
+        Activated += (_, _) => OnWindowActivated();
         Deactivated += (_, _) => _vm?.ReleaseInput();
         SizeChanged += (_, _) => UpdateLayoutDepended();
         Root.SizeChanged += (_, _) => UpdateLayoutDepended();
@@ -195,14 +202,31 @@ public partial class RemoteWindow : Window
             await _vm.StartAsync();
             if (!_windowClosed && _vm.Wait.IsVisible)
             {
-                ShowOrUpdateWaitOverlay();
+                if (_vm.Wait.IsFading)
+                {
+                    StartWaitOverlayFade(_vm.Wait.AttemptId);
+                }
+                else
+                {
+                    ShowOrUpdateWaitOverlay();
+                }
             }
+        }
+    }
+
+    private void OnWindowClosing(object? sender, CancelEventArgs e)
+    {
+        // owner 主动关闭：允许覆盖层随 owner 级联关闭（不把它当作外部 Alt+F4 转发）。
+        if (_waitOverlay is not null)
+        {
+            _waitOverlay.AllowClose = true;
         }
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
         _windowClosed = true;
+        _pendingTimeoutFocus = false;
         _cursorTimer.Stop();
         _vm?.ReleaseInput();
         if (_vm is not null)
@@ -269,9 +293,17 @@ public partial class RemoteWindow : Window
         }
         else if (e.PropertyName == nameof(RemoteViewModel.IsFailed))
         {
+            bool wasFailed = _wasFailed;
+            _wasFailed = _vm.IsFailed;
             if (_vm.IsFailed)
             {
                 FocusFailureRetryButton();
+                AnnounceFailure();
+            }
+            else if (wasFailed)
+            {
+                // 失败后重试：错误卡片按钮即将消失，新等待层显示后把焦点迁移到可见默认按钮（FFW-06）。
+                _focusWaitDefaultOnShow = true;
             }
             if (!_vm.CanSendInput)
             {
@@ -286,19 +318,24 @@ public partial class RemoteWindow : Window
         {
             if (_vm.CanSendInput)
             {
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (_vm is not null && _vm.CanSendInput && _videoHwnd != IntPtr.Zero)
-                    {
-                        SetFocus(_videoHwnd);
-                    }
-                }), DispatcherPriority.Input);
+                FocusVideoSurface();
             }
             else
             {
                 _vm.ReleaseInput();
             }
         }
+    }
+
+    private void FocusVideoSurface()
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_vm is not null && !_windowClosed && _vm.CanSendInput && _videoHwnd != IntPtr.Zero)
+            {
+                SetFocus(_videoHwnd);
+            }
+        }), DispatcherPriority.Input);
     }
 
     private void FocusFailureRetryButton()
@@ -322,6 +359,32 @@ public partial class RemoteWindow : Window
         }), DispatcherPriority.Input);
     }
 
+    private void AnnounceFailure()
+    {
+        // 失败/渲染错误标题向屏幕阅读器播报一次，延后到布局与 ErrorTitle 绑定更新之后（FFW-11）。
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_vm is null || _windowClosed || !_vm.IsFailed || !IsVisible)
+            {
+                return;
+            }
+            if (!string.IsNullOrEmpty(_vm.RenderErrorText) && RenderErrorTitleText.IsVisible)
+            {
+                RaiseLiveRegion(RenderErrorTitleText);
+            }
+            else if (FailureErrorTitleText.IsVisible)
+            {
+                RaiseLiveRegion(FailureErrorTitleText);
+            }
+        }), DispatcherPriority.Loaded);
+    }
+
+    private static void RaiseLiveRegion(UIElement element)
+    {
+        var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+        peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
     private void OnWaitPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (_vm is null || _windowClosed)
@@ -337,6 +400,7 @@ public partial class RemoteWindow : Window
             }
             else
             {
+                _focusWaitDefaultOnShow = false;
                 CloseWaitOverlay();
             }
         }
@@ -344,23 +408,23 @@ public partial class RemoteWindow : Window
         {
             StartWaitOverlayFade(wait.AttemptId);
         }
-        else if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsTimedOut) && wait.IsTimedOut)
+        else if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsTimedOut))
         {
-            Dispatcher.BeginInvoke(new Action(() =>
+            if (wait.IsTimedOut == _lastTimedOut)
             {
-                if (_vm is null || _windowClosed || !_vm.Wait.IsTimedOut || WindowState == WindowState.Minimized)
-                {
-                    return;
-                }
-                var overlay = _waitOverlay;
-                if (overlay is null || overlay.IsClosed)
-                {
-                    return;
-                }
-                // 超时态将键盘焦点交给主操作「继续等待」，便于 Enter 直接确认 / Tab 切到断开重试。
-                overlay.Activate();
-                overlay.FocusDefaultButton();
-            }), DispatcherPriority.Input);
+                return;
+            }
+            _lastTimedOut = wait.IsTimedOut;
+            if (wait.IsTimedOut)
+            {
+                RequestTimeoutFocus();
+            }
+            else
+            {
+                _pendingTimeoutFocus = false;
+                // 继续等待/断开重试后原按钮折叠：把焦点迁移到当前可见默认按钮（FFW-06）。
+                FocusWaitDefaultButtonIfActive();
+            }
         }
     }
 
@@ -398,27 +462,170 @@ public partial class RemoteWindow : Window
         }
     }
 
+    private void OnWindowActivated()
+    {
+        if (_windowClosed || _vm is null)
+        {
+            return;
+        }
+        if (_pendingTimeoutFocus && _vm.Wait.IsTimedOut)
+        {
+            FocusTimeoutDefault();
+        }
+    }
+
     private void OnWindowStateChanged()
     {
-        if (_waitOverlay is null || _vm is null || _windowClosed)
+        if (_vm is null || _windowClosed)
         {
             return;
         }
         if (WindowState == WindowState.Minimized)
         {
-            _waitOverlay.Hide();
+            if (_waitOverlay is { IsClosed: false } overlay)
+            {
+                try
+                {
+                    overlay.Hide();
+                }
+                catch (Exception ex)
+                {
+                    _vm.HandleLog($"[ui] 隐藏等待覆盖层失败已忽略: {ex.Message}");
+                }
+            }
+            return;
         }
-        else if (_vm.Wait.IsVisible)
+        if (!_vm.Wait.IsVisible)
         {
-            ShowOrUpdateWaitOverlay();
+            if (_vm.CanSendInput)
+            {
+                FocusVideoSurface();
+            }
+            return;
         }
+        if (_vm.Wait.IsFading)
+        {
+            // 最小化/恢复期间仍处于 Fading：直接视为淡出完成，不重现可交互等待层（FFW-02）。
+            int attemptId = _vm.Wait.AttemptId;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_vm is not null && !_windowClosed)
+                {
+                    _vm.CompleteWaitFade(attemptId);
+                }
+            }), DispatcherPriority.Normal);
+            return;
+        }
+        ShowOrUpdateWaitOverlay();
+        if (_vm.Wait.IsTimedOut)
+        {
+            RequestTimeoutFocus();
+        }
+        else if (_vm.CanSendInput)
+        {
+            FocusVideoSurface();
+        }
+    }
+
+    private bool IsRemoteWindowForeground => IsActive || _waitOverlay is { IsClosed: false, IsActive: true };
+
+    private void RequestTimeoutFocus()
+    {
+        if (_vm is null || _windowClosed || !_vm.Wait.IsTimedOut)
+        {
+            return;
+        }
+        if (WindowState == WindowState.Minimized || !IsVisible || !IsRemoteWindowForeground)
+        {
+            // 应用在后台/最小化时不抢前台焦点，等主窗口 Activated 或恢复后再聚焦（FFW-10）。
+            _pendingTimeoutFocus = true;
+            return;
+        }
+        FocusTimeoutDefault();
+    }
+
+    private void FocusTimeoutDefault()
+    {
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_vm is null || _windowClosed || !_vm.Wait.IsTimedOut)
+            {
+                return;
+            }
+            if (WindowState == WindowState.Minimized || !IsVisible || !IsRemoteWindowForeground)
+            {
+                _pendingTimeoutFocus = true;
+                return;
+            }
+            if (_waitOverlay is null || _waitOverlay.IsClosed)
+            {
+                ShowOrUpdateWaitOverlay();
+            }
+            var overlay = _waitOverlay;
+            if (overlay is null || overlay.IsClosed)
+            {
+                return;
+            }
+            _pendingTimeoutFocus = false;
+            if (!overlay.IsActive)
+            {
+                overlay.Activate();
+            }
+            overlay.FocusDefaultButton();
+        }), DispatcherPriority.Input);
+    }
+
+    private void FocusWaitDefaultButtonIfActive()
+    {
+        if (_vm is null || _windowClosed)
+        {
+            return;
+        }
+        if (!_vm.Wait.IsVisible || _vm.Wait.IsFading)
+        {
+            return;
+        }
+        if (WindowState == WindowState.Minimized || !IsVisible || !IsRemoteWindowForeground)
+        {
+            return;
+        }
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_vm is null || _windowClosed || !_vm.Wait.IsVisible || _vm.Wait.IsFading)
+            {
+                return;
+            }
+            if (WindowState == WindowState.Minimized || !IsVisible || !IsRemoteWindowForeground)
+            {
+                return;
+            }
+            if (_waitOverlay is null || _waitOverlay.IsClosed)
+            {
+                ShowOrUpdateWaitOverlay();
+            }
+            var overlay = _waitOverlay;
+            if (overlay is null || overlay.IsClosed)
+            {
+                return;
+            }
+            if (!overlay.IsActive)
+            {
+                overlay.Activate();
+            }
+            overlay.FocusDefaultButton();
+        }), DispatcherPriority.Input);
     }
 
     private FirstFrameWaitOverlayWindow EnsureWaitOverlay()
     {
+        if (_waitOverlay is { IsClosed: false } existing)
+        {
+            return existing;
+        }
         if (_waitOverlay is not null)
         {
-            return _waitOverlay;
+            _waitOverlay.Closed -= OnWaitOverlayClosed;
+            _waitOverlay = null;
         }
         var overlay = new FirstFrameWaitOverlayWindow
         {
@@ -427,8 +634,58 @@ public partial class RemoteWindow : Window
             ShowActivated = false,
             ShowInTaskbar = false,
         };
+        overlay.Closed += OnWaitOverlayClosed;
         _waitOverlay = overlay;
         return overlay;
+    }
+
+    private void OnWaitOverlayClosed(object? sender, EventArgs e)
+    {
+        if (sender is not FirstFrameWaitOverlayWindow overlay)
+        {
+            return;
+        }
+        overlay.Closed -= OnWaitOverlayClosed;
+        if (!ReferenceEquals(_waitOverlay, overlay))
+        {
+            return;
+        }
+        _waitOverlay = null;
+        _waitFadeAttemptId = -1;
+        if (_windowClosed || _vm is null)
+        {
+            return;
+        }
+        if (_vm.Wait.IsFading)
+        {
+            // 淡出中覆盖层被外部关闭：立即完成淡出进入 Streaming，避免状态机卡死（FFW-01）。
+            int attemptId = _vm.Wait.AttemptId;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_vm is not null && !_windowClosed)
+                {
+                    _vm.CompleteWaitFade(attemptId);
+                }
+            }), DispatcherPriority.Normal);
+        }
+        else if (_vm.Wait.IsVisible)
+        {
+            // 等待/超时态覆盖层被外部关闭：重建等待层，不暴露黑窗（FFW-01）。
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_vm is null || _windowClosed || !_vm.Wait.IsVisible)
+                {
+                    return;
+                }
+                if (_vm.Wait.IsFading)
+                {
+                    int attemptId = _vm.Wait.AttemptId;
+                    _vm.CompleteWaitFade(attemptId);
+                    return;
+                }
+                ShowOrUpdateWaitOverlay();
+            }), DispatcherPriority.Normal);
+        }
     }
 
     private void ShowOrUpdateWaitOverlay()
@@ -437,9 +694,29 @@ public partial class RemoteWindow : Window
         {
             return;
         }
+        var wait = _vm.Wait;
+        if (wait.IsFading)
+        {
+            // Fading 保持淡出中的覆盖层状态：绝不重置为 Opaque/可交互（FFW-02）。
+            if (_waitOverlay is { IsClosed: false } fadingOverlay)
+            {
+                fadingOverlay.IsHitTestVisible = false;
+            }
+            return;
+        }
         if (WindowState == WindowState.Minimized)
         {
-            _waitOverlay?.Hide();
+            if (_waitOverlay is { IsClosed: false } hiddenOverlay)
+            {
+                try
+                {
+                    hiddenOverlay.Hide();
+                }
+                catch (Exception ex)
+                {
+                    _vm.HandleLog($"[ui] 隐藏等待覆盖层失败已忽略: {ex.Message}");
+                }
+            }
             return;
         }
         var overlay = EnsureWaitOverlay();
@@ -448,8 +725,39 @@ public partial class RemoteWindow : Window
         {
             overlay.Opacity = 1;
             overlay.IsHitTestVisible = true;
-            overlay.Show();
+            try
+            {
+                overlay.Show();
+            }
+            catch (Exception ex)
+            {
+                _vm.HandleLog($"[ui] 显示等待覆盖层失败，已丢弃重建: {ex.Message}");
+                if (ReferenceEquals(_waitOverlay, overlay))
+                {
+                    _waitOverlay = null;
+                }
+                overlay.Closed -= OnWaitOverlayClosed;
+                return;
+            }
             UpdateWaitOverlayBounds();
+            AfterWaitOverlayShown();
+        }
+    }
+
+    private void AfterWaitOverlayShown()
+    {
+        if (_vm is null || _windowClosed)
+        {
+            return;
+        }
+        if (_vm.Wait.IsTimedOut)
+        {
+            RequestTimeoutFocus();
+        }
+        else if (_focusWaitDefaultOnShow)
+        {
+            _focusWaitDefaultOnShow = false;
+            FocusWaitDefaultButtonIfActive();
         }
     }
 
@@ -461,9 +769,16 @@ public partial class RemoteWindow : Window
         }
         _waitFadeAttemptId = attemptId;
         var overlay = _waitOverlay;
-        if (overlay is null || overlay.IsClosed)
+        // 最小化/隐藏窗口上不做淡出动画：直接视为淡出完成，恢复后直接显示视频（FFW-02）。
+        if (WindowState == WindowState.Minimized || !IsVisible || overlay is null || overlay.IsClosed)
         {
-            _vm?.CompleteWaitFade(attemptId);
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_vm is not null && !_windowClosed)
+                {
+                    _vm.CompleteWaitFade(attemptId);
+                }
+            }), DispatcherPriority.Normal);
             return;
         }
         overlay.BeginFade(() =>
@@ -493,7 +808,12 @@ public partial class RemoteWindow : Window
         }
         try
         {
-            overlay.Close();
+            overlay.Closed -= OnWaitOverlayClosed;
+            overlay.AllowClose = true;
+            if (!overlay.IsClosed)
+            {
+                overlay.Close();
+            }
         }
         catch
         {

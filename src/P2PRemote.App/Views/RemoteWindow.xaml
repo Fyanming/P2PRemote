@@ -328,7 +328,8 @@
                         <Border Width="42" Height="42" CornerRadius="12" Background="{StaticResource Brush.WarnSoft}" HorizontalAlignment="Left">
                             <Path Data="{StaticResource Icon.Warn}" Width="20" Height="20" Stretch="Uniform" Stroke="{StaticResource Brush.WarnInk}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
-                        <TextBlock Text="视频渲染不可用" FontSize="18" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="0,12,0,0"/>
+                        <TextBlock x:Name="RenderErrorTitleText" Text="视频渲染不可用" FontSize="18" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="0,12,0,0"
+                                   AutomationProperties.LiveSetting="Polite"/>
                         <TextBlock Text="{Binding RenderErrorText}" FontSize="12.5" Foreground="{StaticResource Brush.Text2}" Margin="0,6,0,0" TextWrapping="Wrap"/>
                         <TextBlock Text="已回退为占位画面。请检查显卡驱动与 D3D11 可用性，或点击重试。" FontSize="12" Foreground="{StaticResource Brush.Text2}" Margin="0,6,0,0" TextWrapping="Wrap"/>
                         <Grid Margin="0,16,0,0">
@@ -347,7 +348,8 @@
                         <Border Width="44" Height="44" CornerRadius="13" Background="{StaticResource Brush.DangerSoft}" HorizontalAlignment="Left">
                             <Path Data="{StaticResource Icon.Warn}" Width="21" Height="21" Stretch="Uniform" Stroke="{StaticResource Brush.Danger}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
-                        <TextBlock Text="{Binding ErrorTitle}" FontSize="19" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="0,14,0,0"/>
+                        <TextBlock x:Name="FailureErrorTitleText" Text="{Binding ErrorTitle}" FontSize="19" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="0,14,0,0"
+                                   AutomationProperties.LiveSetting="Polite"/>
                         <TextBlock Text="{Binding ErrorMessage}" FontSize="13" Foreground="{StaticResource Brush.Text2}" Margin="0,8,0,0" TextWrapping="Wrap" LineHeight="21"/>
                         <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,12,0,0"
                                 Visibility="{Binding HasErrorHint, Converter={StaticResource BoolToVis}}">

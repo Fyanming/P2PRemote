@@ -26,15 +26,66 @@ public partial class FirstFrameWaitOverlayWindow : Window
     private string _lastStageText = string.Empty;
     private bool _lastSlowHint;
     private bool _lastTimedOut;
+    private UIElement? _pendingLiveRegion;
 
     public FirstFrameWaitOverlayWindow()
     {
         InitializeComponent();
         Loaded += OnLoaded;
         Closed += OnClosed;
+        IsVisibleChanged += (_, _) => FlushPendingLiveRegion();
     }
 
     public bool IsClosed => _closed;
+
+    /// <summary>owner 主动关闭时置真，允许覆盖层随之关闭；默认 false 时用户 Alt+F4 会转发给主远控窗口（FFW-01）。</summary>
+    public bool AllowClose { get; set; }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!e.Cancel && ShouldForwardCloseToOwner())
+        {
+            e.Cancel = true;
+            var owner = Owner as Window;
+            if (owner is not null)
+            {
+                Dispatcher.BeginInvoke(new Action(() => ForwardCloseToOwner(owner)), DispatcherPriority.Normal);
+            }
+        }
+        base.OnClosing(e);
+    }
+
+    private bool ShouldForwardCloseToOwner()
+    {
+        if (Owner is not Window owner)
+        {
+            return false;
+        }
+        var app = Application.Current;
+        bool shuttingDown = app is not null && (app.Dispatcher.HasShutdownStarted || app.Dispatcher.HasShutdownFinished);
+        return ShouldForwardOverlayClose(AllowClose, _closed, shuttingDown, owner.IsLoaded);
+    }
+
+    /// <summary>Alt+F4（外部关闭覆盖层）时是否应拦截并转发给主远控窗口（FFW-01）。</summary>
+    internal static bool ShouldForwardOverlayClose(bool allowClose, bool closed, bool shuttingDown, bool ownerLoaded)
+        => !allowClose && !closed && !shuttingDown && ownerLoaded;
+
+    private void ForwardCloseToOwner(Window owner)
+    {
+        if (_closed || AllowClose || !owner.IsVisible)
+        {
+            return;
+        }
+        // 等待/超时态：走与等待层“取消/关闭”一致的语义；Fading 或命令不可用：直接关闭主远控窗口。
+        if (DataContext is FirstFrameWaitViewModel wait && wait.IsVisible && !wait.IsFading && wait.CancelCommand.CanExecute(null))
+        {
+            wait.CancelCommand.Execute(null);
+        }
+        if (!_closed && !AllowClose && owner.IsVisible)
+        {
+            owner.Close();
+        }
+    }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -188,13 +239,46 @@ public partial class FirstFrameWaitOverlayWindow : Window
         // 延后到布局/可见性更新后再触发，确保 UIA peer 已挂接且元素处于可见状态。
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (_closed || !element.IsVisible)
+            if (_closed)
             {
                 return;
             }
-            var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
-            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            if (!IsVisible || !element.IsVisible)
+            {
+                // 窗口最小化/隐藏期间不丢弃：恢复可见后补发（FFW-02）。
+                _pendingLiveRegion = element;
+                return;
+            }
+            RaiseLiveRegionCore(element);
         }), DispatcherPriority.Loaded);
+    }
+
+    private void FlushPendingLiveRegion()
+    {
+        if (!IsVisible || _closed || _pendingLiveRegion is not { } element)
+        {
+            return;
+        }
+        _pendingLiveRegion = null;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_closed)
+            {
+                return;
+            }
+            if (!IsVisible || !element.IsVisible)
+            {
+                _pendingLiveRegion ??= element;
+                return;
+            }
+            RaiseLiveRegionCore(element);
+        }), DispatcherPriority.Loaded);
+    }
+
+    private static void RaiseLiveRegionCore(UIElement element)
+    {
+        var peer = UIElementAutomationPeer.FromElement(element) ?? UIElementAutomationPeer.CreatePeerForElement(element);
+        peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
     }
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)

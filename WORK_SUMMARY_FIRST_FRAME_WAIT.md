@@ -109,7 +109,30 @@ P2PRemote.App.exe --smoke-test C:\tmp\p2p-ffwait-smoke.log
 - Linux `dotnet run --project tests/P2PRemote.SelfTest -c Release -- --quick` → 全部自测通过。
 - Windows `dotnet build P2PRemote.sln -c Release` → `BUILD_EXIT=0`；`P2PRemote.App.exe --smoke-test` → `SMOKE_EXIT=0`、`SMOKE PASS`（含 `FirstFrameWaitOverlay OK`，新增 Fading 取消禁用断言与 reduced-motion 覆盖层 920×512 布局验证）。
 
-## 7. 未完成 / 待后续验证
+## 7. 缺陷修复（04-bugs，FFW-01–FFW-11）
+
+| 编号 | 修复内容 |
+|---|---|
+| FFW-01 | 覆盖层 `OnClosing` 拦截外部关闭（`AllowClose=false` 且 owner 已加载/非应用关闭时 `e.Cancel=true`）并转发 owner：等待/超时走取消语义、Fading/其他直接关闭主远控窗口；`RemoteWindow` 监听覆盖层 `Closed`：Fading 兜底 `CompleteWaitFade` 进入 Streaming，等待/超时态重建覆盖层；`EnsureWaitOverlay` 检查 `IsClosed` 重建；`Show()/Hide()` 加异常保护并记日志；`CloseWaitOverlay` 先置 `AllowClose=true` 再关闭并退订事件；owner `Closing` 置 `AllowClose=true` |
+| FFW-02 | Fading 不再被 `ShowOrUpdateWaitOverlay` 重置为 Opaque/可交互；最小化/隐藏期间进入 Fading 直接视为淡出完成（恢复后直接显示视频）；恢复时若仍 Fading 立即 `CompleteWaitFade`；最小化窗口上的覆盖层 fade 不启动动画；覆盖层隐藏期间 live region 改为挂起队列，恢复可见时补发；恢复超时态补聚焦「继续等待」 |
+| FFW-03 | 新增 `BeginFailureCleanup/CleanupAfterFailureAsync`：`SetFailed`、`OnRenderError` 失败即异步串行清理 `_cts`/输入/连接/控制器/解码器/剪贴板/文件/端口映射任务；`NotifyInputState`/清理属性通知切回 UI 线程 |
+| FFW-04 | `InputStatusText`/Tooltip 在已连接未 Streaming 时返回「等待首帧」；`ModeStatusText`/`ModeShortLabel` 不再误报输入已开启；`CanPauseControl` 要求 `HasVideoFrame && IsStreaming`；`ShowSessionCapsule`/`ShowNetworkCapsule` 仅在 `IsConnected && !IsFailed && HasVideoFrame && IsStreaming` 显示（等待/超时/Fading 不浮在覆盖层上）；网络胶囊 FPS 初值改为 `-- fps`（仅实测更新） |
+| FFW-05 | 新增 `_fadeKeepsSlowHint`：从 `Connecting/WaitingFirstFrame`（≥8s 慢网）进入 Fading 时保留慢网提示，淡出期间面板内容不跳动；从 `TimedOut` 进入 Fading 继续保留超时面板 |
+| FFW-06 | 记录超时状态变化：`IsTimedOut` 变 false（继续等待/超时重试）时把焦点迁移到当前可见默认按钮（取消）；失败后重试在新覆盖层显示时将焦点迁移到取消；最小化恢复后按状态恢复视频或超时按钮焦点 |
+| FFW-07 | 所有失败/取消路径统一先 `HasVideoFrame=false`、`ShowVideoSurface=false`（同步隐藏原生子窗口）再 `Fail/PublishWaitState/RequestClose/SetFailed`（`HandleConnectError`、`OnSessionEnded`、`OnRenderError`、`CancelWaiting`、`SetFailed`） |
+| FFW-08 | `OnFrameSizeChanged` 增加 `IsFailed`/`RenderErrorText` 守卫并要求状态为 `Fading/Streaming`；`OnFirstFramePresented` 收紧为仅首帧前三态且未失败，迟到回调不再把 `HasVideoFrame` 置真 |
+| FFW-09 | 新增 `ResolveConnectionTypeText`：`ApplyConnectionProgress` 中用状态机快照同步顶栏 `ConnectionTypeText`（候选阶段「LAN Direct · 连接中」等，确认后精确路径），与等待层/网络胶囊一致 |
+| FFW-10 | 超时自动聚焦仅在 `IsActive`（主窗口或覆盖层为前台）时 `Activate()+FocusDefaultButton()`；后台/最小化仅挂起 `_pendingTimeoutFocus`，等 `Activated` 或恢复后再聚焦，不抢前台焦点/不触发任务栏闪烁 |
+| FFW-11 | 失败/渲染错误卡片标题加 `x:Name` + `AutomationProperties.LiveSetting=Polite`；`IsFailed` 变真时延后布局后用 `UIElementAutomationPeer` 触发一次 `LiveRegionChanged`（渲染错误/普通失败各自标题），再聚焦重试按钮 |
+
+回归测试：`--smoke-test` 新增 `FirstFrameWaitRegression OK` 步骤，断言覆盖层关闭转发判定、Fading 保留慢网/超时面板且禁用取消、候选/确认路径与顶栏连接类型映射、慢网路径副文与继续等待文案、首帧前胶囊/输入状态不误报；原有状态机/LAN/hello/输入等 SelfTest 全量通过。
+
+验证（本轮修复后重跑）：
+- Linux `dotnet build src/P2PRemote.App/P2PRemote.App.csproj -c Release -r win-x64 --nologo` → 0 警告 0 错误。
+- Linux `dotnet run --project tests/P2PRemote.SelfTest -c Release -- --quick` → 全部自测通过。
+- Windows `dotnet build P2PRemote.sln -c Release` → `BUILD_EXIT=0`；`P2PRemote.App.exe --smoke-test` → `SMOKE_EXIT=0`、`SMOKE PASS`（含 `FirstFrameWaitRegression OK`）。
+
+## 8. 未完成 / 待后续验证
 
 - 交互桌面（Session 1+）真实视觉与端到端首帧验收未执行（构建机 Session 0 无 DXGI/无交互桌面）：包括真实壁纸加载、覆盖窗口跟随/最小化/全屏/多显示器不同 DPI、240ms 淡出无闪黑、8s 慢网与 15s 超时/继续等待/断开重试/取消、中继 2560×1600 大帧等待、分辨率切换不重触发等待层、输入/文件/剪贴板/端口映射回归；留待后续 UI 复核与缺陷查找/测试环节。
 - 减少动效：旋转指示与覆盖层淡出已遵循 `SystemParameters.ClientAreaAnimation`；XAML 内慢网/超时小过渡仍固定 160/240ms，后续视觉复核可统一处理。
