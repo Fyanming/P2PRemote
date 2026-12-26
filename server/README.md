@@ -476,8 +476,6 @@ curl -sS -X POST http://8.163.29.60:10163/api/ticket/verify \
 | DEF-11 线上验证 | 测试设备 `243609515` 轮换公钥后立即 connect（不重注册/不心跳）offer 使用新公钥且验签通过；心跳后仍为新公钥 | 通过 |
 | 巡检 | `punch-watchdog -CheckOnly` `udp3478=True nodeProcs=1 task=Running`；`frpmgr` PID 7832/9480 未变；Relay 未重启 | 通过 |
 
-> 来源绑定（`P2P_PUNCH_BIND_SOURCE=1`）已于 2026-12-26 17:36 按用户批准在线上启用，详见 8.3。
-
 ### 8.3 `P2P_PUNCH_BIND_SOURCE=1` 线上启用与观察（2026-12-26）
 
 **配置变更**（Punch 主机 `47.114.87.165`，仅配置变更，未改 `punch-server.js`、未改 `data.json`）：
@@ -534,6 +532,40 @@ Copy-Item 'C:\p2p-punch\backup\start-punch.bat.20261226-173551.bak' 'C:\p2p-punc
 - `logs\punch.log` 无内置轮转与时间戳；观察统计基于行号基线。需按需归档/清理，长期建议加入轮转与时间戳（需改代码，另行安排）。
 - `register` 成功/普通凭证失败未逐条写日志（仅限速/版本拒绝有日志）；本次通过客户端响应统计 `registerFail=0`。`PEER_AUTH_FAILED` 属客户端侧错误，服务端日志不可统计，本次通过独立验签统计 `peerAuthFail=0`；真实客户端侧仍建议观察客户端日志。
 - 观察窗口内仅测试设备流量（同一公网出口不同端口模拟 NAT 变化），无真实多 NAT 用户样本；若后续真实用户出现大量 NAT 重绑定，需关注 `SOURCE_MISMATCH`/`need_register` 日志量并按上述方式立即关闭。
+
+### 8.4 Auth 18:31–18:34 无响应事件排查与异步化修复（2026-12-26）
+
+**现象**：线上 Auth 在 18:31–18:34（CST）本机与公网同时无响应约 2–3 分钟后自恢复；未重启（Auth PID 4240 自 17:30 未变）、未改配置。
+
+**证据**：
+- `frp-watchdog.log`：18:31:05 全 True，下一行直接跳到 18:34:18 全 True（3m13s 无巡检记录；18:33 巡检被延迟/拖慢），之后 18:35:05 恢复每 2 分钟。
+- `auth-audit.log`：UTC 10:14 后至 10:34:22 无审计事件；`data.json` 仅见 1 个用户在 10:33:54 UTC（18:33:54）创建且无 token/设备（疑似测试被中断），**无请求洪峰/无 scrypt 风暴证据**；进程未崩溃重启。
+- 主机负载证据：8.163.29.60 同时是桌面/GPU 验证机（WorkBuddy、Trae CN、msedgewebview2、GameViewerServer 等常驻）；`C:\Users\root\AppData\Local\Temp\Microsoft.NET.Workload_*.log` 显示 **4 个 `dotnet build P2PRemote.sln -c Release` 并发/重叠**：18:32:01–18:33:11（PID 7924）、18:32:21–18:33:52（PID 5804）、18:33:26–18:33:54（PID 5816）、18:33:59–18:34:17（PID 17056）；同期还有 `p2p-selftest-*` 临时目录（18:34:13–18:34:38）与 `C:\tmp\p2p-host-build` / `p2p-host-test` 测试产物（18:34:31–18:34:41）。时间窗口与无响应区间完全重叠。
+- 代码侧复现：本机 `crypto.scryptSync` 单次约 100.2ms（沙箱 38ms），30 个并发错误密码登录使 `/api/meta` 延迟 **1090ms**（同步阻塞事件循环）；`JSON.stringify/parse` 28KB 约 0.48ms；`saveDb`/`audit` 原为同步磁盘写入，在磁盘竞争时也可能阻塞事件循环。
+
+**根因结论**：
+1. **本次事件主因（系统/运维层）**：Auth/Relay 与构建/GPU 桌面工作负载共用同一台 Windows 主机，18:32–18:34 多个 `dotnet build` 与测试并发执行造成 CPU/磁盘/内存争用，导致 Node 事件循环与巡检任务同时被严重饿死/延迟（Auth 与 watchdog 均受影响），并非 Auth 收到大量 scrypt 请求。
+2. **代码层真实隐患（已复现，作为放大器风险）**：Auth 原使用 `scryptSync`、同步 `saveDb`（writeFileSync/renameSync）和同步审计追加，任何并发登录/注册/授权突发或磁盘抖动都会阻塞单线程事件循环，使所有接口（含 `/api/meta` 与 Punch 回调）一起卡住。
+
+**已部署的低风险修复（`99564eb`）**：
+- `scryptSync` → `crypto.scrypt` 异步（libuv 线程池，默认参数与旧实现一致，**哈希完全兼容**；已有账号登录实测成功）。
+- `saveDb` → 异步串行队列 + `fs.promises.writeFile/rename` 原子写；每次调用快照按序落盘，响应等待对应快照写完。
+- 审计追加 → 异步串行队列（`fs.promises.mkdir/appendFile`，沿用失败静默容错），调用方等待落盘以保证顺序与测试确定性。
+- 协议、请求/响应格式、scrypt 参数与哈希、限速/失败锁定逻辑均未变；对现有客户端无影响（仅消除事件循环阻塞，接口延迟更稳定）。
+
+**测试与线上验证**：
+- 本地 `node --test server/tests/e2e.test.js`：**20/20 通过**（新增“并发 30 次 scrypt 不阻塞 `/api/meta`”：修复前失败 1090ms，修复后 19ms；新增“并发注册异步 saveDb 持久化”）。
+- 部署：备份 `backup\auth-server.js.20261226-184519.bak`；仅重启 `P2P-AuthServer`（新 PID 15144，18:45:29）；Relay/frpmgr 未重启。
+- 线上验证：公网 HTTPS/HTTP `/api/meta` 200、旧 `/api/verify` 401；既有账号（旧同步哈希）登录 200、token 校验 200；10 个并发错误密码登录期间 `/api/meta` 延迟 **15ms**；`data.json` 可解析（44 用户/78 设备/66 token）；`frp-watchdog -CheckOnly` 正常。
+
+**未上线的高风险/运维建议（需拍板）**：
+- 禁止在 8.163.29.60（Auth/Relay 主机）上运行 `dotnet build/test`、GPU/桌面压测等重负载；最佳为将 Auth/Relay 迁至专用主机/独立 VM（涉及迁移与客户端/配置变更，先评审）。
+- 可为 Auth 任务设置更高进程优先级/CPU 亲和性或限制构建任务资源（需评估对桌面/GPU 验证机影响，未实施）。
+- 登录/注册尚无请求限速（`authorize` 120/分、`identity` 60/分已有）；因 frp 后所有公网来源均为 `127.0.0.1`，按来源限流会变成全局限流，需结合 `P2P_TRUST_PROXY` 或按用户名维度另行设计，本次未上线。
+
+**回滚**：恢复 `C:\p2p-relay\backup\auth-server.js.20261226-184519.bak` → 杀 `*auth-server.js*` 进程 → `Start-ScheduledTask -TaskName 'P2P-AuthServer'` → `frp-watchdog.ps1 -CheckOnly`。无数据格式变更。
+
+**剩余风险**：主机共置仍是最主要风险（本次修复不能阻止主机级 CPU/磁盘饥饿）；异步 scrypt 仍占用 libuv 线程与 CPU，恶意大量登录可拖慢认证但不阻塞事件循环；审计异步队列在进程崩溃/磁盘故障时可能丢失尾部记录（与原静默容错语义一致）；Punch 日志无轮转。
 
 ## 9. 安全约定
 

@@ -275,3 +275,62 @@ Copy-Item 'C:\p2p-punch\backup\start-punch.bat.20261226-173551.bak' 'C:\p2p-punc
 - `logs\punch.log` 无内置轮转/时间戳，观察统计基于行号基线；需按需归档清理，长期建议改代码加入轮转与时间戳。
 - `register` 成功/普通凭证失败未逐条记日志（仅限速/版本拒绝有日志）；`PEER_AUTH_FAILED` 属客户端侧错误，服务端日志不可统计（本次通过独立验签统计为 0）；真实客户端仍建议观察客户端日志。
 - 观察窗口内仅测试设备流量（同一公网出口不同端口模拟 NAT 变化），无真实多 NAT 用户样本；若后续真实用户 NAT 重绑定频繁，应关注 `SOURCE_MISMATCH`/`need_register` 日志量并按 6.4 立即关闭。
+
+## 7. Auth 18:31–18:34 无响应排查与异步化修复（2026-12-26）
+
+### 7.1 现象与证据
+
+- 现象：Auth 在 18:31–18:34（CST）本机与公网同时无响应约 2–3 分钟后自恢复；未重启、未改配置。
+- 进程/任务：Auth PID 4240 自 17:30:26 未变（无崩溃/重启）；18:45 部署修复前仍为 4240；`P2P-AuthServer`/`P2P-RelayServer` Running；`frpmgr` PID 7832/9480 未变。
+- 巡检日志 `frp-watchdog.log`：`18:31:05` 全 True → 下一行 `18:34:18` 全 True（3m13s 无记录，18:33 巡检被延迟/拖慢）→ `18:35:05` 恢复；无重启动作。
+- 业务日志：`auth-audit.log` 在 UTC 10:14 后至 10:34:22 无审计事件；`data.json` 仅见用户 `live_host_3061d5ff` 于 UTC 10:33:54（18:33:54）创建且无 token/设备（疑似测试中断）；无请求洪峰、无 scrypt 风暴证据。
+- 主机负载证据（8.163.29.60 同时为桌面/GPU 验证机，常驻 WorkBuddy/Trae CN/msedgewebview2/GameViewerServer/MsMpEng 等）：
+  - `C:\Users\root\AppData\Local\Temp\Microsoft.NET.Workload_*.log` 显示 4 个 `dotnet build P2PRemote.sln -c Release` 并发/重叠：
+    - 18:32:01–18:33:11（PID 7924，PPID 19232）
+    - 18:32:21–18:33:52（PID 5804，PPID 3464）
+    - 18:33:26–18:33:54（PID 5816，PPID 16964）
+    - 18:33:59–18:34:17（PID 17056，PPID 16900）
+  - 同期 `p2p-selftest-*` 临时目录 18:34:13–18:34:38；`C:\tmp\p2p-host-build`、`C:\tmp\p2p-host-test` 测试产物 18:34:31–18:34:41；对照 18:22:48 单次构建耗时 32s，18:40:15 构建耗时 51s。
+- 代码侧复现：
+  - 主机 `crypto.scryptSync` 单次平均 **100.2ms**（沙箱 38.2ms）；`JSON.stringify/parse` 28KB 约 0.48ms。
+  - 本地 Auth 实例 30 个并发错误密码登录（每次触发 scrypt）使 `/api/meta` 延迟 **1090ms**（修复前测试失败）；修复后同一测试延迟 **19ms**。
+  - `saveDb` 原为 `writeFileSync`+`renameSync`、审计为 `appendFileSync`，磁盘竞争时同样阻塞事件循环。
+
+### 7.2 根因结论
+
+1. **本次事件主因（系统/运维层）**：Auth/Relay 与构建/测试/桌面工作负载共用同一 Windows 主机；18:32–18:34 多个 `dotnet build` 与测试并发造成 CPU/磁盘/内存争用，Node 事件循环与巡检任务同时被严重饿死/延迟（时间窗口与无响应区间完全重叠；Auth 未重启；无请求洪峰/无 scrypt 风暴证据）。
+2. **代码层真实隐患（放大器风险，已复现）**：Auth 同步 `scryptSync`、同步 `saveDb`、同步审计追加会阻塞单线程事件循环；一旦出现并发登录/注册/授权突发或磁盘抖动，所有接口（含 `/api/meta` 与 Punch 回调）会被一起卡住。本次已修复该隐患，但不能阻止主机级资源饥饿。
+
+### 7.3 修复与部署（低风险项，已上线）
+
+- 提交：`99564eb fix(auth): use async scrypt, saveDb and audit to avoid event-loop blocking`
+- 内容：
+  - `scryptHash` 改为 `crypto.scrypt` 异步（libuv 线程池；默认参数与 `scryptSync` 一致，**哈希兼容**）。
+  - `saveDb` 改为异步串行队列 + `fs.promises.writeFile/rename` 原子写；每次调用快照按序落盘，路由 `await` 保证响应前落盘。
+  - `audit` 改为异步串行队列（`fs.promises.mkdir/appendFile`，保持失败静默容错）；调用方 `await` 保证顺序与测试确定性。
+  - 协议/响应格式/哈希/限速与失败锁定逻辑均未变；对现有客户端无协议影响。
+- 备份与重启：`C:\p2p-relay\backup\auth-server.js.20261226-184519.bak`；仅重启 `P2P-AuthServer`（旧 PID 4240 → 新 PID 15144，18:45:29）；未重启 Relay/frpmgr。
+- 本地测试：`node --test server/tests/e2e.test.js` → **20/20 通过**（新增并发 scrypt 非阻塞测试与并发注册持久化测试）。
+- 线上验证：
+  - 公网 HTTPS（`-k`）/HTTP `/api/meta` 200；旧 HTTP/HTTPS `/api/verify` 401。
+  - 既有账号（哈希由旧 `scryptSync` 生成）登录 200、token `/api/verify` 200（`e2e_srv_45yv3z24`）。
+  - 10 个并发错误密码登录期间 `/api/meta` 延迟 **15ms**（修复前同类场景本地 1090ms）。
+  - `data.json` 可解析：44 用户/78 设备/66 token；`frp-watchdog -CheckOnly`：`authHttps=True publicHttps=True`。
+- 回滚：恢复 `backup\auth-server.js.20261226-184519.bak` → 杀 `*auth-server.js*` 进程 → `Start-ScheduledTask P2P-AuthServer` → `frp-watchdog.ps1 -CheckOnly`。无数据格式变更。
+
+### 7.4 高风险/运维建议（未直接上线，待拍板）
+
+- **主机隔离**：禁止在 8.163.29.60（Auth/Relay 主机）上运行 `dotnet build/test`、GPU/桌面压测等重负载；长期建议将 Auth/Relay 迁至专用主机/独立 VM（涉及迁移评审与客户端端点不变，需另行安排）。
+- 可选：提高 Auth 进程优先级/设置 CPU 亲和性，或限制构建任务资源（需评估对桌面/GPU 验证机影响）。
+- 登录/注册尚无请求限速（authorize 120/分、identity 60/分已有）；frp 后来源均为 `127.0.0.1`，按来源限流会成为全局限流，需结合 `P2P_TRUST_PROXY` 或按用户名维度设计，本次未上线。
+
+### 7.5 剩余风险
+
+- 主机共置仍是最主要风险；代码异步化不能阻止主机级 CPU/磁盘饥饿。
+- 异步 scrypt 仍占用 libuv 线程池与 CPU，恶意大量登录可拖慢认证（但不再阻塞事件循环）。
+- 审计异步队列在进程崩溃/磁盘故障时可能丢失尾部记录（沿用原静默容错语义）；`saveDb` 串行写盘在磁盘极慢时会使写请求等待，但事件循环保持可响应。
+- Punch 日志无轮转/时间戳（见 6.5）。
+
+### 7.6 `P2P_PUNCH_BIND_SOURCE=1` 日志复核（18:43–18:46）
+
+- `logs\punch.log` 自观察基线 120 行至 187 行（67 行）：`CONNECT_OK=7`、`CONNECT_SOURCE_MISMATCH=0`、`HEARTBEAT_SOURCE_MISMATCH=0`、`CONNECT_DENIED=3`（均为跨账号测试的 `ticket required`/`ticket invalid`，属预期）、`CONNECT_RATE_LIMITED=0`、`REGISTER_REJECTED_OR_LIMITED=0`、`ERROR_LINES=0`；无来源绑定相关异常。
