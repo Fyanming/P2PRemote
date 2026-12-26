@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>indep-test</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="P2PRemote.Agent"><HintPath>/workspace/P2PRemote-6gvpfihd/tests/P2PRemote.AgentIT/bin/Release/net10.0/P2PRemote.Agent.dll</HintPath></Reference>
+    <Reference Include="P2PRemote.Host"><HintPath>/workspace/P2PRemote-6gvpfihd/tests/P2PRemote.AgentIT/bin/Release/net10.0/P2PRemote.Host.dll</HintPath></Reference>
+    <Reference Include="P2PRemote.Session"><HintPath>/workspace/P2PRemote-6gvpfihd/tests/P2PRemote.AgentIT/bin/Release/net10.0/P2PRemote.Session.dll</HintPath></Reference>
+    <Reference Include="P2PRemote.Transport"><HintPath>/workspace/P2PRemote-6gvpfihd/tests/P2PRemote.AgentIT/bin/Release/net10.0/P2PRemote.Transport.dll</HintPath></Reference>
+    <Reference Include="P2PRemote.Crypto"><HintPath>/workspace/P2PRemote-6gvpfihd/tests/P2PRemote.AgentIT/bin/Release/net10.0/P2PRemote.Crypto.dll</HintPath></Reference>
+    <Reference Include="P2PRemote.Video"><HintPath>/workspace/P2PRemote-6gvpfihd/tests/P2PRemote.AgentIT/bin/Release/net10.0/P2PRemote.Video.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>
