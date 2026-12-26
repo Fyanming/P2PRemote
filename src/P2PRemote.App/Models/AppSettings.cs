@@ -23,5 +23,10 @@ public sealed class AppSettings
     public bool ShowNetworkStatus { get; set; } = true;
     public bool HideFloatingOrbOnFullscreen { get; set; }
 
+    // LAN 直连：auto=专用网络开/公用网络关；on/off 显式覆盖
+    public string LanMode { get; set; } = "auto";
+    // LAN 准入策略：off / same_account_only / same_account_and_device_code
+    public string LanAdmissionPolicy { get; set; } = "same_account_and_device_code";
+
     public AppSettings Clone() => (AppSettings)MemberwiseClone();
 }

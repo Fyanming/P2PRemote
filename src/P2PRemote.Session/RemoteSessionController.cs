@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using P2PRemote.Session.Display;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 
@@ -6,7 +7,7 @@ namespace P2PRemote.Session;
 
 /// <summary>
 /// 控制端会话：发送 start_video → 从 mux 信道 1 接收编码帧 → 解码 → 渲染。
-/// 解码失败时向被控端请求关键帧并继续，不中断会话。
+/// 解码失败时向被控端请求关键帧并继续；同时处理后端控制消息（显示控制请求/回执）。
 /// </summary>
 public sealed class RemoteSessionController : IAsyncDisposable
 {
@@ -16,7 +17,13 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly VideoFrameChannel _video;
     private readonly ControlChannel _control;
     private readonly Action<string>? _log;
+    private readonly SemaphoreSlim _displayGate = new(1, 1);
+    private readonly object _pendingGate = new();
+    private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
+    private CancellationTokenSource? _runCts;
+    private Task? _controlLoopTask;
     private long _lastKeyFrameRequestMs;
+    private long _requestSeq;
 
     public RemoteSessionController(
         ArqConnection connection,
@@ -35,98 +42,126 @@ public sealed class RemoteSessionController : IAsyncDisposable
     /// <summary>最近一次从被控端 hello 收到的能力信息。</summary>
     public ControlMessage? HostHello { get; private set; }
 
+    /// <summary>最近一次被控端上报/回执的显示状态。</summary>
+    public DisplayState? HostDisplayState { get; private set; }
+
     public async Task<ControllerSessionStats> RunAsync(CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _runCts = runCts;
         var sw = Stopwatch.StartNew();
-
-        await _control.SendAsync(new ControlMessage { Type = ControlMessageTypes.StartVideo }, runCts.Token).ConfigureAwait(false);
-
-        ControlMessage? hello = null;
-        using (var helloTcs = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
-        {
-            helloTcs.CancelAfter(TimeSpan.FromSeconds(15));
-            try
-            {
-                while (true)
-                {
-                    var msg = await _control.ReceiveAsync(helloTcs.Token).ConfigureAwait(false);
-                    if (msg is null)
-                    {
-                        throw new ConnectionClosedException();
-                    }
-                    if (msg.Type == ControlMessageTypes.Hello)
-                    {
-                        hello = msg;
-                        break;
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (!runCts.IsCancellationRequested)
-            {
-                throw new TimeoutException("等待被控端 hello 超时");
-            }
-        }
-        HostHello = hello;
-        _log?.Invoke($"[controller] 对端编码器={hello.Encoder} 硬件={hello.Hardware} 回退={hello.Reason ?? "无"} 输出={hello.Width}x{hello.Height}@{hello.Fps}");
-
         int received = 0, decoded = 0, rendered = 0, decodeErrors = 0;
         long receivedBytes = 0;
         double decodeMsTotal = 0, renderMsTotal = 0;
         string? lastError = null;
 
-        while (!runCts.IsCancellationRequested)
+        try
         {
-            EncodedVideoFrame? frame;
-            try
-            {
-                frame = await _video.ReceiveAsync(runCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ConnectionClosedException)
-            {
-                break;
-            }
-            if (frame is null)
-            {
-                break;
-            }
-            received++;
-            receivedBytes += frame.WireSize;
+            await _control.SendAsync(new ControlMessage { Type = ControlMessageTypes.StartVideo }, runCts.Token).ConfigureAwait(false);
 
-            long decodeStart = Stopwatch.GetTimestamp();
-            IReadOnlyList<DecodedVideoFrame> decodedFrames;
-            try
+            ControlMessage? hello = null;
+            using (var helloTcs = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
             {
-                decodedFrames = await _decoder.DecodeAsync(frame, runCts.Token).ConfigureAwait(false);
+                helloTcs.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    while (true)
+                    {
+                        var msg = await _control.ReceiveAsync(helloTcs.Token).ConfigureAwait(false);
+                        if (msg is null)
+                        {
+                            throw new ConnectionClosedException();
+                        }
+                        if (msg.Type == ControlMessageTypes.Hello)
+                        {
+                            hello = msg;
+                            break;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (!runCts.IsCancellationRequested)
+                {
+                    throw new TimeoutException("等待被控端 hello 超时");
+                }
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                decodeErrors++;
-                lastError = ex.Message;
-                _log?.Invoke($"[controller] 解码失败 seq={frame.Sequence}: {ex.Message}");
-                await RequestKeyFrameAsync(runCts.Token).ConfigureAwait(false);
-                continue;
-            }
-            double decodeMs = Stopwatch.GetElapsedTime(decodeStart).TotalMilliseconds;
+            HostHello = hello;
+            HostDisplayState = hello.Display;
+            _log?.Invoke($"[controller] 对端编码器={hello.Encoder} 硬件={hello.Hardware} 回退={hello.Reason ?? "无"} 输出={hello.Width}x{hello.Height}@{hello.Fps}");
 
-            foreach (var decodedFrame in decodedFrames)
+            // hello 之后由后台控制循环持续接收 display.result 等消息，避免与帧循环竞争读取控制信道。
+            _controlLoopTask = Task.Run(() => ControlLoopAsync(runCts.Token), CancellationToken.None);
+
+            while (!runCts.IsCancellationRequested)
             {
-                decoded++;
-                decodeMsTotal += decodeMs;
-                long renderStart = Stopwatch.GetTimestamp();
-                _renderer.Render(decodedFrame);
-                renderMsTotal += Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds;
-                decodedFrame.Dispose();
-                rendered++;
+                EncodedVideoFrame? frame;
+                try
+                {
+                    frame = await _video.ReceiveAsync(runCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ConnectionClosedException)
+                {
+                    break;
+                }
+                if (frame is null)
+                {
+                    break;
+                }
+                received++;
+                receivedBytes += frame.WireSize;
+
+                long decodeStart = Stopwatch.GetTimestamp();
+                IReadOnlyList<DecodedVideoFrame> decodedFrames;
+                try
+                {
+                    decodedFrames = await _decoder.DecodeAsync(frame, runCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    decodeErrors++;
+                    lastError = ex.Message;
+                    _log?.Invoke($"[controller] 解码失败 seq={frame.Sequence}: {ex.Message}");
+                    await RequestKeyFrameAsync(runCts.Token).ConfigureAwait(false);
+                    continue;
+                }
+                double decodeMs = Stopwatch.GetElapsedTime(decodeStart).TotalMilliseconds;
+
+                foreach (var decodedFrame in decodedFrames)
+                {
+                    decoded++;
+                    decodeMsTotal += decodeMs;
+                    long renderStart = Stopwatch.GetTimestamp();
+                    _renderer.Render(decodedFrame);
+                    renderMsTotal += Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds;
+                    decodedFrame.Dispose();
+                    rendered++;
+                }
             }
+        }
+        finally
+        {
+            runCts.Cancel();
+            var controlLoop = _controlLoopTask;
+            if (controlLoop is not null)
+            {
+                try
+                {
+                    await controlLoop.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            FailPendingDisplay(new ConnectionClosedException("会话已结束"));
+            _controlLoopTask = null;
+            _runCts = null;
         }
 
         double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
@@ -149,6 +184,163 @@ public sealed class RemoteSessionController : IAsyncDisposable
         };
     }
 
+    /// <summary>向被控端发送显示控制请求并等待回执（控制信道 display.request / display.result）。</summary>
+    public async Task<ControlMessage> SendDisplayRequestAsync(
+        string action,
+        int? width = null,
+        int? height = null,
+        int? refreshHz = null,
+        int? scalePercent = null,
+        bool? enabled = null,
+        bool? monitorOff = null,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null)
+        {
+            throw new InvalidOperationException("会话尚未开始或已结束");
+        }
+        await _displayGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string requestId = Interlocked.Increment(ref _requestSeq).ToString();
+            var tcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_pendingGate)
+            {
+                _pendingDisplay[requestId] = tcs;
+            }
+            try
+            {
+                await _control.SendAsync(new ControlMessage
+                {
+                    Type = ControlMessageTypes.DisplayRequest,
+                    RequestId = requestId,
+                    Action = action,
+                    Width = width,
+                    Height = height,
+                    RefreshHz = refreshHz,
+                    ScalePercent = scalePercent,
+                    Enabled = enabled,
+                    MonitorOff = monitorOff,
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (_pendingGate)
+                {
+                    _pendingDisplay.Remove(requestId);
+                }
+                throw;
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                ControlMessage result = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                if (result.Display is not null && result.Ok == true)
+                {
+                    HostDisplayState = result.Display;
+                }
+                return result;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"等待被控端显示控制回执超时（{action}）");
+            }
+            finally
+            {
+                lock (_pendingGate)
+                {
+                    _pendingDisplay.Remove(requestId);
+                }
+            }
+        }
+        finally
+        {
+            _displayGate.Release();
+        }
+    }
+
+    public Task<ControlMessage> SetDisplayModeAsync(int width, int height, int? refreshHz = null, CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.SetMode, width: width, height: height, refreshHz: refreshHz, ct: ct);
+
+    public Task<ControlMessage> SetDisplayScaleAsync(int scalePercent, CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.SetScale, scalePercent: scalePercent, ct: ct);
+
+    public Task<ControlMessage> RestoreDisplayAsync(CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.Restore, ct: ct);
+
+    public Task<ControlMessage> SetMonitorOffAsync(bool off, CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.MonitorOff, monitorOff: off, enabled: off, ct: ct);
+
+    public Task<ControlMessage> SetVirtualDisplayAsync(bool enabled, CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.VirtualDisplay, enabled: enabled, ct: ct);
+
+    public Task<ControlMessage> QueryDisplayStateAsync(CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.GetState, ct: ct);
+
+    private async Task ControlLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                ControlMessage? msg;
+                try
+                {
+                    msg = await _control.ReceiveAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ConnectionClosedException)
+                {
+                    break;
+                }
+                if (msg is null)
+                {
+                    break;
+                }
+                if (msg.Type == ControlMessageTypes.DisplayResult && msg.RequestId is not null)
+                {
+                    TaskCompletionSource<ControlMessage>? tcs = null;
+                    lock (_pendingGate)
+                    {
+                        if (_pendingDisplay.Remove(msg.RequestId, out tcs))
+                        {
+                        }
+                    }
+                    tcs?.TrySetResult(msg);
+                    continue;
+                }
+                _log?.Invoke($"[controller] 收到未处理控制消息 type={msg.Type}");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 控制信道循环异常: {ex.Message}");
+        }
+        finally
+        {
+            FailPendingDisplay(new ConnectionClosedException("控制信道已关闭"));
+        }
+    }
+
+    private void FailPendingDisplay(Exception error)
+    {
+        List<TaskCompletionSource<ControlMessage>> pending;
+        lock (_pendingGate)
+        {
+            pending = _pendingDisplay.Values.ToList();
+            _pendingDisplay.Clear();
+        }
+        foreach (var tcs in pending)
+        {
+            tcs.TrySetException(error);
+        }
+    }
+
     private async ValueTask RequestKeyFrameAsync(CancellationToken ct)
     {
         long now = Environment.TickCount64;
@@ -169,5 +361,16 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        try
+        {
+            _runCts?.Cancel();
+        }
+        catch
+        {
+        }
+        _displayGate.Dispose();
+        return ValueTask.CompletedTask;
+    }
 }

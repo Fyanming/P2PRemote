@@ -16,6 +16,8 @@ public sealed class RemoteVideoRenderer : IVideoRenderer
     private readonly object _gate = new();
     private D3D11VideoRenderer? _inner;
     private bool _failed;
+    private int _lastWidth;
+    private int _lastHeight;
     private long _frames;
     private long _windowStartTicks = Stopwatch.GetTimestamp();
     private long _windowStartFrames;
@@ -51,7 +53,6 @@ public sealed class RemoteVideoRenderer : IVideoRenderer
         }
         try
         {
-            bool first = false;
             if (_inner is null)
             {
                 IntPtr hwnd = _hwndProvider();
@@ -60,12 +61,13 @@ public sealed class RemoteVideoRenderer : IVideoRenderer
                     throw new InvalidOperationException("视频表面窗口尚未就绪");
                 }
                 _inner = new D3D11VideoRenderer(hwnd, frame.Width, frame.Height);
-                first = true;
             }
             _inner.Render(frame);
             long count = Interlocked.Increment(ref _frames);
-            if (first)
+            if (frame.Width != _lastWidth || frame.Height != _lastHeight)
             {
+                _lastWidth = frame.Width;
+                _lastHeight = frame.Height;
                 _onFirstFrame(frame.Width, frame.Height);
             }
             lock (_gate)

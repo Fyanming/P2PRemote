@@ -38,6 +38,12 @@ public sealed class AuthModels
     [JsonPropertyName("retry_after")]
     public int? RetryAfter { get; set; }
 
+    [JsonPropertyName("user")]
+    public string? User { get; set; }
+
+    [JsonPropertyName("owner")]
+    public string? Owner { get; set; }
+
     /// <summary>HTTP 状态码（非 JSON 字段）。</summary>
     [JsonIgnore]
     public int HttpStatus { get; set; }
@@ -89,6 +95,24 @@ public sealed class DevicePasswordResult
 }
 
 /// <summary>凭设备码 + 连接密码申请授权票据（POST /api/device/authorize）的结果。</summary>
+/// <summary>校验账号 token（POST /api/verify）的结果。</summary>
+public sealed class TokenVerifyResult
+{
+    public bool Ok { get; init; }
+    public string? User { get; init; }
+    public string? Error { get; init; }
+    public int HttpStatus { get; init; }
+}
+
+/// <summary>校验设备凭证（POST /api/device/verify）的结果。</summary>
+public sealed class DeviceVerifyResult
+{
+    public bool Ok { get; init; }
+    public string? Owner { get; init; }
+    public string? Error { get; init; }
+    public int HttpStatus { get; init; }
+}
+
 public sealed class AuthorizeResult
 {
     public bool Ok { get; init; }
@@ -180,6 +204,39 @@ public sealed class AuthClient : IAsyncDisposable
             throw new InvalidOperationException($"获取设备列表失败: {response.Error}");
         }
         return response.Devices ?? new List<DeviceInfo>();
+    }
+
+    /// <summary>校验账号 token（POST /api/verify，Bearer token），返回所属用户名；供 LAN 同账号准入校验。</summary>
+    public async Task<TokenVerifyResult> VerifyTokenAsync(string token, CancellationToken ct = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "api/verify");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
+        return new TokenVerifyResult
+        {
+            Ok = response.Ok,
+            User = response.User,
+            Error = response.Error,
+            HttpStatus = response.HttpStatus,
+        };
+    }
+
+    /// <summary>校验设备凭证（POST /api/device/verify），返回设备所属账号；供 LAN 同账号准入与设备身份校验。</summary>
+    public async Task<DeviceVerifyResult> VerifyDeviceAsync(string deviceId, string deviceSecret, CancellationToken ct = default)
+    {
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/device/verify", new Dictionary<string, object?>
+        {
+            ["device_id"] = deviceId,
+            ["device_secret"] = deviceSecret,
+        });
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
+        return new DeviceVerifyResult
+        {
+            Ok = response.Ok,
+            Owner = response.Owner,
+            Error = response.Error,
+            HttpStatus = response.HttpStatus,
+        };
     }
 
     /// <summary>

@@ -5,6 +5,7 @@ using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using P2PRemote.Session;
+using P2PRemote.Session.Lan;
 
 namespace P2PRemote.App.ViewModels;
 
@@ -73,7 +74,7 @@ public sealed class SettingsViewModel : ObservableObject
         CheckUpdateCommand = new AsyncRelayCommand(CheckUpdateAsync);
         OpenLogsCommand = new RelayCommand(OpenLogs);
         FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
-        HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率/帧率/画质码流协商待接入（TODO）", ToastKind.Info));
+        HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
         Shortcuts = new ObservableCollection<ShortcutItem>
         {
@@ -178,6 +179,15 @@ public sealed class SettingsViewModel : ObservableObject
     public bool Is4K => ResolutionIndex == 3;
     public bool Is120Enabled => !Is4K;
     public bool ShowFpsWarning => Is4K;
+
+    private void NotifyLanChanged()
+    {
+        OnPropertyChanged(nameof(LanModeIndex));
+        OnPropertyChanged(nameof(LanAdmissionPolicyIndex));
+        OnPropertyChanged(nameof(LanProfileText));
+        OnPropertyChanged(nameof(ConnectionPolicyText));
+    }
+
     public string CurrentDeviceText
     {
         get
@@ -306,7 +316,71 @@ public sealed class SettingsViewModel : ObservableObject
     public string AuthEndpointText => $"{ServerEndpoints.Default.AuthHost}:{ServerEndpoints.Default.AuthPort}（HTTP JSON）";
     public string PunchEndpointText => $"{ServerEndpoints.Default.PunchHost}:{ServerEndpoints.Default.PunchPort}（UDP 打洞协调）";
     public string RelayEndpointText => $"{ServerEndpoints.Default.RelayHost}:{ServerEndpoints.Default.RelayPort}（UDP 中继回退）";
-    public string ConnectionPolicyText => "LAN/打洞直连优先，探测或 ARQ 握手失败自动回退中继";
+    public string ConnectionPolicyText => "LAN Direct（UDP 47820）> WAN Direct > Relay；被拒/忙/公钥不一致不回退";
+
+    // ===== LAN 直连（专用网络默认开、公用网络默认关） =====
+    public int LanModeIndex
+    {
+        get => _settings.Current.LanMode switch { "on" => 1, "off" => 2, _ => 0 };
+        set
+        {
+            string mode = value switch { 1 => "on", 2 => "off", _ => "auto" };
+            if (_settings.Current.LanMode == mode)
+            {
+                return;
+            }
+            _settings.Current.LanMode = mode;
+            _settings.Save();
+            OnPropertyChanged();
+            NotifyLanChanged();
+        }
+    }
+
+    public int LanAdmissionPolicyIndex
+    {
+        get => _settings.Current.LanAdmissionPolicy switch
+        {
+            "off" => 0,
+            "same_account_only" => 1,
+            _ => 2,
+        };
+        set
+        {
+            string policy = value switch { 0 => "off", 1 => "same_account_only", _ => "same_account_and_device_code" };
+            if (_settings.Current.LanAdmissionPolicy == policy)
+            {
+                return;
+            }
+            _settings.Current.LanAdmissionPolicy = policy;
+            _settings.Save();
+            OnPropertyChanged();
+            NotifyLanChanged();
+        }
+    }
+
+    public string LanProfileText
+    {
+        get
+        {
+            LanNetworkProfileKind profile = LanNetworkProfile.Detect();
+            string profileName = profile switch
+            {
+                LanNetworkProfileKind.Private => "专用网络",
+                LanNetworkProfileKind.Public => "公用网络",
+                _ => "未知网络",
+            };
+            bool defaultOn = LanNetworkProfile.IsLanEnabledByDefault(profile);
+            bool enabled = _settings.Current.LanMode switch
+            {
+                "on" => true,
+                "off" => false,
+                _ => defaultOn,
+            };
+            return $"当前网络位置：{profileName}（默认{(defaultOn ? "开启" : "关闭")}）· 当前 LAN 直连：{(enabled ? "开启" : "关闭")}";
+        }
+    }
+
+    public string LanHintText => "单 UDP socket UDP 47820 广播 + 组播 239.255.42.99（TTL=1）；发现窗口 800ms、建链 1200ms、缓存 10 分钟。防火墙仅专用网络放行 UDP 47820（见 scripts/windows/install-lan-firewall.ps1）。";
     public string AccountText => string.IsNullOrEmpty(_auth.Session?.Username) ? "-" : _auth.Session!.Username;
     public string LocalDeviceCodeText => string.IsNullOrEmpty(_auth.Session?.DeviceId) ? "未注册" : DeviceModel.FormatDeviceCode(_auth.Session!.DeviceId);
     public bool LocalPasswordIsSet => _auth.Session?.LocalPasswordSet ?? false;
@@ -365,9 +439,10 @@ public sealed class SettingsViewModel : ObservableObject
 
             string res = $"{Resolutions[ResolutionIndex].Width} × {Resolutions[ResolutionIndex].Height}";
             string zoom = ScaleNames[ScaleIndex];
-            _toast.Show($"显示设置已保存：{res} · {zoom} · {Fps} fps（分辨率/码率重新协商待接入 TODO）", ToastKind.Success, 3200);
+            _toast.Show($"显示设置已保存：{res} · {zoom} · {Fps} fps（远控会话中分辨率即时应用并回执，缩放本机生效）", ToastKind.Success, 3200);
             OnPropertyChanged(nameof(LocalPasswordIsSet));
             OnPropertyChanged(nameof(LocalPasswordStateText));
+            NotifyLanChanged();
         }
         finally
         {

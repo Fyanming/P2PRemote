@@ -33,6 +33,9 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     private IDXGIOutputDuplication? _duplication;
     private IDXGIOutput1? _output1;
     private ID3D11Texture2D? _bgraTexture;
+    private ID3D11Texture2D? _gdiUploadStaging;
+    private int _gdiUploadWidth;
+    private int _gdiUploadHeight;
     private int _adapterIndex = -1;
     private int _width;
     private int _height;
@@ -40,6 +43,9 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     private long _lastPresentTime;
     private bool _hasLastFrame;
     private int _disposed;
+
+    /// <summary>ACCESS_LOST 后成功重建 duplication 的次数（显示器关闭/分辨率切换后捕获不中断的诊断依据）。</summary>
+    public int RebuildCount { get; private set; }
 
     public DxgiDesktopCapture(DxgiCaptureOptions? options = null)
     {
@@ -87,16 +93,25 @@ public sealed class DxgiDesktopCapture : IVideoCapture
 
             if (result.Code == DxgiErrorWaitTimeout)
             {
-                if (_options.RepeatLastFrameOnTimeout && _hasLastFrame && _bgraTexture is not null)
+                if (_options.RepeatLastFrameOnTimeout)
                 {
-                    return ValueTask.FromResult<RawVideoFrame?>(new RawVideoFrame
+                    // 静态桌面/刚切换分辨率/显示器关闭后可能没有新的桌面更新：
+                    // 已有上一帧则重复上一帧；还没有任何帧时用 GDI 抓取当前桌面作为初始帧，保证远端有可用画面。
+                    if (!_hasLastFrame)
                     {
-                        Width = _width,
-                        Height = _height,
-                        Sequence = _sequence++,
-                        PtsUs = NowUs(),
-                        NativeSurface = _bgraTexture,
-                    });
+                        TryFillInitialFrameViaGdi();
+                    }
+                    if (_hasLastFrame && _bgraTexture is not null)
+                    {
+                        return ValueTask.FromResult<RawVideoFrame?>(new RawVideoFrame
+                        {
+                            Width = _width,
+                            Height = _height,
+                            Sequence = _sequence++,
+                            PtsUs = NowUs(),
+                            NativeSurface = _bgraTexture,
+                        });
+                    }
                 }
                 return ValueTask.FromResult<RawVideoFrame?>(null);
             }
@@ -174,6 +189,50 @@ public sealed class DxgiDesktopCapture : IVideoCapture
 
     private long NowUs() => (long)(_clock.ElapsedTicks * (1_000_000.0 / Stopwatch.Frequency));
 
+    private void TryFillInitialFrameViaGdi()
+    {
+        if (_bgraTexture is null || _resources is null)
+        {
+            return;
+        }
+        try
+        {
+            int rawWidth = (int)_bgraTexture.Description.Width;
+            int rawHeight = (int)_bgraTexture.Description.Height;
+            byte[]? pixels = GdiScreenSnapshot.TryCaptureBgra(rawWidth, rawHeight);
+            if (pixels is null)
+            {
+                return;
+            }
+            if (_gdiUploadStaging is null || _gdiUploadWidth != rawWidth || _gdiUploadHeight != rawHeight)
+            {
+                _gdiUploadStaging?.Dispose();
+                _gdiUploadStaging = _resources.CreateStagingTexture(rawWidth, rawHeight, Vortice.DXGI.Format.B8G8R8A8_UNorm, CpuAccessFlags.Write);
+                _gdiUploadWidth = rawWidth;
+                _gdiUploadHeight = rawHeight;
+            }
+            var mapped = _resources.Context.Map(_gdiUploadStaging, 0, MapMode.Write, Vortice.Direct3D11.MapFlags.None);
+            try
+            {
+                int rowPitch = (int)mapped.RowPitch;
+                int rowBytes = rawWidth * 4;
+                for (int y = 0; y < rawHeight; y++)
+                {
+                    System.Runtime.InteropServices.Marshal.Copy(pixels, y * rowBytes, mapped.DataPointer + (nint)(y * rowPitch), rowBytes);
+                }
+            }
+            finally
+            {
+                _resources.Context.Unmap(_gdiUploadStaging, 0);
+            }
+            _resources.Context.CopyResource(_bgraTexture, _gdiUploadStaging);
+            _hasLastFrame = true;
+        }
+        catch
+        {
+        }
+    }
+
     private void EnsureDuplication()
     {
         var outputs = DxgiOutputEnumerator.EnumerateAll();
@@ -250,9 +309,18 @@ public sealed class DxgiDesktopCapture : IVideoCapture
             _duplication = _output1.DuplicateOutput(_resources.Device);
             _width = evenWidth;
             _height = evenHeight;
-            _bgraTexture?.Dispose();
-            _bgraTexture = _resources.CreateBgraTexture(rawWidth, rawHeight);
-            _hasLastFrame = false;
+            // 显示器关闭/ACCESS_LOST 重建时，若分辨率未变则保留上一帧纹理，供重复上一帧/画面保持使用。
+            if (_bgraTexture is null ||
+                _bgraTexture.Description.Width != (uint)rawWidth ||
+                _bgraTexture.Description.Height != (uint)rawHeight)
+            {
+                _bgraTexture?.Dispose();
+                _bgraTexture = _resources.CreateBgraTexture(rawWidth, rawHeight);
+                _gdiUploadStaging?.Dispose();
+                _gdiUploadStaging = null;
+                _hasLastFrame = false;
+            }
+            RebuildCount++;
             Name = $"DXGI Desktop Duplication {chosen.AdapterName} / {chosen.DeviceName} ({desc.Left},{desc.Top} {evenWidth}x{evenHeight})";
         }
         finally
@@ -267,7 +335,7 @@ public sealed class DxgiDesktopCapture : IVideoCapture
         _duplication = null;
         _output1?.Dispose();
         _output1 = null;
-        _hasLastFrame = false;
+        // 保留 _bgraTexture/_hasLastFrame：ACCESS_LOST 重建后无需等待新桌面帧即可继续输出上一帧。
     }
 
     public ValueTask DisposeAsync()
@@ -279,6 +347,8 @@ public sealed class DxgiDesktopCapture : IVideoCapture
         ResetDuplication();
         _bgraTexture?.Dispose();
         _bgraTexture = null;
+        _gdiUploadStaging?.Dispose();
+        _gdiUploadStaging = null;
         _resources?.Dispose();
         _resources = null;
         return ValueTask.CompletedTask;
