@@ -1,5 +1,6 @@
 using P2PRemote.App.Models;
 using P2PRemote.Session.Auth;
+using P2PRemote.Session.Lan;
 
 namespace P2PRemote.App.Services;
 
@@ -22,6 +23,9 @@ public sealed class AuthService : IAsyncDisposable
 
     public AccountSession? Session => _store.Current;
 
+    /// <summary>本机 LAN Ed25519 身份（随设备码持久化到 %LocalAppData%\P2PRemote\lan_identity.json）。</summary>
+    public LanIdentity? LanIdentity { get; private set; }
+
     public async Task<RestoreResult?> TryRestoreAsync(CancellationToken ct = default)
     {
         var saved = _store.Load();
@@ -33,6 +37,7 @@ public sealed class AuthService : IAsyncDisposable
         {
             var devices = await _client.GetDevicesAsync(saved.Token, ct).ConfigureAwait(false);
             await EnsureLocalDeviceAsync(saved, devices, ct).ConfigureAwait(false);
+            EnsureLanIdentity(saved);
             _store.Save(saved, persist: saved.Remember);
             return new RestoreResult { Session = saved, Devices = devices };
         }
@@ -70,6 +75,7 @@ public sealed class AuthService : IAsyncDisposable
 
             var devices = login.Devices;
             await EnsureLocalDeviceAsync(session, devices, ct).ConfigureAwait(false);
+            EnsureLanIdentity(session);
             _store.Save(session, persist: remember);
             return (true, null);
         }
@@ -107,6 +113,7 @@ public sealed class AuthService : IAsyncDisposable
         var session = _store.Current ?? throw new InvalidOperationException("尚未登录");
         var devices = await _client.GetDevicesAsync(session.Token, ct).ConfigureAwait(false);
         await EnsureLocalDeviceAsync(session, devices, ct).ConfigureAwait(false);
+        EnsureLanIdentity(session);
         _store.Save(session, persist: session.Remember);
         return devices;
     }
@@ -128,6 +135,24 @@ public sealed class AuthService : IAsyncDisposable
     }
 
     public void Logout() => _store.Clear();
+
+    private void EnsureLanIdentity(AccountSession session)
+    {
+        if (string.IsNullOrEmpty(session.DeviceId))
+        {
+            return;
+        }
+        try
+        {
+            if (LanIdentity is null || LanIdentity.DeviceId != session.DeviceId)
+            {
+                LanIdentity = LanIdentity.LoadOrCreate(LanIdentityStore.DefaultPath(), session.DeviceId);
+            }
+        }
+        catch
+        {
+        }
+    }
 
     private async Task EnsureLocalDeviceAsync(AccountSession session, IReadOnlyList<DeviceInfo> devices, CancellationToken ct)
     {

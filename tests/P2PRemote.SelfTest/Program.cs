@@ -6,6 +6,8 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using P2PRemote.Session;
+using P2PRemote.Session.Display;
+using P2PRemote.Session.Lan;
 using P2PRemote.Session.Relay;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -28,6 +30,7 @@ internal static class Program
         Console.WriteLine();
 
         await Run("CRC32C 已知向量", TestCrc32C);
+        await Run("Ed25519 RFC 8032 签名/验签", TestEd25519);
         await Run("Packet 编解码与 CRC 校验", TestPacketCodec);
         await Run("Annex-B 转换与 SPS/PPS 补齐", TestAnnexB);
         await Run("视频帧协议序列化/反序列化", TestVideoFrameProtocol);
@@ -44,6 +47,10 @@ internal static class Program
         await Run("文件传输端到端（浏览/断点/覆盖/取消/路径安全）", FeatureTests.TestFileTransferEndToEnd);
         await Run("文件传输权限与大小/数量限额", FeatureTests.TestFileTransferLimits);
         await Run("端口映射端到端（多映射/限额/非回环授权）", FeatureTests.TestPortMappingEndToEnd);
+        await Run("LAN 发现/TOFU/密码准入/直连（单机回环 47820）", TestLanDirectEndToEnd);
+        await Run("LAN 被拒/忙/公钥不一致/策略 Off 不回退", TestLanRejections);
+        await Run("LAN 发现缓存 10 分钟", TestLanCacheTtl);
+        await Run("控制信道显示控制请求/回执/临时模式恢复", TestDisplayControlSession);
 
         Console.WriteLine();
         if (_failed == 0)
@@ -88,6 +95,35 @@ internal static class Program
         uint crc = Crc32C.Compute("123456789"u8);
         Assert(crc == 0xE3069283u, $"CRC32C 向量错误: {crc:X8}");
         Assert(Crc32C.Compute(ReadOnlySpan<byte>.Empty) == 0u, "空数据 CRC 应为 0");
+        await Task.CompletedTask;
+    }
+
+    private static async Task TestEd25519()
+    {
+        byte[] seed1 = Convert.FromHexString("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        byte[] pub1 = Ed25519.GetPublicKey(seed1);
+        Assert(Convert.ToHexString(pub1).Equals("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", StringComparison.OrdinalIgnoreCase),
+            $"Ed25519 公钥向量1不匹配: {Convert.ToHexString(pub1)}");
+        byte[] sig1 = Ed25519.Sign(seed1, ReadOnlySpan<byte>.Empty);
+        Assert(Convert.ToHexString(sig1).Equals("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", StringComparison.OrdinalIgnoreCase),
+            $"Ed25519 签名向量1不匹配: {Convert.ToHexString(sig1)}");
+        Assert(Ed25519.Verify(pub1, ReadOnlySpan<byte>.Empty, sig1), "Ed25519 验签向量1失败");
+
+        byte[] seed2 = Convert.FromHexString("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+        byte[] pub2 = Ed25519.GetPublicKey(seed2);
+        Assert(Convert.ToHexString(pub2).Equals("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", StringComparison.OrdinalIgnoreCase),
+            $"Ed25519 公钥向量2不匹配: {Convert.ToHexString(pub2)}");
+        byte[] msg = { 0x72 };
+        byte[] sig2 = Ed25519.Sign(seed2, msg);
+        Assert(Convert.ToHexString(sig2).Equals("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", StringComparison.OrdinalIgnoreCase),
+            $"Ed25519 签名向量2不匹配: {Convert.ToHexString(sig2)}");
+        Assert(Ed25519.Verify(pub2, msg, sig2), "Ed25519 验签向量2失败");
+
+        byte[] tampered = (byte[])sig2.Clone();
+        tampered[10] ^= 0x01;
+        Assert(!Ed25519.Verify(pub2, msg, tampered), "篡改签名未被拒绝");
+        Assert(!Ed25519.Verify(pub2, new byte[] { 0x73 }, sig2), "错误消息未被拒绝");
+        Assert(!Ed25519.Verify(pub1, msg, sig2), "错误公钥未被拒绝");
         await Task.CompletedTask;
     }
 
@@ -430,6 +466,596 @@ internal static class Program
             Assert(retrans > 0, "丢包场景未发生重传");
             Assert(hostTransport.InvalidPackets == 0 && ctrlTransport.InvalidPackets == 0, "传输层出现无效包");
         }
+    }
+
+    private sealed class FakeLanVerifier : ILanAdmissionVerifier
+    {
+        public bool AllowPassword { get; set; } = true;
+        public bool AllowSameAccount { get; set; } = true;
+        public int Calls;
+        public Task<LanAdmissionDecision> VerifySameAccountAsync(string controllerDeviceId, string accountToken, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref Calls);
+            return Task.FromResult(AllowSameAccount ? LanAdmissionDecision.Allow : LanAdmissionDecision.Deny("auth_failed", "账号不一致"));
+        }
+        public Task<LanAdmissionDecision> VerifyPasswordAsync(string controllerDeviceId, string password, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref Calls);
+            return Task.FromResult(AllowPassword && password == "Pass123456" ? LanAdmissionDecision.Allow : LanAdmissionDecision.Deny("auth_failed", "密码错误"));
+        }
+    }
+
+    private static ServerEndpoints UnreachableEndpoints() => new()
+    {
+        AuthHost = "127.0.0.1",
+        AuthPort = 9,
+        PunchHost = "127.0.0.1",
+        PunchPort = 9,
+        RelayHost = "127.0.0.1",
+        RelayPort = 9,
+    };
+
+    private static string TempPath(string name) => Path.Combine(Path.GetTempPath(), "p2p-selftest-" + Guid.NewGuid().ToString("N"), name);
+
+    private static async Task TestLanDirectEndToEnd()
+    {
+        const int port = 47820;
+        const string hostId = "111111111";
+        const string guestId = "222222222";
+        string hostTrustPath = TempPath("host-trust.json");
+        string guestTrustPath = TempPath("guest-trust.json");
+        var hostIdentity = LanIdentity.Create(hostId);
+        var guestIdentity = LanIdentity.Create(guestId);
+        var hostTrust = new LanTrustStore(hostTrustPath);
+        var guestTrust = new LanTrustStore(guestTrustPath);
+        var verifier = new FakeLanVerifier();
+        var cache = new LanPeerCache();
+        var hostLogs = new List<string>();
+        var guestLogs = new List<string>();
+        object logGate = new();
+        Action<string> hostLog = msg => { lock (logGate) hostLogs.Add(msg); };
+        Action<string> guestLog = msg => { lock (logGate) guestLogs.Add(msg); };
+
+        var hostLan = new LanDirectOptions
+        {
+            Enabled = true,
+            BindAddress = IPAddress.Parse("127.0.0.1"),
+            Port = port,
+            AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+            Identity = hostIdentity,
+            TrustStore = hostTrust,
+            Verifier = verifier,
+            IncludeLoopbackInterfaces = true,
+            DeviceName = "selftest-host",
+        };
+        var guestLan = new LanDirectOptions
+        {
+            Enabled = true,
+            BindAddress = IPAddress.Parse("127.0.0.2"),
+            Port = port,
+            AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+            Identity = guestIdentity,
+            TrustStore = guestTrust,
+            Cache = cache,
+            ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), port) },
+            IncludeLoopbackInterfaces = true,
+            DeviceName = "selftest-guest",
+        };
+
+        var endpoints = UnreachableEndpoints();
+        await using var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog, hostLan);
+        await using var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, guestLan);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var hostReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hostTask = Task.Run(async () =>
+        {
+            // AcceptAsync 先启动 LAN 监听，再并发 Punch 注册。
+            await Task.Delay(150, cts.Token);
+            hostReady.TrySetResult();
+            return await hostNegotiator.AcceptAsync(hostId, "secret-host", cts.Token);
+        });
+        await hostReady.Task;
+        ArqConnection? guestConn = null;
+        ArqConnection? hostConn = null;
+        try
+        {
+            guestConn = await guestNegotiator.ConnectAsync(guestId, "secret-guest", hostId, "Pass123456", cts.Token);
+            hostConn = await hostTask.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+            Assert(verifier.Calls > 0, "被控端未调用准入校验器");
+            Assert(hostLogs.Any(m => m.Contains("LAN 直连成功", StringComparison.Ordinal)), "被控端日志缺少 LAN 直连成功");
+            Assert(guestLogs.Any(m => m.Contains("LAN 直连成功", StringComparison.Ordinal)), "控制端日志缺少 LAN 直连成功");
+            Assert(!guestLogs.Any(m => m.Contains("打洞注册成功", StringComparison.Ordinal)), "LAN 成功后不应再走 WAN 打洞注册");
+            Assert(hostTrust.TryGetPinned(guestId, out _), "被控端未 TOFU 固定控制端公钥");
+            Assert(guestTrust.TryGetPinned(hostId, out _), "控制端未 TOFU 固定被控端公钥");
+
+            // 控制信道收发验证（LAN 直连 ARQ）。
+            var guestControl = guestConn.GetChannel(MuxChannelIds.Control);
+            var hostControl = hostConn.GetChannel(MuxChannelIds.Control);
+            await guestControl.SendAsync(Encoding.UTF8.GetBytes("LAN_HELLO"));
+            byte[]? received = await hostControl.ReceiveAsync(cts.Token);
+            Assert(received is not null && Encoding.UTF8.GetString(received) == "LAN_HELLO", "LAN 控制信道消息不一致");
+            await hostControl.SendAsync(Encoding.UTF8.GetBytes("LAN_ACK"));
+            byte[]? ack = await guestControl.ReceiveAsync(cts.Token);
+            Assert(ack is not null && Encoding.UTF8.GetString(ack) == "LAN_ACK", "LAN 控制信道 ACK 不一致");
+
+            // 广播+组播端点配置检查 + 缓存命中（第二次发现应 <300ms 且不发查询等待）。
+            var probeTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.2"),
+                Port = 0,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = port,
+            });
+            await using (probeTransport)
+            {
+                var eps = probeTransport.BuildDiscoveryEndPoints();
+                Assert(eps.Any(ep => ep.Address.Equals(IPAddress.Parse(LanConstants.MulticastGroup)) && ep.Port == port), "发现端点缺少组播 239.255.42.99");
+                Assert(eps.Any(ep => ep.Address.Equals(IPAddress.Broadcast) && ep.Port == port), "发现端点缺少广播 255.255.255.255");
+            }
+            Assert(cache.TryGet(hostId, out var cachedInfo), "LAN 发现结果未写入缓存");
+            Assert(cachedInfo.EndPoint.Port == port, "缓存端点端口错误");
+        }
+        finally
+        {
+            if (guestConn is not null)
+            {
+                await guestConn.DisposeAsync();
+            }
+            if (hostConn is not null)
+            {
+                await hostConn.DisposeAsync();
+            }
+            cts.Cancel();
+        }
+        try
+        {
+            await hostTask.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+        }
+    }
+
+    private static async Task TestLanRejections()
+    {
+        const int hostPort = 47830;
+        const int guestPort = 47831;
+        const string hostId = "333333333";
+        const string guestId = "444444444";
+
+        // 1) SameAccountOnly 策略拒绝密码连接：被控端返回 reject(policy)，控制端不得回退 WAN。
+        {
+            var hostIdentity = LanIdentity.Create(hostId);
+            var guestIdentity = LanIdentity.Create(guestId);
+            var hostTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.1"),
+                Port = hostPort,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = hostPort,
+            });
+            var guestTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.2"),
+                Port = guestPort,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = guestPort,
+                ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), hostPort) },
+            });
+            await using (hostTransport)
+            await using (guestTransport)
+            {
+                var verifier = new FakeLanVerifier();
+                var hostOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    AdmissionPolicy = LanAdmissionPolicy.SameAccountOnly,
+                    Identity = hostIdentity,
+                    TrustStore = new LanTrustStore(TempPath("h")),
+                    Verifier = verifier,
+                };
+                var guestOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+                    Identity = guestIdentity,
+                    TrustStore = new LanTrustStore(TempPath("g")),
+                    Cache = new LanPeerCache(),
+                    ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), hostPort) },
+                    AccountToken = null,
+                };
+                using var hostCts = new CancellationTokenSource();
+                var listener = new LanHostListener(hostTransport, hostOpts, hostIdentity);
+                Task<LanAcceptResult?> listenerTask = listener.WaitForConnectionAsync(hostCts.Token);
+                var client = new LanDiscoveryClient(guestTransport, guestOpts, guestIdentity);
+                var peer = await client.DiscoverAsync(hostId, allowCache: false, CancellationToken.None);
+                Assert(peer is not null, "未发现 LAN 目标");
+                var sw = Stopwatch.StartNew();
+                bool rejected = false;
+                string reason = string.Empty;
+                try
+                {
+                    await client.ConnectAsync(peer!, "Pass123456", new TransportOptions(), CancellationToken.None);
+                }
+                catch (LanRejectedException ex)
+                {
+                    rejected = true;
+                    reason = ex.Reason;
+                }
+                Assert(rejected && reason == "policy", $"SameAccountOnly 应拒绝密码模式（reason={reason}）");
+                Assert(sw.ElapsedMilliseconds < 1500, $"被拒后耗时过长（{sw.ElapsedMilliseconds}ms），可能发生了回退");
+                hostCts.Cancel();
+                try { await listenerTask; } catch { }
+            }
+        }
+
+        // 2) 忙：lan.reply busy=true → 控制端抛出 busy，不回退。
+        {
+            var hostIdentity = LanIdentity.Create(hostId);
+            var guestIdentity = LanIdentity.Create(guestId);
+            var hostTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.1"),
+                Port = 47832,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = 47832,
+            });
+            var guestTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.2"),
+                Port = 47833,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = 47833,
+                ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), 47832) },
+            });
+            await using (hostTransport)
+            await using (guestTransport)
+            {
+                var hostOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+                    Identity = hostIdentity,
+                    TrustStore = new LanTrustStore(TempPath("h2")),
+                    Verifier = new FakeLanVerifier(),
+                };
+                var guestOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    Identity = guestIdentity,
+                    TrustStore = new LanTrustStore(TempPath("g2")),
+                    Cache = new LanPeerCache(),
+                    ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), 47832) },
+                };
+                using var hostCts = new CancellationTokenSource();
+                var listener = new LanHostListener(hostTransport, hostOpts, hostIdentity, null, isBusy: () => true);
+                Task<LanAcceptResult?> listenerTask = listener.WaitForConnectionAsync(hostCts.Token);
+                var client = new LanDiscoveryClient(guestTransport, guestOpts, guestIdentity);
+                bool busy = false;
+                string reason = string.Empty;
+                try
+                {
+                    await client.DiscoverAsync(hostId, allowCache: false, CancellationToken.None);
+                }
+                catch (LanRejectedException ex)
+                {
+                    busy = ex.Reason == "busy";
+                    reason = ex.Reason;
+                }
+                Assert(busy, $"忙设备应返回 busy（reason={reason}）");
+                hostCts.Cancel();
+                try { await listenerTask; } catch { }
+            }
+        }
+
+        // 3) 公钥不一致（TOFU mismatch）：发现阶段即拒绝，不发送密码/不调用被控端准入。
+        {
+            var hostIdentity = LanIdentity.Create(hostId);
+            var guestIdentity = LanIdentity.Create(guestId);
+            var guestTrust = new LanTrustStore(TempPath("g3"));
+            var wrongKey = Convert.ToBase64String(Ed25519.GetPublicKey(Ed25519.GenerateSeed()));
+            guestTrust.VerifyOrPin(hostId, wrongKey); // 预固定错误公钥
+            var hostTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.1"),
+                Port = 47834,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = 47834,
+            });
+            var guestTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.2"),
+                Port = 47835,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = 47835,
+                ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), 47834) },
+            });
+            await using (hostTransport)
+            await using (guestTransport)
+            {
+                var verifier = new FakeLanVerifier();
+                var hostOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+                    Identity = hostIdentity,
+                    TrustStore = new LanTrustStore(TempPath("h3")),
+                    Verifier = verifier,
+                };
+                var guestOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    Identity = guestIdentity,
+                    TrustStore = guestTrust,
+                    Cache = new LanPeerCache(),
+                    ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), 47834) },
+                };
+                using var hostCts = new CancellationTokenSource();
+                var listener = new LanHostListener(hostTransport, hostOpts, hostIdentity);
+                Task<LanAcceptResult?> listenerTask = listener.WaitForConnectionAsync(hostCts.Token);
+                var client = new LanDiscoveryClient(guestTransport, guestOpts, guestIdentity);
+                bool mismatch = false;
+                try
+                {
+                    await client.DiscoverAsync(hostId, allowCache: false, CancellationToken.None);
+                }
+                catch (LanSecurityException ex)
+                {
+                    mismatch = ex.Reason == "trust_mismatch";
+                }
+                Assert(mismatch, "公钥不一致应抛出 trust_mismatch");
+                await Task.Delay(120);
+                Assert(verifier.Calls == 0, "公钥校验失败后仍向被控端发送了凭据");
+                hostCts.Cancel();
+                try { await listenerTask; } catch { }
+            }
+        }
+
+        // 4) Off 策略：不回复 lan.query，发现窗口 800ms 后返回 null（不回退逻辑由上层决定）。
+        {
+            var hostIdentity = LanIdentity.Create(hostId);
+            var guestIdentity = LanIdentity.Create(guestId);
+            var hostTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.1"),
+                Port = 47836,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = 47836,
+            });
+            var guestTransport = new UnifiedUdpTransport(new UnifiedUdpOptions
+            {
+                BindAddress = IPAddress.Parse("127.0.0.2"),
+                Port = 47837,
+                EnableLan = true,
+                IncludeLoopbackInterfaces = true,
+                LanPort = 47837,
+                ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), 47836) },
+            });
+            await using (hostTransport)
+            await using (guestTransport)
+            {
+                var hostOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    AdmissionPolicy = LanAdmissionPolicy.Off,
+                    Identity = hostIdentity,
+                    TrustStore = new LanTrustStore(TempPath("h4")),
+                    Verifier = new FakeLanVerifier(),
+                };
+                var guestOpts = new LanDirectOptions
+                {
+                    Enabled = true,
+                    Identity = guestIdentity,
+                    TrustStore = new LanTrustStore(TempPath("g4")),
+                    Cache = new LanPeerCache(),
+                    ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.1"), 47836) },
+                    DiscoveryWindowMs = 400,
+                };
+                using var hostCts = new CancellationTokenSource();
+                var listener = new LanHostListener(hostTransport, hostOpts, hostIdentity);
+                Task<LanAcceptResult?> listenerTask = listener.WaitForConnectionAsync(hostCts.Token);
+                var client = new LanDiscoveryClient(guestTransport, guestOpts, guestIdentity);
+                var sw = Stopwatch.StartNew();
+                var peer = await client.DiscoverAsync(hostId, allowCache: false, CancellationToken.None);
+                Assert(peer is null, "Off 策略不应回复 lan.reply");
+                Assert(sw.ElapsedMilliseconds >= 350 && sw.ElapsedMilliseconds < 1500, $"发现窗口耗时异常: {sw.ElapsedMilliseconds}ms");
+                hostCts.Cancel();
+                try { await listenerTask; } catch { }
+            }
+        }
+    }
+
+    private static async Task TestLanCacheTtl()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var cache = new LanPeerCache(TimeSpan.FromMinutes(10));
+        var info = new LanPeerInfo("123456789", new IPEndPoint(IPAddress.Parse("192.168.1.10"), 47820), "AAAA", LanAdmissionPolicy.SameAccountAndDeviceCode, false, now);
+        cache.Put(info);
+        Assert(cache.TryGet("123456789", out var hit, now + TimeSpan.FromMinutes(9)) && hit.EndPoint.Port == 47820, "9 分钟内应命中缓存");
+        Assert(!cache.TryGet("123456789", out _, now + TimeSpan.FromMinutes(11)), "超过 10 分钟缓存应失效");
+        await Task.CompletedTask;
+    }
+
+    private sealed class FakeDisplayController : IHostDisplayController
+    {
+        private readonly object _gate = new();
+        public DisplayState State { get; private set; } = new()
+        {
+            Width = 320,
+            Height = 180,
+            RefreshHz = 60,
+            ScalePercent = 100,
+            VirtualDisplaySupported = true,
+            VirtualDisplayActive = false,
+        };
+        public int RestoreCalls;
+        public int ModeCalls;
+        public int MonitorOffCalls;
+
+        public Task<DisplayState> GetStateAsync(CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                return Task.FromResult(Clone(State));
+            }
+        }
+
+        public Task<DisplayOperationResult> SetModeAsync(int width, int height, int? refreshHz, CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                if (width != 640 || height != 360)
+                {
+                    return Task.FromResult(new DisplayOperationResult(false, "不支持的模式", Clone(State)));
+                }
+                State.Width = width;
+                State.Height = height;
+                State.RefreshHz = refreshHz ?? 60;
+                State.ModeTemporary = true;
+                ModeCalls++;
+                return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
+            }
+        }
+
+        public Task<DisplayOperationResult> SetScaleAsync(int scalePercent, CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                return Task.FromResult(new DisplayOperationResult(false, "缩放由控制端本机应用", Clone(State)));
+            }
+        }
+
+        public Task<DisplayOperationResult> RestoreAsync(CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                State.Width = 320;
+                State.Height = 180;
+                State.RefreshHz = 60;
+                State.ModeTemporary = false;
+                State.MonitorOff = false;
+                RestoreCalls++;
+                return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
+            }
+        }
+
+        public Task<DisplayOperationResult> SetMonitorOffAsync(bool off, CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                State.MonitorOff = off;
+                MonitorOffCalls++;
+                return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
+            }
+        }
+
+        public Task<DisplayOperationResult> SetVirtualDisplayAsync(bool enabled, CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                if (enabled && !State.VirtualDisplaySupported)
+                {
+                    return Task.FromResult(new DisplayOperationResult(false, "未检测到虚拟显示适配器", Clone(State)));
+                }
+                State.VirtualDisplayActive = enabled;
+                return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            if (State.ModeTemporary || State.MonitorOff)
+            {
+                RestoreAsync().GetAwaiter().GetResult();
+            }
+            return ValueTask.CompletedTask;
+        }
+
+        private static DisplayState Clone(DisplayState s) => new()
+        {
+            Width = s.Width,
+            Height = s.Height,
+            RefreshHz = s.RefreshHz,
+            ScalePercent = s.ScalePercent,
+            MonitorOff = s.MonitorOff,
+            VirtualDisplayActive = s.VirtualDisplayActive,
+            VirtualDisplaySupported = s.VirtualDisplaySupported,
+            VirtualDisplayReason = s.VirtualDisplayReason,
+            VirtualDisplayName = s.VirtualDisplayName,
+            ModeTemporary = s.ModeTemporary,
+            DisplayName = s.DisplayName,
+            CaptureSource = s.CaptureSource,
+        };
+    }
+
+    private static async Task TestDisplayControlSession()
+    {
+        CreatePipelineOptions(out VideoPipelineOptions options);
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var hostConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var controllerConn = await acceptTask;
+
+        await using var source = new SyntheticVideoSource(options);
+        await using var encoder = new SyntheticVideoEncoder(options);
+        await using var decoder = new SyntheticVideoDecoder();
+        var renderer = new NullVideoRenderer();
+        var display = new FakeDisplayController();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new RemoteSessionHost(hostConn, source, encoder, null, new RemoteSessionHostOptions
+        {
+            DisplayControl = display,
+            RestoreDisplayOnExit = true,
+        });
+        var controller = new RemoteSessionController(controllerConn, decoder, renderer);
+        var controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        await Task.Delay(50);
+        var hostTask = Task.Run(() => host.RunAsync(cts.Token));
+
+        // 等待 hello 到达并携带初始显示状态。
+        var sw = Stopwatch.StartNew();
+        while (controller.HostHello is null && sw.ElapsedMilliseconds < 5000)
+        {
+            await Task.Delay(20);
+        }
+        Assert(controller.HostHello is not null, "未收到被控端 hello");
+        Assert(controller.HostHello!.Display is not null && controller.HostHello.Display.Width == 320, "hello 未携带初始显示状态");
+
+        var modeResult = await controller.SetDisplayModeAsync(640, 360, 60, cts.Token);
+        Assert(modeResult.Ok == true, $"临时分辨率应用失败: {modeResult.ErrorText}");
+        Assert(modeResult.Display is not null && modeResult.Display.Width == 640 && modeResult.Display.Height == 360, "分辨率回执状态错误");
+        Assert(display.ModeCalls == 1 && display.State.ModeTemporary, "被控端未应用临时模式");
+
+        var badMode = await controller.SetDisplayModeAsync(1234, 567, null, cts.Token);
+        Assert(badMode.Ok == false && !string.IsNullOrEmpty(badMode.ErrorText), "不支持的分辨率应返回明确失败");
+
+        var offResult = await controller.SetMonitorOffAsync(true, cts.Token);
+        Assert(offResult.Ok == true && offResult.Display!.MonitorOff, "关闭显示器回执失败");
+        var onResult = await controller.SetMonitorOffAsync(false, cts.Token);
+        Assert(onResult.Ok == true && !onResult.Display!.MonitorOff, "重新点亮显示器回执失败");
+
+        var virtualResult = await controller.SetVirtualDisplayAsync(true, cts.Token);
+        Assert(virtualResult.Ok == true && virtualResult.Display!.VirtualDisplayActive, "虚拟屏回执失败");
+
+        var scaleResult = await controller.SetDisplayScaleAsync(150, cts.Token);
+        Assert(scaleResult.Ok == false && (scaleResult.ErrorText ?? string.Empty).Contains("控制端", StringComparison.Ordinal), "缩放应明确回执由控制端本机应用");
+
+        // 会话结束：被控端应自动恢复临时显示模式。
+        cts.Cancel();
+        try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await hostTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        Assert(display.RestoreCalls >= 1, "会话结束未调用显示恢复");
+        Assert(!display.State.ModeTemporary && display.State.Width == 320 && display.State.Height == 180 && !display.State.MonitorOff,
+            $"会话结束显示状态未恢复: {display.State.Width}x{display.State.Height} temp={display.State.ModeTemporary} off={display.State.MonitorOff}");
     }
 
     private static void CreatePipelineOptions(out VideoPipelineOptions options)

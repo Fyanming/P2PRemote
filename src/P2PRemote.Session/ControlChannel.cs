@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using P2PRemote.Session.Display;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Session;
@@ -13,6 +14,8 @@ public static class ControlMessageTypes
     public const string Bye = "bye";
     public const string Error = "error";
     public const string Input = "input";
+    public const string DisplayRequest = "display.request";
+    public const string DisplayResult = "display.result";
 }
 
 public sealed class ControlMessage
@@ -49,6 +52,33 @@ public sealed class ControlMessage
 
     [JsonPropertyName("message")]
     public string? Message { get; set; }
+
+    [JsonPropertyName("requestId")]
+    public string? RequestId { get; set; }
+
+    [JsonPropertyName("action")]
+    public string? Action { get; set; }
+
+    [JsonPropertyName("refreshHz")]
+    public int? RefreshHz { get; set; }
+
+    [JsonPropertyName("scalePercent")]
+    public int? ScalePercent { get; set; }
+
+    [JsonPropertyName("enabled")]
+    public bool? Enabled { get; set; }
+
+    [JsonPropertyName("monitorOff")]
+    public bool? MonitorOff { get; set; }
+
+    [JsonPropertyName("ok")]
+    public bool? Ok { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? ErrorText { get; set; }
+
+    [JsonPropertyName("display")]
+    public DisplayState? Display { get; set; }
 }
 
 public sealed class ControlChannel

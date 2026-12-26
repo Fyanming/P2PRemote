@@ -11,7 +11,9 @@ using P2PRemote.App.Services;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
 using P2PRemote.Session.Clipboard;
+using P2PRemote.Session.Display;
 using P2PRemote.Session.FileTransfer;
+using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
@@ -109,6 +111,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private int _qualityIndex;
     private bool _showNetworkStatus = true;
     private bool _hideOrbOnFullscreen;
+    private bool _monitorOff;
+    private bool _virtualDisplayOn;
+    private bool _displayStateSynced;
 
     public RemoteViewModel(RemoteRequest request, AuthService auth, SettingsService settings, ToastService toast)
     {
@@ -606,9 +611,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 _toast.Show("4K 分辨率下最高支持 60 fps，已切换为 60 fps", ToastKind.Warning);
             }
             NotifyDisplayChanged();
-            _toast.Show($"已选择 {Resolutions[value].Name}（码流重新协商待控制信道接入 TODO，本次仅记录偏好）", ToastKind.Info, 3000);
+            _ = ApplyResolutionAsync(value);
         }
     }
+
+    public double ScaleFactor => _scaleIndex switch
+    {
+        0 => 1.0, // 适应窗口
+        1 => 1.0, // 100%
+        2 => 1.25,
+        3 => 1.5,
+        _ => 2.0,
+    };
 
     public int ScaleIndex
     {
@@ -622,7 +636,55 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             _scaleIndex = value;
             OnPropertyChanged();
             NotifyDisplayChanged();
-            _toast.Show($"画面缩放：{ScaleNames[value]}（本机显示偏好，视频表面缩放待接入 TODO）", ToastKind.Info, 2800);
+            _toast.Show($"画面缩放：{ScaleNames[value]}（已在本机即时生效）", ToastKind.Info, 2200);
+        }
+    }
+
+    private async Task ApplyResolutionAsync(int index)
+    {
+        var controller = _controller;
+        string name = Resolutions[index].Name;
+        if (controller is null || !IsConnected)
+        {
+            _toast.Show($"已选择 {name}（连接建立后应用到被控端并回执）", ToastKind.Info, 2600);
+            return;
+        }
+        try
+        {
+            ControlMessage result;
+            if (index == 0)
+            {
+                result = await controller.RestoreDisplayAsync().ConfigureAwait(true);
+            }
+            else
+            {
+                var res = Resolutions[index];
+                int hz = index == 3 ? Math.Min(Fps, 60) : Fps;
+                result = await controller.SetDisplayModeAsync(res.Width, res.Height, hz).ConfigureAwait(true);
+            }
+            OnUi(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                if (result.Ok == true && result.Display is not null)
+                {
+                    _hostWidth = result.Display.Width;
+                    _hostHeight = result.Display.Height;
+                    ResolutionChipText = $"{result.Display.Width}×{result.Display.Height}";
+                    NotifyDisplayChanged();
+                    _toast.Show($"被控端显示已应用并回执：{result.Display.Width}×{result.Display.Height}@{result.Display.RefreshHz}Hz（临时模式，断开自动恢复）", ToastKind.Success, 3200);
+                }
+                else
+                {
+                    _toast.Show($"被控端应用分辨率失败：{result.ErrorText ?? "未知错误"}", ToastKind.Warning, 3600);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            OnUi(() => _toast.Show($"分辨率请求失败：{ex.Message}", ToastKind.Warning, 3200));
         }
     }
 
@@ -701,30 +763,114 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public string ToolsSummary => "经 ARQ 加密信道";
     public string MoreSummary => "界面与状态";
 
-    // 未接入后端的开关：点击后提示 TODO 并回弹，不伪造开启状态。
+    // 虚拟屏 / 关闭被控显示器：经控制信道请求被控端并按真实回执更新，不伪造状态。
     public bool VirtualDisplayOn
     {
-        get => false;
+        get => _virtualDisplayOn;
         set
         {
-            if (value)
+            if (_virtualDisplayOn == value)
             {
-                _toast.Show("虚拟屏：需要被控端虚拟显示驱动（IDD），后端尚未接入（TODO）", ToastKind.Info, 3000);
+                return;
             }
-            OnPropertyChanged();
+            _ = SetVirtualDisplayAsync(value);
         }
     }
 
     public bool MonitorOffOn
     {
-        get => false;
+        get => _monitorOff;
         set
         {
-            if (value)
+            if (_monitorOff == value)
             {
-                _toast.Show("关闭被控显示器：需被控端保持采集链路，后端尚未接入（TODO）", ToastKind.Info, 3000);
+                return;
             }
-            OnPropertyChanged();
+            _ = SetMonitorOffAsync(value);
+        }
+    }
+
+    private async Task SetMonitorOffAsync(bool value)
+    {
+        var controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            OnUi(() =>
+            {
+                OnPropertyChanged(nameof(MonitorOffOn));
+                _toast.Show("连接建立后可关闭/点亮被控端显示器", ToastKind.Info, 2400);
+            });
+            return;
+        }
+        try
+        {
+            var result = await controller.SetMonitorOffAsync(value).ConfigureAwait(true);
+            OnUi(() =>
+            {
+                bool ok = result.Ok == true;
+                _monitorOff = ok ? (value || result.Display?.MonitorOff == true) : _monitorOff;
+                if (ok && result.Display is not null)
+                {
+                    _monitorOff = result.Display.MonitorOff;
+                }
+                OnPropertyChanged(nameof(MonitorOffOn));
+                if (ok)
+                {
+                    _toast.Show(_monitorOff ? "已关闭被控端显示器（远控画面保持）" : "已重新点亮被控端显示器", ToastKind.Success, 2600);
+                }
+                else
+                {
+                    _toast.Show($"被控端显示器控制失败：{result.ErrorText ?? "未知错误"}", ToastKind.Warning, 3600);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            OnUi(() =>
+            {
+                OnPropertyChanged(nameof(MonitorOffOn));
+                _toast.Show($"显示器控制请求失败：{ex.Message}", ToastKind.Warning, 3200);
+            });
+        }
+    }
+
+    private async Task SetVirtualDisplayAsync(bool value)
+    {
+        var controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            OnUi(() =>
+            {
+                OnPropertyChanged(nameof(VirtualDisplayOn));
+                _toast.Show("连接建立后可请求被控端虚拟屏", ToastKind.Info, 2400);
+            });
+            return;
+        }
+        try
+        {
+            var result = await controller.SetVirtualDisplayAsync(value).ConfigureAwait(true);
+            OnUi(() =>
+            {
+                bool ok = result.Ok == true;
+                _virtualDisplayOn = ok && result.Display is not null ? result.Display.VirtualDisplayActive : _virtualDisplayOn;
+                OnPropertyChanged(nameof(VirtualDisplayOn));
+                if (ok)
+                {
+                    _toast.Show(_virtualDisplayOn ? "虚拟屏已就绪（使用被控端活动虚拟显示输出）" : "虚拟屏已关闭", ToastKind.Success, 2600);
+                }
+                else
+                {
+                    _toast.Show($"虚拟屏不可用：{result.ErrorText ?? "被控端未安装可用的 IddCx/虚拟显示输出"}", ToastKind.Warning, 4200);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            OnUi(() =>
+            {
+                OnPropertyChanged(nameof(VirtualDisplayOn));
+                _toast.Show($"虚拟屏请求失败：{ex.Message}", ToastKind.Warning, 3200);
+            });
         }
     }
 
@@ -919,7 +1065,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
         try
         {
-            var negotiator = new ConnectionNegotiator(log: HandleLog);
+            LanDirectOptions? lanOptions = BuildLanOptions(session);
+            var negotiator = new ConnectionNegotiator(log: HandleLog, lan: lanOptions);
             var conn = await negotiator.ConnectAsync(
                 session.DeviceId,
                 session.DeviceSecret,
@@ -987,6 +1134,42 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private LanDirectOptions? BuildLanOptions(AccountSession session)
+    {
+        var settings = _settings.Current;
+        LanNetworkProfileKind profile = LanNetworkProfile.Detect();
+        bool autoDefault = LanNetworkProfile.IsLanEnabledByDefault(profile);
+        bool enabled = settings.LanMode switch
+        {
+            "on" => true,
+            "off" => false,
+            _ => autoDefault,
+        };
+        if (!enabled)
+        {
+            HandleLog($"[ui] LAN 直连已关闭（网络位置={profile}，模式={settings.LanMode}）");
+            return null;
+        }
+        LanIdentity? identity = _auth.LanIdentity;
+        if (identity is null || identity.DeviceId != session.DeviceId)
+        {
+            HandleLog("[ui] 本机 LAN Ed25519 身份不可用，本次仅使用 WAN 路径");
+            return null;
+        }
+        HandleLog($"[ui] LAN 直连已启用（网络位置={profile}，UDP {LanConstants.DefaultPort}，准入={settings.LanAdmissionPolicy}）");
+        return new LanDirectOptions
+        {
+            Enabled = true,
+            Port = LanConstants.DefaultPort,
+            AdmissionPolicy = LanAdmissionPolicyNames.Parse(settings.LanAdmissionPolicy),
+            Identity = identity,
+            TrustStore = LanTrustStore.Shared,
+            Cache = LanPeerCache.Shared,
+            AccountToken = session.Token,
+            DeviceName = Environment.MachineName,
+        };
+    }
+
     private async Task RetryAsync()
     {
         if (IsConnecting)
@@ -1019,6 +1202,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         HostEncoderText = string.Empty;
         _hostWidth = 0;
         _hostHeight = 0;
+        _monitorOff = false;
+        _virtualDisplayOn = false;
+        _displayStateSynced = false;
+        OnPropertyChanged(nameof(MonitorOffOn));
+        OnPropertyChanged(nameof(VirtualDisplayOn));
         IsPlaceholderOpen = false;
         IsControlCenterOpen = false;
         ActiveSubmenu = string.Empty;
@@ -1071,6 +1259,21 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                         "请检查网络是否能访问认证服务后重试。"),
                 };
                 break;
+            case LanSecurityException lanSecEx:
+                title = "局域网设备校验失败";
+                message = lanSecEx.Message;
+                hint = "目标设备 Ed25519 公钥与本机固定值不一致（可能被冒充或设备已重装）；不会回退 WAN/中继，请确认目标设备后清理本机 LAN 信任再重试。";
+                break;
+            case LanRejectedException lanRejEx:
+                title = lanRejEx.Reason == "busy" ? "被控端正忙" : "局域网连接被拒绝";
+                message = lanRejEx.Message;
+                hint = "按策略，LAN 被拒/忙不会回退 WAN/中继；请稍后重试或检查双方 LAN 准入策略与凭据。";
+                break;
+            case LanConnectException lanEx:
+                title = "局域网连接失败";
+                message = lanEx.Message;
+                hint = "请检查局域网发现端口 UDP 47820 与防火墙（仅专用网络放行）。";
+                break;
             case PunchException punchEx:
                 title = "无法建立连接";
                 message = punchEx.Message;
@@ -1110,6 +1313,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsConnected = false;
         HasVideoFrame = false;
         ShowVideoSurface = false;
+        _monitorOff = false;
+        _virtualDisplayOn = false;
+        OnPropertyChanged(nameof(MonitorOffOn));
+        OnPropertyChanged(nameof(VirtualDisplayOn));
         SetFailed(title, message, hint);
     }
 
@@ -1222,6 +1429,14 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                         HostEncoderText = $"{hello.Encoder}{(hello.Hardware == true ? " · 硬件" : " · 软件")}";
                     }
                 }
+                if (!_displayStateSynced && controller?.HostDisplayState is { } hostDisplay)
+                {
+                    _displayStateSynced = true;
+                    _monitorOff = hostDisplay.MonitorOff;
+                    _virtualDisplayOn = hostDisplay.VirtualDisplayActive;
+                    OnPropertyChanged(nameof(MonitorOffOn));
+                    OnPropertyChanged(nameof(VirtualDisplayOn));
+                }
             });
         }
     }
@@ -1240,7 +1455,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
                 Logs.RemoveAt(0);
             }
-            if (message.Contains("打洞成功", StringComparison.Ordinal) || message.Contains("建立直连 ARQ", StringComparison.Ordinal))
+            if (message.Contains("LAN 直连成功", StringComparison.Ordinal))
+            {
+                ConnectionTypeText = "局域网直连";
+            }
+            else if (message.Contains("打洞成功", StringComparison.Ordinal) || message.Contains("建立直连 ARQ", StringComparison.Ordinal))
             {
                 ConnectionTypeText = "P2P 直连";
             }
@@ -1381,6 +1600,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(ShowFpsWarning));
         OnPropertyChanged(nameof(ResolutionHeaderText));
         OnPropertyChanged(nameof(DisplaySummary));
+        OnPropertyChanged(nameof(ScaleFactor));
         OnPropertyChanged(nameof(ScaleHeaderText));
         OnPropertyChanged(nameof(FpsHeaderText));
         OnPropertyChanged(nameof(QualityHeaderText));

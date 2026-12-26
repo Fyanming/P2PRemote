@@ -502,10 +502,19 @@ dotnet run --project tests\P2PRemote.SelfTest -c Release
 
 ---
 
+### 4.9 局域网直连与显示控制（2026-12-26）
+
+详细记录与文件清单见 [WORK_SUMMARY_LAN_DISPLAY.md](WORK_SUMMARY_LAN_DISPLAY.md)。
+
+- **LAN Direct**：`UnifiedUdpTransport` 单 UDP socket 统一 Punch 注册/心跳/探测、LAN 发现（UDP 47820 广播 + 组播 239.255.42.99 TTL=1）、直连 ARQ 与中继数据；`lan.query/lan.reply/lan.connect/lan.accept/lan.reject`，发现窗口 800ms、建链 1200ms、缓存 10 分钟；选路 **LAN Direct > WAN Direct > Relay**，被拒/忙/公钥不一致不回退。Ed25519 公钥 TOFU/服务端值校验后再发 token/密码；准入 Off / SameAccountOnly / SameAccountAndDeviceCode；专用网络默认开、公用网络默认关；`scripts/windows/install-lan-firewall.ps1` 仅专用网络放行 UDP 47820。
+- **显示控制**：控制信道 `display.request/display.result` 回执；被控端临时分辨率（`CDS_FULLSCREEN`，不写注册表，会话结束自动恢复）、`SC_MONITORPOWER` 关闭/点亮显示器（会话结束自动点亮）、虚拟显示适配器/活动输出检测（服务器活动输出为 GameViewer 虚拟显示；新建/激活 IddCx 虚拟屏为明确阻塞点，未伪称完成）、GDI 桌面抓屏回退；缩放按设计基线在控制端本机即时生效。
+- **验证**：Linux SelfTest 15 项全过、ProtocolIT cross-account 27 项全过、单 socket 中继回退双进程 PASS、双进程 LAN（密码 / 同账号 token）`path=lan` PASS；Windows 服务器（8.163.29.60:22266）完整解决方案 0 警告 0 错误、SelfTest 15/15、`display-test`（DXGI 与 GDI）PASS（2560x1600@144 ↔ 1920x1080@60 临时切换/恢复，关闭显示器后捕获重建并继续出帧）、App `--smoke-test` PASS。双机 LAN 因两台机器均为 Public 网络配置且禁止改防火墙，未实测；详见总结。
+
 ## 5. 已知限制 / 后续阶段
 
 - **已实现（本轮）**：剪贴板同步（信道 3）、文件传输（信道 5）、端口映射（信道 7）核心协议与 Host/Controller 两端模块、SelfTest 覆盖；WPF 远控工具栏（工具→文件传输、端口映射；安全→剪贴板同步）与设置页（文件传输/剪贴板策略与敏感内容/端口映射非回环与白名单）已接线。WPF 端目前仍是控制端（未内置被控端 Agent 宿主进程），被控端需由后续 Host Agent 实例化 `ClipboardSession` / `FileTransferHost` / `PortMappingHost` 并接入策略与根目录配置。
-- **未包含**：输入注入（Win32 SendInput）、远程命令行（信道 4 仍为占位 TODO）、音频（信道 6 保留）、虚拟屏、关闭被控显示器但远控画面不变、分辨率/缩放设置、4K60 专项性能调优与实测。`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
+- **已实现（LAN 与显示控制）**：LAN 直连（单 socket UDP 47820、Ed25519/TOFU、准入策略、选路 LAN Direct > WAN Direct > Relay、被拒/忙不回退）与显示控制（控制信道回执、临时分辨率应用/恢复、关闭显示器画面保持、虚拟屏检测/阻塞点、GDI 抓屏回退、缩放本机生效）已实现并验证（见 4.9）。
+- **未包含**：输入注入（Win32 SendInput）、远程命令行（信道 4 仍为占位 TODO）、音频（信道 6 保留）、4K60 专项性能调优与实测；`MuxChannelIds` 与 `InputEvent` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
 - **剪贴板限制**：WPF 端采用 600ms 轮询（文本/PNG），非事件驱动；敏感内容识别为启发式（口令赋值/私钥/JWT/银行卡 + Windows 敏感标记），不能覆盖所有业务敏感格式；PNG 经 WPF 解码→再编码可能改变字节，本地图片回环靠一次性忽略标记避免回声，跨端图片内容语义以像素为准。剪贴板内容不落盘、不记日志；主机 `Ask` 弹窗未配置回调时拒绝。
 - **文件传输限制**：`.p2premote-part` 临时文件在显式取消时删除，连接异常断开时保留供断点续传；断点仅按长度续传，若源文件变化则由最终 SHA-256 校验拒绝并清理 part；默认单文件 4 GiB、并发 4、目录项 10000；目录上传/下载为客户端递归逐文件实现（无单独打包协议）；WPF 仅提供基础浏览/下载/上传/取消/覆盖确认面板，暂无拖拽与多选队列并发控制。
 - **端口映射限制**：默认仅回环；非回环需客户端白名单+显式授权且被控端允许并在目标白名单内；WPF 面板本地监听固定为 127.0.0.1（非回环监听仅核心 API 支持，设置页白名单用于目标/未来监听配置）；活跃流为每流 256KiB 窗口，目标写入阻塞会经窗口反压到对端 TCP；当前无 UDP 映射。

@@ -23,8 +23,47 @@ public sealed record DxgiOutputInfo(
 /// 枚举所有 DXGI 适配器及其输出。虚拟显示器/多显卡环境下主显示可能不在默认适配器上，
 /// Desktop Duplication 必须使用拥有目标输出的适配器创建设备。
 /// </summary>
+public sealed record DxgiAdapterInfo(int AdapterIndex, string Name);
+
 public static class DxgiOutputEnumerator
 {
+    public static List<DxgiAdapterInfo> EnumerateAdapters()
+    {
+        var list = new List<DxgiAdapterInfo>();
+        using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+        for (uint adapterIndex = 0; adapterIndex < 16; adapterIndex++)
+        {
+            IDXGIAdapter? adapter = null;
+            try
+            {
+                var result = factory.EnumAdapters(adapterIndex, out adapter);
+                if (result.Failure || adapter is null)
+                {
+                    break;
+                }
+                string name;
+                try
+                {
+                    name = adapter.Description.Description;
+                }
+                catch
+                {
+                    name = $"Adapter{adapterIndex}";
+                }
+                list.Add(new DxgiAdapterInfo((int)adapterIndex, name));
+            }
+            catch
+            {
+                break;
+            }
+            finally
+            {
+                adapter?.Dispose();
+            }
+        }
+        return list;
+    }
+
     public static List<DxgiOutputInfo> EnumerateAll()
     {
         var list = new List<DxgiOutputInfo>();

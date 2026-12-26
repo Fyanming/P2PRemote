@@ -44,6 +44,15 @@ public partial class RemoteWindow : Window
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out PointStruct point);
 
+    [DllImport("user32.dll")]
+    private static extern int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool redraw);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
+
     private readonly DispatcherTimer _cursorTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private RemoteViewModel? _vm;
     private IntPtr _videoHwnd;
@@ -155,6 +164,10 @@ public partial class RemoteWindow : Window
             TopRow.Height = new GridLength(_vm.IsChromeVisible ? 48 : 0);
             UpdateVideoBounds();
         }
+        else if (e.PropertyName == nameof(RemoteViewModel.ScaleFactor))
+        {
+            UpdateVideoBounds();
+        }
     }
 
     private void UpdateLayoutDepended()
@@ -204,9 +217,30 @@ public partial class RemoteWindow : Window
             Point windowTopLeft = this.PointToScreen(new Point(0, 0));
             int x = (int)Math.Round(areaTopLeft.X - windowTopLeft.X);
             int y = (int)Math.Round(areaTopLeft.Y - windowTopLeft.Y);
-            int w = (int)Math.Round(widthDip * dpi.DpiScaleX);
-            int h = (int)Math.Round(heightDip * dpi.DpiScaleY);
-            SetWindowPos(_videoHwnd, IntPtr.Zero, x, y, Math.Max(1, w), Math.Max(1, h), SwpNoZOrder | SwpNoActivate);
+            int areaW = Math.Max(1, (int)Math.Round(widthDip * dpi.DpiScaleX));
+            int areaH = Math.Max(1, (int)Math.Round(heightDip * dpi.DpiScaleY));
+            double factor = _vm?.ScaleFactor ?? 1.0;
+            int w = Math.Max(1, (int)Math.Round(areaW * factor));
+            int h = Math.Max(1, (int)Math.Round(areaH * factor));
+            int vx = x + (areaW - w) / 2;
+            int vy = y + (areaH - h) / 2;
+            SetWindowPos(_videoHwnd, IntPtr.Zero, vx, vy, w, h, SwpNoZOrder | SwpNoActivate);
+            // 本机缩放 >100% 时把原生视频子窗口裁剪在视频区域内，避免遮挡工具栏。
+            if (w != areaW || h != areaH)
+            {
+                IntPtr region = CreateRectRgn(x - vx, y - vy, x + areaW - vx, y + areaH - vy);
+                if (region != IntPtr.Zero)
+                {
+                    if (SetWindowRgn(_videoHwnd, region, true) == 0)
+                    {
+                        DeleteObject(region);
+                    }
+                }
+            }
+            else
+            {
+                SetWindowRgn(_videoHwnd, IntPtr.Zero, true);
+            }
         }
         catch
         {
