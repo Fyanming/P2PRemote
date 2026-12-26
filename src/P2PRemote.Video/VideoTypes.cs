@@ -87,4 +87,6 @@ public sealed class VideoPipelineOptions
     public bool PreferHardwareEncode { get; init; } = true;
     /// <summary>解码优先尝试硬件 MFT（需 D3D11 设备管理器）；失败自动回退软件 MFT。</summary>
     public bool PreferHardwareDecode { get; init; } = true;
+    /// <summary>硬件编码时优先使用 DXGI 表面输入（零拷贝）；关闭后改用系统内存 NV12 输入。</summary>
+    public bool PreferDxgiEncodeInput { get; init; } = true;
 }

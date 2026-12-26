@@ -86,6 +86,9 @@ internal static class Program
                     --fps 60              采集/编码帧率（默认 60）
                     --output -1           DXGI 输出序号（默认 -1 自动选主显示器；多显示器可指定全局序号）
                     --software-only       强制软件编解码（验证软编/软解路径）
+                    --software-encode     仅强制软件编码（解码仍优先硬件）
+                    --software-decode     仅强制软件解码（编码仍优先硬件）
+                    --no-dxgi-input       硬件编码不使用 DXGI 表面输入（改用系统内存 NV12 输入）
             """);
     }
 
@@ -231,6 +234,9 @@ internal static class Program
         bool noWindow = HasFlag(args, "--no-window");
         bool repeatLast = !HasFlag(args, "--no-repeat-last");
         bool softwareOnly = HasFlag(args, "--software-only");
+        bool softwareEncode = softwareOnly || HasFlag(args, "--software-encode");
+        bool softwareDecode = softwareOnly || HasFlag(args, "--software-decode");
+        bool noDxgiInput = HasFlag(args, "--no-dxgi-input");
         int bitrate = GetInt(args, "--bitrate", 20_000_000);
         int fps = GetInt(args, "--fps", 60);
         int outputIndex = GetInt(args, "--output", -1);
@@ -255,8 +261,9 @@ internal static class Program
             FrameRate = fps,
             BitRate = bitrate,
             KeyFrameInterval = Math.Max(1, fps * 2),
-            PreferHardwareEncode = !softwareOnly,
-            PreferHardwareDecode = !softwareOnly,
+            PreferHardwareEncode = !softwareEncode,
+            PreferHardwareDecode = !softwareDecode,
+            PreferDxgiEncodeInput = !noDxgiInput,
         };
 
         await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
@@ -289,7 +296,7 @@ internal static class Program
             renderer = new D3D11VideoRenderer(window.Handle, capture.Format.Width, capture.Format.Height);
         }
 
-        await using var decoder = new MftH264Decoder(options.PreferHardwareDecode, log);
+        await using var decoder = new MftH264Decoder(options.PreferHardwareDecode, log, capture.VideoResources);
         var videoChannel = new VideoFrameChannel(controllerConn);
         var control = new ControlChannel(controllerConn);
         var sw = Stopwatch.StartNew();

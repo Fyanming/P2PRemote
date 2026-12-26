@@ -26,6 +26,8 @@ public static class MftProbe
         PrintMfts(TransformCategoryGuids.VideoDecoder, null, null, MftEnumerator.EnumFlagHardware | MftEnumerator.EnumFlagSortAndFilter);
         Console.WriteLine("== 软件 H.264 解码器 MFT（H264→NV12, 默认枚举不含硬件） ==");
         PrintMfts(TransformCategoryGuids.VideoDecoder, VideoFormatGuids.H264, VideoFormatGuids.NV12);
+        Console.WriteLine("== 全部 H.264 解码器 MFT（H264→NV12, flags=0x3F，含 D3D11Aware 属性） ==");
+        PrintDecoderCapabilities(MftEnumerator.EnumFlagSyncMft | MftEnumerator.EnumFlagAsyncMft | MftEnumerator.EnumFlagHardware | MftEnumerator.EnumFlagSortAndFilter);
 
         Console.WriteLine("== DXGI 适配器与输出（Desktop Duplication 目标） ==");
         try
@@ -57,6 +59,43 @@ public static class MftProbe
         catch (Exception ex)
         {
             Console.WriteLine($"D3D11 设备创建失败: {ex.Message}");
+        }
+    }
+
+    private static void PrintDecoderCapabilities(uint flags)
+    {
+        var all = MftEnumerator.Enumerate(TransformCategoryGuids.VideoDecoder, flags, VideoFormatGuids.H264, VideoFormatGuids.NV12);
+        int index = 0;
+        foreach (var activate in all)
+        {
+            try
+            {
+                string name = MftEnumerator.GetFriendlyName(activate);
+                bool hw = MftEnumerator.IsHardware(activate);
+                bool async = MftEnumerator.IsAsync(activate);
+                string attrs = "";
+                try
+                {
+                    using var transform = activate.ActivateObject<IMFTransform>();
+                    var a = transform.Attributes;
+                    string aware = a.GetUInt32(TransformAttributeKeys.D3D11Aware, out uint d3d11) .Success ? d3d11.ToString() : "?";
+                    string d3d = a.GetUInt32(TransformAttributeKeys.D3DAware, out uint d3d9).Success ? d3d9.ToString() : "?";
+                    attrs = $", D3D11Aware={aware}, D3DAware={d3d}";
+                }
+                catch (Exception ex)
+                {
+                    attrs = $", 属性读取失败: {ex.Message}";
+                }
+                Console.WriteLine($"  [{index++}] {(hw ? "HW" : "SW")} {(async ? "Async" : "Sync ")} {name}{attrs}");
+            }
+            finally
+            {
+                activate.Dispose();
+            }
+        }
+        if (index == 0)
+        {
+            Console.WriteLine("  （无）");
         }
     }
 

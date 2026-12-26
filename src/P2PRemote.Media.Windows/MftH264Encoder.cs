@@ -32,7 +32,7 @@ public sealed class MftH264Encoder : IVideoEncoder
         {
             try
             {
-                _core = new MftEncoderCore(options, hardware: true, log, sharedResources, preferDxgiInput: true);
+                _core = new MftEncoderCore(options, hardware: true, log, sharedResources, preferDxgiInput: options.PreferDxgiEncodeInput);
             }
             catch (Exception ex)
             {
@@ -68,7 +68,7 @@ public sealed class MftH264Encoder : IVideoEncoder
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                if (_core!.IsHardware && _options.PreferHardwareEncode && _hardwareMode == 0)
+                if (_core!.IsHardware && _options.PreferHardwareEncode && _options.PreferDxgiEncodeInput && _hardwareMode == 0)
                 {
                     _hardwareMode = 1;
                     _log?.Invoke($"[encoder] 硬件编码（DXGI 表面输入）失败: {ex.Message}，改用系统内存输入重试硬件编码");
@@ -439,7 +439,8 @@ internal sealed class MftEncoderCore : IDisposable
 
     private static void ApplyVideoParams(IMFMediaType type, int width, int height, int fps)
     {
-        type.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)(uint)height << 32) | (uint)width);
+        // MF_MT_FRAME_SIZE：高 32 位为宽度，低 32 位为高度（此前顺序写反会导致编解码尺寸转置）。
+        type.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)(uint)width << 32) | (uint)height);
         type.Set(MediaTypeAttributeKeys.FrameRate, ((ulong)(uint)Math.Max(1, fps) << 32) | 1UL);
         type.Set(MediaTypeAttributeKeys.PixelAspectRatio, ((ulong)1 << 32) | 1UL);
         type.Set(MediaTypeAttributeKeys.InterlaceMode, MftConstants.MediaTypeVideoInterlaceProgressive);
