@@ -71,6 +71,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private readonly TransportOptions _directTransportOptions;
     private readonly Action<string>? _log;
     private readonly LanDirectOptions? _lan;
+    private readonly Action<ConnectionProgress>? _onProgress;
+    private long _progressSequence;
     private bool _hostBusy;
 
     /// <summary>最近一次连接/接受时服务端下发的同账号标记（同账号免密=true，跨账号授权=false），未知为 null。</summary>
@@ -78,6 +80,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
 
     /// <summary>最近一次成功建立连接的实际路径：lan / direct / relay。</summary>
     public string? LastPath { get; private set; }
+
+    /// <summary>最近一次成功建立连接的类型化路径（供 UI 与等待状态机使用，未知为 Unknown）。</summary>
+    public ConnectionPath LastPathKind { get; private set; } = ConnectionPath.Unknown;
 
     /// <summary>最近一次连接的认证方式：LAN 为 token/password；WAN 为 same_owner/ticket。</summary>
     public string? LastAuthMode { get; private set; }
@@ -92,13 +97,34 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         ServerEndpoints? endpoints = null,
         TransportOptions? transportOptions = null,
         Action<string>? log = null,
-        LanDirectOptions? lan = null)
+        LanDirectOptions? lan = null,
+        Action<ConnectionProgress>? onProgress = null)
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
         _transportOptions = transportOptions ?? new TransportOptions();
         _directTransportOptions = WithConnectTimeout(_transportOptions, DirectHandshakeTimeoutMs);
         _log = log;
         _lan = lan;
+        _onProgress = onProgress;
+    }
+
+    /// <summary>发出类型化进度（协商线程同步回调）；回调必须快速返回，异常仅记日志且不影响建连。</summary>
+    private void ReportProgress(ConnectionStage stage, ConnectionPath candidatePath, string detail)
+    {
+        Action<ConnectionProgress>? callback = _onProgress;
+        if (callback is null)
+        {
+            return;
+        }
+        long sequence = Interlocked.Increment(ref _progressSequence);
+        try
+        {
+            callback(new ConnectionProgress(sequence, stage, candidatePath, ConfirmedPath: null, detail));
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[negotiate] 连接进度回调异常已忽略: {ex.Message}");
+        }
     }
 
     /// <summary>主动发起到目标设备（9 位设备码）的连接，免密路径（同账号或服务端不要求票据的场景）。</summary>
@@ -118,6 +144,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         CancellationToken ct = default)
     {
         LastPath = null;
+        LastPathKind = ConnectionPath.Unknown;
         LastAuthMode = null;
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
@@ -128,20 +155,24 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         {
             transport.RegisterRelayEndPoint(_endpoints.RelayEndPoint);
             _log?.Invoke($"[negotiate] 统一 UDP socket 已绑定 {transport.LocalEndPoint}（LAN={(lanActive ? "on" : "off")}）");
+            ReportProgress(ConnectionStage.Preparing, ConnectionPath.Unknown, "正在准备连接…");
 
             if (lanActive && _lan?.Identity is { } identity && identity.DeviceId == deviceId)
             {
                 var lanClient = new LanDiscoveryClient(transport, _lan, identity, _log);
                 try
                 {
+                    ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在发现局域网设备…");
                     LanPeerInfo? peer = await lanClient.DiscoverAsync(targetDeviceId, allowCache: true, ct).ConfigureAwait(false);
                     if (peer is not null)
                     {
                         _log?.Invoke($"[negotiate] LAN 发现目标 {targetDeviceId} @ {peer.EndPoint}，尝试 LAN 直连");
+                        ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在建立局域网直连…");
                         ArqConnection? lanConnection = await lanClient.ConnectAsync(peer, connectionPassword, _transportOptions, ct).ConfigureAwait(false);
                         if (lanConnection is not null)
                         {
                             LastPath = "lan";
+                            LastPathKind = ConnectionPath.LanDirect;
                             LastAuthMode = string.IsNullOrEmpty(connectionPassword) ? LanConstants.AuthToken : LanConstants.AuthPassword;
                             LastSameOwner = string.IsNullOrEmpty(connectionPassword);
                             LastPeerEndPoint = peer.EndPoint;
@@ -149,10 +180,12 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                             return lanConnection;
                         }
                         _log?.Invoke("[negotiate] LAN 直连建链超时/失败，回退 WAN 打洞");
+                        ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网直连失败，切换 WAN 打洞…");
                     }
                     else
                     {
                         _log?.Invoke("[negotiate] LAN 未发现目标（800ms 窗口），回退 WAN 打洞");
+                        ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网未发现目标，切换 WAN 打洞…");
                     }
                 }
                 catch (LanConnectException)
@@ -166,6 +199,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             await using var punch = new PunchClient(punchLink, _endpoints, deviceId, deviceSecret);
             try
             {
+                ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在向打洞服务器登记…");
                 var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
                 _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
                 var offer = await RequestPunchWithAuthorizationAsync(deviceId, targetDeviceId, connectionPassword, punch, ct).ConfigureAwait(false);
@@ -197,6 +231,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         {
             try
             {
+                ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在请求打洞信息…");
                 return await punch.RequestPunchAsync(targetDeviceId, PunchRequestTimeout, ct).ConfigureAwait(false);
             }
             catch (PunchException ex) when (ex.ServerError.Contains(CrossAccountTicketRequiredError, StringComparison.Ordinal))
@@ -210,6 +245,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
+            ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在获取连接授权…");
             AuthorizeResult auth = await AuthorizeAsync(deviceId, targetDeviceId, connectionPassword!, ct).ConfigureAwait(false);
             if (!auth.Ok)
             {
@@ -218,6 +254,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             _log?.Invoke($"[negotiate] 已获取连接授权票据 target={targetDeviceId} expires_in={auth.ExpiresInSeconds}s");
             try
             {
+                ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在请求打洞信息…");
                 return await punch.RequestPunchAsync(targetDeviceId, PunchRequestTimeout, auth.Ticket, ct).ConfigureAwait(false);
             }
             catch (PunchException ex) when (IsTicketRejected(ex) && attempt == 0)
@@ -325,6 +362,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     {
         _hostBusy = false;
         LastPath = null;
+        LastPathKind = ConnectionPath.Unknown;
         LastAuthMode = null;
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
@@ -464,6 +502,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         {
             ArqConnection lanConn = await AcceptLanArqAsync(transport, las, ct).ConfigureAwait(false);
             LastPath = "lan";
+            LastPathKind = ConnectionPath.LanDirect;
             LastAuthMode = las.AuthMode;
             LastControllerDeviceId = las.ControllerDeviceId;
             LastPeerEndPoint = las.PeerEndPoint;
@@ -526,11 +565,13 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         if (offer.Direct && offer.PeerEndPoint is not null)
         {
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");
+            ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在打洞探测…");
             bool punched = await punch.ProbeAsync(offer.PeerEndPoint, SessionTag(offer.Session), TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
             await punch.DetachLinkAsync().ConfigureAwait(false);
             if (punched)
             {
                 _log?.Invoke("[negotiate] 打洞探测成功，尝试建立直连 ARQ");
+                ReportProgress(ConnectionStage.Direct, ConnectionPath.WanDirect, "正在建立直连…");
                 var directLink = transport.CreateDirectLink(offer.PeerEndPoint);
                 directLink.RemoteEndPoint = offer.PeerEndPoint;
                 try
@@ -549,31 +590,37 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                     directLink.TakeTransportOwnership();
                     markHandedOff();
                     LastPath = "direct";
+                    LastPathKind = ConnectionPath.WanDirect;
                     _log?.Invoke("[negotiate] 打洞成功，建立直连 ARQ");
                     return direct;
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     _log?.Invoke("[negotiate] 直连 ARQ 握手超时，回退中继");
+                    ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
                 catch (TimeoutException ex)
                 {
                     _log?.Invoke($"[negotiate] 直连 ARQ 握手失败（{ex.Message}），回退中继");
+                    ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
                 catch (TransportException ex)
                 {
                     _log?.Invoke($"[negotiate] 直连 ARQ 握手失败（{ex.Message}），回退中继");
+                    ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
             }
             else
             {
                 _log?.Invoke("[negotiate] 打洞失败，回退中继");
+                ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
             }
         }
         else
         {
             await punch.DetachLinkAsync().ConfigureAwait(false);
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，使用中继 {offer.RelayEndPoint}");
+            ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
         }
 
         // 中继回退复用同一 UDP socket（单 socket 统一承载）：路由按来源端点把中继服务端数据送入中继通道，
@@ -583,6 +630,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         var relay = new RelayDatagramLink(relayInner, offer.RelayEndPoint, offer.Session, deviceId, ownsInner: true);
         try
         {
+            ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
             await relay.WaitReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
             _log?.Invoke($"[negotiate] 中继会话就绪 {offer.RelayEndPoint} session={offer.Session}");
             ArqConnection relayConn = initiator
@@ -591,6 +639,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             relayInner.TakeTransportOwnership();
             markHandedOff();
             LastPath = "relay";
+            LastPathKind = ConnectionPath.Relay;
             return relayConn;
         }
         catch

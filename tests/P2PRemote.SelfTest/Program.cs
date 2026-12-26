@@ -51,6 +51,7 @@ internal static class Program
         await Run("LAN 被拒/忙/公钥不一致/策略 Off 不回退", TestLanRejections);
         await Run("LAN 发现缓存 10 分钟", TestLanCacheTtl);
         await Run("控制信道显示控制请求/回执/临时模式恢复", TestDisplayControlSession);
+        await Run("首帧等待状态机（8s/15s/继续等待/失败/竞态）", FirstFrameWaitTests.TestStateMachine);
         await Run("输入事件协议序列化与边界校验", InputTests.TestInputEventValidation);
         await Run("输入信道 2 端到端收发与消息边界校验", InputTests.TestInputChannelEndToEnd);
         await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);
@@ -519,9 +520,11 @@ internal static class Program
         var cache = new LanPeerCache();
         var hostLogs = new List<string>();
         var guestLogs = new List<string>();
+        var guestProgress = new List<ConnectionProgress>();
         object logGate = new();
         Action<string> hostLog = msg => { lock (logGate) hostLogs.Add(msg); };
         Action<string> guestLog = msg => { lock (logGate) guestLogs.Add(msg); };
+        Action<ConnectionProgress> guestProgressHandler = progress => { lock (logGate) guestProgress.Add(progress); };
 
         var hostLan = new LanDirectOptions
         {
@@ -551,7 +554,7 @@ internal static class Program
 
         var endpoints = UnreachableEndpoints();
         await using var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog, hostLan);
-        await using var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, guestLan);
+        await using var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, guestLan, guestProgressHandler);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var hostReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var hostTask = Task.Run(async () =>
@@ -572,6 +575,18 @@ internal static class Program
             Assert(hostLogs.Any(m => m.Contains("LAN 直连成功", StringComparison.Ordinal)), "被控端日志缺少 LAN 直连成功");
             Assert(guestLogs.Any(m => m.Contains("LAN 直连成功", StringComparison.Ordinal)), "控制端日志缺少 LAN 直连成功");
             Assert(!guestLogs.Any(m => m.Contains("打洞注册成功", StringComparison.Ordinal)), "LAN 成功后不应再走 WAN 打洞注册");
+            lock (logGate)
+            {
+                Assert(guestNegotiator.LastPathKind == ConnectionPath.LanDirect, $"LastPathKind 应为 LanDirect，实际 {guestNegotiator.LastPathKind}");
+                Assert(guestProgress.Count >= 2, $"控制端应收到连接进度，实际 {guestProgress.Count}");
+                Assert(guestProgress.Any(p => p.Stage == ConnectionStage.Direct && p.CandidatePath == ConnectionPath.LanDirect
+                    && p.Detail.Contains("局域网", StringComparison.Ordinal)), "缺少 LAN 直连进度");
+                for (int i = 1; i < guestProgress.Count; i++)
+                {
+                    Assert(guestProgress[i].Sequence > guestProgress[i - 1].Sequence, "连接进度序号应单调递增");
+                }
+                Assert(guestProgress.All(p => p.ConfirmedPath is null), "协商进度不应伪造 ConfirmedPath");
+            }
             Assert(hostTrust.TryGetPinned(guestId, out _), "被控端未 TOFU 固定控制端公钥");
             Assert(guestTrust.TryGetPinned(hostId, out _), "控制端未 TOFU 固定被控端公钥");
 
@@ -1024,6 +1039,13 @@ internal static class Program
             RestoreDisplayOnExit = true,
         });
         var controller = new RemoteSessionController(controllerConn, decoder, renderer);
+        using var helloSignal = new ManualResetEventSlim(false);
+        ControlMessage? helloEventMessage = null;
+        controller.HostHelloReceived += msg =>
+        {
+            helloEventMessage = msg;
+            helloSignal.Set();
+        };
         var controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
         await Task.Delay(50);
         var hostTask = Task.Run(() => host.RunAsync(cts.Token));
@@ -1036,6 +1058,8 @@ internal static class Program
         }
         Assert(controller.HostHello is not null, "未收到被控端 hello");
         Assert(controller.HostHello!.Display is not null && controller.HostHello.Display.Width == 320, "hello 未携带初始显示状态");
+        Assert(helloSignal.Wait(TimeSpan.FromSeconds(2)), "HostHelloReceived 事件未触发");
+        Assert(helloEventMessage?.Type == ControlMessageTypes.Hello, "HostHelloReceived 事件消息类型错误");
 
         var modeResult = await controller.SetDisplayModeAsync(640, 360, 60, cts.Token);
         Assert(modeResult.Ok == true, $"临时分辨率应用失败: {modeResult.ErrorText}");

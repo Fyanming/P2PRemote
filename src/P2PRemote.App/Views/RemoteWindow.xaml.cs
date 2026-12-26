@@ -18,7 +18,7 @@ public partial class RemoteWindow : Window
     private const int SsBlackRect = 0x00000004;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
-    private const int SwShow = 5;
+    private const int SwShowNoActivate = 4;
     private const int SwHide = 0;
     private const int GwlWndProc = -4;
 
@@ -120,6 +120,9 @@ public partial class RemoteWindow : Window
     private ChildWndProcDelegate? _childWndProc;
     private IntPtr _oldChildWndProc;
     private bool _inputHooked;
+    private FirstFrameWaitOverlayWindow? _waitOverlay;
+    private int _waitFadeAttemptId = -1;
+    private bool _windowClosed;
 
     public RemoteWindow()
     {
@@ -129,7 +132,18 @@ public partial class RemoteWindow : Window
         Deactivated += (_, _) => _vm?.ReleaseInput();
         SizeChanged += (_, _) => UpdateLayoutDepended();
         Root.SizeChanged += (_, _) => UpdateLayoutDepended();
-        VideoArea.SizeChanged += (_, _) => UpdateVideoBounds();
+        VideoArea.SizeChanged += (_, _) =>
+        {
+            UpdateVideoBounds();
+            UpdateWaitOverlayBounds();
+        };
+        LocationChanged += (_, _) => UpdateWaitOverlayBounds();
+        StateChanged += (_, _) => OnWindowStateChanged();
+        DpiChanged += (_, _) =>
+        {
+            UpdateVideoBounds();
+            UpdateWaitOverlayBounds();
+        };
         _cursorTimer.Tick += (_, _) => OnCursorTick();
     }
 
@@ -169,6 +183,7 @@ public partial class RemoteWindow : Window
             }
         };
         _vm.PropertyChanged += OnVmPropertyChanged;
+        _vm.Wait.PropertyChanged += OnWaitPropertyChanged;
 
         TopRow.Height = new GridLength(_vm.IsChromeVisible ? 48 : 0);
         UpdateLayoutDepended();
@@ -177,17 +192,24 @@ public partial class RemoteWindow : Window
         if (!_vm.SuppressAutoStart)
         {
             await _vm.StartAsync();
+            if (!_windowClosed && _vm.Wait.IsVisible)
+            {
+                ShowOrUpdateWaitOverlay();
+            }
         }
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _windowClosed = true;
         _cursorTimer.Stop();
         _vm?.ReleaseInput();
         if (_vm is not null)
         {
             _vm.PropertyChanged -= OnVmPropertyChanged;
+            _vm.Wait.PropertyChanged -= OnWaitPropertyChanged;
         }
+        CloseWaitOverlay();
         if (_videoHwnd != IntPtr.Zero)
         {
             if (_inputHooked && _oldChildWndProc != IntPtr.Zero)
@@ -215,7 +237,8 @@ public partial class RemoteWindow : Window
                 UpdateVideoBounds();
                 if (_videoHwnd != IntPtr.Zero)
                 {
-                    ShowWindow(_videoHwnd, SwShow);
+                    // 预显示于不透明覆盖窗口之下；不激活、不抢焦点，首帧淡出后再由输入门控聚焦。
+                    ShowWindow(_videoHwnd, SwShowNoActivate);
                     _videoShown = true;
                 }
             }
@@ -233,6 +256,7 @@ public partial class RemoteWindow : Window
         {
             TopRow.Height = new GridLength(_vm.IsChromeVisible ? 48 : 0);
             UpdateVideoBounds();
+            UpdateWaitOverlayBounds();
         }
         else if (e.PropertyName == nameof(RemoteViewModel.ScaleFactor))
         {
@@ -244,7 +268,10 @@ public partial class RemoteWindow : Window
         }
         else if (e.PropertyName is nameof(RemoteViewModel.IsViewOnly)
                      or nameof(RemoteViewModel.IsInputPaused)
-                     or nameof(RemoteViewModel.IsConnected))
+                     or nameof(RemoteViewModel.IsConnected)
+                     or nameof(RemoteViewModel.IsStreaming)
+                     or nameof(RemoteViewModel.CanSendInput)
+                     or nameof(RemoteViewModel.IsFailed))
         {
             if (_vm.CanSendInput)
             {
@@ -263,10 +290,172 @@ public partial class RemoteWindow : Window
         }
     }
 
+    private void OnWaitPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_vm is null || _windowClosed)
+        {
+            return;
+        }
+        var wait = _vm.Wait;
+        if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsVisible))
+        {
+            if (wait.IsVisible)
+            {
+                ShowOrUpdateWaitOverlay();
+            }
+            else
+            {
+                CloseWaitOverlay();
+            }
+        }
+        else if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsFading) && wait.IsFading)
+        {
+            StartWaitOverlayFade(wait.AttemptId);
+        }
+    }
+
+    private void OnWindowStateChanged()
+    {
+        if (_waitOverlay is null || _vm is null || _windowClosed)
+        {
+            return;
+        }
+        if (WindowState == WindowState.Minimized)
+        {
+            _waitOverlay.Hide();
+        }
+        else if (_vm.Wait.IsVisible)
+        {
+            ShowOrUpdateWaitOverlay();
+        }
+    }
+
+    private FirstFrameWaitOverlayWindow EnsureWaitOverlay()
+    {
+        if (_waitOverlay is not null)
+        {
+            return _waitOverlay;
+        }
+        var overlay = new FirstFrameWaitOverlayWindow
+        {
+            Owner = this,
+            DataContext = _vm?.Wait,
+            ShowActivated = false,
+            ShowInTaskbar = false,
+        };
+        _waitOverlay = overlay;
+        return overlay;
+    }
+
+    private void ShowOrUpdateWaitOverlay()
+    {
+        if (_windowClosed || _vm is null || !_vm.Wait.IsVisible)
+        {
+            return;
+        }
+        if (WindowState == WindowState.Minimized)
+        {
+            _waitOverlay?.Hide();
+            return;
+        }
+        var overlay = EnsureWaitOverlay();
+        UpdateWaitOverlayBounds();
+        if (!overlay.IsVisible)
+        {
+            overlay.Opacity = 1;
+            overlay.IsHitTestVisible = true;
+            overlay.Show();
+            UpdateWaitOverlayBounds();
+        }
+    }
+
+    private void StartWaitOverlayFade(int attemptId)
+    {
+        if (_waitFadeAttemptId == attemptId)
+        {
+            return;
+        }
+        _waitFadeAttemptId = attemptId;
+        var overlay = _waitOverlay;
+        if (overlay is null || overlay.IsClosed)
+        {
+            _vm?.CompleteWaitFade(attemptId);
+            return;
+        }
+        overlay.BeginFade(() =>
+        {
+            if (_vm is null || _windowClosed)
+            {
+                return;
+            }
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_vm is not null && !_windowClosed)
+                {
+                    _vm.CompleteWaitFade(attemptId);
+                }
+            }), DispatcherPriority.Normal);
+        });
+    }
+
+    private void CloseWaitOverlay()
+    {
+        var overlay = _waitOverlay;
+        _waitOverlay = null;
+        _waitFadeAttemptId = -1;
+        if (overlay is null)
+        {
+            return;
+        }
+        try
+        {
+            overlay.Close();
+        }
+        catch
+        {
+        }
+    }
+
+    private void UpdateWaitOverlayBounds()
+    {
+        if (_waitOverlay is null || !IsLoaded || _windowClosed)
+        {
+            return;
+        }
+        try
+        {
+            double widthDip = VideoArea.ActualWidth;
+            double heightDip = VideoArea.ActualHeight;
+            if (widthDip < 1 || heightDip < 1)
+            {
+                return;
+            }
+            var dpi = VisualTreeHelper.GetDpi(this);
+            Point areaTopLeft = VideoArea.PointToScreen(new Point(0, 0));
+            int x = (int)Math.Round(areaTopLeft.X);
+            int y = (int)Math.Round(areaTopLeft.Y);
+            int w = Math.Max(1, (int)Math.Round(widthDip * dpi.DpiScaleX));
+            int h = Math.Max(1, (int)Math.Round(heightDip * dpi.DpiScaleY));
+            _waitOverlay.Left = x / dpi.DpiScaleX;
+            _waitOverlay.Top = y / dpi.DpiScaleY;
+            _waitOverlay.Width = widthDip;
+            _waitOverlay.Height = heightDip;
+            IntPtr hwnd = new WindowInteropHelper(_waitOverlay).Handle;
+            if (hwnd != IntPtr.Zero && _waitOverlay.IsVisible)
+            {
+                SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SwpNoZOrder | SwpNoActivate);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private void UpdateLayoutDepended()
     {
         UpdatePopupOffsets();
         UpdateVideoBounds();
+        UpdateWaitOverlayBounds();
     }
 
     private void UpdatePopupOffsets()

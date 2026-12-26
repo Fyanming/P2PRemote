@@ -288,26 +288,7 @@
                    Visibility="{Binding HasBackdropWallpaper, Converter={StaticResource BoolToVis}}"/>
             <Border Background="#26050C18"/>
 
-            <!-- 正在连接 -->
-            <Border Background="#8C081020" Visibility="{Binding ShowConnectingOverlay, Converter={StaticResource BoolToVis}}">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <Border Width="64" Height="64" CornerRadius="19" Background="#2EFFFFFF" BorderBrush="#4DFFFFFF" BorderThickness="1" HorizontalAlignment="Center">
-                        <Path Data="{StaticResource Icon.Logo}" Fill="White" Width="28" Height="28" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    </Border>
-                    <TextBlock Text="正在建立 P2P 直连…" Foreground="White" FontSize="19" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,18,0,0"/>
-                    <TextBlock Text="{Binding StatusText}" Foreground="#C9DAF2" FontSize="13" HorizontalAlignment="Center" Margin="0,8,0,0"/>
-                    <TextBlock Text="打洞直连优先，失败时自动回退中继" Foreground="#91A6C4" FontSize="12" HorizontalAlignment="Center" Margin="0,4,0,0"/>
-                </StackPanel>
-            </Border>
-
-            <!-- 已连接等待视频流 -->
-            <Border Background="#8C081020" Visibility="{Binding ShowWaitingVideoOverlay, Converter={StaticResource BoolToVis}}">
-                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <TextBlock Text="已建立连接，等待视频流…" Foreground="White" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                    <TextBlock Text="{Binding HostEncoderText}" Foreground="#B9CBE4" FontSize="12.5" HorizontalAlignment="Center" Margin="0,8,0,0"/>
-                    <TextBlock Text="视频帧将由被控端经 ARQ 信道 1 发送，并由 D3D11 解码渲染" Foreground="#8FA4C2" FontSize="12" HorizontalAlignment="Center" Margin="0,4,0,0"/>
-                </StackPanel>
-            </Border>
+            <!-- 等待首帧画面由独立 owned 覆盖窗口 FirstFrameWaitOverlayWindow 承载（规避原生视频子窗口 airspace） -->
 
             <!-- 渲染错误（已连接但 D3D 表面不可用） -->
             <Border Background="#B3081020" Visibility="{Binding ShowRenderError, Converter={StaticResource BoolToVis}}">
