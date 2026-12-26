@@ -12,6 +12,7 @@ using P2PRemote.Media.Windows;
 using P2PRemote.Session;
 using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.FileTransfer;
+using P2PRemote.Session.Input;
 using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
@@ -103,6 +104,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private string _placeholderTitle = string.Empty;
     private string _placeholderDescription = string.Empty;
 
+    // 输入注入（信道 2）
+    private InputController? _inputController;
+    private Task? _inputRunTask;
+    private bool _isInputPaused;
+    private bool _sendShortcuts = true;
+    private bool _isShortcutsOpen;
+
     private int _resolutionIndex;
     private int _scaleIndex;
     private int _fps;
@@ -153,6 +161,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         RetryCommand = new AsyncRelayCommand(RetryAsync, () => !IsConnecting);
         SetControlModeCommand = new RelayCommand(() => SetMode(viewOnly: false));
         SetViewModeCommand = new RelayCommand(() => SetMode(viewOnly: true));
+        TogglePauseControlCommand = new RelayCommand(TogglePauseControl);
         OpenFileTransferCommand = new AsyncRelayCommand(OpenFileTransferAsync);
         OpenTerminalCommand = new RelayCommand(() => ShowPlaceholder(
             "远程命令行",
@@ -161,9 +170,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         CaptureScreenCommand = new RelayCommand(() => ShowPlaceholder(
             "截取远程屏幕",
             "当前版本未保留可导出的 RGB 帧缓冲，截屏保存尚未接入（TODO）；已建立的视频流不受影响。"));
-        ConfigureShortcutsCommand = new RelayCommand(() => ShowPlaceholder(
-            "配置快捷键",
-            "快捷键录制与自定义尚未接入（TODO）；当前使用默认组合键。"));
+        ConfigureShortcutsCommand = new RelayCommand(OpenShortcuts);
+        CloseShortcutsCommand = new RelayCommand(() => IsShortcutsOpen = false);
         ClosePlaceholderCommand = new RelayCommand(() => IsPlaceholderOpen = false);
 
         // 文件传输面板命令（信道 5）
@@ -205,10 +213,57 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public bool HasBackdropWallpaper => !string.IsNullOrEmpty(_request.Device.WallpaperUri) && !_request.IsAssist;
     public string? BackdropWallpaperUri => _request.IsAssist ? null : _request.Device.WallpaperUri;
     public string SessionUser => _auth.Session?.Username ?? "本机";
-    public string ModeShortLabel => IsViewOnly ? "仅观看" : "鼠标控制";
+    public string ModeShortLabel => IsViewOnly ? "仅观看" : IsInputPaused ? "控制已暂停" : "鼠标控制";
     public string SessionCapsuleText => $"{SessionUser} · {ModeShortLabel}";
     public string DisconnectText => IsViewOnly ? "结束观看" : "断开";
-    public string ModeStatusText => IsViewOnly ? "仅观看 · 只读模式" : "鼠标控制";
+    public string ModeStatusText => IsViewOnly ? "仅观看 · 只读模式" : IsInputPaused ? "鼠标控制 · 已暂停" : "鼠标控制 · 输入已开启";
+
+    public bool IsInputPaused => _isInputPaused;
+    public bool CanPauseControl => IsConnected && !IsFailed && IsControlMode;
+    public bool CanSendInput => IsConnected && !IsFailed && IsControlMode && !IsInputPaused && _inputController is not null;
+    public bool IsInputActive => CanSendInput;
+
+    public string PauseControlText => IsInputPaused ? "恢复控制" : "暂停控制";
+
+    public string InputStatusText
+    {
+        get
+        {
+            if (!IsConnected || IsFailed)
+            {
+                return "未连接";
+            }
+            if (IsViewOnly)
+            {
+                return "仅观看";
+            }
+            if (IsInputPaused)
+            {
+                return "已暂停";
+            }
+            return _inputController is null ? "等待连接" : "控制中";
+        }
+    }
+
+    public string InputStatusTooltip
+    {
+        get
+        {
+            if (!IsConnected || IsFailed)
+            {
+                return "未建立远控连接";
+            }
+            if (IsViewOnly)
+            {
+                return "仅观看模式：不发送键盘鼠标事件（信道 2 输入已禁用）";
+            }
+            if (IsInputPaused)
+            {
+                return "控制已暂停：已释放按下的键鼠，点击「恢复控制」继续注入";
+            }
+            return _inputController is null ? "等待控制信道就绪" : "控制中：键盘鼠标经 ARQ 信道 2 注入被控端";
+        }
+    }
 
     public ObservableCollection<string> Logs { get; } = new();
     public ObservableCollection<RemoteFileEntryModel> FileEntries { get; } = new();
@@ -225,11 +280,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public AsyncRelayCommand RetryCommand { get; }
     public RelayCommand SetControlModeCommand { get; }
     public RelayCommand SetViewModeCommand { get; }
+    public RelayCommand TogglePauseControlCommand { get; }
     public AsyncRelayCommand OpenFileTransferCommand { get; }
     public RelayCommand OpenTerminalCommand { get; }
     public AsyncRelayCommand OpenPortMapCommand { get; }
     public RelayCommand CaptureScreenCommand { get; }
     public RelayCommand ConfigureShortcutsCommand { get; }
+    public RelayCommand CloseShortcutsCommand { get; }
     public RelayCommand ClosePlaceholderCommand { get; }
     public AsyncRelayCommand FileRefreshCommand { get; }
     public AsyncRelayCommand FileGoCommand { get; }
@@ -268,6 +325,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (SetProperty(ref _isConnected, value))
             {
                 NotifyConnectionFlags();
+                UpdateInputGate();
             }
         }
     }
@@ -280,6 +338,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (SetProperty(ref _isFailed, value))
             {
                 NotifyConnectionFlags();
+                UpdateInputGate();
             }
         }
     }
@@ -463,6 +522,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 OnPropertyChanged(nameof(SessionCapsuleText));
                 OnPropertyChanged(nameof(DisconnectText));
                 OnPropertyChanged(nameof(ModeStatusText));
+                UpdateInputGate();
             }
         }
     }
@@ -697,7 +757,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public string QualitySummary => $"{QualityNames[QualityIndex]} · {QualityDetails[QualityIndex]}";
     public string SoundSummary => "被控端输出";
     public string SecuritySummary => ClipboardSync ? "剪贴板同步已开启" : "本次会话";
-    public string PeripheralSummary => "键盘与鼠标";
+    public string PeripheralSummary => _sendShortcuts ? "信道 2 · 快捷键已转发" : "信道 2 · 快捷键不转发";
     public string ToolsSummary => "经 ARQ 加密信道";
     public string MoreSummary => "界面与状态";
 
@@ -819,15 +879,27 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     public bool SendShortcuts
     {
-        get => false;
+        get => _sendShortcuts;
         set
         {
-            if (value)
+            if (_sendShortcuts == value)
             {
-                _toast.Show("发送快捷键到被控端：输入注入尚未接入（TODO）", ToastKind.Info, 2800);
+                return;
+            }
+            _sendShortcuts = value;
+            if (_inputController is not null)
+            {
+                _inputController.AllowShortcuts = value;
             }
             OnPropertyChanged();
+            OnPropertyChanged(nameof(PeripheralSummary));
         }
+    }
+
+    public bool IsShortcutsOpen
+    {
+        get => _isShortcutsOpen;
+        set => SetProperty(ref _isShortcutsOpen, value);
     }
 
     public int MouseModeIndex
@@ -946,6 +1018,14 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             HandleLog($"[ui] ARQ 会话已建立，会话号 0x{conn.SessionId:X8}，开始协商视频流");
             StartFeatureModules(conn, session.DeviceId, ct);
 
+            _inputController = new InputController(conn, InputSender.DefaultMoveIntervalMs, HandleLog)
+            {
+                AllowShortcuts = _sendShortcuts,
+            };
+            _inputRunTask = Task.Run(() => _inputController.RunAsync(ct), CancellationToken.None);
+            UpdateInputGate();
+            HandleLog("[ui] 输入信道就绪：信道 2（控制模式下捕获键鼠并注入被控端）");
+
             _decoder = new MftH264Decoder(_settings.Current.HardwareAcceleration, HandleLog);
             _renderer = new RemoteVideoRenderer(() => VideoHwnd, OnFirstVideoFrame, OnRenderError);
             _controller = new RemoteSessionController(conn, _decoder, _renderer, HandleLog);
@@ -1020,9 +1100,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _hostWidth = 0;
         _hostHeight = 0;
         IsPlaceholderOpen = false;
+        IsShortcutsOpen = false;
         IsControlCenterOpen = false;
         ActiveSubmenu = string.Empty;
         IsChromeVisible = true;
+        _isInputPaused = false;
         IsFileTransferOpen = false;
         IsPortMapOpen = false;
         FileEntries.Clear();
@@ -1034,6 +1116,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         PortMapMessage = string.Empty;
         NotifyDisplayChanged();
         NotifyConnectionFlags();
+        NotifyInputState();
         OnPropertyChanged(nameof(ResolutionHeaderText));
         OnPropertyChanged(nameof(DisplaySummary));
     }
@@ -1291,15 +1374,112 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         IsViewOnly = viewOnly;
+        UpdateInputGate();
         if (viewOnly)
         {
             IsControlCenterOpen = false;
-            _toast.Show("已切换为仅观看模式（只读，控制类操作将被拒绝）", ToastKind.Info, 2400);
+            _toast.Show("已切换为仅观看模式（只读，输入已禁用并释放按下的键鼠）", ToastKind.Info, 2400);
         }
         else
         {
-            _toast.Show("已切换为鼠标控制模式（输入注入后端尚未接入 TODO）", ToastKind.Info, 2600);
+            _toast.Show("已切换为控制模式（键盘鼠标经信道 2 注入被控端）", ToastKind.Info, 2600);
         }
+    }
+
+    private void TogglePauseControl()
+    {
+        if (!IsConnected || IsFailed)
+        {
+            _toast.Show("需先建立远控连接", ToastKind.Info, 2200);
+            return;
+        }
+        if (IsViewOnly)
+        {
+            _toast.Show("仅观看模式下输入已禁用；请先切换到控制模式", ToastKind.Info, 2400);
+            return;
+        }
+        _isInputPaused = !_isInputPaused;
+        UpdateInputGate();
+        _toast.Show(_isInputPaused
+            ? "已暂停控制：不再发送键鼠事件，已释放按下的按键"
+            : "已恢复控制：键盘鼠标将注入被控端", ToastKind.Info, 2400);
+    }
+
+    private void OpenShortcuts()
+    {
+        IsControlCenterOpen = false;
+        ActiveSubmenu = string.Empty;
+        IsShortcutsOpen = true;
+        KeepChromeAlive();
+    }
+
+    private void UpdateInputGate()
+    {
+        var controller = _inputController;
+        if (controller is not null)
+        {
+            controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly);
+            controller.SetPaused(_isInputPaused);
+        }
+        NotifyInputState();
+    }
+
+    private void NotifyInputState()
+    {
+        OnPropertyChanged(nameof(IsInputPaused));
+        OnPropertyChanged(nameof(CanPauseControl));
+        OnPropertyChanged(nameof(CanSendInput));
+        OnPropertyChanged(nameof(IsInputActive));
+        OnPropertyChanged(nameof(PauseControlText));
+        OnPropertyChanged(nameof(InputStatusText));
+        OnPropertyChanged(nameof(InputStatusTooltip));
+        OnPropertyChanged(nameof(ModeShortLabel));
+        OnPropertyChanged(nameof(SessionCapsuleText));
+        OnPropertyChanged(nameof(ModeStatusText));
+    }
+
+    // ===== 控制端输入捕获（由 RemoteWindow 原生子窗口消息调用） =====
+
+    public void OnRemoteMouseMove(int normalizedX, int normalizedY)
+    {
+        if (!CanSendInput)
+        {
+            return;
+        }
+        _inputController?.SendMouseMove(normalizedX, normalizedY);
+    }
+
+    public void OnRemoteMouseButton(MouseButton button, bool down, int normalizedX, int normalizedY)
+    {
+        if (!CanSendInput)
+        {
+            return;
+        }
+        _inputController?.SendMouseButton(button, down, normalizedX, normalizedY);
+    }
+
+    public void OnRemoteMouseWheel(int delta, int normalizedX, int normalizedY)
+    {
+        if (!CanSendInput)
+        {
+            return;
+        }
+        _inputController?.SendMouseWheel(delta, normalizedX, normalizedY);
+    }
+
+    public void OnRemoteKey(bool down, ushort virtualKey, ushort scanCode, bool extended)
+    {
+        if (!CanSendInput)
+        {
+            return;
+        }
+        _inputController?.SendKey(down, virtualKey, scanCode, extended);
+    }
+
+    /// <summary>焦点丢失/断开/切换模式时释放所有已按下的键鼠。</summary>
+    public void ReleaseInput()
+    {
+        _inputController?.ReleaseAll();
     }
 
     private void ShowPlaceholder(string title, string description)
@@ -1344,9 +1524,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
-        if (IsPinned || IsControlCenterOpen || IsPlaceholderOpen || !IsConnected || IsFailed)
+        if (IsPinned || IsControlCenterOpen || IsPlaceholderOpen || IsShortcutsOpen || !IsConnected || IsFailed)
         {
-            if (IsConnected && !IsFailed && !IsPinned && !IsControlCenterOpen && !IsPlaceholderOpen)
+            if (IsConnected && !IsFailed && !IsPinned && !IsControlCenterOpen && !IsPlaceholderOpen && !IsShortcutsOpen)
             {
                 return;
             }
@@ -1434,6 +1614,23 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private async Task CleanupSessionAsync()
     {
         _hideTimer.Stop();
+        var inputController = _inputController;
+        var inputRunTask = _inputRunTask;
+        _inputController = null;
+        _inputRunTask = null;
+        NotifyInputState();
+        if (inputController is not null)
+        {
+            try
+            {
+                inputController.SetEnabled(false);
+                inputController.ReleaseAll();
+                await inputController.WaitForIdleAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
         var cts = _cts;
         _cts = null;
         if (cts is not null)
@@ -1499,7 +1696,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
             }
         }
-        foreach (Task? featureTask in new[] { fileRunTask, portRunTask, clipboardRunTask })
+        foreach (Task? featureTask in new[] { fileRunTask, portRunTask, clipboardRunTask, inputRunTask })
         {
             if (featureTask is not null)
             {
@@ -1510,6 +1707,16 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 catch
                 {
                 }
+            }
+        }
+        if (inputController is not null)
+        {
+            try
+            {
+                await inputController.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
             }
         }
         _fileClient = null;
@@ -1613,7 +1820,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             HandleLog);
         _portClient.Changed += OnPortMappingsChanged;
         _portRunTask = Task.Run(() => _portClient.RunAsync(ct), CancellationToken.None);
-        HandleLog("[ui] 功能信道就绪：剪贴板(3) / 文件传输(5) / 端口映射(7)");
+        HandleLog("[ui] 功能信道就绪：剪贴板(3) / 文件传输(5) / 端口映射(7)（输入信道 2 随控制闸门启用）");
     }
 
     private static IReadOnlyList<string> ParseHostList(string? text)

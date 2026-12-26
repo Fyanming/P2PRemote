@@ -44,6 +44,11 @@ internal static class Program
         await Run("文件传输端到端（浏览/断点/覆盖/取消/路径安全）", FeatureTests.TestFileTransferEndToEnd);
         await Run("文件传输权限与大小/数量限额", FeatureTests.TestFileTransferLimits);
         await Run("端口映射端到端（多映射/限额/非回环授权）", FeatureTests.TestPortMappingEndToEnd);
+        await Run("输入事件协议序列化与边界校验", InputTests.TestInputEventValidation);
+        await Run("输入信道 2 端到端收发与消息边界校验", InputTests.TestInputChannelEndToEnd);
+        await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);
+        await Run("输入控制端闸门/暂停释放/快捷键开关", InputTests.TestInputControllerGateAndRelease);
+        await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
 
         Console.WriteLine();
         if (_failed == 0)

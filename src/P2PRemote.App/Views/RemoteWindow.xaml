@@ -185,6 +185,26 @@
                     <Border Style="{StaticResource TopChip}" Margin="6,0,0,0">
                         <TextBlock Text="{Binding FpsChipText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink700}" FontFamily="{StaticResource Font.Mono}" VerticalAlignment="Center"/>
                     </Border>
+                    <Border Style="{StaticResource TopChip}" Margin="6,0,0,0" ToolTip="{Binding InputStatusTooltip}">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse Width="6" Height="6" VerticalAlignment="Center">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="{StaticResource Brush.Text4}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsInputActive}" Value="True">
+                                                <Setter Property="Fill" Value="{StaticResource Brush.Online}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsInputPaused}" Value="True">
+                                                <Setter Property="Fill" Value="{StaticResource Brush.Warn}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+                            <TextBlock Text="{Binding InputStatusText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink700}" VerticalAlignment="Center" Margin="5,0,0,0"/>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- 中：控制/观看切换 + 控制中心 -->
@@ -228,6 +248,10 @@
                             <TextBlock Text="控制中心" Margin="6,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
+                    <Button Margin="8,0,0,0" Style="{StaticResource BtnSecondary}" Height="32" Padding="11,0" FontSize="12.5"
+                            Content="{Binding PauseControlText}" Command="{Binding TogglePauseControlCommand}"
+                            IsEnabled="{Binding CanPauseControl}"
+                            ToolTip="暂停/恢复向被控端发送键盘鼠标输入（暂停时自动释放已按下的按键）"/>
                 </StackPanel>
 
                 <!-- 右：固定/全屏/最小化/关闭 -->
@@ -730,13 +754,15 @@
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=peripheral}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="外设" Style="{StaticResource SubTitle}"/>
-                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="#B27B00"/></Border>
+                                <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="信道 2" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                </Border>
                             </StackPanel>
-                            <TextBlock Text="键盘与鼠标" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
+                            <TextBlock Text="键盘与鼠标（控制模式下实时注入被控端）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
                                     <TextBlock Text="发送快捷键到被控端" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                    <TextBlock Text="Ctrl / Alt / Win 组合键直接传给被控端" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="Ctrl / Alt / Win 组合键直接传给被控端（关闭后仅发送普通字符与 Shift）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding SendShortcuts, Mode=TwoWay}"/>
                             </Grid>
@@ -751,8 +777,8 @@
                                                  IsChecked="{Binding MouseModeIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
                                 </UniformGrid>
                             </Border>
-                            <Button Style="{StaticResource BtnSecondary}" Height="34" Content="配置快捷键" Margin="0,12,0,0" Command="{Binding ConfigureShortcutsCommand}"/>
-                            <TextBlock Style="{StaticResource SubNote}" Text="输入注入链路尚未接入（TODO），外设设置暂为占位入口。"/>
+                            <Button Style="{StaticResource BtnSecondary}" Height="34" Content="快捷键说明" Margin="0,12,0,0" Command="{Binding ConfigureShortcutsCommand}"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="控制模式下点击画面即可捕获键鼠，经 ARQ 信道 2 注入被控端；仅观看或暂停控制时闸门关闭并释放所有按下的键鼠。鼠标模式（本地/远程/触控）仍为占位 TODO。"/>
                         </StackPanel>
 
                         <!-- 工具 -->
@@ -848,6 +874,55 @@
                         </StackPanel>
                     </Border>
                     <Button Style="{StaticResource BtnInk}" Height="36" Content="知道了" HorizontalAlignment="Right" Margin="0,16,0,0" Padding="20,0" Command="{Binding ClosePlaceholderCommand}"/>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- ===== 快捷键说明 ===== -->
+        <Popup x:Name="ShortcutsPopup" IsOpen="{Binding IsShortcutsOpen, Mode=TwoWay}" StaysOpen="False" AllowsTransparency="True"
+               PlacementTarget="{Binding ElementName=Root}" Placement="Relative" HorizontalOffset="400" VerticalOffset="160">
+            <Border Width="520" Background="White" CornerRadius="18" Padding="22" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Effect="{StaticResource Shadow.Pop}">
+                <StackPanel>
+                    <Grid>
+                        <StackPanel Orientation="Horizontal">
+                            <Border Width="38" Height="38" CornerRadius="11" Background="{StaticResource Brush.Brand50}">
+                                <Path Data="{StaticResource Icon.Keyboard}" Width="18" Height="18" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <TextBlock Text="快捷键说明" FontSize="17" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                            <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                <TextBlock Text="信道 2 · SendInput" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                            </Border>
+                        </StackPanel>
+                        <Button Style="{StaticResource IconButtonSmall}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding CloseShortcutsCommand}">
+                            <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                    </Grid>
+                    <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,14,0,0">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <TextBlock Text="Ctrl + Alt + F" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <TextBlock Text="本机全屏 / 退出全屏" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
+                            </Grid>
+                            <Grid Margin="0,0,0,8">
+                                <TextBlock Text="Ctrl / Alt / Win + 键" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <TextBlock Text="转发到被控端（可在「外设」关闭）" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
+                            </Grid>
+                            <Grid Margin="0,0,0,8">
+                                <TextBlock Text="鼠标左/右/中键 · 滚轮" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <TextBlock Text="点击、拖拽、滚轮注入被控端" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
+                            </Grid>
+                            <Grid Margin="0,0,0,8">
+                                <TextBlock Text="焦点丢失 / 仅观看 / 暂停" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <TextBlock Text="自动释放所有按下的键鼠" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
+                            </Grid>
+                            <Grid>
+                                <TextBlock Text="Ctrl + Alt + Del" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Danger}"/>
+                                <TextBlock Text="Windows 安全桌面快捷键，无法注入" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Style="{StaticResource SubNote}" Text="被控端仅在交互桌面会话（非 Session 0）注入输入；Alt+Tab、Win 等系统级热键可能被本机拦截；按键内容与坐标不写入日志。"/>
+                    <Button Style="{StaticResource BtnInk}" Height="36" Content="知道了" HorizontalAlignment="Right" Margin="0,16,0,0" Padding="20,0" Command="{Binding CloseShortcutsCommand}"/>
                 </StackPanel>
             </Border>
         </Popup>

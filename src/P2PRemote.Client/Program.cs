@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.InteropServices;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
+using P2PRemote.Session.Input;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 
@@ -19,9 +21,16 @@ internal static class Program
             return 0;
         }
 
+        // 兼容 --agent / --service 形式（等价于 agent 子命令）。
+        string command = args[0].ToLowerInvariant();
+        if (command is "--agent" or "--service")
+        {
+            command = "agent";
+        }
+
         try
         {
-            switch (args[0].ToLowerInvariant())
+            switch (command)
             {
                 case "probe":
                     MftProbe.Run(args.Contains("--types", StringComparer.OrdinalIgnoreCase));
@@ -33,6 +42,14 @@ internal static class Program
                     return 0;
                 case "loopback":
                     return await RunLoopbackAsync(ParseArgs(args.Skip(1)));
+                case "input-selftest":
+                    return InputInjectorSelfTest.Run();
+                case "input-host":
+                    return await RunInputHostAsync(ParseArgs(args.Skip(1)));
+                case "input-client":
+                    return await RunInputClientAsync(ParseArgs(args.Skip(1)));
+                case "agent":
+                    return await RunAgentAsync(ParseArgs(args.Skip(1)));
                 default:
                     Console.Error.WriteLine($"未知命令: {args[0]}");
                     PrintUsage();
@@ -90,6 +107,25 @@ internal static class Program
                     --software-only       强制软件编解码（验证软编/软解路径）
                     --software-encode     仅强制软件编码（解码仍硬解优先）
                     --software-decode     仅强制软件解码（编码仍硬编优先）
+
+              P2PRemote.Client input-selftest
+                  输入注入短测（需在 Windows 交互桌面会话）：创建测试窗口，用真实 SendInput
+                  验证键盘输入/Ctrl 组合键/退格、点击/拖拽/滚轮；Session 0 下验证拒绝注入。
+
+              P2PRemote.Client input-host [--port 47830] [--seconds 30]
+                  被控端输入注入测试宿主（直连 UDP ARQ，仅信道 2）：等待控制端连接并注入，
+                  结束时打印 INPUT_HOST_STATS 计数（需交互桌面会话）。
+
+              P2PRemote.Client input-client [--host 127.0.0.1] [--port 47830] [--text "abc"] [--mouse] [--wait 800]
+                  控制端输入测试发起方（直连 UDP ARQ，仅信道 2）：发送文本/点击/拖拽/滚轮事件。
+
+              P2PRemote.Client agent [--device-id ID --device-secret SECRET] [--auth host:port] [--punch host:port] [--relay host:port]
+                  被控端 Host Agent 宿主入口（--agent / --service 等价）：
+                  等待打洞/中继连接 → DXGI 采集 + MFT 编码 → 信道 1 视频；同时运行信道 2 输入注入
+                  （Windows 交互桌面会话可用；Session 0 自动拒绝注入并记录原因）。
+                  选项: --fps 60 --bitrate 20000000 --output -1 --software-only --software-encode
+                        --no-input（禁用输入注入） --no-video（仅输入注入，用于短测）
+                        --direct-port 47830（本地直连测试，不经打洞/中继） --once --seconds 0
             """);
     }
 
@@ -467,4 +503,372 @@ internal static class Program
         Console.WriteLine(noWindow ? "" : "提示：预览窗口显示的是经 UDP 回环传输并解码后的桌面画面。");
         return pass ? 0 : 1;
     }
+
+    // ===== 输入注入测试 / Host Agent =====
+
+    private static async Task<int> RunInputHostAsync(Dictionary<string, string?> args)
+    {
+        int port = GetInt(args, "--port", 47830);
+        double seconds = args.TryGetValue("--seconds", out var sv) && double.TryParse(sv, out double s) ? s : 30.0;
+        string bindText = args.TryGetValue("--bind", out var b) && !string.IsNullOrWhiteSpace(b) ? b : "127.0.0.1";
+        IPAddress bindAddress = string.Equals(bindText, "localhost", StringComparison.OrdinalIgnoreCase)
+            ? IPAddress.Loopback
+            : IPAddress.Parse(bindText);
+        using var cts = new CancellationTokenSource();
+        if (seconds > 0)
+        {
+            cts.CancelAfter(TimeSpan.FromSeconds(seconds));
+        }
+        using var injector = new SendInputInjector();
+        Console.WriteLine($"INPUT_HOST_READY port={port} bind={bindAddress} injector={injector.Name} available={injector.IsAvailable} reason={injector.UnavailableReason ?? "无"}");
+        Console.Out.Flush();
+
+        await using var link = new UdpDatagramLink(new IPEndPoint(bindAddress, port));
+        ArqConnection conn;
+        try
+        {
+            conn = await ArqConnection.AcceptAsync(link, null, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("INPUT_HOST_TIMEOUT");
+            return 1;
+        }
+        Console.WriteLine($"INPUT_HOST_CONNECTED session=0x{conn.SessionId:X8}");
+        Console.Out.Flush();
+        await using (conn)
+        {
+            var host = new InputHostSession(conn, injector, new InputHostOptions(), msg => Console.WriteLine("  " + msg));
+            await host.RunAsync(cts.Token);
+            InputHostStats stats = host.Stats;
+            Console.WriteLine(
+                $"INPUT_HOST_STATS received={stats.EventsReceived} injected={stats.EventsInjected} ignored={stats.EventsIgnored} " +
+                $"dropped={stats.EventsDropped} malformed={stats.MalformedMessages} errors={stats.InjectErrors} available={stats.InjectorAvailable}");
+            bool ok = stats.InjectorAvailable && stats.EventsInjected > 0 && stats.MalformedMessages == 0 && stats.InjectErrors == 0;
+            Console.WriteLine($"INPUT_HOST {(ok ? "PASS" : "FAIL")}");
+            return ok ? 0 : 1;
+        }
+    }
+
+    private static async Task<int> RunInputClientAsync(Dictionary<string, string?> args)
+    {
+        string host = args.TryGetValue("--host", out var h) && !string.IsNullOrWhiteSpace(h) ? h : "127.0.0.1";
+        int port = GetInt(args, "--port", 47830);
+        string? text = args.TryGetValue("--text", out var t) ? t : null;
+        bool mouse = HasFlag(args, "--mouse");
+        bool click = HasFlag(args, "--click");
+        int waitMs = GetInt(args, "--wait", 800);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var link = new UdpDatagramLink(new IPEndPoint(IPAddress.Any, 0), new IPEndPoint(IPAddress.Parse(host), port));
+        await using var conn = await ArqConnection.ConnectAsync(link, null, cts.Token);
+        Console.WriteLine($"INPUT_CLIENT_CONNECTED session=0x{conn.SessionId:X8}");
+
+        var controller = new InputController(conn, InputSender.DefaultMoveIntervalMs, msg => Console.WriteLine("  " + msg));
+        Task runTask = Task.Run(() => controller.RunAsync(cts.Token));
+        controller.SetEnabled(true);
+        if (click)
+        {
+            // 先点击画面中心以聚焦被控端目标窗口/输入区域。
+            controller.SendMouseMove(32768, 32768);
+            controller.SendMouseButton(MouseButton.Left, true, 32768, 32768);
+            controller.SendMouseButton(MouseButton.Left, false, 32768, 32768);
+            await Task.Delay(150, cts.Token);
+        }
+        if (mouse)
+        {
+            SendMouseScript(controller);
+        }
+        if (!string.IsNullOrEmpty(text))
+        {
+            TypeAsciiText(controller, text, msg => Console.WriteLine("  " + msg));
+        }
+        if (!mouse && string.IsNullOrEmpty(text))
+        {
+            controller.SendMouseMove(32768, 32768);
+            controller.SendMouseButton(MouseButton.Left, true, 32768, 32768);
+            controller.SendMouseButton(MouseButton.Left, false, 32768, 32768);
+        }
+
+        try
+        {
+            await Task.Delay(Math.Max(50, waitMs), cts.Token);
+            await controller.WaitForIdleAsync(TimeSpan.FromSeconds(3), cts.Token);
+            InputSender sender = controller.Sender;
+            Console.WriteLine($"INPUT_CLIENT_STATS posted={sender.Posted} sent={sender.Sent} coalesced={sender.Coalesced} dropped={sender.Dropped}");
+            controller.ReleaseAll();
+            await controller.WaitForIdleAsync(TimeSpan.FromSeconds(2), cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        cts.Cancel();
+        try
+        {
+            await runTask;
+        }
+        catch
+        {
+        }
+        await controller.DisposeAsync();
+        Console.WriteLine("INPUT_CLIENT DONE");
+        return 0;
+    }
+
+    private static void SendMouseScript(InputController controller)
+    {
+        // 快速移动序列：验证移动合并限速（控制端合并，被控端仅收到少量最新位置）。
+        for (int i = 0; i < 30; i++)
+        {
+            controller.SendMouseMove(20000 + i * 700, 20000 + i * 600);
+        }
+        // 点击
+        controller.SendMouseButton(MouseButton.Left, true, 40000, 38000);
+        controller.SendMouseButton(MouseButton.Left, false, 40000, 38000);
+        // 拖拽
+        controller.SendMouseButton(MouseButton.Left, true, 30000, 30000);
+        for (int i = 1; i <= 10; i++)
+        {
+            controller.SendMouseMove(30000 + i * 1000, 30000 + i * 500);
+        }
+        controller.SendMouseButton(MouseButton.Left, false, 40000, 35000);
+        // 滚轮
+        controller.SendMouseWheel(120, 32768, 32768);
+    }
+
+    private static void TypeAsciiText(InputController controller, string text, Action<string>? log)
+    {
+        ushort shiftScan = (ushort)MapVirtualKeyW(InputKeyMap.VkShift, 0);
+        foreach (char ch in text)
+        {
+            ushort vk;
+            bool shift = false;
+            if (ch == '\n')
+            {
+                vk = 0x0D; // VK_RETURN
+            }
+            else if (ch == '\t')
+            {
+                vk = 0x09; // VK_TAB
+            }
+            else
+            {
+                short mapped = VkKeyScanW(ch);
+                if (mapped == -1)
+                {
+                    log?.Invoke($"[input-client] 跳过无法映射字符 U+{(int)ch:X4}");
+                    continue;
+                }
+                vk = (ushort)(mapped & 0xFF);
+                shift = (mapped & 0x100) != 0;
+            }
+            ushort scanCode = (ushort)MapVirtualKeyW(vk, 0);
+            bool extended = InputKeyMap.IsExtendedVirtualKey(vk);
+            if (shift)
+            {
+                controller.SendKey(true, InputKeyMap.VkShift, shiftScan, false);
+            }
+            controller.SendKey(true, vk, scanCode, extended);
+            controller.SendKey(false, vk, scanCode, extended);
+            if (shift)
+            {
+                controller.SendKey(false, InputKeyMap.VkShift, shiftScan, false);
+            }
+        }
+    }
+
+    private static async Task<int> RunAgentAsync(Dictionary<string, string?> args)
+    {
+        string? deviceId = args.TryGetValue("--device-id", out var id) ? id : null;
+        string? deviceSecret = args.TryGetValue("--device-secret", out var secret) ? secret : null;
+        int directPort = 0;
+        bool directPortSet = args.TryGetValue("--direct-port", out var dpText) && int.TryParse(dpText, out directPort) && directPort > 0;
+        string directBindText = args.TryGetValue("--direct-bind", out var db) && !string.IsNullOrWhiteSpace(db) ? db : "127.0.0.1";
+        IPAddress directBindAddress = string.Equals(directBindText, "localhost", StringComparison.OrdinalIgnoreCase)
+            ? IPAddress.Loopback
+            : IPAddress.Parse(directBindText);
+        if (!directPortSet && (string.IsNullOrEmpty(deviceId) || string.IsNullOrEmpty(deviceSecret)))
+        {
+            Console.Error.WriteLine("agent 需要 --device-id/--device-secret，或使用 --direct-port 本地直连测试");
+            return 2;
+        }
+
+        ServerEndpoints endpoints = ServerEndpoints.Default;
+        if (args.TryGetValue("--auth", out var authText))
+        {
+            if (!TryParseHostPort(authText, out string host, out int port))
+            {
+                Console.Error.WriteLine($"非法 --auth 地址: {authText}");
+                return 2;
+            }
+            endpoints = CopyEndpoints(endpoints, authHost: host, authPort: port);
+        }
+        if (args.TryGetValue("--punch", out var punchText))
+        {
+            if (!TryParseHostPort(punchText, out string host, out int port))
+            {
+                Console.Error.WriteLine($"非法 --punch 地址: {punchText}");
+                return 2;
+            }
+            endpoints = CopyEndpoints(endpoints, punchHost: host, punchPort: port);
+        }
+        if (args.TryGetValue("--relay", out var relayText))
+        {
+            if (!TryParseHostPort(relayText, out string host, out int port))
+            {
+                Console.Error.WriteLine($"非法 --relay 地址: {relayText}");
+                return 2;
+            }
+            endpoints = CopyEndpoints(endpoints, relayHost: host, relayPort: port);
+        }
+
+        bool once = HasFlag(args, "--once");
+        bool noInput = HasFlag(args, "--no-input");
+        bool noVideo = HasFlag(args, "--no-video");
+        if (noVideo && noInput)
+        {
+            Console.Error.WriteLine("--no-video 与 --no-input 不能同时使用");
+            return 2;
+        }
+        double seconds = args.TryGetValue("--seconds", out var sv) && double.TryParse(sv, out double s) ? s : 0.0;
+        int fps = GetInt(args, "--fps", 60);
+        int bitrate = GetInt(args, "--bitrate", 20_000_000);
+        int outputIndex = GetInt(args, "--output", -1);
+        bool softwareOnly = HasFlag(args, "--software-only");
+        bool softwareEncode = softwareOnly || HasFlag(args, "--software-encode");
+
+        using var cts = new CancellationTokenSource();
+        if (seconds > 0)
+        {
+            cts.CancelAfter(TimeSpan.FromSeconds(seconds));
+        }
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+        void Log(string message) => Console.WriteLine($"[agent {DateTime.Now:HH:mm:ss}] {message}");
+
+        using SendInputInjector? injector = noInput ? null : new SendInputInjector();
+        if (injector is not null)
+        {
+            Log($"输入注入: {injector.Name} 可用={injector.IsAvailable} 原因={injector.UnavailableReason ?? "无"}");
+        }
+        else
+        {
+            Log("输入注入: 已禁用（--no-input）");
+        }
+
+        int sessions = 0;
+        try
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                ArqConnection conn;
+                if (directPortSet)
+                {
+                    var link = new UdpDatagramLink(new IPEndPoint(directBindAddress, directPort));
+                    Log($"等待直连 ARQ（UDP {directBindAddress}:{directPort}）...");
+                    conn = await ArqConnection.AcceptAsync(link, null, cts.Token);
+                }
+                else
+                {
+                    var negotiator = new ConnectionNegotiator(endpoints, log: Log);
+                    Log($"等待连接 device={deviceId} auth={endpoints.AuthHost}:{endpoints.AuthPort} punch={endpoints.PunchHost}:{endpoints.PunchPort} relay={endpoints.RelayHost}:{endpoints.RelayPort}");
+                    conn = await negotiator.AcceptAsync(deviceId!, deviceSecret!, cts.Token);
+                }
+                sessions++;
+                Log($"会话 #{sessions} 已建立 session=0x{conn.SessionId:X8}");
+                await using (conn)
+                {
+                    if (noVideo)
+                    {
+                        var inputHost = new InputHostSession(conn, injector!, new InputHostOptions(), Log);
+                        await inputHost.RunAsync(cts.Token);
+                        InputHostStats st = inputHost.Stats;
+                        Log($"输入统计: 收到={st.EventsReceived} 注入={st.EventsInjected} 忽略={st.EventsIgnored} 非法={st.MalformedMessages} 失败={st.InjectErrors}");
+                    }
+                    else
+                    {
+                        await using var capture = new DxgiDesktopCapture(new DxgiCaptureOptions
+                        {
+                            OutputIndex = outputIndex,
+                            RepeatLastFrameOnTimeout = true,
+                            AcquireTimeoutMs = 2,
+                            FrameRate = fps,
+                        });
+                        var options = new VideoPipelineOptions
+                        {
+                            Width = capture.Format.Width,
+                            Height = capture.Format.Height,
+                            FrameRate = fps,
+                            BitRate = bitrate,
+                            KeyFrameInterval = Math.Max(1, fps * 2),
+                            PreferHardwareEncode = !softwareEncode,
+                            PreferHardwareDecode = true,
+                        };
+                        await using var encoder = new MftH264Encoder(options, Log, capture.VideoResources);
+                        Log($"视频: {capture.Name} {capture.Format.Width}x{capture.Format.Height}@{fps} 编码器={encoder.Name} 硬件={encoder.IsHardware} 回退={encoder.FallbackReason ?? "无"}");
+                        var host = new RemoteSessionHost(conn, capture, encoder, Log, injector, injector is null ? null : new InputHostOptions());
+                        HostSessionStats stats = await host.RunAsync(cts.Token);
+                        Log($"会话结束: 帧={stats.FramesEncoded} fps={stats.Fps:F1} 码率={stats.BitrateMbps:F2}Mbps");
+                    }
+                }
+                if (once)
+                {
+                    break;
+                }
+            }
+            return 0;
+        }
+        catch (OperationCanceledException)
+        {
+            Log("已停止");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Log($"错误: {ex.GetType().Name}: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static ServerEndpoints CopyEndpoints(
+        ServerEndpoints source,
+        string? authHost = null,
+        int? authPort = null,
+        string? punchHost = null,
+        int? punchPort = null,
+        string? relayHost = null,
+        int? relayPort = null) => new()
+    {
+        AuthHost = authHost ?? source.AuthHost,
+        AuthPort = authPort ?? source.AuthPort,
+        PunchHost = punchHost ?? source.PunchHost,
+        PunchPort = punchPort ?? source.PunchPort,
+        RelayHost = relayHost ?? source.RelayHost,
+        RelayPort = relayPort ?? source.RelayPort,
+    };
+
+    private static bool TryParseHostPort(string? value, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+        int idx = value.LastIndexOf(':');
+        if (idx <= 0 || idx == value.Length - 1)
+        {
+            return false;
+        }
+        host = value[..idx].Trim();
+        return host.Length > 0 && int.TryParse(value[(idx + 1)..], out port) && port is > 0 and <= 65535;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern short VkKeyScanW(char ch);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKeyW(uint code, uint mapType);
 }
