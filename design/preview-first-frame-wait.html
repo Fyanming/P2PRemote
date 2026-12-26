@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>首帧等待画面 · 静态高保真预览（对照 03-ui.md）</title>
+<link rel="stylesheet" href="assets/css/tokens.css">
+<style>
+  :root {
+    /* 建议新增 Token（见 03-ui.md §5.1 / S3）：WarnSoft 底上的警告图标/文字 */
+    --warn-ink: #b27b00;
+    --dur-press: 90ms;
+    --dur-fast: 160ms;
+    --dur-base: 200ms;
+    --dur-panel: 240ms;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: #dfe6ec; color: var(--ink-900); font-family: var(--font-sans); }
+  body { padding: 20px 16px 48px; }
+  .page { max-width: 1320px; margin: 0 auto; }
+  .page-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin: 4px 4px 14px; }
+  .page-head h1 { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -.01em; }
+  .page-head p { margin: 0; font-size: 12.5px; color: var(--text-2); }
+  .page-head code { font-family: var(--font-mono); font-size: 11.5px; background: #fff; border: 1px solid var(--line-2); border-radius: 6px; padding: 1px 6px; }
+
+  .switcher { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 4px 14px; }
+  .switcher button {
+    font: 600 12.5px/1 var(--font-sans); color: var(--ink-700); background: #fff;
+    border: 1px solid var(--line-2); border-radius: 9px; height: 32px; padding: 0 12px; cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), transform var(--dur-press) var(--ease-std);
+  }
+  .switcher button:hover { border-color: var(--line-3); background: #fbfdfe; }
+  .switcher button:active { transform: scale(.97); }
+  .switcher button:focus-visible { outline: none; box-shadow: var(--ring); }
+  .switcher button[aria-pressed="true"] { background: var(--brand-50); border-color: var(--brand-500); color: var(--brand-700); }
+
+  /* ===== 1280×800 远控窗口外壳（按视口等比缩放） ===== */
+  .stage-wrap { overflow: hidden; margin: 0 auto; }
+  .stage {
+    width: 1280px; height: 800px; background: #0b1422; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 28px 72px rgba(16, 38, 64, .22), 0 4px 14px rgba(16, 38, 64, .08);
+    transform-origin: top left; position: relative; display: flex; flex-direction: column;
+  }
+
+  /* 顶部工具栏 48（冰白玻璃） */
+  .topbar {
+    height: 48px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 14px;
+    background: linear-gradient(180deg, rgba(249,252,253,.95), rgba(243,247,250,.86));
+    border-bottom: 1px solid rgba(255,255,255,.58);
+    box-shadow: 0 4px 18px rgba(9,18,34,.10); position: relative; z-index: 5;
+  }
+  .tb-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .tb-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-4); flex: none; }
+  .tb-dot.online { background: var(--online); }
+  .tb-dot.danger { background: var(--danger); }
+  .tb-name { font-size: 13px; font-weight: 700; color: var(--ink-800); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+  .tb-sep { width: 1px; height: 15px; background: var(--line-2); margin: 0 2px; }
+  .tb-meta { font-size: 12px; color: var(--text-2); white-space: nowrap; }
+  .tb-chip { height: 22px; border-radius: 11px; padding: 0 8px; background: #ebeef4; display: inline-flex; align-items: center; font: 600 11px/1 var(--font-mono); color: var(--ink-700); white-space: nowrap; }
+  .tb-mid { display: flex; align-items: center; gap: 10px; flex: none; }
+  .seg { display: inline-flex; background: #edf2f6; border-radius: 10px; padding: 2px; }
+  .seg span { height: 26px; padding: 0 10px; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; color: var(--text-2); border-radius: 8px; }
+  .seg span.on { background: #fff; color: var(--ink-900); box-shadow: 0 1px 3px rgba(16,38,64,.14); }
+  .cc-btn { height: 32px; padding: 0 11px; border-radius: 9px; background: rgba(201,227,235,242); background: #d7e5ee; display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--ink-800); }
+  .cc-btn svg { width: 15px; height: 15px; }
+  .tb-right { display: flex; align-items: center; gap: 2px; flex: 1; justify-content: flex-end; }
+  .tb-icon { width: 30px; height: 30px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; color: #3f4a55; }
+  .tb-icon svg { width: 14px; height: 14px; }
+  .tb-icon.close:hover { background: var(--danger); color: #fff; }
+
+  /* 画面区 1280×752 */
+  .video-area { position: relative; flex: 1; overflow: hidden; }
+  .layer { position: absolute; inset: 0; }
+  .bg-brand { background: linear-gradient(135deg, #0b1e4a 0%, #1f5bff 55%, #7ba7ff 100%); }
+  .bg-wall { background: url("assets/img/wallpaper-home.jpg") 50% 45% / cover no-repeat; }
+  .bg-scrim { background: linear-gradient(180deg, rgba(9,15,26,.42) 0%, rgba(9,15,26,.04) 34%, rgba(9,15,26,.04) 56%, rgba(9,15,26,.68) 100%); }
+  .bg-dark { background: rgba(5,12,24,.15); }
+  .video-stub { /* 模拟首帧到达后的远端桌面（仅淡出态演示用） */
+    position: absolute; inset: 0; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 46px;
+    color: rgba(255,255,255,.82); font-size: 12px; letter-spacing: .02em;
+  }
+  .video-stub .taskbar { position: absolute; left: 0; right: 0; bottom: 0; height: 46px; background: rgba(12,19,31,.62); backdrop-filter: blur(18px); }
+
+  /* 覆盖层（不透明底） */
+  .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+  .overlay[hidden] { display: none; }
+
+  /* 居中白卡片 456 / r20 / p28,26 / Shadow.Pop */
+  .card {
+    width: 456px; background: var(--bg-card); border-radius: 20px; padding: 26px 28px;
+    box-shadow: 0 16px 44px rgba(13,26,46,.16), 0 2px 8px rgba(13,26,46,.06), 0 0 0 1px rgba(13,26,46,.04);
+  }
+  .card-head { display: flex; align-items: center; }
+  .avatar {
+    width: 44px; height: 44px; border-radius: 13px; flex: none; display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, #3a7bfc, #2c6bf2); color: #fff; font-size: 18px; font-weight: 700;
+  }
+  .head-text { margin-left: 12px; min-width: 0; }
+  .dev-name { font-size: 18px; font-weight: 700; color: var(--ink-900); line-height: 1.3; max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dev-code {
+    display: inline-block; margin-top: 6px; padding: 2px 8px; border-radius: 7px;
+    background: var(--bg-subtle); border: 1px solid var(--line);
+    font: 600 11.5px/1.5 var(--font-mono); color: var(--ink-700);
+  }
+  .divider { height: 1px; background: var(--line); margin: 18px 0; }
+  .content { min-height: 250px; } /* 建议 MinHeight=250，消除等待/超时切换跳动（S7） */
+
+  /* 等待面板 */
+  .stage-box { display: flex; align-items: flex-start; gap: 11px; background: var(--brand-50); border-radius: 14px; padding: 11px 12px; }
+  .spinner { width: 22px; height: 22px; flex: none; margin-top: 1px; }
+  .spinner .track { stroke: var(--brand-200); }
+  .spinner .arc { stroke: var(--brand-500); stroke-dasharray: 17.5 43.76; stroke-linecap: round; transform-origin: 11px 11px; animation: spin 900ms linear infinite; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .stage-title { font-size: 14px; font-weight: 600; color: var(--brand-700); line-height: 1.35; } /* M4：Brand700，5.96:1 */
+  .stage-detail { font-size: 12.5px; color: var(--text-2); margin-top: 3px; line-height: 1.4; max-width: 330px; }
+
+  .chips { display: flex; align-items: center; gap: 8px; margin-top: 13px; }
+  .chip { height: 28px; padding: 0 9px; border-radius: 9px; background: var(--bg-subtle); border: 1px solid var(--line); display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ink-700); white-space: nowrap; }
+  .chip svg { width: 14px; height: 14px; color: var(--text-2); }
+  .chip.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  .slow {
+    margin-top: 13px; background: var(--warn-soft); border-radius: 10px; padding: 8px 10px;
+    display: flex; align-items: flex-start; gap: 8px;
+    animation: rise 160ms var(--ease-out) both;
+  }
+  .slow[hidden] { display: none; }
+  .slow svg { width: 15px; height: 15px; margin-top: 2px; flex: none; color: var(--warn-ink); }
+  .slow-title { font-size: 12.5px; font-weight: 600; color: var(--ink-800); line-height: 1.35; }
+  .slow-sub { font-size: 11.5px; color: var(--text-2); margin-top: 2px; line-height: 1.35; }
+
+  .foot { display: flex; align-items: center; gap: 12px; margin-top: 18px; }
+  .host-info { flex: 1; min-width: 0; font-size: 11.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .host-info[hidden] { display: none; }
+
+  /* 超时面板 */
+  .timeout { animation: rise 240ms var(--ease-out) both; }
+  .warn-badge { width: 40px; height: 40px; border-radius: 12px; background: var(--warn-soft); display: flex; align-items: center; justify-content: center; color: var(--warn-ink); }
+  .warn-badge svg { width: 20px; height: 20px; }
+  .timeout h2 { margin: 12px 0 0; font-size: 18px; font-weight: 700; color: var(--ink-900); line-height: 1.3; }
+  .timeout .body { margin: 7px 0 0; font-size: 12.5px; color: var(--text-2); line-height: 20px; }
+  .summary { margin-top: 12px; padding: 8px 10px; border-radius: 9px; background: var(--bg-subtle); border: 1px solid var(--line); font-size: 11.5px; color: var(--text-2); line-height: 1.45; }
+  .timeout .note { margin: 10px 0 0; font-size: 11.5px; color: var(--text-2); line-height: 1.45; }
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+
+  /* 按钮（对齐 Controls.xaml BtnTemplate / BtnInk / BtnSecondary） */
+  .btn {
+    height: 40px; padding: 0 18px; border-radius: 10px; border: 1px solid transparent; cursor: pointer;
+    font: 600 13px/1 var(--font-sans); display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: transform var(--dur-press) var(--ease-std), background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
+    user-select: none;
+  }
+  .btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(58,123,252,.28); }
+  .btn.sm { height: 38px; padding: 0 22px; }
+  .btn.ink { background: var(--ink-800); border-color: var(--ink-800); color: #fff; box-shadow: 0 4px 14px rgba(20,20,22,.24); }
+  .btn.ink:hover { background: #131416; border-color: #131416; transform: translateY(-1px); }
+  .btn.ink:active { background: #0c0d0e; border-color: #0c0d0e; transform: translateY(0) scale(.975); transition-duration: var(--dur-press); }
+  .btn.secondary { background: #fff; border-color: var(--line-2); color: var(--ink-800); }
+  .btn.secondary:hover { background: #fbfdfe; border-color: var(--line-3); transform: translateY(-1px); }
+  .btn.secondary:active { background: #f4f8fb; transform: translateY(0) scale(.975); transition-duration: var(--dur-press); }
+  .btn[disabled] { background: #eef2f6; border-color: transparent; color: var(--text-4); box-shadow: none; transform: none; cursor: not-allowed; }
+
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+  /* 状态显隐 */
+  .panel-waiting[hidden], .panel-timeout[hidden] { display: none; }
+  .panel-waiting:not([hidden]) { animation: fade-in 160ms var(--ease-out) both; }
+
+  /* Fading 240ms 淡出（CubicEase EaseOut 近似） */
+  .overlay.fading { animation: fade-out 240ms cubic-bezier(.22,1,.36,1) both; pointer-events: none; }
+  @keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
+
+  /* 失败卡片（RemoteWindow.xaml 现有错误卡片） */
+  .error-card { width: 460px; background: #fff; border-radius: 20px; padding: 26px; box-shadow: 0 16px 44px rgba(13,26,46,.16), 0 2px 8px rgba(13,26,46,.06); }
+  .error-badge { width: 44px; height: 44px; border-radius: 13px; background: var(--danger-soft); display: flex; align-items: center; justify-content: center; color: var(--danger); }
+  .error-badge svg { width: 21px; height: 21px; }
+  .error-card h2 { margin: 14px 0 0; font-size: 19px; font-weight: 700; color: var(--ink-900); line-height: 1.35; }
+  .error-card .msg { margin: 8px 0 0; font-size: 13px; color: var(--text-2); line-height: 21px; }
+  .error-hint { margin-top: 12px; padding: 8px 10px; border-radius: 9px; background: var(--bg-subtle); border: 1px solid var(--line); display: flex; gap: 6px; font-size: 12px; color: var(--text-2); line-height: 1.5; }
+  .error-hint svg { width: 14px; height: 14px; flex: none; margin-top: 2px; color: var(--text-3); }
+  .error-ctx { margin: 10px 0 0; font-size: 11.5px; color: var(--text-2); }
+  .error-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 18px; }
+  .scrim-err { position: absolute; inset: 0; background: rgba(8,16,32,.65); display: flex; align-items: center; justify-content: center; }
+
+  .cancelled-note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; color: rgba(255,255,255,.9); text-align: center; }
+  .cancelled-note strong { font-size: 16px; }
+  .cancelled-note span { font-size: 12.5px; color: rgba(255,255,255,.72); max-width: 420px; line-height: 1.6; }
+
+  /* 标注面板 */
+  .notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; margin-top: 18px; }
+  .note-card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; box-shadow: var(--shadow-card); }
+  .note-card h3 { margin: 0 0 8px; font-size: 13px; font-weight: 700; color: var(--ink-900); }
+  .note-card ul { margin: 0; padding-left: 16px; font-size: 12px; color: var(--text-2); line-height: 1.7; }
+  .note-card code { font-family: var(--font-mono); font-size: 11px; background: var(--bg-subtle); border: 1px solid var(--line); border-radius: 5px; padding: 0 4px; color: var(--ink-700); }
+  .note-card .must { color: var(--danger-600); font-weight: 600; }
+  .note-card .sug { color: var(--warn-ink); font-weight: 600; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+    .spinner .arc { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="page-head">
+    <h1>远控窗口首帧等待画面 · 静态高保真预览</h1>
+    <p>对照 <code>03-ui.md</code> 与 <code>DESIGN_SPEC.md</code>；实现以 WPF <code>FirstFrameWaitOverlayWindow</code> 为准</p>
+  </div>
+
+  <div class="switcher" role="group" aria-label="切换等待状态">
+    <button data-state="connecting">Connecting（3s）</button>
+    <button data-state="waiting">WaitingFirstFrame（5s）</button>
+    <button data-state="slow" aria-pressed="true">8s 慢网提示（9s）</button>
+    <button data-state="timeout">15s TimedOut（16s）</button>
+    <button data-state="fading">Fading（240ms 淡出）</button>
+    <button data-state="failed">Failed（错误卡片）</button>
+    <button data-state="cancelled">Cancelled（关窗）</button>
+  </div>
+
+  <div class="stage-wrap" id="stageWrap">
+    <div class="stage" id="stage" data-state="slow" role="img" aria-label="远控窗口首帧等待画面预览">
+      <!-- 顶部工具栏 48（等待期间保持可见、可操作） -->
+      <div class="topbar">
+        <div class="tb-left">
+          <span class="tb-dot" id="tbDot"></span>
+          <span class="tb-name">设备 4321</span>
+          <span class="tb-sep"></span>
+          <span class="tb-meta" id="tbConn">Relay</span>
+          <span class="tb-meta">·</span>
+          <span class="tb-meta">-- ms</span>
+          <span class="tb-chip">—</span>
+          <span class="tb-chip">60fps</span>
+          <span class="tb-chip">控制</span>
+        </div>
+        <div class="tb-mid">
+          <div class="seg"><span class="on">控制</span><span>仅观看</span></div>
+          <div class="cc-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>
+            控制中心
+          </div>
+          <div class="btn secondary" style="height:32px;padding:0 11px;font-size:12.5px">暂停控制</div>
+        </div>
+        <div class="tb-right">
+          <span class="tb-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4l6 8-6 8"/></svg></span>
+          <span class="tb-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></span>
+          <span class="tb-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 12h14"/></svg></span>
+          <span class="tb-icon close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></span>
+        </div>
+      </div>
+
+      <!-- 画面区 1280×752 -->
+      <div class="video-area">
+        <!-- 背景层（L0 → L3） -->
+        <div class="layer bg-brand"></div>
+        <div class="layer bg-wall" id="wallLayer"></div>
+        <div class="layer bg-scrim"></div>
+        <div class="layer bg-dark"></div>
+
+        <!-- 首帧到达后露出的“真实画面”占位（仅 Fading 演示） -->
+        <div class="video-stub" id="videoStub" hidden>
+          <div class="taskbar"></div>
+          远端桌面（首帧 Present 后由原生视频子窗口呈现）
+        </div>
+
+        <!-- 等待覆盖层：不透明底 + 居中白卡片 -->
+        <div class="overlay" id="overlay">
+          <div class="card" id="waitCard">
+            <div class="card-head">
+              <div class="avatar" id="avatar">设</div>
+              <div class="head-text">
+                <div class="dev-name" id="devName">设备 4321</div>
+                <span class="dev-code" id="devCode">987 654 321</span>
+              </div>
+            </div>
+            <div class="divider"></div>
+
+            <div class="content">
+              <!-- ===== 等待面板 ===== -->
+              <div class="panel-waiting" id="panelWaiting">
+                <div class="stage-box">
+                  <svg class="spinner" viewBox="0 0 22 22" aria-hidden="true">
+                    <circle class="track" cx="11" cy="11" r="9.75" fill="none" stroke-width="2.5"/>
+                    <circle class="arc" cx="11" cy="11" r="9.75" fill="none" stroke-width="2.5"/>
+                  </svg>
+                  <div>
+                    <div class="stage-title" id="stageTitle">当前阶段：等待首帧</div>
+                    <div class="stage-detail" id="stageDetail">已收到被控端信息，等待视频首帧…</div>
+                  </div>
+                </div>
+
+                <div class="chips">
+                  <span class="chip">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+                    <span id="pathText">Relay</span>
+                  </span>
+                  <span class="chip mono" id="elapsedText">已等待 00:09</span>
+                </div>
+
+                <div class="slow" id="slowHint">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2zM12 9v5M12 17h.01"/></svg>
+                  <div>
+                    <div class="slow-title" id="slowTitle">网络较慢，仍在等待首帧…</div>
+                    <div class="slow-sub" id="slowSub">中继转发大帧传输可能需要更久</div>
+                  </div>
+                </div>
+
+                <div class="foot">
+                  <span class="host-info" id="hostInfo">编码器：AMDh264Encoder · 硬件 · 2560×1600</span>
+                  <button class="btn secondary sm" id="cancelBtn" aria-label="取消连接并返回设备列表">取消</button>
+                </div>
+              </div>
+
+              <!-- ===== 15s 超时面板 ===== -->
+              <div class="panel-timeout timeout" id="panelTimeout" hidden>
+                <div class="warn-badge">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2zM12 9v5M12 17h.01"/></svg>
+                </div>
+                <h2>等待首帧超时</h2>
+                <p class="body">已等待 15 秒仍未收到视频画面，网络可能较慢或当前路径拥塞。</p>
+                <div class="summary" id="timeoutSummary">当前阶段：等待首帧 · Relay · 已等待 00:16</div>
+                <p class="note">底层连接仍在继续，不会自动中断；选择「继续等待」不会重新连接。</p>
+                <div class="btn-row">
+                  <button class="btn ink" aria-label="继续等待首帧">继续等待</button>
+                  <button class="btn secondary" aria-label="断开并重试连接">断开重试</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 失败态：覆盖层关闭，显示 RemoteWindow 现有错误卡片 -->
+        <div class="scrim-err" id="errScrim" hidden>
+          <div class="error-card">
+            <div class="error-badge">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2zM12 9v5M12 17h.01"/></svg>
+            </div>
+            <h2>无法建立连接</h2>
+            <p class="msg">打洞探测超时：目标设备未响应。</p>
+            <div class="error-hint">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/></svg>
+              <span>请确认对方设备在线并运行 P2PRemote；同账号免密或跨账号设备码+密码授权后均可发起。</span>
+            </div>
+            <p class="error-ctx">目标设备码：987 654 321   ·   本机：laofei</p>
+            <div class="error-row">
+              <button class="btn secondary" aria-label="返回设备列表">返回设备列表</button>
+              <button class="btn ink" aria-label="重试连接">重试连接</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 取消态：窗口关闭返回设备列表，无独立界面 -->
+        <div class="cancelled-note" id="cancelledNote" hidden>
+          <strong>已取消 · 远控窗口关闭</strong>
+          <span>无独立“已取消”界面：窗口立即关闭并返回设备列表，后台异步清理连接/输入/子窗口/覆盖层（不弹 Toast、不停留远控窗口）。</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 规格标注 -->
+  <div class="notes">
+    <div class="note-card">
+      <h3>布局与层级（DIP）</h3>
+      <ul>
+        <li>覆盖范围 = <code>VideoArea</code>（1280×800 窗口 → 1280×752；顶栏 48 保留）</li>
+        <li>背景：品牌渐变 → 同账号壁纸（1600×900，UniformToFill）→ <code>ScrimCard</code> → <code>#26050C18</code></li>
+        <li>白卡片 456 宽 / 圆角 20 / 内边距 28,26 / <code>Shadow.Pop</code>；内容区建议 <code>MinHeight=250</code></li>
+        <li>头像 44 r13；设备名 18 Bold；设备码 chip r7 p8,2 mono 11.5</li>
+        <li>阶段条 Brand50 r14 p12,11；旋转 22×22 / 2.5px / 弧长≈28% / 900ms linear</li>
+        <li>路径与耗时 chip 高 28 r9 p9,5；慢网条 WarnSoft r10 p10,8</li>
+        <li>超时按钮行：两列等宽 / 间距 10 / 高 40；等待取消按钮高 38</li>
+      </ul>
+    </div>
+    <div class="note-card">
+      <h3>Token 与状态</h3>
+      <ul>
+        <li>主聚焦 <code>--brand-500 #3A7BFC</code>（旋转弧、焦点环 3px 28%）</li>
+        <li>阶段文字 <code>--brand-700 #0B55CC</code>（5.96:1；<span class="must">M4</span> 修正项）</li>
+        <li>墨黑 <code>--ink-800 #242424</code>（BtnInk 主按钮）；正文 <code>--text-2 #5A6672</code></li>
+        <li>警告图标 <code>--warn-ink #B27B00</code> on <code>--warn-soft #FFF6DE</code>（3.40:1；<span class="sug">S3</span> 建议入 Token）</li>
+        <li>在线绿 <code>--online #2ED63B</code> 不用于进度；等待期间顶栏圆点应为中性灰（<span class="must">M6</span>）</li>
+        <li>按钮：hover 上浮 −1px / 200ms；press scale .975 / 90ms；disabled <code>#EEF2F6/#9AA5AF</code></li>
+        <li>动效：慢网 160ms、超时 240ms、淡出 240ms CubicEase EaseOut；减少动效全部 0ms/静止</li>
+      </ul>
+    </div>
+    <div class="note-card">
+      <h3>交互要点</h3>
+      <ul>
+        <li>8s 慢网提示锁存不闪烁，不遮挡取消；超时态隐藏并由超时面板承接</li>
+        <li>15s 超时不取消底层；继续等待不重置耗时、不再自动超时；断开重试立即回等待并重置 00:00</li>
+        <li>首帧 Present → 240ms 整窗淡出（不可交互、不可取消，<span class="must">M2</span>）→ Streaming 后启用输入并聚焦视频子窗口</li>
+        <li>Esc 取消（非 Fading）、Tab 进入覆盖层（<span class="must">M1</span>）；阶段/慢网/超时 LiveRegion 播报一次（<span class="must">M5</span>），耗时不逐秒播报</li>
+        <li>跨账号（IsAssist）不展示被控端壁纸，仅品牌渐变 + 「协助设备 4321」+ 设备码</li>
+        <li>Failed 复用现有错误卡片；Cancelled 直接关窗返回设备列表</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var stage = document.getElementById('stage');
+  var overlay = document.getElementById('overlay');
+  var wallLayer = document.getElementById('wallLayer');
+  var videoStub = document.getElementById('videoStub');
+  var panelWaiting = document.getElementById('panelWaiting');
+  var panelTimeout = document.getElementById('panelTimeout');
+  var slowHint = document.getElementById('slowHint');
+  var hostInfo = document.getElementById('hostInfo');
+  var errScrim = document.getElementById('errScrim');
+  var cancelledNote = document.getElementById('cancelledNote');
+  var tbDot = document.getElementById('tbDot');
+  var tbConn = document.getElementById('tbConn');
+  var stageTitle = document.getElementById('stageTitle');
+  var stageDetail = document.getElementById('stageDetail');
+  var pathText = document.getElementById('pathText');
+  var elapsedText = document.getElementById('elapsedText');
+  var timeoutSummary = document.getElementById('timeoutSummary');
+  var slowSub = document.getElementById('slowSub');
+  var buttons = document.querySelectorAll('.switcher button');
+
+  var states = {
+    connecting: {
+      title: '当前阶段：打洞', detail: '正在打洞探测…', path: '链路选择中', elapsed: '已等待 00:03',
+      slow: false, timeout: false, host: false, dot: '', conn: '连接中'
+    },
+    waiting: {
+      title: '当前阶段：等待首帧', detail: '已收到被控端信息，等待视频首帧…', path: 'WAN Direct', elapsed: '已等待 00:05',
+      slow: false, timeout: false, host: true, dot: '', conn: 'WAN Direct'
+    },
+    slow: {
+      title: '当前阶段：等待首帧', detail: '已收到被控端信息，等待视频首帧…', path: 'Relay', elapsed: '已等待 00:09',
+      slow: true, timeout: false, host: true, dot: '', conn: 'Relay',
+      slowSub: '中继转发大帧传输可能需要更久'
+    },
+    timeout: {
+      title: '当前阶段：等待首帧', detail: '已收到被控端信息，等待视频首帧…', path: 'Relay', elapsed: '已等待 00:16',
+      slow: false, timeout: true, host: true, dot: '', conn: 'Relay'
+    },
+    fading: {
+      title: '当前阶段：等待首帧', detail: '已收到被控端信息，等待视频首帧…', path: 'Relay', elapsed: '已等待 00:09',
+      slow: true, timeout: false, host: true, dot: 'online', conn: 'Relay', fading: true
+    },
+    failed: {
+      dot: 'danger', conn: '连接中'
+    },
+    cancelled: {
+      dot: '', conn: '连接中'
+    }
+  };
+
+  function render(name) {
+    var s = states[name] || states.slow;
+    buttons.forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.state === name ? 'true' : 'false'); });
+
+    overlay.classList.remove('fading');
+    overlay.hidden = false;
+    errScrim.hidden = true;
+    cancelledNote.hidden = true;
+    videoStub.hidden = true;
+    overlay.style.opacity = '';
+    wallLayer.style.display = '';
+
+    if (name === 'failed') {
+      overlay.hidden = true;
+      errScrim.hidden = false;
+    } else if (name === 'cancelled') {
+      overlay.hidden = true;
+      cancelledNote.hidden = false;
+    } else {
+      stageTitle.textContent = s.title;
+      stageDetail.textContent = s.detail;
+      pathText.textContent = s.path;
+      elapsedText.textContent = s.elapsed;
+      timeoutSummary.textContent = s.title + ' · ' + s.path + ' · ' + s.elapsed;
+      slowHint.hidden = !s.slow;
+      slowSub.textContent = s.slowSub || '中继/大帧传输可能需要更久';
+      hostInfo.hidden = !s.host;
+      panelWaiting.hidden = !!s.timeout;
+      panelTimeout.hidden = !s.timeout;
+      if (s.timeout) {
+        // 重新触发 240ms 进入动效
+        panelTimeout.style.animation = 'none';
+        void panelTimeout.offsetWidth;
+        panelTimeout.style.animation = '';
+      }
+      if (s.fading) {
+        videoStub.hidden = false;
+        overlay.classList.add('fading');
+      }
+    }
+    tbDot.className = 'tb-dot' + (s.dot ? ' ' + s.dot : '');
+    tbConn.textContent = s.conn;
+  }
+
+  buttons.forEach(function (b) {
+    b.addEventListener('click', function () { render(b.dataset.state); });
+  });
+
+  // 舞台等比缩放适配视口
+  var wrap = document.getElementById('stageWrap');
+  function fit() {
+    var avail = Math.min(wrap.parentElement.clientWidth, 1320);
+    var scale = Math.min(1, avail / 1280);
+    stage.style.transform = 'scale(' + scale + ')';
+    wrap.style.height = (800 * scale) + 'px';
+  }
+  window.addEventListener('resize', fit);
+  fit();
+  var initial = new URLSearchParams(location.search).get('state') || location.hash.replace('#', '') || 'slow';
+  render(states[initial] ? initial : 'slow');
+})();
+</script>
+</body>
+</html>
