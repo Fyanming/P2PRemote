@@ -1,0 +1,105 @@
+### WINDOW hwnd=1248772 class=HwndWrapper[P2PRemote.App;;1be9f4b4-f1c7-440b-8642-f5353997ffad] title=远控窗口 · P2PRemote
+Window	远控窗口 · P2PRemote		Window	600,390,1600,1000	en=1	off=0	foc=1	fg=0 hwnd=1248772
+  Window			Popup	1211,458,778,515	en=1	off=0	foc=1	fg=0 hwnd=1117480
+    Button			Button	1219,466,361,50	en=1	off=0	foc=1	fg=0
+      Text	显示屏		TextBlock	1265,480,48,21	en=1	off=0	foc=0	fg=0
+      Text	显示屏 1（1920 × 1080）		TextBlock	1382,481,164,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,516,361,50	en=1	off=0	foc=1	fg=0
+      Text	画质		TextBlock	1265,530,32,21	en=1	off=0	foc=0	fg=0
+      Text	高清 · 高码率		TextBlock	1465,531,81,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,566,361,50	en=1	off=0	foc=1	fg=0
+      Text	声音		TextBlock	1265,580,32,21	en=1	off=0	foc=0	fg=0
+      Text	被控端输出		TextBlock	1475,581,70,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,616,361,50	en=1	off=0	foc=1	fg=0
+      Text	安全		TextBlock	1265,630,32,21	en=1	off=0	foc=0	fg=0
+      Text	剪贴板同步已开启		TextBlock	1433,631,112,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,666,361,50	en=1	off=0	foc=1	fg=0
+      Text	外设		TextBlock	1265,680,32,21	en=1	off=0	foc=0	fg=0
+      Text	信道 2 · 快捷键已转发		TextBlock	1411,681,135,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,716,361,50	en=1	off=0	foc=1	fg=0
+      Text	工具		TextBlock	1265,730,32,21	en=1	off=0	foc=0	fg=0
+      Text	经 ARQ 加密信道		TextBlock	1437,731,108,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,766,361,50	en=1	off=0	foc=1	fg=0
+      Text	更多		TextBlock	1265,780,32,21	en=1	off=0	foc=0	fg=0
+      Text	界面与状态		TextBlock	1475,781,70,20	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,832,361,50	en=1	off=0	foc=1	fg=0
+      Text	全屏		TextBlock	1265,846,32,21	en=1	off=0	foc=0	fg=0
+      Text	Ctrl+Alt+F		TextBlock	1488,848,80,16	en=1	off=0	foc=0	fg=0
+    Button			Button	1219,882,361,50	en=1	off=0	foc=1	fg=0
+      Text	退出远控		TextBlock	1265,896,64,21	en=1	off=0	foc=0	fg=0
+    Text	画质与显示		TextBlock	1615,474,358,21	en=1	off=0	foc=0	fg=0
+    Text	自适应 · 1920×1080		TextBlock	1846,475,127,20	en=1	off=0	foc=0	fg=0
+    Text	分辨率		TextBlock	1615,508,358,20	en=1	off=0	foc=0	fg=0
+    RadioButton	自适应		RadioButton	1615,535,171,40	en=1	off=0	foc=1	fg=0 sel=1
+      Text	自适应		TextBlock	1677,544,48,21	en=1	off=0	foc=0	fg=0
+    RadioButton	1920 × 1080		RadioButton	1794,535,179,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	1920 × 1080		TextBlock	1833,544,102,21	en=1	off=0	foc=0	fg=0
+    RadioButton	2560 × 1600		RadioButton	1615,587,171,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	2560 × 1600		TextBlock	1650,596,102,21	en=1	off=0	foc=0	fg=0
+    RadioButton	3840 × 2160 (4K)		RadioButton	1794,587,179,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	3840 × 2160 (4K)		TextBlock	1814,596,140,21	en=1	off=0	foc=0	fg=0
+    Text	缩放		TextBlock	1615,644,358,20	en=1	off=0	foc=0	fg=0
+    Text	适应窗口		TextBlock	1917,644,56,20	en=1	off=0	foc=0	fg=0
+    RadioButton	适应		RadioButton	1619,674,70,35	en=1	off=0	foc=1	fg=0 sel=1
+      Text	适应		TextBlock	1638,681,32,21	en=1	off=0	foc=0	fg=0
+    RadioButton	100%		RadioButton	1689,674,70,35	en=1	off=0	foc=1	fg=0 sel=0
+      Text	100%		TextBlock	1704,681,45,21	en=1	off=0	foc=0	fg=0
+    RadioButton	125%		RadioButton	1759,674,70,35	en=1	off=0	foc=1	fg=0 sel=0
+      Text	125%		TextBlock	1774,681,45,21	en=1	off=0	foc=0	fg=0
+    RadioButton	150%		RadioButton	1829,674,70,35	en=1	off=0	foc=1	fg=0 sel=0
+      Text	150%		TextBlock	1844,681,45,21	en=1	off=0	foc=0	fg=0
+    RadioButton	200%		RadioButton	1899,674,70,35	en=1	off=0	foc=1	fg=0 sel=0
+      Text	200%		TextBlock	1914,681,45,21	en=1	off=0	foc=0	fg=0
+    Text	帧率		TextBlock	1615,726,358,20	en=1	off=0	foc=0	fg=0
+    Text	60 fps		TextBlock	1933,726,40,20	en=1	off=0	foc=0	fg=0
+    RadioButton	30		RadioButton	1615,752,111,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	30		TextBlock	1661,761,20,21	en=1	off=0	foc=0	fg=0
+    RadioButton	60		RadioButton	1734,752,111,40	en=1	off=0	foc=1	fg=0 sel=1
+      Text	60		TextBlock	1780,761,20,21	en=1	off=0	foc=0	fg=0
+    RadioButton	120		RadioButton	1854,752,119,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	120		TextBlock	1899,761,30,21	en=1	off=0	foc=0	fg=0
+    Text	画质模式		TextBlock	1615,806,358,20	en=1	off=0	foc=0	fg=0
+    RadioButton	自动		RadioButton	1615,833,89,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	自动		TextBlock	1644,842,32,21	en=1	off=0	foc=0	fg=0
+    RadioButton	流畅		RadioButton	1705,833,89,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	流畅		TextBlock	1734,842,32,21	en=1	off=0	foc=0	fg=0
+    RadioButton	高清		RadioButton	1794,833,89,40	en=1	off=0	foc=1	fg=0 sel=1
+      Text	高清		TextBlock	1823,842,32,21	en=1	off=0	foc=0	fg=0
+    RadioButton	真彩		RadioButton	1883,833,90,40	en=1	off=0	foc=1	fg=0 sel=0
+      Text	真彩		TextBlock	1912,842,32,21	en=1	off=0	foc=0	fg=0
+    Text	本次会话生效		TextBlock	1895,888,78,19	en=1	off=0	foc=0	fg=0
+    Text	分辨率 / 帧率 / 画质的码流重新协商待控制信道接入（TODO），当前仅记录本会话偏好并更新顶部信息。		TextBlock	1615,917,358,40	en=1	off=0	foc=0	fg=0
+  Window			Popup	620,465,225,38	en=1	off=0	foc=1	fg=0 hwnd=2690070
+    Text	laofei · 鼠标控制		TextBlock	654,474,117,20	en=1	off=0	foc=0	fg=0
+    Button	断开		Button	790,465,55,38	en=1	off=0	foc=1	fg=0
+      Text	断开		TextBlock	802,474,30,20	en=1	off=0	foc=0	fg=0
+  Window			Popup	620,1285,213,40	en=1	off=0	foc=1	fg=0 hwnd=4918790
+    Text	Relay		TextBlock	661,1295,38,20	en=1	off=0	foc=0	fg=0
+    Text	 · 		TextBlock	699,1295,11,20	en=1	off=0	foc=0	fg=0
+    Text	161 ms		TextBlock	710,1295,48,20	en=1	off=0	foc=0	fg=0
+    Text	 · 		TextBlock	758,1295,11,20	en=1	off=0	foc=0	fg=0
+    Text	32 fps		TextBlock	769,1295,48,20	en=1	off=0	foc=0	fg=0
+  Window			Popup	600,1275,1600,32	en=1	off=0	foc=1	fg=0 hwnd=4459260
+    Custom			ToastHost	-2147483648,-2147483648,-2147483648,-2147483648	en=1	off=0	foc=0	fg=0
+      List			ItemsControl	-2147483648,-2147483648,-2147483648,-2147483648	en=1	off=0	foc=1	fg=0
+  Pane			P2PRemoteVideoSurface	600,390,1600,1000	en=1	off=0	foc=0	fg=0
+  Image			Image	600,390,1778,1000	en=1	off=0	foc=0	fg=0
+  Text	设备 5924		TextBlock	636,409,77,21	en=1	off=0	foc=0	fg=0
+  Text	Relay		TextBlock	739,410,39,20	en=1	off=0	foc=0	fg=0
+  Text	 · 		TextBlock	778,410,12,20	en=1	off=0	foc=0	fg=0
+  Text	161 ms		TextBlock	790,410,52,20	en=1	off=0	foc=0	fg=0
+  Text	1920×1080		TextBlock	864,412,72,16	en=1	off=0	foc=0	fg=0
+  Text	60fps		TextBlock	964,412,40,16	en=1	off=0	foc=0	fg=0
+  Text	控制中		TextBlock	1046,410,42,20	en=1	off=0	foc=0	fg=0
+  RadioButton	控制		RadioButton	1216,403,62,32	en=1	off=0	foc=1	fg=0 sel=1
+    Text	控制		TextBlock	1231,409,32,21	en=1	off=0	foc=0	fg=0
+  RadioButton	仅观看		RadioButton	1278,403,78,32	en=1	off=0	foc=1	fg=0 sel=0
+    Text	仅观看		TextBlock	1293,409,48,21	en=1	off=0	foc=0	fg=0
+  Button			Button	1372,400,118,40	en=1	off=0	foc=1	fg=1
+    Text	控制中心		TextBlock	1412,410,64,21	en=1	off=0	foc=0	fg=0
+  Button	暂停控制		Button	1499,400,94,40	en=1	off=0	foc=1	fg=0
+    Text	暂停控制		TextBlock	1514,409,64,21	en=1	off=0	foc=0	fg=0
+  Button			Button	2030,401,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2070,401,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2110,401,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2150,401,38,38	en=1	off=0	foc=1	fg=0

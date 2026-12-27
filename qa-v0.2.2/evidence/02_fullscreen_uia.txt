@@ -1,0 +1,36 @@
+### WINDOW hwnd=1248772 class=HwndWrapper[P2PRemote.App;;1be9f4b4-f1c7-440b-8642-f5353997ffad] title=远控窗口 · P2PRemote
+Window	远控窗口 · P2PRemote		Window	-8,-8,2816,1856	en=1	off=0	foc=1	fg=0 hwnd=1248772
+  Window			Popup	620,465,225,38	en=1	off=0	foc=1	fg=0 hwnd=2820916
+    Text	laofei · 鼠标控制		TextBlock	654,474,117,20	en=1	off=0	foc=0	fg=0
+    Button	断开		Button	790,465,55,38	en=1	off=0	foc=1	fg=0
+      Text	断开		TextBlock	802,474,30,20	en=1	off=0	foc=0	fg=0
+  Window			Popup	12,1743,213,40	en=1	off=0	foc=1	fg=0 hwnd=2887658
+    Text	Relay		TextBlock	53,1753,38,20	en=1	off=0	foc=0	fg=0
+    Text	 · 		TextBlock	91,1753,11,20	en=1	off=0	foc=0	fg=0
+    Text	152 ms		TextBlock	102,1753,48,20	en=1	off=0	foc=0	fg=0
+    Text	 · 		TextBlock	150,1753,11,20	en=1	off=0	foc=0	fg=0
+    Text	27 fps		TextBlock	161,1753,48,20	en=1	off=0	foc=0	fg=0
+  Window			Popup	0,1733,2800,32	en=1	off=0	foc=1	fg=0 hwnd=4459260
+    Custom			ToastHost	-2147483648,-2147483648,-2147483648,-2147483648	en=1	off=0	foc=0	fg=0
+      List			ItemsControl	-2147483648,-2147483648,-2147483648,-2147483648	en=1	off=0	foc=1	fg=0
+  Pane			P2PRemoteVideoSurface	-8,-8,2816,1856	en=1	off=0	foc=0	fg=1
+  Image			Image	-8,-8,3300,1856	en=1	off=0	foc=0	fg=0
+  Text	设备 5924		TextBlock	28,11,77,21	en=1	off=0	foc=0	fg=0
+  Text	Relay		TextBlock	131,12,39,20	en=1	off=0	foc=0	fg=0
+  Text	 · 		TextBlock	170,12,12,20	en=1	off=0	foc=0	fg=0
+  Text	152 ms		TextBlock	182,12,52,20	en=1	off=0	foc=0	fg=0
+  Text	1920×1080		TextBlock	256,14,72,16	en=1	off=0	foc=0	fg=0
+  Text	60fps		TextBlock	356,14,40,16	en=1	off=0	foc=0	fg=0
+  Text	控制中		TextBlock	438,12,42,20	en=1	off=0	foc=0	fg=0
+  RadioButton	控制		RadioButton	1216,5,62,32	en=1	off=0	foc=1	fg=0 sel=1
+    Text	控制		TextBlock	1231,11,32,21	en=1	off=0	foc=0	fg=0
+  RadioButton	仅观看		RadioButton	1278,5,78,32	en=1	off=0	foc=1	fg=0 sel=0
+    Text	仅观看		TextBlock	1293,11,48,21	en=1	off=0	foc=0	fg=0
+  Button			Button	1372,2,118,40	en=1	off=0	foc=1	fg=0
+    Text	控制中心		TextBlock	1412,12,64,21	en=1	off=0	foc=0	fg=0
+  Button	暂停控制		Button	1499,2,94,40	en=1	off=0	foc=1	fg=0
+    Text	暂停控制		TextBlock	1514,11,64,21	en=1	off=0	foc=0	fg=0
+  Button			Button	2638,3,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2678,3,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2718,3,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2758,3,38,38	en=1	off=0	foc=1	fg=0

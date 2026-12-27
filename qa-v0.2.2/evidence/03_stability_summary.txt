@@ -1,0 +1,1 @@
+SUMMARY label=s frames=821 duration_s=64.06 fps=12.8 mean_luma(min/med/max)=231.91/232.21/232.32 p01_luma=231.91 max_body_dark_ratio=0.0324 frames_body_dark_gt_0.5=0 max_body_diff=0.535 max_body_changed_ratio=0.0033 anomaly_frames=0 saved_anomaly_png=0

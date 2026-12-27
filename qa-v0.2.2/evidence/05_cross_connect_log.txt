@@ -1,0 +1,10 @@
+﻿hkl=67699721 fg=463002 layout=0x4090409
+hkl=67699721 fg=463002 layout=0x4090409
+saved C:\qa-v022\shots\t4_connect_filled.png 2800x1840
+cursor=1737,1170 foreground=2098354 pid=61496 proc=P2PRemote.App title=远控窗口 · P2PRemote
+8392410	61496	P2PRemote.App	HwndWrapper[P2PRemote.App;;4f7d4191-1ad7-4127-a79d-f85bd1b0887e]		600,1275,1600,32	min=0	max=0	fg=0	
+2098354	61496	P2PRemote.App	HwndWrapper[P2PRemote.App;;e5c20529-f9b8-4803-a57b-54948b167a69]	远控窗口 · P2PRemote	600,390,1600,1000	min=0	max=0	fg=1	
+463002	61496	P2PRemote.App	HwndWrapper[P2PRemote.App;;e4ba0803-f5e6-4c5c-9ca4-7c4888b12740]	P2PRemote	600,353,1600,1075	min=0	max=0	fg=0	
+920088	43248	msedge	Chrome_WidgetWin_1	Release P2PRemote v0.2.1 · Fyanming/P2PRemote - 个人 - Microsoft​ Edge	-32000,-32000,237,39	min=1	max=0	fg=0	
+saved C:\qa-v022\shots\t4_cross_connected.png 2800x1840
+

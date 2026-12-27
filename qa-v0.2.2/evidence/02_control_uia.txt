@@ -1,0 +1,39 @@
+### WINDOW hwnd=1248772 class=HwndWrapper[P2PRemote.App;;1be9f4b4-f1c7-440b-8642-f5353997ffad] title=远控窗口 · P2PRemote
+Window	远控窗口 · P2PRemote		Window	600,390,1600,1000	en=1	off=0	foc=1	fg=0 hwnd=1248772
+  Window			Popup	620,465,225,38	en=1	off=0	foc=1	fg=0 hwnd=1838038
+    Text	laofei · 鼠标控制		TextBlock	654,474,117,20	en=1	off=0	foc=0	fg=0
+    Button	断开		Button	790,465,55,38	en=1	off=0	foc=1	fg=0
+      Text	断开		TextBlock	802,474,30,20	en=1	off=0	foc=0	fg=0
+  Window			Popup	620,1285,213,40	en=1	off=0	foc=1	fg=0 hwnd=2756586
+    Text	Relay		TextBlock	661,1295,38,20	en=1	off=0	foc=0	fg=0
+    Text	 · 		TextBlock	699,1295,11,20	en=1	off=0	foc=0	fg=0
+    Text	159 ms		TextBlock	710,1295,48,20	en=1	off=0	foc=0	fg=0
+    Text	 · 		TextBlock	758,1295,11,20	en=1	off=0	foc=0	fg=0
+    Text	32 fps		TextBlock	769,1295,48,20	en=1	off=0	foc=0	fg=0
+  Window			Popup	600,1275,1600,92	en=1	off=0	foc=1	fg=0 hwnd=4459260
+    Custom			ToastHost	1180,1275,441,60	en=1	off=0	foc=0	fg=0
+      List			ItemsControl	1180,1275,441,60	en=1	off=0	foc=1	fg=0
+        DataItem	P2PRemote.App.Services.ToastItem		ItemsControlItem	1180,1275,441,60	en=1	off=0	foc=0	fg=0
+          Text	i		TextBlock	1198,1299,20,21	en=1	off=0	foc=0	fg=0
+          Text	已切换为控制模式（键盘鼠标经信道 2 注入被控端）		TextBlock	1228,1299,371,21	en=1	off=0	foc=0	fg=0
+  Pane			P2PRemoteVideoSurface	600,390,1600,1000	en=1	off=0	foc=0	fg=1
+  Image			Image	600,390,1778,1000	en=1	off=0	foc=0	fg=0
+  Text	设备 5924		TextBlock	636,409,77,21	en=1	off=0	foc=0	fg=0
+  Text	Relay		TextBlock	739,410,39,20	en=1	off=0	foc=0	fg=0
+  Text	 · 		TextBlock	778,410,12,20	en=1	off=0	foc=0	fg=0
+  Text	159 ms		TextBlock	790,410,52,20	en=1	off=0	foc=0	fg=0
+  Text	1920×1080		TextBlock	864,412,72,16	en=1	off=0	foc=0	fg=0
+  Text	60fps		TextBlock	964,412,40,16	en=1	off=0	foc=0	fg=0
+  Text	控制中		TextBlock	1046,410,42,20	en=1	off=0	foc=0	fg=0
+  RadioButton	控制		RadioButton	1216,403,62,32	en=1	off=0	foc=1	fg=0 sel=1
+    Text	控制		TextBlock	1231,409,32,21	en=1	off=0	foc=0	fg=0
+  RadioButton	仅观看		RadioButton	1278,403,78,32	en=1	off=0	foc=1	fg=0 sel=0
+    Text	仅观看		TextBlock	1293,409,48,21	en=1	off=0	foc=0	fg=0
+  Button			Button	1372,400,118,40	en=1	off=0	foc=1	fg=0
+    Text	控制中心		TextBlock	1412,410,64,21	en=1	off=0	foc=0	fg=0
+  Button	暂停控制		Button	1499,400,94,40	en=1	off=0	foc=1	fg=0
+    Text	暂停控制		TextBlock	1514,409,64,21	en=1	off=0	foc=0	fg=0
+  Button			Button	2030,401,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2070,401,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2110,401,38,38	en=1	off=0	foc=1	fg=0
+  Button			Button	2150,401,38,38	en=1	off=0	foc=1	fg=0
