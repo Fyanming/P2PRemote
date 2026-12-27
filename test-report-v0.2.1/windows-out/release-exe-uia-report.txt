@@ -1,0 +1,41 @@
+﻿time=2026-12-27 12:32:11 +08:00
+exe=C:\tmp\p2p-verify\P2PRemote.App.exe
+session=1 user=DESKTOP-N24G7E3\laofei interactive=True
+  [PASS] UIA.0: UIA 驱动进程运行于 Session 1（要求 Session 1）
+  [PASS] UIA.0b: 运行用户 DESKTOP-N24G7E3\laofei
+  [PASS] UIA.1: 启动前无残留 P2PRemote.App 进程（数量=0）
+window handle=0x1D086E movedOffscreen=(-4000,-4000)
+window name='P2PRemote · 登录' class='Window' rect=-4000,-4000,1240,790
+  [PASS] UIA.2: 登录模式密码框数量=1（期望 1）
+password edit rect=-3241,-3552,366,46 scale=1.00
+  [PASS] UIA.3: 空值时占位「请输入密码」存在于 UIA 可见树
+placeholder rect=-3201,-3539,282,20 leftOffset=40.0dip centerOffset=0.0dip
+  [PASS] UIA.4: 占位左内边距≈40dip（实际 40.0dip）
+  [PASS] UIA.5: 占位垂直居中（偏移 0.0dip）
+  [PASS] UIA.6: UIA ValuePattern 输入密码 'abc'（）
+  [PASS] UIA.7: 有输入后占位「请输入密码」从可见树消失（不重叠）
+  [PASS] UIA.8: 找到眼睛按钮（Name/HelpText=「显示 / 隐藏密码」）
+  [PASS] UIA.9: 切明文后出现非密码输入框且值='abc'（显示实际内容），非密码框数=2
+  [PASS] UIA.10: 明文态不显示占位
+  [PASS] UIA.11: 切回掩码：密码框数=1，明文框仍含 abc=False
+  [PASS] UIA.12: 切回掩码后占位仍隐藏（内容未丢）
+  [PASS] UIA.13: 找到「使用设备码连接」按钮（含「跨账号」徽标）
+assist btn=-3241,-3362,366,46 label=-3093,-3348,91,19 badge=-2931,-3347,30,16
+  [PASS] UIA.14: 实际 exe：文字右边界 -3002.0 <= 徽标左边界 -2931.0（间距 71.0dip，不重叠）
+  [PASS] UIA.15: 实际 exe：文字与徽标均在按钮边界内（未裁切） btn=-3241,-3362,366,46 label=-3093,-3348,91,19 badge=-2931,-3347,30,16
+  [PASS] UIA.16: 找到「立即注册」按钮
+  [PASS] UIA.17: 注册模式出现 2 个密码框（密码+确认密码），实际=2
+  [PASS] UIA.18: 确认密码空值占位「请再次输入密码」可见
+confirm edit rect=-3241,-3510,366,46 placeholder rect=-3201,-3497,312,20 leftOffset=40.0dip
+  [PASS] UIA.19: 确认密码占位左内边距≈40dip（实际 40.0dip）
+  [PASS] UIA.20: 注册模式两个密码框有输入后占位均消失
+  [PASS] UIA.21: 找到「注册并登录」提交按钮
+  [PASS] UIA.22: 实际 exe：两次输入相同密码提交不提示不一致（mismatch=False）
+  [PASS] UIA.23: 提交校验已执行（出现「请输入账号」以阻止网络请求，usernameErr=True）
+  [PASS] UIA.24: 实际 exe：两次输入不同密码提交提示「两次输入的密码不一致」
+mismatch text rect=-3228,-3437,120,17
+  [PASS] UIA.25: 实际 exe：改回相同密码后不再提示不一致
+残留 P2PRemote.App 进程数=0
+
+SUMMARY pass=27 fail=0
+RELEASE_EXE_UIA PASS

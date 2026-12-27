@@ -1,0 +1,286 @@
+﻿START 2026-12-27 12:31:40
+whoami=desktop-n24g7e3\laofei
+session=1
+interactive=True
+screen=1920x1080
+explorerSession=1
+exeSha256=7474AF324392EA73B087D8D556F42CE4F87303580CA26FF33A242B9BDD4CBD98
+exeSize=77731467
+preexistingAppProcesses=0
+smoke=EXIT 0
+smoke.elapsedMs=4188
+--- smoke.log ---
+smoke start
+HostView OK
+ApprovalWindow OK
+LoginView OK
+ShellView/DevicesView OK
+SettingsView tab 0 OK
+SettingsView tab 1 OK
+SettingsView tab 2 OK
+SettingsView tab 3 OK
+HostView in Shell OK
+ConnectDialog OK
+RemoteWindow OK
+FirstFrameWaitOverlay OK
+FirstFrameWaitRegression OK
+SMOKE PASS
+hostSmoke=EXIT 0
+hostSmoke.elapsedMs=4058
+--- host-smoke.log ---
+smoke start
+HostView OK
+ApprovalWindow OK
+LoginView OK
+ShellView/DevicesView OK
+SettingsView tab 0 OK
+SettingsView tab 1 OK
+SettingsView tab 2 OK
+SettingsView tab 3 OK
+HostView in Shell OK
+ConnectDialog OK
+RemoteWindow OK
+FirstFrameWaitOverlay OK
+FirstFrameWaitRegression OK
+HOST_SMOKE PASS
+SMOKE PASS
+appTests=EXIT 0
+appTests.elapsedMs=5680
+--- apptests-out.txt ---
+[PASS] 状态映射与命令门控 (11 ms)
+[PASS] 慢网文案/路径/继续等待/标题 (3 ms)
+[PASS] 耗时格式化与按秒通知 (3 ms)
+[PASS] 无伪造进度/百分比/ETA (1 ms)
+[PASS] 覆盖层资源/Token/无障碍/混合布局 (508 ms)
+[PASS] 覆盖层外部关闭转发判定（FFW-01） (2 ms)
+[PASS] 壁纸异步加载与跨账号隐私 (169 ms)
+[PASS] 静态顶栏路径映射（FFW-09） (2 ms)
+[PASS] 流程线程亲和性（清理门竞争时后台线程停止计时器/标量通知） (10 ms)
+[PASS] 覆盖层真实 Closing 转发（FFW-01/M2，离屏窗口） (643 ms)
+[PASS] RemoteWindow 覆盖层跟随/最小化/Fading/重建（FFW-01/02，离屏） (2328 ms)
+[PASS] 登录/注册密码框双向绑定、占位、显隐与一致性校验 (583 ms)
+[PASS] 设备页本机密码与跨账号临时密码框绑定、占位、显隐 (284 ms)
+[PASS] 输入框模板单次 Padding 与设备码连接按钮布局 (228 ms)
+
+APP_TESTS PASS
+
+uiVerify=EXIT 0
+uiVerify.elapsedMs=15122
+releaseExeUia=EXIT 0
+releaseExeUia.elapsedMs=11633
+--- release-exe-uia-report.txt ---
+time=2026-12-27 12:32:11 +08:00
+exe=C:\tmp\p2p-verify\P2PRemote.App.exe
+session=1 user=DESKTOP-N24G7E3\laofei interactive=True
+  [PASS] UIA.0: UIA 驱动进程运行于 Session 1（要求 Session 1）
+  [PASS] UIA.0b: 运行用户 DESKTOP-N24G7E3\laofei
+  [PASS] UIA.1: 启动前无残留 P2PRemote.App 进程（数量=0）
+window handle=0x1D086E movedOffscreen=(-4000,-4000)
+window name='P2PRemote · 登录' class='Window' rect=-4000,-4000,1240,790
+  [PASS] UIA.2: 登录模式密码框数量=1（期望 1）
+password edit rect=-3241,-3552,366,46 scale=1.00
+  [PASS] UIA.3: 空值时占位「请输入密码」存在于 UIA 可见树
+placeholder rect=-3201,-3539,282,20 leftOffset=40.0dip centerOffset=0.0dip
+  [PASS] UIA.4: 占位左内边距≈40dip（实际 40.0dip）
+  [PASS] UIA.5: 占位垂直居中（偏移 0.0dip）
+  [PASS] UIA.6: UIA ValuePattern 输入密码 'abc'（）
+  [PASS] UIA.7: 有输入后占位「请输入密码」从可见树消失（不重叠）
+  [PASS] UIA.8: 找到眼睛按钮（Name/HelpText=「显示 / 隐藏密码」）
+  [PASS] UIA.9: 切明文后出现非密码输入框且值='abc'（显示实际内容），非密码框数=2
+  [PASS] UIA.10: 明文态不显示占位
+  [PASS] UIA.11: 切回掩码：密码框数=1，明文框仍含 abc=False
+  [PASS] UIA.12: 切回掩码后占位仍隐藏（内容未丢）
+  [PASS] UIA.13: 找到「使用设备码连接」按钮（含「跨账号」徽标）
+assist btn=-3241,-3362,366,46 label=-3093,-3348,91,19 badge=-2931,-3347,30,16
+  [PASS] UIA.14: 实际 exe：文字右边界 -3002.0 <= 徽标左边界 -2931.0（间距 71.0dip，不重叠）
+  [PASS] UIA.15: 实际 exe：文字与徽标均在按钮边界内（未裁切） btn=-3241,-3362,366,46 label=-3093,-3348,91,19 badge=-2931,-3347,30,16
+  [PASS] UIA.16: 找到「立即注册」按钮
+  [PASS] UIA.17: 注册模式出现 2 个密码框（密码+确认密码），实际=2
+  [PASS] UIA.18: 确认密码空值占位「请再次输入密码」可见
+confirm edit rect=-3241,-3510,366,46 placeholder rect=-3201,-3497,312,20 leftOffset=40.0dip
+  [PASS] UIA.19: 确认密码占位左内边距≈40dip（实际 40.0dip）
+  [PASS] UIA.20: 注册模式两个密码框有输入后占位均消失
+  [PASS] UIA.21: 找到「注册并登录」提交按钮
+  [PASS] UIA.22: 实际 exe：两次输入相同密码提交不提示不一致（mismatch=False）
+  [PASS] UIA.23: 提交校验已执行（出现「请输入账号」以阻止网络请求，usernameErr=True）
+  [PASS] UIA.24: 实际 exe：两次输入不同密码提交提示「两次输入的密码不一致」
+mismatch text rect=-3228,-3437,120,17
+  [PASS] UIA.25: 实际 exe：改回相同密码后不再提示不一致
+残留 P2PRemote.App 进程数=0
+
+SUMMARY pass=27 fail=0
+RELEASE_EXE_UIA PASS
+--- ui-verify-report.txt ---
+P2PRemote v0.2.1 UI 独立复测（UiVerify）
+time=2026-12-27 12:31:56 +08:00
+os=Microsoft Windows 10.0.26200
+framework=.NET 10.0.14
+session=1 user=DESKTOP-N24G7E3\laofei interactive=True desktop=Default
+primaryScreenDip=1920x1080 workArea=0,0,1920,1032
+
+=== T0 环境（交互会话 Session 1 / laofei） ===
+  session=1 user=DESKTOP-N24G7E3\laofei interactive=True desktop=Default
+  [PASS] T0.1: 进程运行于 Session 1（要求 Session 1 交互会话）
+  [PASS] T0.2: 运行用户 DESKTOP-N24G7E3\laofei（要求 DESKTOP-N24G7E3\laofei）
+  [PASS] T0.3: UserInteractive=True
+=== T0 环境（交互会话 Session 1 / laofei） 完成 (3 ms) 新增失败=0 ===
+
+=== T1 登录/注册密码框：占位、掩码、眼睛显隐、一致性校验 ===
+  window=1240.0x790.0 view=1240.0x790.0 dpi=96.0 scale=1.00
+  [PASS] T1.1: PasswordBox PART_ContentHost.Margin=0,0,0,0（应为 0，模板不重复叠加 Padding）
+  [PASS] T1.2: TextBox PART_ContentHost.Margin=0,0,0,0（应为 0）
+  [PASS] T1.3: TextBox 模板 Placeholder.Margin=40,0,44,0 应等于 Padding=40,0,44,0
+  [GEOM] 登录密码框 rect=(759.0,448.0) 366.0x46.0 Padding=40,0,44,0 占位.Margin=40,0,44,0 占位.Visibility=Visible 明文框.Padding=40,0,44,0
+  [PASS] T1.4: 登录密码框完整位于视口内: (759.0,448.0) 366.0x46.0 view=1240.0x790.0
+  [PASS] T1.5: 初始密码为空: vm='' box='' text=''
+  [PASS] T1.6: 空值占位可见且对齐: Visibility=Visible Margin=40,0,44,0 Padding=40,0,44,0
+  [PIX] 登录密码框空态(366x46): dark=0 ph=317 bbox=(40,18)-(108,29) nonWhite=421
+  [PASS] T1.7: 空态：占位像素=317(>20)，墨色圆点像素=0(==0)
+  [PASS] T1.8: 占位起始 x=40 应≈Padding.Left=40（双倍 Padding 会≈80）
+  [PASS] T1.9: 占位垂直居中: 中心=23.5 控件中心=23.0
+  [PASS] T1.10: 逐字符输入 'abc' 实时写回 VM: vm='abc' box='abc'
+  [PASS] T1.11: 隐藏的明文 TextBox 同步: 'abc'
+  [PASS] T1.12: 有输入后占位折叠: Visibility=Collapsed
+  [PIX] 登录密码框掩码态 'abc': dark=96 bbox=(45,21)-(68,27) ph=0 nonWhite=135
+  [PASS] T1.13: 掩码态：圆点墨色像素=96(>15)，占位色像素=0(==0)，占位与圆点不重叠
+  [PASS] T1.14: 圆点起始 x=45 应≈Padding.Left=40（双倍 Padding 会≈80）
+  [PASS] T1.15: 圆点与占位同起始格（字形留白内）: 圆点墨色 x=45，占位 x=40（差 5px，双倍 Padding 会≈80）
+  [PASS] T1.16: 圆点垂直居中: 中心=24.0 控件中心=23.0
+  [GEOM] 眼睛按钮 rect=(1091.0,457.0) 28.0x28.0 Path数=2 Visibility=[Collapsed,Visible]
+  [PASS] T1.17: 眼睛按钮含两个图标且仅一个可见: [Collapsed,Visible]
+  [PASS] T1.18: 点击眼睛后 IsPasswordVisible=True
+  [PASS] T1.19: 明文 TextBox 显示、PasswordBox 隐藏: textVisible=True boxVisible=False
+  [PASS] T1.20: 切明文显示实际内容: text='abc' vm='abc'
+  [PASS] T1.21: 明文 TextBox 模板占位已折叠: Collapsed
+  [PASS] T1.22: 眼睛图标状态切换: [Collapsed,Visible] -> [Visible,Collapsed]
+  [PIX] 登录密码明文态 'abc': dark=58 bbox=(44,18)-(65,28) ph=0 nonWhite=106
+  [PASS] T1.23: 明文态：实际文字像素=58(>10)，占位色像素=0(==0)
+  [PASS] T1.24: 明文起始 x=44 应≈Padding.Left=40
+  [PASS] T1.25: 首字符像素差异=34(>15)：明文渲染为实际字符而非掩码圆点/占位
+  [PASS] T1.25b: 明文与掩码圆点起始一致: 明文 x=44，圆点 x=45（差 1px）
+  [PASS] T1.26: 切回掩码：boxVisible=True textVisible=False
+  [PASS] T1.27: 切回掩码内容不丢: box='abc' vm='abc' text='abc'
+  [PIX] 登录密码框切回掩码: dark=96 bbox=(45,21)-(68,27) ph=0 nonWhite=135 与切换前diff=0
+  [PASS] T1.28: 切回掩码渲染与切换前一致: diff像素=0(<=4) dark=96 ph=0
+  [PASS] T1.29: 继续输入 'def' 同步: vm='abcdef'
+  [PASS] T1.30: 清空后 VM/明文框为空且占位恢复: vm='' text='' ph=Visible
+  [PIX] 登录密码框清空: dark=0 ph=317 bbox=(40,18)-(108,29) nonWhite=421 与空态基线diff=0
+  [PASS] T1.31: 清空后占位恢复且渲染与空态基线一致: ph=317 dark=0 diff=0(<=4)
+  [PASS] T1.32: VM→控件同步: box='vm-driven' text='vm-driven'
+  [PASS] T1.33: VM 清空→控件清空且占位恢复: box='' ph=Visible
+  [PASS] T1.34: 点击「立即注册」切换注册模式: IsRegisterMode=True
+  [PASS] T1.35: 确认密码框与占位可见: box=True ph=True
+  [PASS] T1.36: 注册模式密码框空值占位可见
+  [PASS] T1.37: 确认密码框 PART_ContentHost.Margin=0,0,0,0（应为 0）
+  [PASS] T1.38: 确认密码框对齐: Padding=40,0,14,0 占位.Margin=40,0,14,0
+  [GEOM] 注册确认密码框 rect=(759.0,490.0) 366.0x46.0 Padding=40,0,14,0 占位.Margin=40,0,14,0 占位.Visibility=Visible
+  [PIX] 确认密码框空态(366x46): dark=0 ph=438 bbox=(40,18)-(136,29) nonWhite=572
+  [PASS] T1.39: 确认密码空态：占位像素=438(>20) 圆点像素=0(==0)
+  [PASS] T1.40: 确认密码占位起始 x=40 应≈Padding.Left=40
+  [PASS] T1.41: 注册密码逐字符输入同步: vm='Passw0rd!'
+  [PASS] T1.42: 确认密码逐字符输入同步: confirm='Passw0rd!' password='Passw0rd!'
+  [PASS] T1.43: 两个密码框有输入后占位均折叠: confirm=Collapsed pwd=Collapsed
+  [PIX] 确认密码框掩码态 'Passw0rd!': dark=288 bbox=(45,21)-(122,27) ph=0 nonWhite=405
+  [PASS] T1.44: 确认密码掩码态：圆点像素=288(>40) 占位色像素=0(==0)
+  [PASS] T1.45: 确认密码圆点起始 x=45 应≈Padding.Left=40
+  [PASS] T1.46: 两次输入相同密码提交：不报不一致（ConfirmPasswordError=''）
+  [PASS] T1.47: （用于阻止网络请求的）账号校验错误出现: UsernameError='用户名只能是 3-32 位字母/数字/下划线/横线'
+  [PASS] T1.48: 相同密码时不一致错误文案未显示
+  [PASS] T1.49: 修改确认密码为不同值并实时同步: confirm='Passw0rd?' HasError=False
+  [PASS] T1.50: 两次输入不同密码提交：提示不一致（ConfirmPasswordError='两次输入的密码不一致'）
+  [PASS] T1.51: 不一致错误文案可见: visible=True width=120.0
+  [PIX] 不一致错误行 rect=(753.0,563.0) 364.0x17.0 红色警示像素=546
+  [PASS] T1.52: 错误行渲染红色警示像素=546(>5)
+  [PASS] T1.53: 改回相同密码后错误清除: confirm='Passw0rd!' HasError=False
+  [PASS] T1.54: 改回相同密码再次提交不报不一致: HasError=False
+  [PASS] T1.55: 切回登录模式且确认密码框隐藏: IsRegisterMode=False
+  [PASS] T1.56: 切回登录模式清空后占位恢复: ph=Visible
+=== T1 登录/注册密码框：占位、掩码、眼睛显隐、一致性校验 完成 (6635 ms) 新增失败=0 ===
+
+=== T2 设备页本机密码框与跨账号弹窗临时密码框 ===
+  [PASS] T2.1: 本机密码框 PART_ContentHost.Margin=0,0,0,0（应为 0）
+  [PASS] T2.2: 本机密码框可用且对齐: enabled=True Padding=12,0,12,0 占位.Margin=12,0,12,0
+  [PASS] T2.3: 本机密码空值占位可见: ph=Visible empty=True
+  [GEOM] 本机连接密码框 rect=(936.0,467.0) 200.0x40.0 Padding=12,0,12,0 占位.Margin=12,0,12,0
+  [PIX] 本机密码框空态(200x40): dark=0 ph=584 bbox=(12,14)-(162,26) nonWhite=744
+  [PASS] T2.4: 本机密码空态：占位像素=584(>20) 墨色像素=0(==0)
+  [PASS] T2.5: 本机密码占位起始 x=12 应≈Padding.Left=12
+  [PASS] T2.6: 本机密码逐字符输入同步: vm='Local#9'
+  [PASS] T2.7: 本机密码有输入后占位折叠: Collapsed
+  [PIX] 本机密码框掩码态 'Local#9': dark=196 bbox=(16,18)-(69,23) ph=0 nonWhite=238
+  [PASS] T2.8: 本机密码掩码态：圆点像素=196(>30) 占位色像素=0(==0)
+  [PASS] T2.9: 本机密码圆点起始 x=16 应≈Padding.Left=12
+  [PASS] T2.10: 本机密码清空后占位恢复: vm='' ph=Visible
+  [PIX] 本机密码框清空: dark=0 ph=584 bbox=(12,14)-(162,26) nonWhite=744 与空态基线diff=0
+  [PASS] T2.11: 本机密码清空后渲染与空态基线一致: ph=584 dark=0 diff=0(<=4)
+  [INFO] 可见「设备码连接」按钮数=2
+  [PASS] T2.12: 点击页头「设备码连接」打开弹窗: IsConnectDialogOpen=True
+  [PASS] T2.13: ConnectOverlay/ConnectDialog 可见: overlay=True dialog=True
+  [PASS] T2.14: 临时密码框 PART_ContentHost.Margin=0,0,0,0（应为 0）
+  [PASS] T2.15: 临时密码框对齐: Padding=14,0,44,0 占位.Margin=14,0,44,0
+  [PASS] T2.16: 临时密码空值占位可见: ph=Visible boxVisible=True textVisible=False
+  [GEOM] 跨账号弹窗=(417.0,188.0) 446.0x483.0 临时密码框 rect=(442.0,495.0) 396.0x46.0 Padding=14,0,44,0 占位.Margin=14,0,44,0
+  [PIX] 临时密码框空态(396x46): dark=0 ph=750 bbox=(14,18)-(180,29) nonWhite=998
+  [PASS] T2.17: 临时密码空态：占位像素=750(>20) 墨色像素=0(==0)
+  [PASS] T2.18: 临时密码占位起始 x=14 应≈Padding.Left=14
+  [PASS] T2.19: 临时密码逐字符输入同步: vm='Temp#2026' text='Temp#2026'
+  [PASS] T2.20: 临时密码有输入后占位折叠: Collapsed
+  [PIX] 临时密码框掩码态 'Temp#2026': dark=288 bbox=(19,21)-(96,27) ph=0 nonWhite=405
+  [PASS] T2.21: 临时密码掩码态：圆点像素=288(>40) 占位色像素=0(==0)
+  [PASS] T2.22: 临时密码圆点起始 x=19 应≈Padding.Left=14
+  [PASS] T2.23: 临时密码眼睛切明文: visible=True text=True box=False
+  [PASS] T2.24: 切明文显示实际内容: text='Temp#2026' vm='Temp#2026'
+  [PIX] 临时密码明文态 'Temp#2026': dark=195 bbox=(18,18)-(94,31) ph=0 nonWhite=368
+  [PASS] T2.25: 临时密码明文态：实际文字像素=195(>30) 占位色像素=0(==0)
+  [PASS] T2.26: 临时密码明文起始 x=18 应≈Padding.Left=14
+  [PASS] T2.27: 临时密码首字符像素差异=33(>15)：明文渲染为实际字符
+  [PASS] T2.28: 切回掩码内容不丢: box='Temp#2026' vm='Temp#2026'
+  [PIX] 临时密码框切回掩码: dark=288 bbox=(19,21)-(96,27) ph=0 nonWhite=405 与切换前diff=0
+  [PASS] T2.29: 临时密码切回掩码渲染与切换前一致: diff=0(<=4) dark=288 ph=0
+  [PASS] T2.30: 临时密码清空后占位恢复: vm='' ph=Visible
+  [PIX] 临时密码框清空: dark=0 ph=750 bbox=(14,18)-(180,29) nonWhite=998 与空态基线diff=0
+  [PASS] T2.31: 临时密码清空后渲染与空态基线一致: ph=750 dark=0 diff=0(<=4)
+  [PASS] T2.32: 设备码输入框空值模板占位可见: text='000 000 000' vis=Visible
+  [PASS] T2.33: 设备码输入与格式化正常且占位折叠: display='123 456 789' ph=Collapsed
+=== T2 设备页本机密码框与跨账号弹窗临时密码框 完成 (5326 ms) 新增失败=0 ===
+
+=== T3 「使用设备码连接」按钮与「跨账号」徽标布局 ===
+  [默认 1240x790] 按钮 rect=(759.0,638.0) 366.0x46.0 HAlign=Stretch Padding=18,0,18,0
+    contentGrid=(19.0,12.0) 328.0x22.0 label=(148.0,14.0) 91.0x19.0 badge=(303.0,12.0) 44.0x22.0 icon=(127.0,16.0) 14.0x14.0
+  [PASS] T3.A.1: 按钮内容横向拉伸: HorizontalContentAlignment=Stretch
+  [PASS] T3.A.2: 文字与徽标均已完成布局: label=91.0x19.0 badge=44.0x22.0
+  [PASS] T3.A.3: 文字与徽标不重叠: label.Right=239.0 <= badge.Left=303.0（水平间距=64.0px）
+  [PASS] T3.A.4: 文字未被裁切且在按钮内: label=(148.0,14.0)-(239.0,33.0) 按钮=366.0x46.0
+  [PASS] T3.A.5: 徽标未被裁切且在按钮内: badge=(303.0,12.0)-(347.0,34.0)
+  [PASS] T3.A.6: 内容区横向拉伸: contentGrid.Width=328.0 按钮宽=366.0 水平Padding=18+18
+  [PASS] T3.A.7: 按钮完整位于视口内（像素取证）: (759.0,638.0) 366.0x46.0 view=1240.0x790.0
+    [PIX] 按钮 366x46: dark<80=470 bbox=(128,17)-(238,29)
+  [PASS] T3.A.8: 按钮文字/图标像素已渲染: dark<80 像素=470(>30)
+  [PASS] T3.A.9: 像素级：文字/图标最右 x=238 < 徽标左边界 x=303.0（无遮挡）
+  [PASS] T3.A.10: 像素级：文字未被裁切 dark bbox=(128,17)-(238,29) 按钮=366x46
+  [PASS] T3.A.11: 徽标区域内无文字墨色像素（无遮挡）: dark=0
+  [PASS] T3.A.12: 「跨账号」徽标文字像素已渲染: blue=133
+  [PASS] T3.A.13: 「使用设备码连接」文字像素已渲染: dark=434(>20)
+  [最小 1000x640] 按钮 rect=(568.0,593.0) 366.0x46.0 HAlign=Stretch Padding=18,0,18,0
+    contentGrid=(19.0,12.0) 328.0x22.0 label=(148.0,14.0) 91.0x19.0 badge=(303.0,12.0) 44.0x22.0 icon=(127.0,16.0) 14.0x14.0
+  [PASS] T3.B.1: 按钮内容横向拉伸: HorizontalContentAlignment=Stretch
+  [PASS] T3.B.2: 文字与徽标均已完成布局: label=91.0x19.0 badge=44.0x22.0
+  [PASS] T3.B.3: 文字与徽标不重叠: label.Right=239.0 <= badge.Left=303.0（水平间距=64.0px）
+  [PASS] T3.B.4: 文字未被裁切且在按钮内: label=(148.0,14.0)-(239.0,33.0) 按钮=366.0x46.0
+  [PASS] T3.B.5: 徽标未被裁切且在按钮内: badge=(303.0,12.0)-(347.0,34.0)
+  [PASS] T3.B.6: 内容区横向拉伸: contentGrid.Width=328.0 按钮宽=366.0 水平Padding=18+18
+  [PASS] T3.B.7: 按钮完整位于视口内（像素取证）: (568.0,593.0) 366.0x46.0 view=1000.0x640.0
+    [PIX] 按钮 366x46: dark<80=470 bbox=(128,17)-(238,29)
+  [PASS] T3.B.8: 按钮文字/图标像素已渲染: dark<80 像素=470(>30)
+  [PASS] T3.B.9: 像素级：文字/图标最右 x=238 < 徽标左边界 x=303.0（无遮挡）
+  [PASS] T3.B.10: 像素级：文字未被裁切 dark bbox=(128,17)-(238,29) 按钮=366x46
+  [PASS] T3.B.11: 徽标区域内无文字墨色像素（无遮挡）: dark=0
+  [PASS] T3.B.12: 「跨账号」徽标文字像素已渲染: blue=133
+  [PASS] T3.B.13: 「使用设备码连接」文字像素已渲染: dark=434(>20)
+=== T3 「使用设备码连接」按钮与「跨账号」徽标布局 完成 (1918 ms) 新增失败=0 ===
+
+SUMMARY pass=119 fail=0
+UI_VERIFY PASS
+postAppProcesses=0
+END 2026-12-27 12:32:26
+DONE
