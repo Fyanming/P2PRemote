@@ -66,6 +66,7 @@ internal static class Program
         await RunTest("HARNESS_APPROVAL_REQUIRED 首次接入门控（403/进程指纹/设备范围/WS/轮换清空/审计）", () => HarnessGateTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
         await RunTest("审计 HMAC-SHA256 哈希链（写入/校验/篡改/删除/截断/检查点/旧格式/缺密钥）", () => AuditChainTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
         await RunTest("R3 缺陷回归（Harness 全路径范围/Agent-only/管理员联动/审计链严格校验/Console/并发/脱敏）", () => R3RegressionTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
+        await RunTest("NEW-R5-01 WPF Host/App WAN 设备身份与 offer e2e:true（直连+强制中继）", () => WpfParityTests.RunAsync((name, ok, detail) => Check(name, ok, detail)));
 
         Console.WriteLine();
         int failed = Checks.Count(c => !c.Ok);

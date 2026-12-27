@@ -8,6 +8,7 @@ using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
+using P2PRemote.Crypto;
 using P2PRemote.Video;
 
 namespace P2PRemote.Session.Host;
@@ -32,6 +33,10 @@ public sealed class HostAgentOptions
     public LanTrustStore? LanTrustStore { get; init; }
     public LanPeerCache? LanPeerCache { get; init; }
     public string? LanIdentityPath { get; init; }
+    /// <summary>NEW-R5-01：本机 E2E 设备身份（Punch/PPE1 必需）；未注入时按 IdentityKeyPath/默认路径加载（Windows DPAPI）。</summary>
+    public DeviceIdentity? Identity { get; init; }
+    public string? IdentityKeyPath { get; init; }
+    public IKeyProtector? KeyProtector { get; init; }
     public Action<HostRuntimeInfo>? StatusChanged { get; init; }
 }
 
@@ -48,6 +53,10 @@ public sealed class HostAgent : IAsyncDisposable
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly LanTrustStore _trust;
     private readonly LanPeerCache _cache;
+    private readonly DeviceIdentity _identity;
+    private bool _identityRegistered;
+    private string? _identityDeviceId;
+    private string? _identityDeviceSecret;
     private HostConfig _config;
     private string? _ownerUsername;
     private string? _ownerDeviceId;
@@ -77,9 +86,13 @@ public sealed class HostAgent : IAsyncDisposable
         _log = options.Log;
         _trust = options.LanTrustStore ?? new LanTrustStore(options.ConfigStore.LanTrustPath);
         _cache = options.LanPeerCache ?? new LanPeerCache();
+        _identity = options.Identity ?? DeviceIdentityStore.LoadOrCreate(options.IdentityKeyPath, options.KeyProtector);
         _inputAvailable = options.InputInjector?.IsAvailable == true;
         _sessionGate = new SemaphoreSlim(Math.Max(1, options.MaxConcurrentSessions), Math.Max(1, options.MaxConcurrentSessions));
     }
+
+    /// <summary>本机 E2E 设备身份（与 ConnNegotiator/Punch/PPE1 使用同一份）。</summary>
+    public DeviceIdentity Identity => _identity;
 
     public HostRuntimeInfo Status
     {
@@ -191,6 +204,19 @@ public sealed class HostAgent : IAsyncDisposable
                 }
 
                 await EnsureOwnerAsync(cfg, token).ConfigureAwait(false);
+                // NEW-R5-01：WAN Punch offer 需要本机设备身份公钥已登记到 Auth；登记成功前不启动监听（fail-closed）
+                if (!await EnsureIdentityRegisteredAsync(cfg, token).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        await Task.Delay(_options.AcceptRetryDelay, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    continue;
+                }
 
                 using var listenerCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 lock (_gate)
@@ -239,7 +265,7 @@ public sealed class HostAgent : IAsyncDisposable
                                 _log?.Invoke(msg);
                             };
 
-                            await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lan: lanOptions);
+                            await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, _identity, lan: lanOptions);
                             NegotiatedConnection negotiated = await negotiator.AcceptWithOfferAsync(cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
                             conn = negotiated.Connection;
                             PunchOffer offer = negotiated.Offer;
@@ -379,7 +405,7 @@ public sealed class HostAgent : IAsyncDisposable
                 _lastPath = info.Path;
             }
             PublishStatus();
-            _log?.Invoke($"[host] 收到入站连接：路径={info.Path} 认证={info.AuthMode} 同账号={info.SameAccount} 控制端={(string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知(WAN)" : info.ControllerDeviceId)} 对端={info.PeerEndPoint ?? "未知"}");
+            _log?.Invoke($"[host] 收到入站连接：路径={info.Path} 认证={info.AuthMode} 同账号={info.SameAccount} e2e={info.E2e} 控制端={(string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知(WAN)" : info.ControllerDeviceId)} 对端={info.PeerEndPoint ?? "未知"}");
 
             bool approved = await ApproveSerializedAsync(sessionCfg, info, sessionToken).ConfigureAwait(false);
             if (!approved)
@@ -667,6 +693,59 @@ public sealed class HostAgent : IAsyncDisposable
             ReuseAddress = true,
             MulticastLoopback = true,
         };
+    }
+
+    private async Task<bool> EnsureIdentityRegisteredAsync(HostConfig cfg, CancellationToken ct)
+    {
+        if (_identityRegistered &&
+            string.Equals(_identityDeviceId, cfg.DeviceId, StringComparison.Ordinal) &&
+            string.Equals(_identityDeviceSecret, cfg.DeviceSecret, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        try
+        {
+            await using var auth = new AuthClient(_endpoints);
+            var registrar = new DeviceIdentityRegistrar(auth, cfg.DeviceId, cfg.DeviceSecret, _identity, _log);
+            DeviceIdentityResult result = await registrar.RegisterOnceAsync(ct).ConfigureAwait(false);
+            if (result.Ok)
+            {
+                _identityRegistered = true;
+                _identityDeviceId = cfg.DeviceId;
+                _identityDeviceSecret = cfg.DeviceSecret;
+                _log?.Invoke($"[host] 设备身份公钥已登记 device={cfg.DeviceId}");
+                return true;
+            }
+            string error = $"设备身份公钥登记失败（HTTP {result.HttpStatus}）：{result.Error}";
+            lock (_gate)
+            {
+                _lastError = error;
+            }
+            _log?.Invoke($"[host] {error}（未登记前不监听 WAN，避免 offer e2e=false）");
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (ClientVersionGateException)
+        {
+            throw;
+        }
+        catch (AuthTlsPinMismatchException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            string error = $"设备身份公钥登记异常：{ex.Message}";
+            lock (_gate)
+            {
+                _lastError = error;
+            }
+            _log?.Invoke($"[host] {error}");
+            return false;
+        }
     }
 
     private async Task EnsureOwnerAsync(HostConfig cfg, CancellationToken ct)

@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
+using P2PRemote.Crypto;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
+using P2PRemote.Session.Auth;
 using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
 using P2PRemote.Session.Lan;
@@ -319,6 +321,12 @@ internal static class Program
         };
     }
 
+    private static DeviceIdentity LoadCliIdentity(Dictionary<string, string?> args)
+    {
+        IKeyProtector protector = OperatingSystem.IsWindows() ? new DpapiProtector() : new PassThroughProtector();
+        return DeviceIdentityStore.LoadOrCreate(GetOpt(args, "--identity"), protector);
+    }
+
     private static async Task<int> RunGuestE2EAsync(Dictionary<string, string?> args)
     {
         string? configPath = GetOpt(args, "--config");
@@ -364,7 +372,10 @@ internal static class Program
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
         LanDirectOptions? lanOptions = BuildGuestLanOptions(config, store, args, log);
-        await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, lan: lanOptions);
+        // NEW-R5-01：所有 ConnectionNegotiator 必须携带设备身份并先登记公钥（与 AgentCli/AgentHostRunner 一致）
+        DeviceIdentity deviceIdentity = LoadCliIdentity(args);
+        await ClientWanIdentity.EnsureRegisteredAsync(endpoints, config.DeviceId, config.DeviceSecret, deviceIdentity, cts.Token, log);
+        await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, deviceIdentity, lan: lanOptions);
         ArqConnection? conn = null;
         try
         {
@@ -1301,6 +1312,13 @@ internal static class Program
             Log("输入注入: 已禁用（--no-input）");
         }
 
+        DeviceIdentity? deviceIdentity = null;
+        if (!directPortSet)
+        {
+            deviceIdentity = LoadCliIdentity(args);
+            await ClientWanIdentity.EnsureRegisteredAsync(endpoints, deviceId!, deviceSecret!, deviceIdentity, cts.Token, Log);
+        }
+
         int sessions = 0;
         try
         {
@@ -1315,7 +1333,7 @@ internal static class Program
                 }
                 else
                 {
-                    var negotiator = new ConnectionNegotiator(endpoints, log: Log);
+                    var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), Log, deviceIdentity);
                     Log($"等待连接 device={deviceId} auth={endpoints.AuthHost}:{endpoints.AuthPort} punch={endpoints.PunchHost}:{endpoints.PunchPort} relay={endpoints.RelayHost}:{endpoints.RelayPort}");
                     try
                     {

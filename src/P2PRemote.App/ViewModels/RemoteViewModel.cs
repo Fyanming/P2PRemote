@@ -9,6 +9,7 @@ using Microsoft.Win32;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
+using P2PRemote.Crypto;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
 using P2PRemote.Session.Clipboard;
@@ -1333,8 +1334,26 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             LanDirectOptions? lanOptions = BuildLanOptions(session);
             int capturedAttempt = attemptId;
+            // NEW-R5-01：WAN 连接必须携带本机 E2E 设备身份并先登记公钥到 Auth，
+            // 否则 Punch offer e2e=false，RequireE2E fail-closed 拒绝（WPF 远控 502/PEER_E2E_UNAVAILABLE）。
+            DeviceIdentity identity;
+            try
+            {
+                identity = await _auth.EnsureDeviceIdentityAsync(ct).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException($"设备身份公钥登记失败，无法建立加密远控连接：{ex.Message}", ex);
+            }
             var negotiator = new ConnectionNegotiator(
-                log: HandleLog,
+                ServerEndpoints.Default,
+                new TransportOptions(),
+                HandleLog,
+                identity,
                 lan: lanOptions,
                 onProgress: progress => OnUi(() => ApplyConnectionProgress(capturedAttempt, progress)));
             var conn = await negotiator.ConnectAsync(

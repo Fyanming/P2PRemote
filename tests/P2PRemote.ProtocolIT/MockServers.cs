@@ -968,13 +968,16 @@ internal sealed class MockPunchServer : IAsyncDisposable
     private readonly Socket _socket;
     private readonly MockAuthState _auth;
     private readonly HttpClient _http;
-    private readonly bool _directFail;
+    private bool _directFail;
     private readonly bool _asymmetricProbe;
     private readonly DeviceIdentity _signingIdentity;
     private readonly string _signingKeyId;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
     private readonly Dictionary<string, DeviceRecord> _devices = new();
+
+    /// <summary>测试中可切换强制中继（true 时 Punch 下发不可达直连地址，迫使回退中继）。</summary>
+    public bool DirectFail { get => _directFail; set => _directFail = value; }
 
     public MockPunchServer(MockAuthState auth, int authPort, IPEndPoint relayEndPoint, bool directFail, bool asymmetricProbe, MockPunchOptions? options = null)
     {

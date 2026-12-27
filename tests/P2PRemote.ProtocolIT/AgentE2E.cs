@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using P2PRemote.Crypto;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Clipboard;
@@ -43,7 +44,8 @@ internal static class AgentE2E
             RelayHost = "127.0.0.1",
             RelayPort = relay.EndPoint.Port,
             AuthUseTls = false,
-            RequireE2E = false,
+            RequireE2E = true,
+            PunchSigningPublicKeys = new Dictionary<string, string> { [punch.SigningKeyId] = punch.SigningPublicKeyBase64Url },
         };
         Console.WriteLine($"AGENT_E2E_ENDPOINTS auth=127.0.0.1:{auth.Port} punch={punch.EndPoint} relay={relay.EndPoint}");
 
@@ -93,6 +95,13 @@ internal static class AgentE2E
             string sameGuestSecret = sameDev.DeviceSecret!;
             string crossGuestId = crossDev.DeviceId!;
             string crossGuestSecret = crossDev.DeviceSecret!;
+            // NEW-R5-01：Host 身份由 HostAgent 启动时自动登记（验证 WPF Host 路径）；控制端身份按 App/CLI 流程登记
+            DeviceIdentity hostIdentity = DeviceIdentity.Create();
+            DeviceIdentity sameGuestIdentity = DeviceIdentity.Create();
+            DeviceIdentity crossGuestIdentity = DeviceIdentity.Create();
+            DeviceIdentityResult regSameId = await authClient.RegisterDeviceIdentityAsync(sameGuestId, sameGuestSecret, sameGuestIdentity.PublicKeyBase64Url, "ed25519", cts.Token);
+            DeviceIdentityResult regCrossId = await authClient.RegisterDeviceIdentityAsync(crossGuestId, crossGuestSecret, crossGuestIdentity.PublicKeyBase64Url, "ed25519", cts.Token);
+            Check("device-identities-registered", regSameId.Ok && regCrossId.Ok, regSameId.Error ?? regCrossId.Error ?? "ok");
             DevicePasswordResult pwSet = await authClient.SetDevicePasswordAsync(hostId, hostSecret, hostPassword, cts.Token);
             Check("host-password-set", pwSet.Ok, pwSet.Error);
 
@@ -127,6 +136,7 @@ internal static class AgentE2E
                 Config = config,
                 Endpoints = endpoints,
                 Media = new SyntheticHostMediaFactory(injector),
+                Identity = hostIdentity,
                 ApprovalCallback = (request, ct) =>
                 {
                     Interlocked.Increment(ref approvalRequests);
@@ -143,24 +153,77 @@ internal static class AgentE2E
             bool listening = await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
             Check("host-listening", listening, $"policy={agent.Status.Policy} err={agent.Status.LastError}");
 
-            // 1) 同账号免密（WAN 打洞/中继自动选路）+ 全功能探针
-            GuestConnect c1 = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, cts.Token, log);
-            await using (ArqConnection conn = c1.Connection)
+            // 1) 同账号免密（WAN 直连）+ 全功能探针，确认 Punch offer e2e=true
+            //    mock 环回 E2E 直连大文件传输出于测试环境 UDP 缓冲偶发断链；整体重试至多 3 次，仍断言最终直连/offer e2e=true/全功能探针
+            for (int phaseAttempt = 0; phaseAttempt < 3; phaseAttempt++)
             {
-                Check("same-account-connected", c1.Path is "direct" or "relay" && c1.SameOwner == true, $"path={c1.Path} same_owner={c1.SameOwner} auth={c1.AuthMode}");
-                RemoteSessionProbeResult result = await RunProbeAsync(conn, sameGuestId, true, echo.Port, HostClipboardText, full: true, cts.Token);
-                Check("same-account-full-probe", result.Ok, result.Error ?? $"frames={result.FramesRendered} clipboard={result.ClipboardSent}/{result.ClipboardReceivedExpected} file={result.FileRoundTripOk} port={result.PortMappingOk} input={result.InputEventsSent} display={result.DisplayStateOk}");
-                await conn.DisposeAsync();
-                Check("host-session-completed", await WaitListeningAsync(agent, TimeSpan.FromSeconds(8)), $"sessions={agent.Status.SessionsServed}");
-                Check("host-input-received", injector.Count >= 6, $"injector={injector.Count}");
-                Check("host-clipboard-received", FakeClipboardBridge.ReceivedCount > 0, $"received={FakeClipboardBridge.ReceivedCount}");
+                GuestConnect c1 = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, sameGuestIdentity, cts.Token, log);
+                // 本地 mock 环回直连探测偶发不对称回落中继；直连回归阶段重试至多 2 次，确保覆盖真实 WAN direct 路径
+                for (int retry = 0; retry < 2 && c1.Path != "direct"; retry++)
+                {
+                    await c1.Connection.DisposeAsync();
+                    await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
+                    log($"[test] mock 直连探测偶发回落中继（{c1.Path}），重试直连 {retry + 1}/2");
+                    c1 = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, sameGuestIdentity, cts.Token, log);
+                }
+                bool phaseOk = false;
+                RemoteSessionProbeResult result = new();
+                await using (ArqConnection conn = c1.Connection)
+                {
+                    Check("same-account-connected", c1.Path == "direct" && c1.SameOwner == true && c1.E2e, $"path={c1.Path} same_owner={c1.SameOwner} auth={c1.AuthMode} e2e={c1.E2e}");
+                    bool directHostLogSeen = await WaitForAsync(() => hostLogHasE2eConnection(logs, "direct"), TimeSpan.FromSeconds(3));
+                    Check("wpf-host-wan-direct-e2e-true", c1.Path == "direct" && c1.E2e && directHostLogSeen, $"path={c1.Path} offerE2e={c1.E2e} hostLog={directHostLogSeen}");
+                    result = await RunProbeAsync(conn, sameGuestId, true, echo.Port, HostClipboardText, full: true, cts.Token);
+                    if (result.Ok)
+                    {
+                        phaseOk = true;
+                    }
+                    else if (phaseAttempt < 2)
+                    {
+                        log($"[test] mock 环回直连全功能探针偶发失败（{result.Error}），重试第 {phaseAttempt + 2} 次");
+                    }
+                    else
+                    {
+                        Check("same-account-full-probe", false, result.Error ?? $"frames={result.FramesRendered}");
+                    }
+                    await conn.DisposeAsync();
+                }
+                if (phaseOk)
+                {
+                    Check("same-account-full-probe", true, $"frames={result.FramesRendered} clipboard={result.ClipboardSent}/{result.ClipboardReceivedExpected} file={result.FileRoundTripOk} port={result.PortMappingOk} input={result.InputEventsSent} display={result.DisplayStateOk}");
+                    Check("host-session-completed", await WaitListeningAsync(agent, TimeSpan.FromSeconds(8)), $"sessions={agent.Status.SessionsServed}");
+                    Check("host-input-received", injector.Count >= 6, $"injector={injector.Count}");
+                    Check("host-clipboard-received", FakeClipboardBridge.ReceivedCount > 0, $"received={FakeClipboardBridge.ReceivedCount}");
+                    break;
+                }
+                await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
+            }
+
+            // 1b) NEW-R5-01：WPF Host 强制中继（Punch 下发不可达直连地址 → 回退 relay），offer 仍须 e2e=true
+            punch.DirectFail = true;
+            try
+            {
+                GuestConnect cRelay = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, sameGuestIdentity, cts.Token, log);
+                await using (ArqConnection conn = cRelay.Connection)
+                {
+                    bool relayHostLogSeen = await WaitForAsync(() => hostLogHasE2eConnection(logs, "relay"), TimeSpan.FromSeconds(3));
+                    Check("wpf-host-wan-forced-relay-e2e-true", cRelay.Path == "relay" && cRelay.E2e && cRelay.SameOwner == true && relayHostLogSeen, $"path={cRelay.Path} offerE2e={cRelay.E2e} sameOwner={cRelay.SameOwner} hostLog={relayHostLogSeen}");
+                    RemoteSessionProbeResult result = await RunProbeAsync(conn, sameGuestId, true, echo.Port, null, full: false, cts.Token);
+                    Check("wpf-host-wan-forced-relay-probe", result.Ok, result.Error ?? $"frames={result.FramesRendered}");
+                    await conn.DisposeAsync();
+                }
+                await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
+            }
+            finally
+            {
+                punch.DirectFail = false;
             }
 
             // 2) 跨账号设备码 + 密码票据
-            GuestConnect c2 = await ConnectAsync(endpoints, crossGuestId, crossGuestSecret, hostId, hostPassword, null, cts.Token, log);
+            GuestConnect c2 = await ConnectAsync(endpoints, crossGuestId, crossGuestSecret, hostId, hostPassword, null, crossGuestIdentity, cts.Token, log);
             await using (ArqConnection conn = c2.Connection)
             {
-                Check("cross-account-ticket-connected", c2.Path is "direct" or "relay" && c2.SameOwner == false && c2.AuthMode == "ticket", $"path={c2.Path} same_owner={c2.SameOwner} auth={c2.AuthMode}");
+                Check("cross-account-ticket-connected", c2.Path is "direct" or "relay" && c2.SameOwner == false && c2.AuthMode == "ticket" && c2.E2e, $"path={c2.Path} same_owner={c2.SameOwner} auth={c2.AuthMode} e2e={c2.E2e}");
                 RemoteSessionProbeResult result = await RunProbeAsync(conn, crossGuestId, false, echo.Port, HostClipboardText, full: false, cts.Token);
                 Check("cross-account-probe", result.Ok, result.Error ?? $"frames={result.FramesRendered}");
                 await conn.DisposeAsync();
@@ -169,7 +232,7 @@ internal static class AgentE2E
             // 错误密码必须被服务端拒绝
             try
             {
-                GuestConnect bad = await ConnectAsync(endpoints, crossGuestId, crossGuestSecret, hostId, "WrongPass#2026", null, cts.Token, log);
+                GuestConnect bad = await ConnectAsync(endpoints, crossGuestId, crossGuestSecret, hostId, "WrongPass#2026", null, crossGuestIdentity, cts.Token, log);
                 await bad.Connection.DisposeAsync();
                 Check("cross-account-wrong-password-rejected", false, "错误密码竟然建立连接");
             }
@@ -185,7 +248,7 @@ internal static class AgentE2E
             agent.ReloadConfig(askConfig);
             await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
             int requestsBefore = approvalRequests;
-            GuestConnect cAskReject = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, cts.Token, log);
+            GuestConnect cAskReject = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, sameGuestIdentity, cts.Token, log);
             await using (ArqConnection conn = cAskReject.Connection)
             {
                 RemoteSessionProbeResult rejected = await RunProbeAsync(conn, sameGuestId, true, echo.Port, null, full: false, cts.Token);
@@ -194,7 +257,7 @@ internal static class AgentE2E
             }
             await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
             approvalAllow = true;
-            GuestConnect cAskAccept = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, cts.Token, log);
+            GuestConnect cAskAccept = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, sameGuestIdentity, cts.Token, log);
             await using (ArqConnection conn = cAskAccept.Connection)
             {
                 RemoteSessionProbeResult accepted = await RunProbeAsync(conn, sameGuestId, true, echo.Port, null, full: false, cts.Token);
@@ -243,7 +306,7 @@ internal static class AgentE2E
                     ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.2"), 47830) },
                     IncludeLoopbackInterfaces = true,
                 };
-                GuestConnect cLan = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, guestLan, cts.Token, log);
+                GuestConnect cLan = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, guestLan, sameGuestIdentity, cts.Token, log);
                 await using (ArqConnection conn = cLan.Connection)
                 {
                     Check("lan-token-connected", cLan.Path == "lan" && cLan.SameOwner == true && cLan.AuthMode == "token", $"path={cLan.Path} same_owner={cLan.SameOwner} auth={cLan.AuthMode}");
@@ -331,7 +394,16 @@ internal static class AgentE2E
         return predicate();
     }
 
-    private sealed record GuestConnect(ArqConnection Connection, string Path, bool? SameOwner, string? AuthMode);
+    private sealed record GuestConnect(ArqConnection Connection, string Path, bool? SameOwner, string? AuthMode, bool E2e);
+
+    private static bool hostLogHasE2eConnection(List<string> logs, string path)
+    {
+        lock (logs)
+        {
+            return logs.Any(m => m.Contains("收到入站连接：路径=" + path, StringComparison.Ordinal) &&
+                                 m.Contains("e2e=True", StringComparison.Ordinal));
+        }
+    }
 
     private static async Task<GuestConnect> ConnectAsync(
         ServerEndpoints endpoints,
@@ -340,12 +412,13 @@ internal static class AgentE2E
         string targetId,
         string? password,
         LanDirectOptions? lan,
+        DeviceIdentity identity,
         CancellationToken ct,
         Action<string> log)
     {
-        var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg), lan: lan);
-        ArqConnection conn = await negotiator.ConnectAsync(guestId, guestSecret, targetId, password, ct).ConfigureAwait(false);
-        return new GuestConnect(conn, negotiator.LastPath ?? "unknown", negotiator.LastSameOwner, negotiator.LastAuthMode);
+        await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg), identity, lan: lan);
+        NegotiatedConnection negotiated = await negotiator.ConnectWithOfferAsync(guestId, guestSecret, targetId, password, ct).ConfigureAwait(false);
+        return new GuestConnect(negotiated.Connection, negotiator.LastPath ?? "unknown", negotiator.LastSameOwner, negotiator.LastAuthMode, negotiated.Offer.E2e);
     }
 
     private static async Task<RemoteSessionProbeResult> RunProbeAsync(

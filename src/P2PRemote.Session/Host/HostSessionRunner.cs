@@ -161,6 +161,8 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 if (!ReferenceEquals(first, videoTask))
                 {
                     // 功能信道先结束（连接关闭/控制端 bye/处理器退出）：收尾视频任务
+                    int endedIndex = tasks.IndexOf(first);
+                    log?.Invoke($"[host] 功能信道先结束（index={endedIndex}/{tasks.Count}，状态={first.Status}），收尾视频任务");
                     featureCts.Cancel();
                     try
                     {

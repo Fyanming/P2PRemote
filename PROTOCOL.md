@@ -194,6 +194,9 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 控制端分辨率选择超过 Relay 上限时，先提示再请求，被控端返回 `display.result(degraded=true,message=...)` 明示降级；
 - WPF：顶部路径（LAN Direct/WAN Direct/Relay）、实际分辨率 chip、实际接收码率 chip、网络胶囊（路径/延迟/实际 fps/实际码率）、
   Relay/降级提示条（`LinkPolicyNoticeText`）持续显示；4K 请求降级时以警告 toast + 提示条显示原因。
+- E2E 身份前置（NEW-R5-01）：WAN 连接前，控制端（App `AuthService`/CLI）与被控端（HostAgent/AgentHostRunner）都必须持有本机 `DeviceIdentity`
+  并已通过 Auth `/api/device/identity` 登记公钥；`ConnectionNegotiator` 构造必须传入该身份（Punch 响应据此签发/校验 `e2e=true` 的 offer 与 PPE1）。
+  未登记或未传身份时 Punch 下发 `e2e:false`，`RequireE2E=true` 以 `PEER_E2E_UNAVAILABLE` fail-closed 拒绝（WPF Host 与 App WPF 远控均如此）。
 
 ### 7.3 中继自适应码率/画质（Host 发送侧，1s 采样）
 

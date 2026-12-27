@@ -485,6 +485,9 @@ internal static class WindowsSmoke
 
             // BLK-01：真实 AgentCli 子进程 --harness-approval prompt/auto/deny（Windows 实机）
             await CliApprovalTests.RunAsync((name, ok, detail) => checks.Add("windows-" + name, ok, detail));
+
+            // NEW-R5-01：WPF Host/App WAN 设备身份与 offer e2e:true（Windows 实机直连+强制中继）
+            await WpfParityTests.RunAsync((name, ok, detail) => checks.Add("windows-" + name, ok, detail));
         }
         catch (Exception ex)
         {
