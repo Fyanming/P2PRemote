@@ -19,28 +19,6 @@
             <views:HostView/>
         </DataTemplate>
 
-        <Style x:Key="HostNavButton" TargetType="{x:Type Button}" BasedOn="{StaticResource NavRowButton}">
-            <Setter Property="Height" Value="38"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="{x:Type Button}">
-                        <Border x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="9" Padding="10,0">
-                            <ContentPresenter VerticalAlignment="Center" TextElement.Foreground="{TemplateBinding Foreground}"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Root" Property="Background" Value="#55DCE7F0"/>
-                            </Trigger>
-                            <DataTrigger Binding="{Binding IsHostPage}" Value="True">
-                                <Setter TargetName="Root" Property="Background" Value="{StaticResource Brush.BgActive}"/>
-                            </DataTrigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
         <Style x:Key="SidebarDeviceButton" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Height" Value="40"/>
@@ -120,6 +98,28 @@
                 </ControlTemplate>
                         </Setter.Value>
                     </Setter>
+        </Style>
+
+        <Style x:Key="HostNavButton" TargetType="{x:Type Button}" BasedOn="{StaticResource NavRowButton}">
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="9" Padding="10,0">
+                            <ContentPresenter VerticalAlignment="Center" TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Root" Property="Background" Value="#55DCE7F0"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding IsHostPage}" Value="True">
+                                <Setter TargetName="Root" Property="Background" Value="{StaticResource Brush.BgActive}"/>
+                            </DataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
 
         <Style x:Key="PopoverItemButton" TargetType="{x:Type Button}">
