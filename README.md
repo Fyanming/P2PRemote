@@ -1,7 +1,7 @@
 # P2PRemote
 P2PRemote —— P2P 直连优先的远程控制软件，内核基于 RustDesk 改造。
 
-本仓库当前包含重新实现的 **.NET 10 客户端核心**（自包含部署），覆盖 M1 传输内核、M2 视频管线、M2c 视频帧经 mux 信道 1 的端到端回环、信道 2 输入注入，以及常驻被控端 **P2PRemote.Host**（设备身份/心跳/打洞与 LAN 监听/准入策略/视频+输入+剪贴板+文件+端口映射整合/托盘最小 UI）。
+本仓库当前包含重新实现的 **.NET 10 客户端核心**（自包含部署），覆盖 M1 传输内核、M2 视频管线、M2c 视频帧经 mux 信道 1 的端到端回环、信道 2 输入注入，以及统一桌面端 **P2PRemote.App**：同一程序同时具备**控制端与被控端 Host**（设备身份/登录与 host.json 同步、Punch 注册与心跳、LAN/Punch/Relay 接受、Off/Ask/Allow 准入与确认弹窗、视频+输入+剪贴板+文件+端口映射整合、单一托盘与主窗口、App 单实例与 host.json 占用锁），并保留 `P2PRemote.App.exe host/agent` 与 `P2PRemote.Client agent/host-setup` CLI 兼容入口。
 
 > 验证状态：跨平台部分（ARQ 传输、mux、帧协议、Annex-B、合成视频回环）已在 Linux 与 Windows 实机（SelfTest 全部通过）运行验证；**Windows 媒体管线（DXGI 抓屏、D3D11 BGRA↔NV12、MFT 编解码、D3D11 渲染窗口）已于 2026-12-26 在中继服务器 8.163.29.60（Windows 11 26200 / Intel HD Graphics 6000）的交互桌面会话中完成实机回环验证**；该服务器上 Intel QSV 硬编 MFT 运行失败并触发自动回退软件编码、无硬件 H.264 解码 MFT。**2026-12-26 另在 GPU 验证机（8.163.29.60:32322，Ryzen 7 8845H + Radeon 780M，Windows 11 26300）交互桌面完成硬件编码（AMDh264Encoder，DXGI 表面零拷贝输入）+ D3D11 DXVA 硬件解码（Microsoft H264 Video Decoder MFT 绑定 D3D11 Device Manager，输出 DXGI 表面）的 2560x1600@60 全链路回环：10s 无窗口 59.4 fps / 窗口 58.1 fps、解码均值 4.5 ms、渲染均值 1.65 ms、解码错误 0**；该机虚拟显示器最高仅 2560x1600，**3840x2160@60 模式无法设置，4K60 全链路未验证（不写成通过）**。详见 4.4 / 4.5 / 4.7。
 
@@ -59,16 +59,18 @@ P2PRemote.sln
 │   │   ├── WindowsHostMedia.cs     WindowsHostMediaFactory（DXGI 抓屏→MFT 编码→显示控制→SendInput→剪贴板桥）+ WindowsClipboardBridge（P/Invoke 文本/PNG 剪贴板，仅内存）
 │   │   └── MediaFoundationRuntime.cs MFStartup/Shutdown 与常量（含解码器 PROVIDES_SAMPLES=0x1000）
 │   ├── P2PRemote.Client/           Windows 命令行工具（net10.0-windows，win-x64 自包含）
-│   │   └── Program.cs              probe / capture-test / vp-test / loopback / display-test / input-selftest / input-host / input-client / agent（最小入口）/ host-setup / guest-e2e
-│   ├── P2PRemote.Host/             Windows 被控端 Host 进程（WinExe，WPF 托盘+最小 UI，win-x64 自包含）
-│   │   ├── Program.cs / HostArguments.cs   托盘 UI / --minimized / --headless / --smoke-test
-│   │   ├── HostHeadlessRunner.cs   无头运行（计划任务/联调；日志文件、Ask 自动应答、回显/剪贴板/记录输入测试钩子）
-│   │   ├── HostViewModel.cs / HostWindow.xaml(.cs)  设备码/连接密码/在线状态/当前会话/Off-Ask-Allow/设置/日志 + 托盘图标
-│   │   └── ApprovalWindow.xaml(.cs)  Ask 策略本机确认弹窗（倒计时自动拒绝）
-│   └── P2PRemote.App/              WPF 桌面端（登录/设备/远控/设置；远控工具栏已接线输入注入/文件传输/剪贴板/端口映射）
+│   │   └── Program.cs              probe / capture-test / vp-test / loopback / display-test / input-selftest / input-host / input-client / agent（最小调试入口）/ host-setup / guest-e2e
+│   └── P2PRemote.App/              WPF 统一桌面端（控制端 + 被控端 Host 合并；单文件 win-x64 自包含发布目标）
+│       ├── Program.cs / Host/AppStartupOptions.cs  App 入口：GUI / `host` / `agent`（无头）/ 旧 Host 参数兼容
+│       ├── Host/HostViewModel.cs   被控端：设备码/连接密码/在线与会话状态/Off-Ask-Allow/文件根/剪贴板/LAN/输入/日志；与 App 设置双向同步
+│       ├── Host/HostHeadlessRunner.cs  无头运行（计划任务/联调；日志文件、Ask 自动应答、回显/剪贴板/记录输入测试钩子）
+│       ├── Host/HostInstanceLock.cs    App 单实例与 host.json 占用锁（沿用 `P2PRemote.Host.*` 锁名，防与旧 Host 双开）
+│       ├── Host/ApprovalWindow.xaml(.cs)  Ask 策略入站确认与剪贴板确认弹窗（倒计时自动拒绝）
+│       ├── Services/TrayService.cs  统一托盘（显示主界面/被控端状态/断开当前被控会话/退出）+ 会话气泡
+│       ├── Services/AuthService.cs / SessionStore.cs  登录/设备身份与 host.json 设备身份复用、连接密码状态同步
 │       ├── ViewModels/RemoteViewModel.cs   真实连接、视频、输入闸门/暂停、剪贴板同步、文件传输面板、端口映射面板
 │       ├── Services/ClipboardSyncService.cs 本机剪贴板↔ClipboardSession 桥接（不落盘/不记内容日志）
-│       └── Views/RemoteWindow.xaml / SettingsView.xaml  远控 Popup 面板与设置页策略接线
+│       └── Views/RemoteWindow.xaml / SettingsView.xaml / HostView.xaml  远控 Popup、设置页与「本机被控」页
 └── tests/
     ├── P2PRemote.SelfTest/         跨平台自测控制台（net10.0）
     │   └── Program.cs              M1/协议/中继/丢包/合成 M2c 回环测试
@@ -178,17 +180,19 @@ P2PRemote.sln
 - **控制端**：`InputController` 负责控制/观看/暂停闸门、按下键鼠状态跟踪、焦点丢失/切换模式/暂停/断开自动释放全部按下键鼠、`AllowShortcuts` 开关；`InputSender` 将连续 `MouseMove` 合并为最新位置并按约 8ms 限速，非移动事件先刷出待发移动保证顺序。
 - **WPF 远控**：在原生视频子窗口上子类化 WndProc 捕获鼠标（左/右/中/X1/X2、滚轮、拖拽 capture）与键盘（VK+扫描码+扩展位），按子窗口客户区映射到归一化坐标；顶栏显示输入状态（控制中/仅观看/已暂停/未连接）、暂停/恢复控制按钮，外设菜单提供发送快捷键开关与快捷键说明弹窗；窗口失活/子窗口失焦/切仅观看/暂停时释放输入；本地保留 Ctrl+Alt+F 全屏。
 - **被控端**：`InputHostSession` 接收信道 2、边界校验、暂停/权限开关、每秒限额；日志只记状态与计数，不记按键内容/坐标。`SendInputInjector` 仅交互桌面会话可用（非 Session 0，检查用户交互、窗口站可见与 `OpenInputDesktop`），鼠标按虚拟桌面绝对坐标注入，键盘优先扫描码（扩展键带 `EXTENDEDKEY`）否则虚拟键码；按钮/滚轮前先定位光标。
-- **Host 入口（最小）**：`P2PRemote.Client agent`（`--agent`/`--service` 等价）承载视频 + 输入注入，支持 `--no-video`/`--no-input`/`--direct-port`/`--once`；完整常驻 Host Agent 与多信道宿主整合另行安排。
+- **Host 入口（最小）**：`P2PRemote.Client agent`（`--agent`/`--service` 等价）保留为调试入口，承载视频 + 输入注入，支持 `--no-video`/`--no-input`/`--direct-port`/`--once`；完整常驻 Host 已合并进 `P2PRemote.App`。
 
-### 2.8 被控端 Host Agent（`P2PRemote.Host` + `P2PRemote.Session.Host`）
+### 2.8 被控端 Host（已合并进 `P2PRemote.App`，核心 `P2PRemote.Session.Host`）
 
-- **进程形态**：`P2PRemote.Host`（WinExe，WPF 托盘 + 最小 UI）运行在登录用户的交互会话（Session 1+），负责设备身份/凭证校验、Punch 注册与 10s 心跳、LAN 发现/直连监听、会话接受与准入策略；`--headless` 用于计划任务/联调（日志写文件）。由于 DXGI Desktop Duplication 只能在交互桌面会话工作，采用“登录自启 + 托盘常驻”而非 Session 0 Windows 服务；`scripts/windows/install-host-autostart.ps1` 创建当前用户 AtLogOn 的交互式计划任务（`-Remove` 可卸载）。
-- **身份与配置**：`%LocalAppData%\P2PRemote\host.json`（`HostConfigStore` 原子读写）；`host-setup`（CLI）或 Host UI 登录/注册账号 → 复用或创建 9 位设备码 → 同步 6–128 位连接密码（scrypt 服务端存储，本地保留一份用于界面展示）→ 保存 `device_id/device_secret/username`。常驻运行仅用设备凭证，不保存账号密码；LAN Ed25519 身份与信任文件位于同目录（与 WPF 控制端共享 `lan_identity.json` 的设备密钥）。
+- **统一进程形态**：`P2PRemote.App`（WinExe，WPF，win-x64 自包含/可单文件发布）同时是控制端与被控端，运行在登录用户的交互会话（Session 1+）。App 启动后读取 `host.json` 设备身份，未登录控制端账号时也可直接注册 Punch/心跳并接受远控；登录/恢复账号后自动把设备身份同步进 `host.json` 并自动启动/续跑监听。由于 DXGI Desktop Duplication 只能在交互桌面会话工作，仍采用“登录自启 + 托盘常驻”而非 Session 0 Windows 服务；`scripts/windows/install-host-autostart.ps1` 默认指向 `P2PRemote.App.exe host --config ...`（`-Remove` 可卸载）。
+- **身份、登录与设置合并**：设备身份/连接密码/准入策略/文件根目录/剪贴板/LAN/输入等以 `%LocalAppData%\P2PRemote\host.json`（`HostConfigStore` 原子读写）为准；App 的 `settings.json` 共享显示之外的被控相关字段（文件传输/剪贴板策略与敏感开关/端口映射非回环与白名单/LAN 模式与准入/远控前确认）与 `host.json` 双向同步。App 登录同账号时优先复用 `host.json` 已绑定设备码（避免同机生成两个设备），设备页与「本机被控」页修改连接密码统一调用 Auth `/api/device/password` 并同步本地。常驻运行仅用设备凭证，不保存账号密码；LAN Ed25519 身份与信任文件共享 `lan_identity.json`。
+- **单一主窗口与托盘**：侧栏「本机被控」页与顶栏状态胶囊展示设备码、连接密码（显示/隐藏/复制/修改）、在线/会话中/已关闭/被占用状态、当前/最近会话、准入策略 Off/Ask/Allow、文件根目录/剪贴板/LAN/输入设置、运行日志；托盘与主窗口一套（显示主界面/被控状态/断开当前被控会话/退出），关闭主窗口最小化到托盘且被控端保持在线；Ask 策略/剪贴板确认弹窗保留（10/15 秒倒计时自动拒绝）。
+- **单实例与冲突保护**：GUI App 使用按 host.json+数据目录命名的实例互斥锁，第二实例唤醒已有主窗口后退出；被控端监听另持 `host.json` 占用锁（沿用旧 `P2PRemote.Host.<hash>` 锁名），GUI/无头 `host`/`agent` 与仍可能存在的旧 `P2PRemote.Host.exe` 不会对同一配置重复监听（冲突时在「本机被控」页/日志提示且控制端仍可用）。
 - **准入策略**：`off` 停止监听不接受连接；`ask`（默认，不静默后台）每次入站会话在本机弹窗确认（10 秒倒计时自动拒绝，无确认界面一律拒绝）；`allow` 自动接受已授权会话。同账号免密由 Punch `same_owner` / LAN token 校验保证；跨账号必须凭服务端一次性票据（WAN Punch）或设备码+密码（LAN Auth `/api/device/authorize`）通过后才进入策略判断；拒绝时向控制端发送控制信道 `error` 并断开。
-- **会话整合**：`HostSessionRunner` 在同一 ARQ 连接上并行运行视频/控制（信道 0/1，`RemoteSessionHost`，DXGI 抓屏 + MFT 硬编优先/软编回退、关键帧、临时分辨率/关闭显示器/虚拟屏检测、分辨率变化重建编码器）、输入（信道 2，`InputHostSession` → `SendInputInjector`，权限/暂停/速率限制/仅计数日志）、剪贴板（信道 3，`ClipboardSession` + `WindowsClipboardBridge`，文本/PNG，Off/Ask/Allow，敏感跳过）、文件传输（信道 5，`FileTransferHost`，根目录限制/路径安全/断点/哈希）、端口映射（信道 7，`PortMappingHost`，默认回环、非回环白名单）；信道 4 终端尚未实现（保留编号并在日志标注）。
-- **本机信息与最小 UI**：设备码（格式化/复制）、连接密码（显示/隐藏/复制/修改）、在线状态（监听中/会话中/已关闭/重连中）、当前会话（控制端/路径/认证/对端/开始时间）、最近会话统计、准入策略分段、文件根目录/剪贴板策略/LAN 模式/输入注入开关、运行日志；托盘菜单（显示主界面/断开当前会话/退出）+ 会话开始气泡。
+- **会话整合**：`HostSessionRunner` 在同一 ARQ 连接上并行运行视频/控制（信道 0/1，`RemoteSessionHost`，DXGI 抓屏 + MFT 硬编优先/软编回退、关键帧、临时分辨率/关闭显示器/虚拟屏检测、分辨率变化重建编码器）、输入（信道 2，`InputHostSession` → `SendInputInjector`，权限/暂停/速率限制/仅计数日志）、剪贴板（信道 3，`ClipboardSession` + `WindowsClipboardBridge`，文本/PNG，Off/Ask/Allow，敏感跳过；`ClipboardAllowSensitive` 已接入 `ClipboardSessionOptions.AllowSensitiveAutoSend`）、文件传输（信道 5，`FileTransferHost`，根目录限制/路径安全/断点/哈希）、端口映射（信道 7，`PortMappingHost`，默认回环、非回环白名单）；信道 4 终端尚未实现（保留编号并在日志标注）。
+- **CLI 兼容**：`P2PRemote.App.exe host [--headless] ...` 等价旧 `P2PRemote.Host.exe` 参数（`--config/--minimized/--headless/--log-file/--policy/--ask-answer/--seconds/--record-input/--test-echo-port/--test-clipboard-text/--smoke-test`）；`P2PRemote.App.exe agent ...` 为无头被控端别名（等价 `host --headless`）；不写子命令直接传旧 Host 参数同样兼容。`P2PRemote.Client agent` / `host-setup` / `guest-e2e` 保持不变。
 - **LAN 监听与 Punch 解耦**：`ConnectionNegotiator.AcceptAsync` 支持常驻等待（长超时），Punch 注册失败时继续等待 LAN 直连 15 秒再重试，避免离线局域网或仅回环测试时 LAN 监听被立即中断。
-- **限制**：新建/激活 IddCx 虚拟屏仍为阻塞点；终端信道 4 未实现；Host 在 Session 0 无 DXGI 输出（`--headless` 仅适用于交互会话或合成测试）；软件编码在 2 核服务器上 2560x1600 仅约 2~5 fps，公网中继大帧吞吐待优化。
+- **限制**：新建/激活 IddCx 虚拟屏仍为阻塞点；终端信道 4 未实现；被控端在 Session 0 无 DXGI 输出（`host --headless` 仅适用于交互会话或合成测试）；软件编码在 2 核服务器上 2560x1600 仅约 2~5 fps，公网中继大帧吞吐待优化。
 
 ---
 
@@ -380,6 +384,13 @@ dotnet publish src\P2PRemote.Client\P2PRemote.Client.csproj -c Release -r win-x6
 publish\win-x64\P2PRemote.Client.exe probe
 publish\win-x64\P2PRemote.Client.exe loopback --no-window --seconds 10
 
+# 7b) 统一客户端（控制端+被控端）单文件自包含发布（win-x64；仅生成一个 P2PRemote.App.exe）
+dotnet publish src\P2PRemote.App\P2PRemote.App.csproj -c Release -r win-x64 --self-contained true ^
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true ^
+  -p:DebugType=None -p:DebugSymbols=false -o publish\app-win-x64
+publish\app-win-x64\P2PRemote.App.exe --smoke-test C:\tmp\app-smoke.log
+publish\app-win-x64\P2PRemote.App.exe host --config %LOCALAPPDATA%\P2PRemote\host.json
+
 # 8) Windows 上运行跨平台自测
 dotnet run --project tests\P2PRemote.SelfTest -c Release
 
@@ -397,10 +408,13 @@ P2PRemote.Client.exe agent --direct-port 47830 --no-video --once --seconds 20
 # 12) 完整被控端 Host：首次绑定设备身份（登录/注册账号 → 创建设备 → 同步连接密码）
 P2PRemote.Client.exe host-setup --config %LOCALAPPDATA%\P2PRemote\host.json --user <账号> --password <账号密码> --register
 
-# 13) 启动 Host（托盘 UI / 开机自启计划任务；联调用 --headless 写日志文件）
-P2PRemote.Host.exe --config %LOCALAPPDATA%\P2PRemote\host.json
-P2PRemote.Host.exe --headless --config C:\tmp\host.json --policy allow --log-file C:\tmp\host.log --record-input --test-echo-port 47991 --test-clipboard-text "host-clip"
-powershell -ExecutionPolicy Bypass -File scripts\windows\install-host-autostart.ps1 -ExePath <P2PRemote.Host.exe> -ConfigPath <host.json>
+# 13) 启动统一 App / 被控端（托盘 UI 默认即启动被控端；CLI `host`/`agent` 兼容旧 Host 参数）
+P2PRemote.App.exe
+P2PRemote.App.exe --config %LOCALAPPDATA%\P2PRemote\host.json --minimized
+P2PRemote.App.exe host --config %LOCALAPPDATA%\P2PRemote\host.json
+P2PRemote.App.exe host --headless --config C:\tmp\host.json --policy allow --log-file C:\tmp\host.log --record-input --test-echo-port 47991 --test-clipboard-text "host-clip"
+P2PRemote.App.exe agent --headless --config C:\tmp\host.json --log-file C:\tmp\host.log
+powershell -ExecutionPolicy Bypass -File scripts\windows\install-host-autostart.ps1 -ExePath <P2PRemote.App.exe> -ConfigPath <host.json>
 
 # 14) 控制端端到端校验（CLI，可用 --password 走跨账号票据；--lan/--lan-peer 走 LAN）
 P2PRemote.Client.exe guest-e2e --config <guest.json> --target <9位设备码> [--password <连接密码>] --echo-port 47991 --expect-clipboard "host-clip" --seconds 3
@@ -587,7 +601,7 @@ P2PRemote.Client.exe guest-e2e --config <guest.json> --target <9位设备码> --
 - 被控端中文 IME 激活时，注入字母会进入输入法组合（与物理键盘一致）；测试控件禁用 IME 验证了字面字符与修饰键；未做输入法候选/中文上屏专项验证；
 - 完整常驻 Host Agent、多信道宿主整合、双机端到端与 4K 下输入延迟未验证（另行安排）。
 
-### 4.11 Host Agent 与双机端到端验证记录（2026-12-26）
+### 4.11 Host Agent 与双机端到端验证记录（2026-12-26，历史记录：当时 Host 为独立工程，现已合并进 `P2PRemote.App`，入口为 `P2PRemote.App.exe host/agent`）
 
 | 项目 | 环境/方式 | 结果 |
 |---|---|---|
@@ -603,9 +617,27 @@ P2PRemote.Client.exe guest-e2e --config <guest.json> --target <9位设备码> --
 | SendInput 注入器接入 | 22266 Session 1 Host 默认模式（不发送输入事件） | ✅ 日志 `输入注入: Win32 SendInput 可用=True`、`输入注入就绪: Win32 SendInput`（真实注入行为由 4.10 的 `input-selftest` 验证；本次为避免干扰用户桌面仅用记录型注入器验证信道 2 计数） |
 | 清理 | 两台 Windows 机器 | ✅ 已注销临时计划任务 `P2PHost*`/`P2PGuest*`、结束测试进程、删除 `C:\tmp\p2p-host-*`；未重启、未改动 Auth/Relay/frp/看门狗/防火墙/永久显示设置 |
 
+### 4.12 Host 合并进 `P2PRemote.App` 与单文件发布参数验证记录（2026-12-27）
+
+| 项目 | 环境/方式 | 结果 |
+|---|---|---|
+| Linux 构建 | App `-r win-x64`、Client `-r win-x64`、AppTests `-r win-x64`、SelfTest、ProtocolIT | ✅ 全部 0 警告 0 错误 |
+| Linux SelfTest | `dotnet run --project tests/P2PRemote.SelfTest -c Release` | ✅ 28/28 PASS（含 Host 配置/策略、Host 会话整合端到端） |
+| Linux ProtocolIT | `cross-account` + `agent-e2e`（本地协议桩） | ✅ `CROSS_ACCOUNT_RESULT PASS`（27/27）、`AGENT_E2E_RESULT PASS`（18 项） |
+| 单文件自包含发布 | Linux 交叉 `dotnet publish src/P2PRemote.App/P2PRemote.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o publish/app-win-x64` | ✅ 产出单一 `P2PRemote.App.exe`（约 75 MB，另附 pdb）；Windows 联调使用 `dotnet build` 输出，未单独运行该单文件产物 |
+| Windows 构建 | 22266 `.NET SDK 10.0.403`、32322 `.NET SDK 10.0.405`：`dotnet build P2PRemote.sln -c Release` + AppTests `-r win-x64` | ✅ 两台均 0 警告 0 错误 |
+| Windows SelfTest / ProtocolIT | 22266 Session 0 | ✅ SelfTest 全过；`cross-account` PASS；`agent-e2e` PASS |
+| Windows WPF 冒烟 | 22266 Session 1（laofei）：`P2PRemote.App.exe --smoke-test`、`P2PRemote.App.exe host --smoke-test`、`P2PRemote.AppTests.exe` | ✅ `SMOKE PASS`（exit 0）、`HOST_SMOKE PASS` + `SMOKE PASS`（exit 0）、`APP_TESTS PASS`（11/11，含 HostView/ApprovalWindow/共享设置同步断言） |
+| GUI 自动被控与单实例 | 22266 Session 1：`P2PRemote.App.exe --config <host.json> --log-file <log> --minimized`（host.json 已绑定设备、无 App 登录）；随后同会话启动第二个 App | ✅ 启动即完成设备校验、`开始监听：设备=296851167 策略=allow`、`注册成功 observed=39.186.45.20:7601`；第二实例 exit 0 且仅保留 1 个 P2PRemote.App 进程；同期旧无头实例仍占锁时新无头实例检测到 `host.json` 占用并退出 2（未双开监听） |
+| 双机同账号真实 E2E | 被控端：22266 Session 1 运行合并后 `P2PRemote.App.exe host --headless`（真实 DXGI 抓屏；Intel QSV 运行失败自动回退软件 H.264；`--record-input`、`--test-echo-port 47991`、`--test-clipboard-text "merge-clip"`，fps=10/4Mbps）；控制端：32322 Session 0 `P2PRemote.Client.exe guest-e2e`（MFT H.264 D3D11 DXVA 硬解） | ✅ `GUEST_E2E_RESULT PASS path=relay`：解码 59 帧 0 错误（fps≈7.6）、剪贴板双向（`match=True`）、文件 128KiB 上传下载一致、端口映射回显 41/41、输入 6 条收到/注入 6、显示 get_state 正常（另一次 `path=direct` 会话解出 86 帧 0 错误、显示/输入/剪贴板上行正常；同 NAT 下直连握手偶发成功后回退中继） |
+| 双机跨账号“设备码+密码”真实 E2E | 同上被控端；控制端 32322 另一账号设备 `guest-e2e --password`（Auth `/api/device/authorize` 取票 → Punch 携带 ticket → 票据校验） | ✅ `GUEST_E2E_RESULT PASS path=relay same_owner=False auth=ticket`：`已获取连接授权票据 expires_in=120s`，解码 60 帧 0 错误、剪贴板双向、文件往返一致、端口映射回显、输入 6 条、显示正常 |
+| 清理 | 22266 / 32322 | ✅ 已注销 `P2PMerge*` 计划任务、结束测试进程、删除 `C:\tmp\p2p-merge*` 与临时 AppData 文件；未改 Auth/Relay/Punch/frp/看门狗/防火墙/永久显示设置，未动服务端 |
+
+> 说明：双机两机处于同一 NAT，Punch 探测成功后直连 ARQ 握手有时 3 秒内无法完成（同机跨网络测试的既有现象），自动回退中继后全功能通过；未把单文件产物在 Windows 上的独立运行列为已验证。
+
 ## 5. 已知限制 / 后续阶段
 
-- **已实现（本轮）**：常驻被控端 **Host Agent**（`P2PRemote.Host`）：设备身份/注册登录/心跳、Punch/Relay/LAN 监听、Off/Ask/Allow 准入与确认弹窗、视频（DXGI+MFT）/输入（信道 2 `SendInputInjector`）/剪贴板（3，Windows 文本/PNG 桥）/文件（5）/端口映射（7）整合、托盘最小 UI、开机自启脚本；CLI `host-setup`/`guest-e2e` 与 `agent-e2e` 测试。此前已实现输入注入（2）、剪贴板（3）、文件传输（5）、端口映射（7）、LAN 直连与显示控制（4.9）及 WPF 接线。
+- **已实现（本轮）**：被控端 **Host 已合并进 `P2PRemote.App`**，同一程序同时为控制端与被控端：启动即同步/使用设备身份、Punch 注册与 10s 心跳、可接受远控；单一主窗口与托盘（「本机被控」页 + 顶栏状态 + Ask/剪贴板确认弹窗）；设备码/连接密码/准入策略 Off-Ask-Allow/文件根目录/剪贴板/LAN/输入/端口映射设置合并并与 `settings.json` 双向同步；App 单实例与 `host.json` 占用锁防双开冲突；`P2PRemote.App.exe host/agent` 兼容旧 Host CLI，`P2PRemote.Client agent/host-setup/guest-e2e` 保留；单文件自包含 win-x64 发布参数见 4.3 步骤 7b。此前已实现输入注入（2）、剪贴板（3）、文件传输（5）、端口映射（7）、LAN 直连与显示控制（4.9）及 WPF 接线。
 - **未包含**：远程命令行（信道 4 占位 TODO，Host 会话已保留编号并标注未实现）、音频（信道 6 保留）、新建/激活 IddCx 虚拟屏、4K60 专项性能调优与实测；WPF 远控窗口与 Host 的交互式真实视觉/键鼠人工验收未做（控制端端到端由 CLI `guest-e2e` 验证，WPF 已通过冒烟与编译）；公网中继路径 2560x1600 大帧首帧超时未根因（LAN/直连路径已通过）。`MuxChannelIds` 已为这些功能预留信道与协议位置。跨账号“设备码+密码”的服务端协议与客户端 ProtocolIT 已对接完成（见 3.3 / 4.6），UI 上的密码设置与取票提示待 UI 任务另行接线。
 - **输入注入限制**：键盘事件仅传 VK/扫描码（不传 Unicode 文本），受被控端当前输入法与系统热键影响（Ctrl+Alt+Del 无法注入，Alt+Tab/Win 等可能被本机拦截）；注入器仅在交互桌面 Session 可用，Session 0/锁屏输入桌面不可用时拒绝；WPF 输入捕获在原生视频子窗口上，需先点击画面聚焦，焦点丢失/切换模式/暂停时自动释放；鼠标移动合并限速约 125Hz（可配置）；`MouseModeIndex`（本地/远程/触控）仍为占位 TODO。
 - **剪贴板限制**：WPF 端采用 600ms 轮询（文本/PNG），非事件驱动；敏感内容识别为启发式（口令赋值/私钥/JWT/银行卡 + Windows 敏感标记），不能覆盖所有业务敏感格式；PNG 经 WPF 解码→再编码可能改变字节，本地图片回环靠一次性忽略标记避免回声，跨端图片内容语义以像素为准。剪贴板内容不落盘、不记日志；主机 `Ask` 弹窗未配置回调时拒绝。

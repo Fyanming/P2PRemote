@@ -161,5 +161,5 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 
 - 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
 - 信道 6 音频：保留编号。
-- 被控端宿主为独立进程 `P2PRemote.Host`（`P2PRemote.Session.Host` 核心）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
+- 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
 - 被控端/控制端本地剪贴板桥均只处理内存内容；Host 日志只记录状态与计数，不记录按键内容、坐标明细或剪贴板内容。
