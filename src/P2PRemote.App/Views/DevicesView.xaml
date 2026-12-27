@@ -456,7 +456,7 @@
                                                  IsEnabled="{Binding CanSetLocalPassword}"
                                                  infra:PasswordBoxHelper.BoundPassword="{Binding LocalPasswordInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
                                     <TextBlock Text="设置连接密码（6-128 位）" Foreground="{StaticResource Brush.Placeholder}" FontSize="12.5"
-                                               VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
+                                               VerticalAlignment="Center" Margin="12,0,12,0" IsHitTestVisible="False"
                                                Visibility="{Binding IsLocalPasswordEmpty, Converter={StaticResource BoolToVis}}"/>
                                 </Grid>
                                 <Button Style="{StaticResource BtnSmall}" Content="设置密码" Margin="8,0,0,0" Command="{Binding SetLocalPasswordCommand}"/>
@@ -763,7 +763,7 @@
                                      Text="{Binding ConnectPassword, UpdateSourceTrigger=PropertyChanged}"
                                      infra:TextBoxHelper.Placeholder="请输入对方提供的临时密码"/>
                             <TextBlock Text="请输入对方提供的临时密码" Foreground="{StaticResource Brush.Placeholder}" FontSize="14"
-                                       VerticalAlignment="Center" Margin="15,0,44,0" IsHitTestVisible="False">
+                                       VerticalAlignment="Center" Margin="14,0,44,0" IsHitTestVisible="False">
                                 <TextBlock.Style>
                                     <Style TargetType="TextBlock">
                                         <Setter Property="Visibility" Value="Collapsed"/>

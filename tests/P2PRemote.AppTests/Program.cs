@@ -5,10 +5,13 @@ using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using P2PRemote.App.Infrastructure;
+using P2PRemote.App.Models;
+using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
 using P2PRemote.App.Views;
 using P2PRemote.Session;
@@ -43,6 +46,9 @@ internal static class Program
         Run("流程线程亲和性（清理门竞争时后台线程停止计时器/标量通知）", TestBackgroundThreadAffinity);
         Run("覆盖层真实 Closing 转发（FFW-01/M2，离屏窗口）", TestOverlayCloseLifecycle);
         Run("RemoteWindow 覆盖层跟随/最小化/Fading/重建（FFW-01/02，离屏）", TestRemoteWindowOverlayLifecycle);
+        Run("登录/注册密码框双向绑定、占位、显隐与一致性校验", TestLoginPasswordBoxes);
+        Run("设备页本机密码与跨账号临时密码框绑定、占位、显隐", TestDevicePasswordBoxes);
+        Run("输入框模板单次 Padding 与设备码连接按钮布局", TestInputPaddingAndAssistButtonLayout);
 
         Console.WriteLine();
         if (_failed == 0)
@@ -96,7 +102,7 @@ internal static class Program
         {
             _failed++;
             Failures.Add($"{name}: {ex.Message}");
-            Console.WriteLine($"[FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.GetType().Name}: {ex.Message}");
+            Console.WriteLine($"[FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex}");
         }
     }
 
@@ -769,6 +775,336 @@ internal static class Program
             {
             }
         }
+    }
+
+    private static void TestLoginPasswordBoxes()
+    {
+        var store = new SessionStore();
+        var settings = new SettingsService(store);
+        var auth = new AuthService(store);
+        var toast = new ToastService();
+        var vm = new LoginViewModel(auth, toast, _ => { }, () => { });
+        var view = new LoginView { DataContext = vm };
+        var window = new Window
+        {
+            Content = view,
+            Width = 1240,
+            Height = 790,
+            Left = -4000,
+            Top = -4000,
+            WindowStyle = WindowStyle.None,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        try
+        {
+            window.Show();
+            Pump();
+            Measure(window, 1240, 790);
+
+            PasswordBox passwordBox = FindBoundPassword(view, "Password");
+            PasswordBox confirmBox = FindBoundPassword(view, "ConfirmPassword");
+            TextBox passwordText = FindBoundTextBox(view, "Password");
+            TextBlock passwordPlaceholder = FindOverlayText(view, "请输入密码");
+            TextBlock confirmPlaceholder = FindOverlayText(view, "请再次输入密码");
+
+            Check(vm.Password == string.Empty && vm.ConfirmPassword == string.Empty, "初始密码应保持为空");
+            Check(passwordBox.Password == string.Empty && confirmBox.Password == string.Empty, "密码控件初始应为空");
+            Check(passwordPlaceholder.Visibility == Visibility.Visible, "密码为空时占位应可见");
+            Check(passwordBox.Padding == new Thickness(40, 0, 44, 0), $"登录密码框 Padding 应为 40,0,44,0，实际 {passwordBox.Padding}");
+            Check(passwordPlaceholder.Margin == new Thickness(40, 0, 44, 0), $"登录密码占位 Margin 应与 Padding 对齐，实际 {passwordPlaceholder.Margin}");
+
+            // 初始值同为 "" 时绑定也必须建立订阅：控件输入实时写回 VM，占位隐藏
+            passwordBox.Password = "abc123";
+            Pump();
+            Check(vm.Password == "abc123", $"PasswordBox 输入未写回 VM: '{vm.Password}'");
+            Check(!vm.IsPasswordEmpty, "IsPasswordEmpty 应实时更新");
+            Check(passwordPlaceholder.Visibility == Visibility.Collapsed, "有输入后占位应隐藏");
+
+            // VM 驱动控件（含初始空值回调建立订阅后的首次赋值）
+            vm.Password = "vm-driven";
+            Pump();
+            Check(passwordBox.Password == "vm-driven", $"VM 密码未回写 PasswordBox: '{passwordBox.Password}'");
+            Check(passwordText.Text == "vm-driven", $"VM 密码未同步到明文 TextBox: '{passwordText.Text}'");
+
+            // 显隐切换不丢内容、双向同步，显示真实输入而非占位
+            vm.TogglePasswordVisibilityCommand.Execute(null);
+            Pump();
+            Check(IsEffectivelyVisible(passwordText) && !IsEffectivelyVisible(passwordBox), "切到明文应显示 TextBox 并隐藏 PasswordBox");
+            Check(passwordText.Text == "vm-driven", $"显隐切换后明文内容丢失: '{passwordText.Text}'");
+            Check(passwordText.Padding == new Thickness(40, 0, 44, 0), $"明文密码框 Padding 应为 40,0,44,0，实际 {passwordText.Padding}");
+            passwordText.Text = "typed-visible";
+            Pump();
+            Check(vm.Password == "typed-visible", $"明文输入未实时写回 VM: '{vm.Password}'");
+            Check(passwordBox.Password == "typed-visible", $"明文输入未同步回 PasswordBox: '{passwordBox.Password}'");
+            vm.TogglePasswordVisibilityCommand.Execute(null);
+            Pump();
+            Check(IsEffectivelyVisible(passwordBox) && !IsEffectivelyVisible(passwordText), "切回密文应显示 PasswordBox 并隐藏 TextBox");
+            Check(passwordBox.Password == "typed-visible", $"切回密文后内容丢失: '{passwordBox.Password}'");
+
+            // 清空恢复占位
+            passwordBox.Password = string.Empty;
+            Pump();
+            Check(vm.Password == string.Empty && vm.IsPasswordEmpty, "清空后 VM 密码应为空");
+            Check(passwordText.Text == string.Empty, "清空后明文框应同步为空");
+            Check(passwordPlaceholder.Visibility == Visibility.Visible, "清空后密码占位应恢复");
+
+            // 注册模式：确认密码框占位与实时写回
+            vm.ToggleModeCommand.Execute(null);
+            Pump();
+            Measure(window, 1240, 790);
+            Check(confirmBox.Padding == new Thickness(40, 0, 14, 0), $"确认密码框 Padding 应为 40,0,14,0，实际 {confirmBox.Padding}");
+            Check(confirmPlaceholder.Margin == new Thickness(40, 0, 14, 0), $"确认密码占位 Margin 应对齐，实际 {confirmPlaceholder.Margin}");
+            Check(confirmPlaceholder.Visibility == Visibility.Visible, "确认密码为空时占位应可见");
+            confirmBox.Password = "confirm1";
+            Pump();
+            Check(vm.ConfirmPassword == "confirm1" && !vm.IsConfirmPasswordEmpty, $"确认密码输入未实时写回 VM: '{vm.ConfirmPassword}'");
+            Check(confirmPlaceholder.Visibility == Visibility.Collapsed, "确认密码有输入后占位应隐藏");
+            confirmBox.Password = string.Empty;
+            Pump();
+            Check(vm.ConfirmPassword == string.Empty && vm.IsConfirmPasswordEmpty, "清空后确认密码应为空");
+            Check(confirmPlaceholder.Visibility == Visibility.Visible, "清空后确认密码占位应恢复");
+
+            // 一致性校验：仅当两值都非空且不同才提示不一致；密码不做 Trim
+            vm.Username = string.Empty;
+            vm.Password = "  Pass 1  ";
+            vm.ConfirmPassword = string.Empty;
+            vm.SubmitCommand.Execute(null);
+            Pump();
+            Check(!vm.HasConfirmPasswordError, "确认密码为空时不应提示不一致");
+            Check(vm.Password == "  Pass 1  ", $"密码不应被 Trim: '{vm.Password}'");
+            vm.Username = "tester";
+            vm.Password = "abc123";
+            vm.ConfirmPassword = "abc124";
+            vm.SubmitCommand.Execute(null);
+            Pump();
+            Check(vm.HasConfirmPasswordError && vm.ConfirmPasswordError == "两次输入的密码不一致", $"两值非空不同应提示不一致: '{vm.ConfirmPasswordError}'");
+            Check(vm.Password == "abc123" && vm.ConfirmPassword == "abc124", "密码比较不应改写原始值");
+        }
+        finally
+        {
+            window.Close();
+            Pump();
+            try { auth.DisposeAsync().AsTask().Wait(2000); } catch { }
+        }
+    }
+
+    private static void TestDevicePasswordBoxes()
+    {
+        var store = new SessionStore();
+        var settings = new SettingsService(store);
+        var auth = new AuthService(store);
+        var toast = new ToastService();
+        var session = new AccountSession
+        {
+            Token = "smoke-token",
+            Username = "smoke_user",
+            DeviceId = "123456789",
+            DeviceSecret = "smoke-secret",
+            Remember = false,
+        };
+        var devicesVm = new DevicesViewModel(auth, settings, toast, session, null, _ => { });
+        var view = new DevicesView { DataContext = devicesVm };
+        var window = new Window
+        {
+            Content = view,
+            Width = 1280,
+            Height = 860,
+            Left = -4000,
+            Top = -4000,
+            WindowStyle = WindowStyle.None,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        try
+        {
+            window.Show();
+            Pump();
+            Measure(window, 1280, 860);
+
+            PasswordBox localBox = FindBoundPassword(view, "LocalPasswordInput");
+            PasswordBox connectBox = FindBoundPassword(view, "ConnectPassword");
+            TextBox connectText = FindBoundTextBox(view, "ConnectPassword");
+            TextBlock localPlaceholder = FindOverlayText(view, "设置连接密码（6-128 位）");
+            TextBlock connectPlaceholder = FindOverlayText(view, "请输入对方提供的临时密码");
+
+            Check(localBox.Padding == new Thickness(12, 0, 12, 0), $"本机密码框 Padding 应为 12,0,12,0，实际 {localBox.Padding}");
+            Check(localPlaceholder.Margin == new Thickness(12, 0, 12, 0), $"本机密码占位 Margin 应与 Padding 对齐，实际 {localPlaceholder.Margin}");
+            Check(localPlaceholder.Visibility == Visibility.Visible, "本机密码为空时占位应可见");
+            localBox.Password = "local-pw";
+            Pump();
+            Check(devicesVm.LocalPasswordInput == "local-pw" && !devicesVm.IsLocalPasswordEmpty, $"本机密码输入未实时写回 VM: '{devicesVm.LocalPasswordInput}'");
+            Check(localPlaceholder.Visibility == Visibility.Collapsed, "本机密码有输入后占位应隐藏");
+            devicesVm.LocalPasswordInput = string.Empty;
+            Pump();
+            Check(localBox.Password == string.Empty, "本机密码 VM 清空未回写控件");
+            Check(localPlaceholder.Visibility == Visibility.Visible, "本机密码清空后占位应恢复");
+
+            Check(connectBox.Padding == new Thickness(14, 0, 44, 0), $"临时密码框 Padding 应为 14,0,44,0，实际 {connectBox.Padding}");
+            Check(connectPlaceholder.Margin == new Thickness(14, 0, 44, 0), $"临时密码占位 Margin 应与 Padding 对齐，实际 {connectPlaceholder.Margin}");
+            Check(connectPlaceholder.Visibility == Visibility.Visible, "临时密码为空且隐藏时应显示占位");
+            connectBox.Password = "temp-pw";
+            Pump();
+            Check(devicesVm.ConnectPassword == "temp-pw" && !devicesVm.IsConnectPasswordEmpty, $"临时密码输入未实时写回 VM: '{devicesVm.ConnectPassword}'");
+            Check(connectPlaceholder.Visibility == Visibility.Collapsed, "临时密码有输入后占位应隐藏");
+            Check(connectText.Text == "temp-pw", $"临时密码未同步到明文 TextBox: '{connectText.Text}'");
+
+            devicesVm.ToggleConnectPasswordCommand.Execute(null);
+            Pump();
+            Check(connectText.Visibility == Visibility.Visible && connectBox.Visibility == Visibility.Collapsed,
+                $"临时密码显隐切换状态错误: text={connectText.Visibility}, box={connectBox.Visibility}");
+            Check(connectText.Text == "temp-pw", $"临时密码显隐切换后内容丢失: '{connectText.Text}'");
+            connectText.Text = "temp-pw-2";
+            Pump();
+            Check(devicesVm.ConnectPassword == "temp-pw-2", $"临时密码明文输入未写回 VM: '{devicesVm.ConnectPassword}'");
+            Check(connectBox.Password == "temp-pw-2", $"临时密码明文输入未同步回 PasswordBox: '{connectBox.Password}'");
+            devicesVm.ToggleConnectPasswordCommand.Execute(null);
+            Pump();
+            Check(connectText.Visibility == Visibility.Collapsed && connectBox.Visibility == Visibility.Visible,
+                $"临时密码切回密文状态错误: text={connectText.Visibility}, box={connectBox.Visibility}");
+            Check(connectBox.Password == "temp-pw-2", $"临时密码切回密文后内容丢失: '{connectBox.Password}'");
+
+            connectBox.Password = string.Empty;
+            Pump();
+            Check(devicesVm.ConnectPassword == string.Empty && connectPlaceholder.Visibility == Visibility.Visible, "临时密码清空后占位应恢复");
+        }
+        finally
+        {
+            window.Close();
+            Pump();
+            try { auth.DisposeAsync().AsTask().Wait(2000); } catch { }
+        }
+    }
+
+    private static void TestInputPaddingAndAssistButtonLayout()
+    {
+        var store = new SessionStore();
+        var settings = new SettingsService(store);
+        var auth = new AuthService(store);
+        var toast = new ToastService();
+        var vm = new LoginViewModel(auth, toast, _ => { }, () => { });
+        var view = new LoginView { DataContext = vm };
+        var window = new Window
+        {
+            Content = view,
+            Width = 1240,
+            Height = 790,
+            Left = -4000,
+            Top = -4000,
+            WindowStyle = WindowStyle.None,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        try
+        {
+            window.Show();
+            Pump();
+            Measure(window, 1240, 790);
+
+            // 模板不得把 Padding 再叠到 PART_ContentHost.Margin 上（否则文字/占位双倍偏移）
+            PasswordBox passwordBox = FindBoundPassword(view, "Password");
+            passwordBox.ApplyTemplate();
+            var pwdHost = passwordBox.Template.FindName("PART_ContentHost", passwordBox) as ScrollViewer;
+            Check(pwdHost is not null, "PasswordBox 模板缺少 PART_ContentHost");
+            Check(pwdHost!.Margin == new Thickness(0), $"PasswordBox PART_ContentHost 不应再设 Margin，实际 {pwdHost.Margin}");
+
+            TextBox passwordText = FindBoundTextBox(view, "Password");
+            passwordText.ApplyTemplate();
+            var textHost = passwordText.Template.FindName("PART_ContentHost", passwordText) as ScrollViewer;
+            Check(textHost is not null, "TextBox 模板缺少 PART_ContentHost");
+            Check(textHost!.Margin == new Thickness(0), $"TextBox PART_ContentHost 不应再设 Margin，实际 {textHost.Margin}");
+            var textPlaceholder = passwordText.Template.FindName("Placeholder", passwordText) as TextBlock;
+            Check(textPlaceholder is not null && textPlaceholder.Margin == passwordText.Padding,
+                $"TextBox 占位 Margin 应等于 Padding: {textPlaceholder?.Margin} vs {passwordText.Padding}");
+
+            // 设备码连接按钮：内容横向拉伸，居中文字与右侧「跨账号」徽标不重叠、不被裁切
+            Button? assistButton = CollectLogical<Button>(view).FirstOrDefault(b =>
+                b.Content is DependencyObject c && CollectLogical<TextBlock>(c).Any(t => t.Text == "使用设备码连接"));
+            Check(assistButton is not null, "未找到「使用设备码连接」按钮");
+            Check(assistButton!.HorizontalContentAlignment == HorizontalAlignment.Stretch,
+                $"按钮 HorizontalContentAlignment 应为 Stretch，实际 {assistButton.HorizontalContentAlignment}");
+            var contentGrid = (FrameworkElement)assistButton.Content;
+            TextBlock label = CollectLogical<TextBlock>(contentGrid).First(t => t.Text == "使用设备码连接");
+            Border badge = CollectLogical<Border>(contentGrid).First(b => CollectLogical<TextBlock>(b).Any(t => t.Text == "跨账号"));
+            Rect labelRect = label.TransformToAncestor(assistButton).TransformBounds(new Rect(0, 0, label.ActualWidth, label.ActualHeight));
+            Rect badgeRect = badge.TransformToAncestor(assistButton).TransformBounds(new Rect(0, 0, badge.ActualWidth, badge.ActualHeight));
+            Check(label.ActualWidth > 0 && badge.ActualWidth > 0, "按钮文字/徽标未完成布局");
+            Check(labelRect.Right <= badgeRect.Left + 0.5,
+                $"按钮文字与徽标重叠: label.Right={labelRect.Right:F1}, badge.Left={badgeRect.Left:F1}");
+            Check(badgeRect.Right <= assistButton.ActualWidth + 0.5 && labelRect.Left >= -0.5,
+                $"按钮内容被裁切: label.Left={labelRect.Left:F1}, badge.Right={badgeRect.Right:F1}, width={assistButton.ActualWidth:F1}");
+        }
+        finally
+        {
+            window.Close();
+            Pump();
+            try { auth.DisposeAsync().AsTask().Wait(2000); } catch { }
+        }
+    }
+
+    private static string? GetBindingPath(DependencyObject obj, DependencyProperty dp)
+        => BindingOperations.GetBindingExpression(obj, dp)?.ParentBinding.Path?.Path;
+
+    private static PasswordBox FindBoundPassword(DependencyObject root, string path)
+    {
+        PasswordBox? box = CollectLogical<PasswordBox>(root)
+            .FirstOrDefault(b => GetBindingPath(b, PasswordBoxHelper.BoundPasswordProperty) == path);
+        Check(box is not null, $"未找到绑定 {path} 的 PasswordBox");
+        return box!;
+    }
+
+    private static TextBox FindBoundTextBox(DependencyObject root, string path)
+    {
+        TextBox? box = CollectLogical<TextBox>(root)
+            .FirstOrDefault(b => GetBindingPath(b, TextBox.TextProperty) == path);
+        Check(box is not null, $"未找到绑定 {path} 的 TextBox");
+        return box!;
+    }
+
+    private static TextBlock FindOverlayText(DependencyObject root, string text)
+    {
+        TextBlock? block = CollectLogical<TextBlock>(root)
+            .FirstOrDefault(t => t.Text == text && t.TemplatedParent is null);
+        Check(block is not null, $"未找到占位文本「{text}」");
+        return block!;
+    }
+
+    private static List<T> CollectLogical<T>(DependencyObject root) where T : DependencyObject
+    {
+        var result = new List<T>();
+        var seen = new HashSet<DependencyObject>();
+        var stack = new Stack<DependencyObject>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            DependencyObject current = stack.Pop();
+            if (!seen.Add(current))
+            {
+                continue;
+            }
+            if (current is T match)
+            {
+                result.Add(match);
+            }
+            foreach (object child in LogicalTreeHelper.GetChildren(current))
+            {
+                if (child is DependencyObject d)
+                {
+                    stack.Push(d);
+                }
+                else if (child is IEnumerable enumerable and not string)
+                {
+                    foreach (object item in enumerable)
+                    {
+                        if (item is DependencyObject dd)
+                        {
+                            stack.Push(dd);
+                        }
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     private static List<FirstFrameWaitOverlayWindow> OwnedOverlays(Window owner)

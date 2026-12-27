@@ -35,7 +35,7 @@
 
         <!-- ================= 左侧视觉 ================= -->
         <Grid Grid.Column="0" Background="#071B46" ClipToBounds="True">
-            <Image Source="pack://application:,,,/Assets/Wallpapers/wallpaper-company.jpg" Stretch="UniformToFill" Opacity="0.92"/>
+            <Image Source="pack://application:,,,/P2PRemote.App;component/Assets/Wallpapers/wallpaper-company.jpg" Stretch="UniformToFill" Opacity="0.92"/>
             <Border Background="{StaticResource Brush.LoginOverlay}"/>
             <Border Background="{StaticResource Brush.LoginGlow}"/>
 
@@ -80,7 +80,7 @@
                                 <RotateTransform Angle="-7"/>
                             </Border.RenderTransform>
                             <Border.Background>
-                                <ImageBrush ImageSource="pack://application:,,,/Assets/Wallpapers/wallpaper-cabin.jpg" Stretch="UniformToFill"/>
+                                <ImageBrush ImageSource="pack://application:,,,/P2PRemote.App;component/Assets/Wallpapers/wallpaper-cabin.jpg" Stretch="UniformToFill"/>
                             </Border.Background>
                             <Grid>
                                 <Border Background="{StaticResource Brush.ScrimCard}"/>
@@ -101,7 +101,7 @@
                                 <RotateTransform Angle="2.5"/>
                             </Border.RenderTransform>
                             <Border.Background>
-                                <ImageBrush ImageSource="pack://application:,,,/Assets/Wallpapers/wallpaper-home.jpg" Stretch="UniformToFill"/>
+                                <ImageBrush ImageSource="pack://application:,,,/P2PRemote.App;component/Assets/Wallpapers/wallpaper-home.jpg" Stretch="UniformToFill"/>
                             </Border.Background>
                             <Grid>
                                 <Border Background="{StaticResource Brush.ScrimCard}"/>
@@ -129,7 +129,7 @@
                                 <RotateTransform Angle="7"/>
                             </Border.RenderTransform>
                             <Border.Background>
-                                <ImageBrush ImageSource="pack://application:,,,/Assets/Wallpapers/wallpaper-studio.jpg" Stretch="UniformToFill"/>
+                                <ImageBrush ImageSource="pack://application:,,,/P2PRemote.App;component/Assets/Wallpapers/wallpaper-studio.jpg" Stretch="UniformToFill"/>
                             </Border.Background>
                             <Grid>
                                 <Border Background="{StaticResource Brush.ScrimCard}"/>
@@ -237,7 +237,7 @@
                         </Grid>
                         <Grid>
                             <Grid.RenderTransform><TranslateTransform x:Name="PasswordShake" X="0"/></Grid.RenderTransform>
-                            <PasswordBox Style="{StaticResource InputPassword}" Height="46"
+                            <PasswordBox Style="{StaticResource InputPassword}" Height="46" Padding="40,0,44,0"
                                          Visibility="{Binding IsPasswordHidden, Converter={StaticResource BoolToVis}}"
                                          infra:PasswordBoxHelper.BoundPassword="{Binding Password, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                          IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
@@ -335,7 +335,8 @@
                             <Border Grid.Column="2" Height="1" Background="{StaticResource Brush.Line}" VerticalAlignment="Center"/>
                         </Grid>
 
-                        <Button Style="{StaticResource BtnSecondary}" Height="46" Margin="0,14,0,0" Command="{Binding OpenAssistCommand}">
+                        <Button Style="{StaticResource BtnSecondary}" Height="46" Margin="0,14,0,0" Command="{Binding OpenAssistCommand}"
+                                HorizontalContentAlignment="Stretch">
                             <Grid>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                                     <Path Data="{StaticResource Icon.Link}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Ink700}"/>

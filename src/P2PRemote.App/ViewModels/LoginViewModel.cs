@@ -249,7 +249,7 @@ public sealed partial class LoginViewModel : ObservableObject
             valid = false;
         }
 
-        if (IsRegisterMode && !string.IsNullOrEmpty(Password) && ConfirmPassword != Password)
+        if (IsRegisterMode && !string.IsNullOrEmpty(Password) && !string.IsNullOrEmpty(ConfirmPassword) && ConfirmPassword != Password)
         {
             ConfirmPasswordError = "两次输入的密码不一致";
             valid = false;

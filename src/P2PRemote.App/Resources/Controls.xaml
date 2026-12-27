@@ -355,7 +355,7 @@
                 <Border x:Name="Root" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
                         BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="12" SnapsToDevicePixels="True">
                     <Grid>
-                        <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
+                        <ScrollViewer x:Name="PART_ContentHost"
                                       VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
                                       Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
                         <TextBlock x:Name="Placeholder"
@@ -418,7 +418,7 @@
 <ControlTemplate TargetType="{x:Type PasswordBox}">
                 <Border x:Name="Root" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
                         BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="12" SnapsToDevicePixels="True">
-                    <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}"
+                    <ScrollViewer x:Name="PART_ContentHost"
                                   VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
                                   Focusable="False" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
                 </Border>
