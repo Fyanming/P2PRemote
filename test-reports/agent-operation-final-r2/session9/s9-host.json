@@ -1,0 +1,17 @@
+{
+  "device_id": "864590150",
+  "device_secret": "0e248758899461e9f3400b496440ffb41bcbad7b5df7c2bb",
+  "username": "s9_64bf6d34",
+  "account_token": "71a7b217d565855e1ae2f80ddf743c2a27b721a3a18e49f0",
+  "connection_password": "",
+  "device_name": "GPU-S9-Host",
+  "access_policy": "allow",
+  "clipboard_policy": "auto",
+  "lan_mode": "off",
+  "input_injection_enabled": true,
+  "agent_enabled": true,
+  "agent_admin_allowed": false,
+  "agent_confirm_timeout_sec": 60,
+  "agent_audit_directory": "C:\\tmp\\p2prm-s9\\host-audit",
+  "start_minimized": false
+}
