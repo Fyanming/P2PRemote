@@ -1032,10 +1032,12 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
                 }
                 else
                 {
-                    // 中继/本机网络不可达：无法判定目标离线，不累计失败；在线状态超过 TTL 后降级为未知。
-                    change = device.Presence == DevicePresence.Online && track.IsStale(now)
-                        ? PresenceChange.Unknown
-                        : PresenceChange.None;
+                    // 中继/本机网络不可达：无法判定目标离线，绝不累计失败/转离线；
+                    // 连续无法判定或超过 TTL 时降级为 Unknown（检测中）。
+                    change = track.OnProbeUnknown(
+                        now,
+                        currentlyOnline: device.Presence == DevicePresence.Online,
+                        currentlyKnown: device.Presence != DevicePresence.Unknown);
                 }
                 switch (change)
                 {

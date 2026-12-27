@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -1095,7 +1096,14 @@ internal static class Program
     private static async Task TestRelayPresence()
     {
         await using var relay = new FakeRelayServer();
-        var endpoints = new ServerEndpoints { RelayHost = "127.0.0.1", RelayPort = relay.EndPoint.Port };
+        await using var dateServer = new FakeDateServer();
+        var endpoints = new ServerEndpoints
+        {
+            RelayHost = "127.0.0.1",
+            RelayPort = relay.EndPoint.Port,
+            AuthHost = "127.0.0.1",
+            AuthPort = dateServer.Port,
+        };
         const string hostId = "555555555";
         await using var probe = new PresenceProbeClient(endpoints);
 
@@ -1104,7 +1112,7 @@ internal static class Program
         var sw = Stopwatch.StartNew();
         beacon.Start();
         bool online = false;
-        while (sw.ElapsedMilliseconds < 3000)
+        while (sw.ElapsedMilliseconds < 4000)
         {
             if (await probe.ProbeAsync(hostId, TimeSpan.FromMilliseconds(700)))
             {
@@ -1114,7 +1122,7 @@ internal static class Program
         }
         Assert(online, "信标启动后探测未上线");
         long onlineMs = sw.ElapsedMilliseconds;
-        Console.WriteLine($"       presence: 信标启动→探测在线耗时 {onlineMs}ms（单次探测超时 700ms）");
+        Console.WriteLine($"       presence: 信标启动→探测在线耗时 {onlineMs}ms（含 Auth Date 校准，单次探测超时 700ms）");
 
         // 2) 稳定在线探测
         for (int i = 0; i < 3; i++)
@@ -1139,6 +1147,17 @@ internal static class Program
         Assert(stale.OnProbe(true, t0, false) == PresenceChange.Online, "TTL 准备失败");
         Assert(stale.OnProbe(false, t0.AddSeconds(16), true) == PresenceChange.Unknown, "超过 TTL 未确认应降级为未知");
         Assert(stab.OnProbe(true, t0.AddSeconds(30), true) == PresenceChange.Online, "离线后成功探测应自动恢复在线");
+        // 中继不可达：绝不累计离线失败；连续两次无法判定降级为 Unknown
+        var unknownStab = new PresenceStabilizer(3, TimeSpan.FromSeconds(15));
+        Assert(unknownStab.OnProbe(true, t0, false) == PresenceChange.Online, "Unknown 用例准备失败");
+        Assert(unknownStab.OnProbeUnknown(t0.AddSeconds(1), currentlyOnline: true, currentlyKnown: true) == PresenceChange.None, "单次中继不可达不应立即变化");
+        Assert(unknownStab.OnProbeUnknown(t0.AddSeconds(2), currentlyOnline: true, currentlyKnown: true) == PresenceChange.Unknown, "连续两次中继不可达应降级 Unknown");
+        Assert(unknownStab.Failures == 0, $"中继不可达不应累计离线失败，实际 {unknownStab.Failures}");
+        Assert(unknownStab.OnProbeUnknown(t0.AddSeconds(3), currentlyOnline: false, currentlyKnown: false) == PresenceChange.None, "已 Unknown 应保持 Unknown");
+        var unknownFromOffline = new PresenceStabilizer(3, TimeSpan.FromSeconds(15));
+        unknownFromOffline.ConfirmOffline(t0);
+        Assert(unknownFromOffline.OnProbeUnknown(t0.AddSeconds(1), false, true) == PresenceChange.None, "单次不可达暂不变");
+        Assert(unknownFromOffline.OnProbeUnknown(t0.AddSeconds(2), false, true) == PresenceChange.Unknown, "离线状态遇中继不可达也应回到 Unknown");
 
         // 4) 下线判定耗时（中继可达但目标无应答 → Offline）
         await beacon.DisposeAsync();
@@ -1150,11 +1169,72 @@ internal static class Program
         Console.WriteLine($"       presence: 信标停止→单次探测判离线 {offlineProbeMs}ms；连续 {stab.OfflineThreshold} 次失败≈{offlineProbeMs * stab.OfflineThreshold}ms");
 
         // 4.1) 中继不可达时不误判为离线（返回 Unknown），等待探测网络恢复
-        var unreachable = new ServerEndpoints { RelayHost = "127.0.0.1", RelayPort = 9 };
+        var unreachable = new ServerEndpoints
+        {
+            RelayHost = "127.0.0.1",
+            RelayPort = 9,
+            AuthHost = "127.0.0.1",
+            AuthPort = dateServer.Port,
+        };
         await using var probeUnreachable = new PresenceProbeClient(unreachable);
         PresenceProbeOutcome unreachableOutcome = await probeUnreachable.ProbeWithOutcomeAsync(hostId, TimeSpan.FromMilliseconds(400));
         Assert(unreachableOutcome == PresenceProbeOutcome.Unknown, $"中继不可达应返回 Unknown，实际 {unreachableOutcome}");
         Console.WriteLine("       presence: 中继不可达→返回 Unknown（不误判离线）");
+
+        // 4.2) 已在线后中继不可达：连续探测均为 Unknown，绝不转 Offline，最终降级 Unknown（检测中）
+        {
+            await using var relay2 = new FakeRelayServer();
+            await using var dateServer2 = new FakeDateServer();
+            var ep2 = new ServerEndpoints
+            {
+                RelayHost = "127.0.0.1",
+                RelayPort = relay2.EndPoint.Port,
+                AuthHost = "127.0.0.1",
+                AuthPort = dateServer2.Port,
+            };
+            await using var probe2 = new PresenceProbeClient(ep2);
+            var beaconOnline = new PresenceBeacon(ep2, "666666666");
+            beaconOnline.Start();
+            bool ok = await WaitProbeOnlineAsync(probe2, "666666666", 4000);
+            Assert(ok, "中继断开用例：应先在线");
+            var stateStab = new PresenceStabilizer(3, TimeSpan.FromSeconds(15));
+            stateStab.ConfirmOnline(DateTimeOffset.UtcNow);
+            DevicePresenceState state = DevicePresenceState.Online;
+            await relay2.DisposeAsync();
+            var tNow = DateTimeOffset.UtcNow;
+            bool sawOffline = false;
+            bool sawOnlineAgain = false;
+            for (int i = 0; i < 3; i++)
+            {
+                PresenceProbeOutcome outcome = await probe2.ProbeWithOutcomeAsync("666666666", TimeSpan.FromMilliseconds(400));
+                Assert(outcome != PresenceProbeOutcome.Offline, $"在线后中继不可达被判 Offline（第 {i} 次）");
+                if (outcome == PresenceProbeOutcome.Online)
+                {
+                    sawOnlineAgain = true;
+                }
+                PresenceChange change = stateStab.OnProbeUnknown(
+                    tNow.AddSeconds(i),
+                    currentlyOnline: state == DevicePresenceState.Online,
+                    currentlyKnown: state != DevicePresenceState.Unknown);
+                if (change == PresenceChange.Offline)
+                {
+                    sawOffline = true;
+                    state = DevicePresenceState.Offline;
+                }
+                else if (change == PresenceChange.Online)
+                {
+                    state = DevicePresenceState.Online;
+                }
+                else if (change == PresenceChange.Unknown)
+                {
+                    state = DevicePresenceState.Unknown;
+                }
+            }
+            Assert(!sawOffline, "在线后中继不可达不应转离线");
+            Assert(state == DevicePresenceState.Unknown, $"在线后中继不可达最终应保持 Unknown，实际 {state}");
+            Console.WriteLine($"       presence: 在线后中继不可达→保持/降级 Unknown（never Offline，onlineAgain={sawOnlineAgain}）");
+            await beaconOnline.DisposeAsync();
+        }
 
         // 5) 同时间桶快速重启（旧信标残留一侧）→ 时间桶轮换后应自愈
         var beacon2 = new PresenceBeacon(endpoints, hostId);
@@ -1164,6 +1244,79 @@ internal static class Program
         Assert(restartOnline, "快速重启后信标未能恢复在线");
         Console.WriteLine($"       presence: 快速重启恢复在线耗时 {sw.ElapsedMilliseconds}ms（时间桶 {RelayPresenceProtocol.BucketMs}ms）");
         await beacon2.DisposeAsync();
+
+        // 6) 时钟偏移容忍：两端本地时钟不同，但均通过 Auth HTTP Date 校准到同一 server-now
+        int skewCase = 0;
+        foreach ((double beaconOffset, double probeOffset) in new[] { (7.6, 0.0), (-7.6, 0.0), (30.0, 0.0), (-30.0, 0.0) })
+        {
+            skewCase++;
+            string skewDeviceId = "70000000" + skewCase.ToString(CultureInfo.InvariantCulture);
+            await TestPresenceClockSkewAsync(relay, dateServer, endpoints, skewDeviceId, beaconOffset, probeOffset, expectOnline: true);
+        }
+        // 6.1) Auth 不可达（未校准）时，当前桶+下一桶覆盖仍可容忍 ±1 桶（约 3 秒）偏差
+        {
+            await using var relay3 = new FakeRelayServer();
+            var epUncal = new ServerEndpoints
+            {
+                RelayHost = "127.0.0.1",
+                RelayPort = relay3.EndPoint.Port,
+                AuthHost = "127.0.0.1",
+                AuthPort = 9,
+            };
+            await TestPresenceClockSkewAsync(relay3, null, epUncal, "888888888", 2.0, 0.0, expectOnline: true);
+        }
+    }
+
+    private enum DevicePresenceState
+    {
+        Unknown,
+        Online,
+        Offline,
+    }
+
+    private static async Task TestPresenceClockSkewAsync(
+        FakeRelayServer relay,
+        FakeDateServer? dateServer,
+        ServerEndpoints endpoints,
+        string deviceId,
+        double beaconOffsetSeconds,
+        double probeOffsetSeconds,
+        bool expectOnline)
+    {
+        await using var probe = new PresenceProbeClient(
+            endpoints,
+            null,
+            () => DateTimeOffset.UtcNow.AddSeconds(probeOffsetSeconds));
+        var beacon = new PresenceBeacon(
+            endpoints,
+            deviceId,
+            null,
+            () => DateTimeOffset.UtcNow.AddSeconds(beaconOffsetSeconds));
+        var sw = Stopwatch.StartNew();
+        beacon.Start();
+        bool online = false;
+        while (sw.ElapsedMilliseconds < 6000)
+        {
+            if (await probe.ProbeAsync(deviceId, TimeSpan.FromMilliseconds(700)))
+            {
+                online = true;
+                break;
+            }
+            await Task.Delay(50);
+        }
+        Assert(online == expectOnline, $"时钟偏移 beacon={beaconOffsetSeconds:+0.0;-0.0}s probe={probeOffsetSeconds:+0.0;-0.0}s 探测结果 {online}，预期 {expectOnline}");
+        if (expectOnline)
+        {
+            Assert(sw.ElapsedMilliseconds < 5000, $"时钟偏移 {beaconOffsetSeconds}s 下发现在线耗时过长: {sw.ElapsedMilliseconds}ms");
+            // 连续探测保持在线
+            for (int i = 0; i < 2; i++)
+            {
+                Assert(await probe.ProbeAsync(deviceId, TimeSpan.FromMilliseconds(700)), $"时钟偏移 {beaconOffsetSeconds}s 下后续探测掉线 #{i}");
+            }
+            Console.WriteLine($"       presence: 时钟偏移 beacon={beaconOffsetSeconds:+0.0;-0.0}s probe={probeOffsetSeconds:+0.0;-0.0}s → 发现耗时 {sw.ElapsedMilliseconds}ms（校准={probe.ClockCalibrated} offset={probe.ClockOffset.TotalMilliseconds:F0}ms）");
+        }
+        await beacon.DisposeAsync();
+        await Task.Delay(100);
     }
 
     private static async Task<bool> WaitProbeOnlineAsync(PresenceProbeClient probe, string deviceId, int timeoutMs)
@@ -1304,6 +1457,94 @@ internal static class Program
         public ValueTask DisposeAsync() => _inner.DisposeAsync();
     }
 
+    /// <summary>测试用假 Auth HTTP 时间源：任意请求返回带 RFC 1123 Date 头的响应，用于在线状态时钟校准测试。</summary>
+    private sealed class FakeDateServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+
+        public FakeDateServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _ = Task.Run(AcceptLoopAsync);
+        }
+
+        public int Port { get; }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                try
+                {
+                    TcpClient client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                    _ = Task.Run(() => HandleAsync(client));
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                }
+            }
+        }
+
+        private async Task HandleAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    NetworkStream stream = client.GetStream();
+                    var buffer = new byte[1024];
+                    // 读到请求头结束即可
+                    int total = 0;
+                    while (total < buffer.Length)
+                    {
+                        int n = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), _cts.Token).ConfigureAwait(false);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+                        total += n;
+                        if (total >= 4 && buffer.AsSpan(0, total).IndexOf("\r\n\r\n"u8) >= 0)
+                        {
+                            break;
+                        }
+                    }
+                    string date = DateTimeOffset.UtcNow.ToString("R", CultureInfo.InvariantCulture);
+                    const string body = "{\"ok\":true,\"protocol\":2}";
+                    string head = "HTTP/1.1 200 OK\r\n" +
+                                  $"Date: {date}\r\n" +
+                                  "Content-Type: application/json; charset=utf-8\r\n" +
+                                  $"Content-Length: {body.Length}\r\n" +
+                                  "Connection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(head), _cts.Token).ConfigureAwait(false);
+                    await stream.WriteAsync(Encoding.UTF8.GetBytes(body), _cts.Token).ConfigureAwait(false);
+                    await stream.FlushAsync(_cts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            _cts.Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+
     /// <summary>测试用假中继：按线上协议（0x01 注册 / 0x02 数据 / 0x03 状态）转发原始 payload。</summary>
     private sealed class FakeRelayServer : IAsyncDisposable
     {
@@ -1317,6 +1558,7 @@ internal static class Program
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _loop;
         private readonly Dictionary<string, SessionState> _sessions = new();
+        private int _disposed;
         public long ForwardedPackets;
         public int RegisteredEndpoints;
 
@@ -1461,6 +1703,10 @@ internal static class Program
 
         public async ValueTask DisposeAsync()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
             _cts.Cancel();
             _socket.Dispose();
             try
