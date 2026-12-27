@@ -23,6 +23,9 @@ public sealed class AuthService : IAsyncDisposable
 
     public AccountSession? Session => _store.Current;
 
+    /// <summary>被控端 host.json 已绑定的设备身份：App 登录同账号时优先复用，避免同一机器生成两个设备码。</summary>
+    public Func<string, (string DeviceId, string DeviceSecret)?>? HostIdentityLookup { get; set; }
+
     /// <summary>本机 LAN Ed25519 身份（随设备码持久化到 %LocalAppData%\P2PRemote\lan_identity.json）。</summary>
     public LanIdentity? LanIdentity { get; private set; }
 
@@ -72,6 +75,11 @@ public sealed class AuthService : IAsyncDisposable
                 DeviceSecret = saved is not null && string.Equals(saved.Username, username, StringComparison.Ordinal) ? saved.DeviceSecret : string.Empty,
                 LocalPasswordSet = saved is not null && string.Equals(saved.Username, username, StringComparison.Ordinal) && saved.LocalPasswordSet,
             };
+            if (string.IsNullOrEmpty(session.DeviceId) && HostIdentityLookup?.Invoke(username) is { } preferred)
+            {
+                session.DeviceId = preferred.DeviceId;
+                session.DeviceSecret = preferred.DeviceSecret;
+            }
 
             var devices = login.Devices;
             await EnsureLocalDeviceAsync(session, devices, ct).ConfigureAwait(false);
@@ -134,6 +142,18 @@ public sealed class AuthService : IAsyncDisposable
         return result;
     }
 
+    /// <summary>本机连接密码在服务端更新成功后由 Host 侧回调，保持 App 会话中的状态一致。</summary>
+    public void MarkLocalPasswordSet()
+    {
+        var session = _store.Current;
+        if (session is null)
+        {
+            return;
+        }
+        session.LocalPasswordSet = true;
+        _store.Save(session, persist: session.Remember);
+    }
+
     public void Logout() => _store.Clear();
 
     private void EnsureLanIdentity(AccountSession session)
@@ -165,6 +185,14 @@ public sealed class AuthService : IAsyncDisposable
         if (hasStoredIdentity && devices.Count == 0)
         {
             // 服务端列表为空但本地有设备凭证：保留本地身份，后续请求会给出明确错误。
+            return;
+        }
+        if (!hasStoredIdentity && HostIdentityLookup?.Invoke(session.Username) is { } preferred
+            && !string.IsNullOrEmpty(preferred.DeviceId) && !string.IsNullOrEmpty(preferred.DeviceSecret)
+            && (devices.Count == 0 || devices.Any(d => d.DeviceId == preferred.DeviceId)))
+        {
+            session.DeviceId = preferred.DeviceId;
+            session.DeviceSecret = preferred.DeviceSecret;
             return;
         }
         try

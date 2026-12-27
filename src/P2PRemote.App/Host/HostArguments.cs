@@ -1,6 +1,6 @@
 using System.IO;
 
-namespace P2PRemote.Host;
+namespace P2PRemote.App.Host;
 
 /// <summary>Host 命令行参数：常规托盘 UI / --minimized / --headless（联调与计划任务）/ --smoke-test。</summary>
 public sealed class HostArguments

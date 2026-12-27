@@ -2,6 +2,7 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ctrl="clr-namespace:P2PRemote.App.Controls"
+             xmlns:host="clr-namespace:P2PRemote.App.Host"
              xmlns:vm="clr-namespace:P2PRemote.App.ViewModels"
              xmlns:views="clr-namespace:P2PRemote.App.Views"
              FontFamily="{StaticResource Font.Sans}"
@@ -14,6 +15,31 @@
         <DataTemplate DataType="{x:Type vm:SettingsViewModel}">
             <views:SettingsView/>
         </DataTemplate>
+        <DataTemplate DataType="{x:Type host:HostViewModel}">
+            <views:HostView/>
+        </DataTemplate>
+
+        <Style x:Key="HostNavButton" TargetType="{x:Type Button}" BasedOn="{StaticResource NavRowButton}">
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="9" Padding="10,0">
+                            <ContentPresenter VerticalAlignment="Center" TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Root" Property="Background" Value="#55DCE7F0"/>
+                            </Trigger>
+                            <DataTrigger Binding="{Binding IsHostPage}" Value="True">
+                                <Setter TargetName="Root" Property="Background" Value="{StaticResource Brush.BgActive}"/>
+                            </DataTrigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <Style x:Key="SidebarDeviceButton" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="Transparent"/>
@@ -263,6 +289,20 @@
                         </Button>
                     </StackPanel>
 
+                    <!-- 本机被控 -->
+                    <Button Style="{StaticResource HostNavButton}" Command="{Binding ShowHostCommand}" Margin="0,8,0,0" ToolTip="本机被控端：设备码 / 连接密码 / 准入策略 / 会话状态">
+                        <Grid>
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Icon.Desktop}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                                <TextBlock Text="本机被控" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Ellipse Width="6" Height="6" Fill="{Binding HostPage.StatusBrush}" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding HostStatusText}" FontSize="10.5" FontWeight="Normal" Foreground="{StaticResource Brush.Text3}" Margin="5,0,2,0" MaxWidth="88" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+                    </Button>
+
                     <!-- 远程协助 -->
                     <StackPanel Margin="0,14,0,0">
                         <Grid Height="36" Margin="10,0">
@@ -324,6 +364,13 @@
                     <Button Style="{StaticResource IconButton}" Command="{Binding NotificationsCommand}" ToolTip="通知" Margin="2,0,0,0">
                         <Path Data="{StaticResource Icon.Bell}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                     </Button>
+                    <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1"
+                            CornerRadius="11" Padding="8,0,10,0" Height="24" Margin="4,0,4,0" VerticalAlignment="Center" ToolTip="本机被控端状态">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse Width="6" Height="6" Fill="{Binding HostPage.StatusBrush}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding HostStatusText}" FontSize="10.5" Foreground="{StaticResource Brush.Text2}" Margin="5,0,0,0" VerticalAlignment="Center" MaxWidth="120" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                    </Border>
                     <Button Width="32" Height="32" Background="Transparent" BorderThickness="0" Cursor="Hand" Margin="4,0,0,0"
                             Command="{Binding ToggleAccountMenuCommand}" ToolTip="账号" FocusVisualStyle="{x:Null}">
                         <Button.Template>
@@ -371,6 +418,7 @@
                         <Button Style="{StaticResource PopoverItemButton}" Command="{Binding OpenAccountDevicesCommand}" Content="设备管理"/>
                         <Button Style="{StaticResource PopoverItemButton}" Command="{Binding OpenAccountSettingsCommand}" Content="设置"/>
                         <Border Height="1" Background="{StaticResource Brush.Line}" Margin="4,6,4,6"/>
+                        <Button Style="{StaticResource PopoverItemButton}" Command="{Binding ExitAppCommand}" Content="退出 P2PRemote（停止被控端）"/>
                         <Button Style="{StaticResource PopoverItemButton}" Command="{Binding LogoutCommand}" Foreground="{StaticResource Brush.Danger}" Content="退出登录"/>
                     </StackPanel>
                 </Border>

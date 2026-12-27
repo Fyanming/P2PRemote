@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Threading;
 
-namespace P2PRemote.Host;
+namespace P2PRemote.App.Host;
 
 public partial class ApprovalWindow : Window, INotifyPropertyChanged
 {

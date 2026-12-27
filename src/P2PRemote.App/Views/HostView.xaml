@@ -1,0 +1,278 @@
+<UserControl x:Class="P2PRemote.App.Views.HostView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure"
+             FontFamily="{StaticResource Font.Sans}"
+             Background="{StaticResource Brush.BgPanel}"
+             TextOptions.TextFormattingMode="Display">
+    <UserControl.Resources>
+        <Style x:Key="CardTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Ink900}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="RowTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Ink900}"/>
+        </Style>
+        <Style x:Key="RowDesc" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="SectionLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
+            <Setter Property="Margin" Value="0,0,0,5"/>
+        </Style>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid Margin="28,20,28,28" MaxWidth="1220" HorizontalAlignment="Stretch">
+            <StackPanel>
+                <!-- 标题行 -->
+                <Grid>
+                    <StackPanel>
+                        <TextBlock Text="本机被控" FontSize="24" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                        <TextBlock Text="本机同时作为被控端在线：设备码、连接密码、准入策略与会话状态；并保留左侧设备列表发起远控。"
+                                   FontSize="12.5" Foreground="{StaticResource Brush.Text3}" Margin="0,5,0,0"/>
+                    </StackPanel>
+                    <Border Style="{StaticResource StatusCapsule}" HorizontalAlignment="Right" VerticalAlignment="Center" Height="30" CornerRadius="15" Padding="12,0,14,0">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" Fill="{Binding StatusBrush}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding StatusText}" Foreground="White" FontSize="12" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- 消息条 -->
+                <Border Visibility="{Binding HasMessage, Converter={StaticResource BoolToVis}}" Background="{StaticResource Brush.WarnSoft}"
+                        CornerRadius="10" Padding="12,8" Margin="0,14,0,0" BorderBrush="#FFE2A3" BorderThickness="1">
+                    <TextBlock Text="{Binding Message}" FontSize="12.5" Foreground="{StaticResource Brush.WarnInk}" TextWrapping="Wrap"/>
+                </Border>
+
+                <!-- 未绑定提示 -->
+                <Border Style="{StaticResource Card}" Padding="18,16" Margin="0,14,0,0"
+                        Visibility="{Binding IsProvisioned, Converter={StaticResource InvBoolToVis}}">
+                    <StackPanel>
+                        <TextBlock Text="等待绑定本机设备" Style="{StaticResource CardTitle}"/>
+                        <TextBlock Text="请先在登录页登录或注册 P2PRemote 账号；登录后会自动复用/创建本机 9 位设备码并同步连接密码，随后被控端自动开始注册心跳并接受远控。"
+                                   Style="{StaticResource RowDesc}" Margin="0,8,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <StackPanel Visibility="{Binding IsProvisioned, Converter={StaticResource BoolToVis}}" Margin="0,16,0,0">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.18*"/>
+                            <ColumnDefinition Width="16"/>
+                            <ColumnDefinition Width="0.82*" MinWidth="320"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- 左列 -->
+                        <StackPanel Grid.Column="0">
+                            <!-- 身份与连接密码 -->
+                            <Border Style="{StaticResource Card}" Padding="18,16">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource Icon.Monitor}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                        <TextBlock Text="本机身份与连接密码" Style="{StaticResource CardTitle}" Margin="8,0,0,0"/>
+                                    </StackPanel>
+
+                                    <Grid Margin="0,14,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="16"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="本机设备码" Style="{StaticResource SectionLabel}"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding DeviceCodeText}" FontSize="25" FontWeight="SemiBold"
+                                                           FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Ink900}" VerticalAlignment="Center"/>
+                                                <Button Content="复制" Style="{StaticResource BtnSmall}" Height="28" Padding="10,0" FontSize="12" Margin="10,0,0,0"
+                                                        Command="{Binding CopyDeviceCodeCommand}"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding UsernameText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2">
+                                            <TextBlock Text="连接密码（跨账号设备码 + 密码连接用）" Style="{StaticResource SectionLabel}"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding ConnectionPasswordText}" FontSize="19" FontWeight="SemiBold"
+                                                           FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Ink900}" VerticalAlignment="Center" MinWidth="96"/>
+                                                <Button Content="{Binding PasswordToggleText}" Style="{StaticResource BtnSmall}" Height="28" Padding="10,0" FontSize="12" Margin="8,0,0,0"
+                                                        Command="{Binding TogglePasswordVisibleCommand}"/>
+                                                <Button Content="复制" Style="{StaticResource BtnSmall}" Height="28" Padding="10,0" FontSize="12" Margin="6,0,0,0"
+                                                        Command="{Binding CopyPasswordCommand}"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,14,0,0"/>
+
+                                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                        <TextBox Style="{StaticResource InputBoxCompact}" Width="220" Height="36" FontSize="12.5"
+                                                 Text="{Binding NewPasswordInput, UpdateSourceTrigger=PropertyChanged}"
+                                                 infra:TextBoxHelper.Placeholder="新连接密码（6-128 位）"/>
+                                        <Button Content="修改连接密码" Style="{StaticResource BtnSecondary}" Height="36" Padding="14,0" FontSize="12.5" Margin="8,0,0,0"
+                                                Command="{Binding ChangePasswordCommand}"/>
+                                    </StackPanel>
+                                    <TextBlock Text="密码以 scrypt 哈希保存在服务端；本机仅保留一份用于显示与跨账号连接。修改后旧票据立即失效。"
+                                               Style="{StaticResource RowDesc}" Margin="0,8,0,0"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 准入策略 -->
+                            <Border Style="{StaticResource Card}" Padding="18,16" Margin="0,14,0,0">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource Icon.Shield}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                        <TextBlock Text="会话准入策略" Style="{StaticResource CardTitle}" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                    <Border Background="{StaticResource Brush.SegmentTrack}" CornerRadius="10" Padding="3" Margin="0,14,0,0">
+                                        <UniformGrid Columns="3">
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostAccessPolicy" Content="Off 关闭" Height="32"
+                                                         IsChecked="{Binding PolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostAccessPolicy" Content="Ask 询问（默认）" Height="32"
+                                                         IsChecked="{Binding PolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostAccessPolicy" Content="Allow 自动接受已授权" Height="32"
+                                                         IsChecked="{Binding PolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
+                                        </UniformGrid>
+                                    </Border>
+                                    <TextBlock Text="{Binding PolicyDescription}" Style="{StaticResource RowDesc}" Margin="0,10,0,0"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 当前会话 -->
+                            <Border Style="{StaticResource Card}" Padding="18,16" Margin="0,14,0,0">
+                                <StackPanel>
+                                    <TextBlock Text="会话状态" Style="{StaticResource CardTitle}"/>
+                                    <TextBlock Text="{Binding CurrentSessionText}" FontSize="13" Foreground="{StaticResource Brush.Ink800}" TextWrapping="Wrap" LineHeight="21" Margin="0,12,0,0"/>
+                                    <TextBlock Text="{Binding LastSessionText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="19"/>
+                                    <TextBlock Text="{Binding CapabilityText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                                    <TextBlock Text="{Binding LastErrorText}" FontSize="11.5" Foreground="{StaticResource Brush.Danger}" TextWrapping="Wrap" Margin="0,6,0,0"
+                                               Visibility="{Binding LastErrorText, Converter={StaticResource NullOrEmptyToVis}}"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                                        <Button Content="{Binding AgentButtonText}" Style="{StaticResource BtnBrand}" Height="36" Padding="16,0" FontSize="12.5"
+                                                Command="{Binding ToggleAgentCommand}"/>
+                                        <Button Content="断开当前会话" Style="{StaticResource BtnSecondary}" Height="36" Padding="14,0" FontSize="12.5" Margin="8,0,0,0"
+                                                Command="{Binding DisconnectSessionCommand}"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- 右列 -->
+                        <StackPanel Grid.Column="2">
+                            <!-- 功能与网络设置 -->
+                            <Border Style="{StaticResource Card}" Padding="18,16">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource Icon.Gear}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                        <TextBlock Text="功能与网络设置" Style="{StaticResource CardTitle}" Margin="8,0,0,0"/>
+                                    </StackPanel>
+
+                                    <TextBlock Text="文件传输根目录（相对路径限制在此目录内）" Style="{StaticResource SectionLabel}" Margin="0,14,0,5"/>
+                                    <TextBox Style="{StaticResource InputBoxCompact}" Height="36" FontSize="12.5" FontFamily="{StaticResource Font.Mono}"
+                                             Text="{Binding FileRoot, UpdateSourceTrigger=PropertyChanged}"
+                                             infra:TextBoxHelper.Placeholder="留空则使用配置目录下的 files"/>
+
+                                    <Grid Margin="0,14,0,0">
+                                        <StackPanel Margin="0,0,64,0">
+                                            <TextBlock Text="启用文件传输" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="经信道 5 浏览/上传/下载，根目录限制与路径安全生效；关闭后远控文件面板不可用。" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding FileTransferEnabled, Mode=TwoWay}"/>
+                                    </Grid>
+
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+
+                                    <TextBlock Text="剪贴板同步策略" Style="{StaticResource SectionLabel}" Margin="0,12,0,5"/>
+                                    <WrapPanel>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostClipboardPolicy" Content="自动" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ClipboardPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostClipboardPolicy" Content="关闭" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ClipboardPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostClipboardPolicy" Content="询问" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ClipboardPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostClipboardPolicy" Content="允许" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ClipboardPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=3, Mode=TwoWay}"/>
+                                    </WrapPanel>
+                                    <TextBlock Text="自动：同账号允许、跨账号询问；询问需在本机弹窗确认后才接收；不落盘、不记内容。" Style="{StaticResource RowDesc}"/>
+
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+
+                                    <TextBlock Text="LAN 直连" Style="{StaticResource SectionLabel}" Margin="0,12,0,5"/>
+                                    <Border Background="{StaticResource Brush.SegmentTrack}" CornerRadius="10" Padding="3">
+                                        <UniformGrid Columns="3">
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostLanMode" Content="自动" Height="30"
+                                                         IsChecked="{Binding LanModeIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostLanMode" Content="开启" Height="30"
+                                                         IsChecked="{Binding LanModeIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostLanMode" Content="关闭" Height="30"
+                                                         IsChecked="{Binding LanModeIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
+                                        </UniformGrid>
+                                    </Border>
+                                    <TextBlock Text="LAN 准入策略" Style="{StaticResource SectionLabel}" Margin="0,12,0,5"/>
+                                    <Border Background="{StaticResource Brush.SegmentTrack}" CornerRadius="10" Padding="3">
+                                        <UniformGrid Columns="3">
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostLanAdmission" Content="关闭" Height="30"
+                                                         IsChecked="{Binding LanAdmissionPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostLanAdmission" Content="仅同账号" Height="30"
+                                                         IsChecked="{Binding LanAdmissionPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
+                                            <RadioButton Style="{StaticResource SegmentRadio}" GroupName="HostLanAdmission" Content="同账号+设备码" Height="30"
+                                                         IsChecked="{Binding LanAdmissionPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
+                                        </UniformGrid>
+                                    </Border>
+                                    <TextBlock Text="选路 LAN Direct &gt; WAN Direct &gt; Relay；专用网络默认开启、公用网络默认关闭。" Style="{StaticResource RowDesc}" Margin="0,8,0,0"/>
+
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+
+                                    <Grid Margin="0,12,0,0">
+                                        <StackPanel Margin="0,0,64,0">
+                                            <TextBlock Text="端口映射允许非回环目标" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="默认仅 127.0.0.1；非回环需显式授权并在白名单内。" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding PortMappingAllowNonLoopback, Mode=TwoWay}"/>
+                                    </Grid>
+
+                                    <Grid Margin="0,12,0,0">
+                                        <StackPanel Margin="0,0,64,0">
+                                            <TextBlock Text="启用远程输入注入（信道 2）" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="由 Win32 SendInput 注入键鼠；仅交互式桌面会话可用。" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding InputInjectionEnabled, Mode=TwoWay}"/>
+                                    </Grid>
+
+                                    <Button Content="保存设置" Style="{StaticResource BtnBrand}" Height="36" Padding="16,0" FontSize="12.5"
+                                            HorizontalAlignment="Left" Margin="0,16,0,0" Command="{Binding SaveSettingsCommand}"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 运行日志 -->
+                            <Border Style="{StaticResource Card}" Padding="18,16" Margin="0,14,0,0">
+                                <StackPanel>
+                                    <Grid>
+                                        <TextBlock Text="运行日志" Style="{StaticResource CardTitle}"/>
+                                        <TextBlock Text="关闭主窗口最小化到托盘，被控端保持在线" FontSize="11" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                    </Grid>
+                                    <ListBox ItemsSource="{Binding Logs}" Height="230" Margin="0,12,0,0" BorderThickness="0"
+                                             Background="{StaticResource Brush.BgSubtle}" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding}" FontFamily="{StaticResource Font.Mono}" FontSize="11" Foreground="{StaticResource Brush.Text2}" TextWrapping="NoWrap"/>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

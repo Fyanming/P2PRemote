@@ -1,21 +1,27 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 using System.Windows.Threading;
+using P2PRemote.App.Infrastructure;
+using P2PRemote.App.Models;
+using P2PRemote.App.Services;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.Host;
 
-namespace P2PRemote.Host;
+namespace P2PRemote.App.Host;
 
-/// <summary>被控端 Host 最小 UI 视图模型：设备身份/连接密码/在线状态/当前会话/策略/功能开关/日志。</summary>
-public sealed class HostViewModel : HostObservable, IAsyncDisposable
+/// <summary>
+/// 合并进 P2PRemote.App 的被控端：设备身份/连接密码/在线与会话状态/准入策略 Off-Ask-Allow/
+/// 文件传输·剪贴板·LAN·输入等设置，并托管 HostAgent（Punch 注册与心跳、LAN/Punch/Relay 接受、会话整合）。
+/// 同时作为主页「本机被控」的视图模型，设置与 App 的 SettingsService 双向同步。
+/// </summary>
+public sealed class HostViewModel : ObservableObject, IAsyncDisposable
 {
     private static readonly MediaBrush OnlineBrush = Freeze(MediaColor.FromRgb(0x18, 0xB9, 0x2A));
     private static readonly MediaBrush WarnBrush = Freeze(MediaColor.FromRgb(0xFF, 0xB2, 0x00));
@@ -26,11 +32,16 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
     private readonly HostConfigStore _store;
     private readonly HostLog _log;
     private readonly Dispatcher? _dispatcher;
+    private readonly SettingsService? _settings;
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private HostConfig _config;
     private HostRuntimeInfo _status;
     private HostAgent? _agent;
     private CancellationTokenSource? _agentCts;
     private Task? _agentTask;
+    private NamedMutexLock? _hostLock;
+    private string _hostLockMessage = string.Empty;
+    private bool _suppressSettingsSync;
     private bool _disposed;
 
     private bool _passwordVisible;
@@ -45,46 +56,72 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
     private bool _fileTransferEnabled = true;
     private int _clipboardPolicyIndex;
     private int _lanModeIndex;
+    private int _lanAdmissionPolicyIndex = 2;
     private bool _portMappingAllowNonLoopback;
     private bool _inputInjectionEnabled = true;
     private int _policyIndex;
     private bool _agentRunning;
 
-    public HostViewModel(HostArguments args, bool autoStart = true)
+    public HostViewModel(HostArguments args, bool autoStart = true, SettingsService? settings = null)
     {
-        _args = args;
+        _args = args ?? throw new ArgumentNullException(nameof(args));
         _store = new HostConfigStore(args.ConfigPath);
+        bool hostFileExisted = File.Exists(_store.FilePath);
         _config = _store.Load();
         if (!string.IsNullOrWhiteSpace(args.PolicyOverride))
         {
             _config.AccessPolicy = args.PolicyOverride.Trim().ToLowerInvariant();
         }
-        _dispatcher = System.Windows.Application.Current?.Dispatcher;
+        _dispatcher = Application.Current?.Dispatcher;
         _log = new HostLog(args.ResolveLogPath(_store.DirectoryPath), AppendLogThreadSafe);
+        _settings = settings;
         _status = new HostRuntimeInfo
         {
             DeviceId = _config.DeviceId,
             Username = _config.Username,
             ConnectionPassword = _config.ConnectionPassword,
             Policy = _config.AccessPolicyValue,
-            Provisioned = !string.IsNullOrEmpty(_config.DeviceId) && !string.IsNullOrEmpty(_config.DeviceSecret),
+            Provisioned = IsProvisioned,
         };
 
         Logs = new ObservableCollection<string>();
         ClipboardPolicyOptions = new[] { "自动（同账号允许 / 跨账号询问）", "关闭", "始终询问", "始终允许" };
         LanModeOptions = new[] { "自动（专用网络开 / 公用网络关）", "开启", "关闭" };
+        LanAdmissionPolicyOptions = new[] { "关闭", "仅同账号", "同账号 + 设备码" };
 
-        TogglePasswordVisibleCommand = new HostRelayCommand(() => PasswordVisible = !PasswordVisible);
-        CopyDeviceCodeCommand = new HostRelayCommand(CopyDeviceCode);
-        CopyPasswordCommand = new HostRelayCommand(CopyPassword);
-        ChangePasswordCommand = new HostAsyncRelayCommand(ChangePasswordAsync, () => IsProvisioned && !string.IsNullOrEmpty(NewPasswordInput));
-        SetPolicyCommand = new HostRelayCommand(p => SetPolicy(p?.ToString()));
-        SaveSettingsCommand = new HostAsyncRelayCommand(SaveSettingsAsync, () => IsProvisioned);
-        ToggleAgentCommand = new HostAsyncRelayCommand(ToggleAgentAsync, () => IsProvisioned);
-        DisconnectSessionCommand = new HostRelayCommand(() => _agent?.DisconnectCurrentSession(), () => IsSessionActive);
-        SetupLoginCommand = new HostAsyncRelayCommand(() => SetupAsync(register: false), () => !IsSetupBusy);
-        SetupRegisterCommand = new HostAsyncRelayCommand(() => SetupAsync(register: true), () => !IsSetupBusy);
-        ClearMessageCommand = new HostRelayCommand(() => Message = string.Empty);
+        TogglePasswordVisibleCommand = new RelayCommand(() => PasswordVisible = !PasswordVisible);
+        CopyDeviceCodeCommand = new RelayCommand(CopyDeviceCode);
+        CopyPasswordCommand = new RelayCommand(CopyPassword);
+        ChangePasswordCommand = new AsyncRelayCommand(ChangePasswordAsync, () => IsProvisioned && !string.IsNullOrEmpty(NewPasswordInput));
+        SetPolicyCommand = new RelayCommand(p => SetPolicy(p?.ToString()));
+        SaveSettingsCommand = new AsyncRelayCommand(SaveSettingsAsync, () => IsProvisioned);
+        ToggleAgentCommand = new AsyncRelayCommand(ToggleAgentAsync, () => IsProvisioned);
+        DisconnectSessionCommand = new RelayCommand(() => _agent?.DisconnectCurrentSession(), () => IsSessionActive);
+        SetupLoginCommand = new AsyncRelayCommand(() => SetupAsync(register: false), () => !IsSetupBusy);
+        SetupRegisterCommand = new AsyncRelayCommand(() => SetupAsync(register: true), () => !IsSetupBusy);
+        ClearMessageCommand = new RelayCommand(() => Message = string.Empty);
+
+        if (_settings is not null)
+        {
+            if (hostFileExisted)
+            {
+                SyncConfigToSettings();
+            }
+            else
+            {
+                if (SyncSettingsToConfigCore())
+                {
+                    try
+                    {
+                        _store.Save(_config);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            _settings.Changed += OnSettingsChanged;
+        }
 
         ApplyConfigToProperties();
         if (autoStart && _args.AutoStart && IsProvisioned)
@@ -96,25 +133,32 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
     public ObservableCollection<string> Logs { get; }
     public IReadOnlyList<string> ClipboardPolicyOptions { get; }
     public IReadOnlyList<string> LanModeOptions { get; }
+    public IReadOnlyList<string> LanAdmissionPolicyOptions { get; }
 
-    public HostRelayCommand TogglePasswordVisibleCommand { get; }
-    public HostRelayCommand CopyDeviceCodeCommand { get; }
-    public HostRelayCommand CopyPasswordCommand { get; }
-    public HostAsyncRelayCommand ChangePasswordCommand { get; }
-    public HostRelayCommand SetPolicyCommand { get; }
-    public HostAsyncRelayCommand SaveSettingsCommand { get; }
-    public HostAsyncRelayCommand ToggleAgentCommand { get; }
-    public HostRelayCommand DisconnectSessionCommand { get; }
-    public HostAsyncRelayCommand SetupLoginCommand { get; }
-    public HostAsyncRelayCommand SetupRegisterCommand { get; }
-    public HostRelayCommand ClearMessageCommand { get; }
+    public RelayCommand TogglePasswordVisibleCommand { get; }
+    public RelayCommand CopyDeviceCodeCommand { get; }
+    public RelayCommand CopyPasswordCommand { get; }
+    public AsyncRelayCommand ChangePasswordCommand { get; }
+    public RelayCommand SetPolicyCommand { get; }
+    public AsyncRelayCommand SaveSettingsCommand { get; }
+    public AsyncRelayCommand ToggleAgentCommand { get; }
+    public RelayCommand DisconnectSessionCommand { get; }
+    public AsyncRelayCommand SetupLoginCommand { get; }
+    public AsyncRelayCommand SetupRegisterCommand { get; }
+    public RelayCommand ClearMessageCommand { get; }
 
     /// <summary>托盘气泡通知（会话开始/结束等）。</summary>
     public event Action<string, string>? NotifyRequested;
 
-    public HostConfig Config => _config;
+    /// <summary>连接密码在服务端更新成功后触发（password, updated），用于同步 App 登录会话状态。</summary>
+    public event Action<string, bool>? ConnectionPasswordChanged;
 
-    public bool IsProvisioned => _status.Provisioned || (!string.IsNullOrEmpty(_config.DeviceId) && !string.IsNullOrEmpty(_config.DeviceSecret));
+    public HostConfig Config => _config;
+    public HostConfigStore ConfigStore => _store;
+
+    public bool IsProvisioned => !string.IsNullOrEmpty(_config.DeviceId) && !string.IsNullOrEmpty(_config.DeviceSecret);
+
+    public bool HostLockConflict => !string.IsNullOrEmpty(_hostLockMessage);
 
     public string DeviceCodeText => FormatDeviceCode(_config.DeviceId);
 
@@ -162,7 +206,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     public string PolicyDescription => _status.Policy switch
     {
-        HostAccessPolicy.Off => "Off：不接受任何入站连接（本机仍在线心跳由服务端判定离线）",
+        HostAccessPolicy.Off => "Off：不接受任何入站连接（本机仍可正常作为控制端使用）",
         HostAccessPolicy.Allow => "Allow：自动接受已通过服务端/LAN 授权的会话（同账号免密、跨账号票据）",
         _ => "Ask：每次入站连接在本机弹窗确认，超时或拒绝即断开（默认，不静默后台）",
     };
@@ -174,6 +218,10 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             if (!IsProvisioned)
             {
                 return "未绑定设备";
+            }
+            if (!string.IsNullOrEmpty(_hostLockMessage))
+            {
+                return "被其他实例占用";
             }
             if (_status.Policy == HostAccessPolicy.Off)
             {
@@ -191,7 +239,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             {
                 return "重连中";
             }
-            return "正在启动";
+            return _agentRunning ? "正在启动" : "未启动";
         }
     }
 
@@ -203,7 +251,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             {
                 return OfflineBrush;
             }
-            if (!string.IsNullOrEmpty(_status.LastError))
+            if (!string.IsNullOrEmpty(_hostLockMessage) || !string.IsNullOrEmpty(_status.LastError))
             {
                 return DangerBrush;
             }
@@ -246,7 +294,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         }
     }
 
-    public string LastErrorText => _status.LastError ?? string.Empty;
+    public string LastErrorText => !string.IsNullOrEmpty(_hostLockMessage) ? _hostLockMessage : (_status.LastError ?? string.Empty);
 
     public string CapabilityText =>
         $"剪贴板桥：{(_status.ClipboardAvailable ? "已接入（本机剪贴板 ↔ 信道 3）" : "未接入")}  ·  输入注入：{(_status.InputInjectionAvailable ? "已接入（信道 2 → Win32 SendInput）" : "当前会话不可注入（需交互式桌面）")}";
@@ -261,6 +309,8 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             if (SetProperty(ref _agentRunning, value))
             {
                 OnPropertyChanged(nameof(AgentButtonText));
+                OnPropertyChanged(nameof(StatusText));
+                OnPropertyChanged(nameof(StatusBrush));
             }
         }
     }
@@ -288,6 +338,12 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
     {
         get => _lanModeIndex;
         set => SetProperty(ref _lanModeIndex, value);
+    }
+
+    public int LanAdmissionPolicyIndex
+    {
+        get => _lanAdmissionPolicyIndex;
+        set => SetProperty(ref _lanAdmissionPolicyIndex, value);
     }
 
     public bool PortMappingAllowNonLoopback
@@ -374,6 +430,139 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     public bool HasMessage => !string.IsNullOrEmpty(Message);
 
+    // ===== 与 App 登录会话联动 =====
+
+    /// <summary>App 登录/恢复/刷新后同步本机设备身份到 host.json，并在未启动时自动启动监听。</summary>
+    public async Task SyncFromSessionAsync(AccountSession session)
+    {
+        if (_disposed || session is null)
+        {
+            return;
+        }
+        if (string.IsNullOrEmpty(session.DeviceId) || string.IsNullOrEmpty(session.DeviceSecret))
+        {
+            return;
+        }
+        bool changed = false;
+        if (!string.Equals(_config.DeviceId, session.DeviceId, StringComparison.Ordinal))
+        {
+            _config.DeviceId = session.DeviceId;
+            changed = true;
+        }
+        if (!string.Equals(_config.DeviceSecret, session.DeviceSecret, StringComparison.Ordinal))
+        {
+            _config.DeviceSecret = session.DeviceSecret;
+            changed = true;
+        }
+        if (!string.Equals(_config.Username, session.Username, StringComparison.Ordinal))
+        {
+            _config.Username = session.Username;
+            changed = true;
+        }
+        if (!string.Equals(_config.AccountToken, session.Token, StringComparison.Ordinal))
+        {
+            _config.AccountToken = session.Token;
+            changed = true;
+        }
+        if (changed)
+        {
+            try
+            {
+                _store.Save(_config);
+            }
+            catch (Exception ex)
+            {
+                _log.Write($"[host][ui] 保存 host.json 失败: {ex.Message}");
+            }
+            _agent?.ReloadConfig(_config);
+            ApplyConfigToProperties();
+        }
+        await EnsureStartedAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>已绑定设备身份时自动启动被控端监听（App 启动后调用）。</summary>
+    public async Task EnsureStartedAsync()
+    {
+        if (_disposed || !IsProvisioned || _agent is not null)
+        {
+            return;
+        }
+        await StartAgentAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>统一设置/更新连接密码：调用 Auth 服务端接口并同步本地 host.json 与 App 会话状态。</summary>
+    public async Task<DevicePasswordResult> SetConnectionPasswordAsync(string password, CancellationToken ct = default)
+    {
+        if (password.Length is < 6 or > 128)
+        {
+            return new DevicePasswordResult { Ok = false, Error = "连接密码需为 6-128 位" };
+        }
+        if (!IsProvisioned)
+        {
+            return new DevicePasswordResult { Ok = false, Error = "本机尚未绑定设备" };
+        }
+        try
+        {
+            await using var auth = new AuthClient(_config.BuildEndpoints());
+            DevicePasswordResult result = await auth.SetDevicePasswordAsync(_config.DeviceId, _config.DeviceSecret, password, ct).ConfigureAwait(true);
+            if (!result.Ok)
+            {
+                return result;
+            }
+            _config.ConnectionPassword = password;
+            try
+            {
+                _store.Save(_config);
+            }
+            catch (Exception ex)
+            {
+                _log.Write($"[host][ui] 保存连接密码失败: {ex.Message}");
+            }
+            _agent?.ReloadConfig(_config);
+            ApplyConfigToProperties();
+            ConnectionPasswordChanged?.Invoke(password, result.Updated);
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new DevicePasswordResult { Ok = false, Error = ex.Message };
+        }
+    }
+
+    /// <summary>供退出流程同步终止（不等待异步任务/不依赖 Dispatcher，避免 OnExit 死锁）。</summary>
+    public void DisposeForExit()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        if (_settings is not null)
+        {
+            _settings.Changed -= OnSettingsChanged;
+        }
+        try
+        {
+            _agentCts?.Cancel();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _agent?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        catch
+        {
+        }
+        NamedMutexLock? lockHandle = Interlocked.Exchange(ref _hostLock, null);
+        lockHandle?.Dispose();
+    }
+
     // ===== 操作 =====
     private async Task SetupAsync(bool register)
     {
@@ -429,20 +618,19 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         }
         if (string.Equals(_config.AccessPolicy, normalized, StringComparison.Ordinal))
         {
+            if (normalized != "off" && IsProvisioned && _agent is null && !_disposed)
+            {
+                _ = StartAgentAsync();
+            }
             return;
         }
         _config.AccessPolicy = normalized;
-        try
-        {
-            _store.Save(_config);
-        }
-        catch (Exception ex)
-        {
-            Message = $"保存策略失败: {ex.Message}";
-        }
+        PersistConfig();
         _log.Write($"[host][ui] 切换准入策略为 {normalized}");
-        _agent?.ReloadConfig(_config);
-        ApplyConfigToProperties();
+        if (normalized != "off" && IsProvisioned && _agent is null && !_disposed)
+        {
+            _ = StartAgentAsync();
+        }
     }
 
     private async Task ChangePasswordAsync()
@@ -459,20 +647,15 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         }
         try
         {
-            await using var auth = new AuthClient(_config.BuildEndpoints());
-            DevicePasswordResult result = await auth.SetDevicePasswordAsync(_config.DeviceId, _config.DeviceSecret, password).ConfigureAwait(true);
+            DevicePasswordResult result = await SetConnectionPasswordAsync(password).ConfigureAwait(true);
             if (!result.Ok)
             {
                 string suffix = result.HttpStatus == 429 && result.RetryAfterSeconds is int sec ? $"（请 {sec} 秒后重试）" : string.Empty;
                 Message = $"设置连接密码失败: {result.Error}{suffix}";
                 return;
             }
-            _config.ConnectionPassword = password;
-            _store.Save(_config);
             NewPasswordInput = string.Empty;
             Message = result.Updated ? "已更新连接密码（旧票据已失效）" : "已设置连接密码";
-            _agent?.ReloadConfig(_config);
-            ApplyConfigToProperties();
             OnPropertyChanged(nameof(ConnectionPasswordText));
         }
         catch (Exception ex)
@@ -483,13 +666,8 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     private async Task SaveSettingsAsync()
     {
-        int oldLanIndex = _config.LanMode switch
-        {
-            "on" => 1,
-            "off" => 2,
-            _ => 0,
-        };
-        bool lanChanged = _lanModeIndex != oldLanIndex;
+        string oldLanMode = _config.LanMode;
+        string oldLanAdmission = _config.LanAdmissionPolicy;
         _config.FileTransferRoot = FileRoot.Trim();
         _config.FileTransferEnabled = FileTransferEnabled;
         _config.ClipboardPolicy = _clipboardPolicyIndex switch
@@ -505,8 +683,15 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             2 => "off",
             _ => "auto",
         };
+        _config.LanAdmissionPolicy = _lanAdmissionPolicyIndex switch
+        {
+            0 => "off",
+            1 => "same_account_only",
+            _ => "same_account_and_device_code",
+        };
         _config.PortMappingAllowNonLoopbackTargets = PortMappingAllowNonLoopback;
         _config.InputInjectionEnabled = InputInjectionEnabled;
+        bool lanChanged = oldLanMode != _config.LanMode || oldLanAdmission != _config.LanAdmissionPolicy;
         try
         {
             _store.Save(_config);
@@ -521,8 +706,14 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         {
             _agent?.RestartListener();
         }
+        SyncConfigToSettings();
+        ApplyConfigToProperties();
         Message = "设置已保存";
         _log.Write("[host][ui] 设置已保存");
+        if (IsProvisioned && _agent is null && !_disposed)
+        {
+            await StartAgentAsync().ConfigureAwait(true);
+        }
         await Task.CompletedTask.ConfigureAwait(true);
     }
 
@@ -540,91 +731,136 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     private async Task StartAgentAsync()
     {
-        if (_disposed || _agent is not null || !IsProvisioned)
-        {
-            return;
-        }
-        _agentCts = new CancellationTokenSource();
-        var agent = new HostAgent(new HostAgentOptions
-        {
-            ConfigStore = _store,
-            Config = _config,
-            Media = new WindowsHostMediaFactory(msg => _log.Write(msg)),
-            ApprovalCallback = RequestApprovalAsync,
-            ClipboardApprovalCallback = RequestClipboardApprovalAsync,
-            Log = msg => _log.Write(msg),
-            StatusChanged = OnAgentStatus,
-        });
-        _agent = agent;
-        AgentRunning = true;
-        CancellationToken token = _agentCts.Token;
-        _agentTask = Task.Run(async () =>
-        {
-            try
-            {
-                await agent.RunAsync(token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                _log.Write($"[host][ui] Agent 运行异常: {ex.GetType().Name}: {ex.Message}");
-            }
-            finally
-            {
-                RunOnUi(() =>
-                {
-                    if (ReferenceEquals(_agent, agent))
-                    {
-                        _agent = null;
-                        AgentRunning = false;
-                        OnPropertyChanged(nameof(StatusText));
-                        OnPropertyChanged(nameof(StatusBrush));
-                    }
-                });
-            }
-        }, CancellationToken.None);
-        await Task.CompletedTask.ConfigureAwait(true);
-    }
-
-    private async Task StopAgentAsync()
-    {
-        HostAgent? agent = _agent;
-        _agent = null;
-        AgentRunning = false;
+        await _lifecycleGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            _agentCts?.Cancel();
+            if (_disposed || _agent is not null || !IsProvisioned)
+            {
+                return;
+            }
+            var lockHandle = new NamedMutexLock(HostLockNames.ForHostConfig(_store.FilePath));
+            if (!lockHandle.Acquired)
+            {
+                _hostLockMessage = "检测到另一个 P2PRemote 被控端进程正在使用同一配置（host.json），本实例不重复监听；请先退出其他 P2PRemote（含旧 P2PRemote.Host/agent）再启动监听";
+                _log.Write("[host][ui] " + _hostLockMessage);
+                ApplyStatus(BuildIdleStatus());
+                Message = _hostLockMessage;
+                return;
+            }
+            NamedMutexLock? previousLock = Interlocked.Exchange(ref _hostLock, lockHandle);
+            previousLock?.Dispose();
+            _hostLockMessage = string.Empty;
+            _agentCts = new CancellationTokenSource();
+            var agent = new HostAgent(new HostAgentOptions
+            {
+                ConfigStore = _store,
+                Config = _config,
+                Media = new WindowsHostMediaFactory(msg => _log.Write(msg)),
+                ApprovalCallback = RequestApprovalAsync,
+                ClipboardApprovalCallback = RequestClipboardApprovalAsync,
+                Log = msg => _log.Write(msg),
+                StatusChanged = OnAgentStatus,
+            });
+            _agent = agent;
+            AgentRunning = true;
+            CancellationToken token = _agentCts.Token;
+            _agentTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await agent.RunAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    _log.Write($"[host][ui] Agent 运行异常: {ex.GetType().Name}: {ex.Message}");
+                }
+                finally
+                {
+                    // 命名 Mutex 具有线程亲和性：必须在获取它的 UI 线程上释放。
+                    RunOnUi(() =>
+                    {
+                        lockHandle.Dispose();
+                        if (ReferenceEquals(_hostLock, lockHandle))
+                        {
+                            _hostLock = null;
+                        }
+                        if (ReferenceEquals(_agent, agent))
+                        {
+                            _agent = null;
+                            AgentRunning = false;
+                            OnPropertyChanged(nameof(StatusText));
+                            OnPropertyChanged(nameof(StatusBrush));
+                        }
+                    });
+                }
+            }, CancellationToken.None);
+            await Task.CompletedTask.ConfigureAwait(true);
         }
-        catch
+        finally
         {
+            _lifecycleGate.Release();
         }
-        if (agent is not null)
+    }
+
+    private Task StopAgentAsync() => StopAgentCoreAsync(useGate: true);
+
+    private async Task StopAgentCoreAsync(bool useGate)
+    {
+        if (useGate)
         {
+            await _lifecycleGate.WaitAsync().ConfigureAwait(true);
+        }
+        try
+        {
+            HostAgent? agent = _agent;
+            _agent = null;
+            AgentRunning = false;
             try
             {
-                await agent.DisposeAsync().ConfigureAwait(true);
+                _agentCts?.Cancel();
             }
             catch
             {
             }
+            if (agent is not null)
+            {
+                try
+                {
+                    await agent.DisposeAsync().ConfigureAwait(true);
+                }
+                catch
+                {
+                }
+            }
+            Task? task = _agentTask;
+            _agentTask = null;
+            _agentCts?.Dispose();
+            _agentCts = null;
+            if (task is not null)
+            {
+                try
+                {
+                    await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(true);
+                }
+                catch
+                {
+                }
+            }
+            NamedMutexLock? lockHandle = Interlocked.Exchange(ref _hostLock, null);
+            lockHandle?.Dispose();
+            _hostLockMessage = string.Empty;
+            ApplyStatus(_agent is null ? BuildIdleStatus() : _status);
         }
-        Task? task = _agentTask;
-        _agentTask = null;
-        _agentCts?.Dispose();
-        _agentCts = null;
-        if (task is not null)
+        finally
         {
-            try
+            if (useGate)
             {
-                await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(true);
-            }
-            catch
-            {
+                _lifecycleGate.Release();
             }
         }
-        ApplyStatus(_agent is null ? BuildIdleStatus() : _status);
     }
 
     private HostRuntimeInfo BuildIdleStatus() => new()
@@ -663,6 +899,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         _status = status;
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(StatusBrush));
+        OnPropertyChanged(nameof(HostLockConflict));
         OnPropertyChanged(nameof(IsSessionActive));
         OnPropertyChanged(nameof(CurrentSessionText));
         OnPropertyChanged(nameof(LastSessionText));
@@ -688,6 +925,12 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             "on" => 1,
             "off" => 2,
             _ => 0,
+        };
+        _lanAdmissionPolicyIndex = _config.LanAdmissionPolicy switch
+        {
+            "off" => 0,
+            "same_account_only" => 1,
+            _ => 2,
         };
         _portMappingAllowNonLoopback = _config.PortMappingAllowNonLoopbackTargets;
         _inputInjectionEnabled = _config.InputInjectionEnabled;
@@ -722,6 +965,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         OnPropertyChanged(nameof(PolicyDescription));
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(StatusBrush));
+        OnPropertyChanged(nameof(HostLockConflict));
         OnPropertyChanged(nameof(IsSessionActive));
         OnPropertyChanged(nameof(CurrentSessionText));
         OnPropertyChanged(nameof(LastSessionText));
@@ -731,17 +975,179 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         OnPropertyChanged(nameof(FileTransferEnabled));
         OnPropertyChanged(nameof(ClipboardPolicyIndex));
         OnPropertyChanged(nameof(LanModeIndex));
+        OnPropertyChanged(nameof(LanAdmissionPolicyIndex));
         OnPropertyChanged(nameof(PortMappingAllowNonLoopback));
         OnPropertyChanged(nameof(InputInjectionEnabled));
         DisconnectSessionCommand.RaiseCanExecuteChanged();
     }
 
-    private int LanModeIndexFromConfig() => _config.LanMode switch
+    // ===== App 设置同步（单一 host.json 为准，AppSettings 同步共享字段） =====
+
+    private void OnSettingsChanged(object? sender, EventArgs e)
     {
-        "on" => 1,
-        "off" => 2,
-        _ => 0,
-    };
+        if (_suppressSettingsSync || _disposed || _settings is null)
+        {
+            return;
+        }
+        string oldLanMode = _config.LanMode;
+        string oldLanAdmission = _config.LanAdmissionPolicy;
+        if (!SyncSettingsToConfigCore())
+        {
+            return;
+        }
+        bool lanChanged = oldLanMode != _config.LanMode || oldLanAdmission != _config.LanAdmissionPolicy;
+        try
+        {
+            _store.Save(_config);
+        }
+        catch (Exception ex)
+        {
+            _log.Write($"[host][ui] 同步设置保存失败: {ex.Message}");
+        }
+        _agent?.ReloadConfig(_config);
+        if (lanChanged)
+        {
+            _agent?.RestartListener();
+        }
+        ApplyConfigToProperties();
+        if (_config.AccessPolicyValue != HostAccessPolicy.Off && IsProvisioned && _agent is null && !_disposed)
+        {
+            _ = StartAgentAsync();
+        }
+    }
+
+    private bool SyncSettingsToConfigCore()
+    {
+        if (_settings is null)
+        {
+            return false;
+        }
+        AppSettings s = _settings.Current;
+        bool changed = false;
+        if (_config.FileTransferEnabled != s.FileTransferEnabled)
+        {
+            _config.FileTransferEnabled = s.FileTransferEnabled;
+            changed = true;
+        }
+        string clipboard = !s.ClipboardSyncEnabled
+            ? "off"
+            : Math.Clamp(s.ClipboardHostPolicy, 0, 3) switch
+            {
+                1 => "allow",
+                2 => "ask",
+                3 => "off",
+                _ => "auto",
+            };
+        if (!string.Equals(_config.ClipboardPolicy, clipboard, StringComparison.Ordinal))
+        {
+            _config.ClipboardPolicy = clipboard;
+            changed = true;
+        }
+        if (_config.ClipboardAllowSensitive != s.ClipboardAllowSensitiveContent)
+        {
+            _config.ClipboardAllowSensitive = s.ClipboardAllowSensitiveContent;
+            changed = true;
+        }
+        if (_config.PortMappingAllowNonLoopbackTargets != s.PortMappingAllowNonLoopback)
+        {
+            _config.PortMappingAllowNonLoopbackTargets = s.PortMappingAllowNonLoopback;
+            changed = true;
+        }
+        if (!string.Equals(_config.PortMappingAllowedHosts, s.PortMappingAllowedHosts, StringComparison.Ordinal))
+        {
+            _config.PortMappingAllowedHosts = s.PortMappingAllowedHosts;
+            changed = true;
+        }
+        if (!string.Equals(_config.LanMode, s.LanMode, StringComparison.Ordinal))
+        {
+            _config.LanMode = s.LanMode;
+            changed = true;
+        }
+        if (!string.Equals(_config.LanAdmissionPolicy, s.LanAdmissionPolicy, StringComparison.Ordinal))
+        {
+            _config.LanAdmissionPolicy = s.LanAdmissionPolicy;
+            changed = true;
+        }
+        if (s.ConfirmBeforeControl && _config.AccessPolicyValue != HostAccessPolicy.Ask)
+        {
+            _config.AccessPolicy = "ask";
+            changed = true;
+        }
+        else if (!s.ConfirmBeforeControl && _config.AccessPolicyValue == HostAccessPolicy.Ask)
+        {
+            _config.AccessPolicy = "allow";
+            changed = true;
+        }
+        return changed;
+    }
+
+    private void SyncConfigToSettings()
+    {
+        if (_settings is null)
+        {
+            return;
+        }
+        AppSettings s = _settings.Current;
+        bool changed = false;
+        void Assign(Action apply, bool different)
+        {
+            if (different)
+            {
+                apply();
+                changed = true;
+            }
+        }
+        Assign(() => s.FileTransferEnabled = _config.FileTransferEnabled, s.FileTransferEnabled != _config.FileTransferEnabled);
+        HostClipboardMode mode = _config.ClipboardModeValue;
+        bool syncEnabled = mode != HostClipboardMode.Off;
+        int hostPolicy = mode switch
+        {
+            HostClipboardMode.Allow => 1,
+            HostClipboardMode.Ask => 2,
+            HostClipboardMode.Off => 3,
+            _ => 0,
+        };
+        Assign(() => s.ClipboardSyncEnabled = syncEnabled, s.ClipboardSyncEnabled != syncEnabled);
+        Assign(() => s.ClipboardHostPolicy = hostPolicy, s.ClipboardHostPolicy != hostPolicy);
+        Assign(() => s.ClipboardAllowSensitiveContent = _config.ClipboardAllowSensitive, s.ClipboardAllowSensitiveContent != _config.ClipboardAllowSensitive);
+        Assign(() => s.PortMappingAllowNonLoopback = _config.PortMappingAllowNonLoopbackTargets, s.PortMappingAllowNonLoopback != _config.PortMappingAllowNonLoopbackTargets);
+        Assign(() => s.PortMappingAllowedHosts = _config.PortMappingAllowedHosts, !string.Equals(s.PortMappingAllowedHosts, _config.PortMappingAllowedHosts, StringComparison.Ordinal));
+        Assign(() => s.LanMode = _config.LanMode, !string.Equals(s.LanMode, _config.LanMode, StringComparison.Ordinal));
+        Assign(() => s.LanAdmissionPolicy = _config.LanAdmissionPolicy, !string.Equals(s.LanAdmissionPolicy, _config.LanAdmissionPolicy, StringComparison.Ordinal));
+        bool confirm = _config.AccessPolicyValue == HostAccessPolicy.Ask;
+        Assign(() => s.ConfirmBeforeControl = confirm, s.ConfirmBeforeControl != confirm);
+        if (!changed)
+        {
+            return;
+        }
+        _suppressSettingsSync = true;
+        try
+        {
+            _settings.Save();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            _suppressSettingsSync = false;
+        }
+    }
+
+    private void PersistConfig()
+    {
+        try
+        {
+            _store.Save(_config);
+        }
+        catch (Exception ex)
+        {
+            Message = $"保存设置失败: {ex.Message}";
+        }
+        _agent?.ReloadConfig(_config);
+        SyncConfigToSettings();
+        ApplyConfigToProperties();
+    }
 
     private void CopyDeviceCode()
     {
@@ -752,7 +1158,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         }
         try
         {
-            System.Windows.Clipboard.SetText(_config.DeviceId);
+            Clipboard.SetText(_config.DeviceId);
             Message = $"已复制设备码 {DeviceCodeText}";
         }
         catch (Exception ex)
@@ -770,7 +1176,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
         }
         try
         {
-            System.Windows.Clipboard.SetText(_config.ConnectionPassword);
+            Clipboard.SetText(_config.ConnectionPassword);
             Message = "已复制连接密码";
         }
         catch (Exception ex)
@@ -794,7 +1200,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     private Task<bool> ShowApprovalDialogAsync(string title, string message, TimeSpan timeout, CancellationToken ct)
     {
-        Dispatcher? dispatcher = System.Windows.Application.Current?.Dispatcher;
+        Dispatcher? dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null)
         {
             return Task.FromResult(false);
@@ -814,7 +1220,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     private void RunOnUi(Action action)
     {
-        Dispatcher? dispatcher = _dispatcher ?? System.Windows.Application.Current?.Dispatcher;
+        Dispatcher? dispatcher = _dispatcher ?? Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.CheckAccess())
         {
             action();
@@ -825,7 +1231,7 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
 
     private void AppendLogThreadSafe(string line)
     {
-        Dispatcher? dispatcher = _dispatcher ?? System.Windows.Application.Current?.Dispatcher;
+        Dispatcher? dispatcher = _dispatcher ?? Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.CheckAccess())
         {
             AppendLogCore(line);
@@ -871,6 +1277,17 @@ public sealed class HostViewModel : HostObservable, IAsyncDisposable
             return;
         }
         _disposed = true;
-        await StopAgentAsync().ConfigureAwait(false);
+        if (_settings is not null)
+        {
+            _settings.Changed -= OnSettingsChanged;
+        }
+        try
+        {
+            await StopAgentCoreAsync(useGate: true).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        _lifecycleGate.Dispose();
     }
 }

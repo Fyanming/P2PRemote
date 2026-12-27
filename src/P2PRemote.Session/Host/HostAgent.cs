@@ -463,6 +463,7 @@ public sealed class HostAgent : IAsyncDisposable
             {
                 Policy = clipboardPolicy,
                 SameAccount = info.SameAccount,
+                AllowSensitiveAutoSend = cfg.ClipboardAllowSensitive,
             },
             ClipboardApproval = _options.ClipboardApprovalCallback,
             ClipboardBridge = clipboardBridge,

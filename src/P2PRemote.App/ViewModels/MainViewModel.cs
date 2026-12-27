@@ -1,3 +1,4 @@
+using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
@@ -10,14 +11,18 @@ public sealed class MainViewModel : ObservableObject
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
+    private readonly HostViewModel _host;
+    private readonly Action? _onExit;
     private object? _currentView;
     private bool _openAssistAfterLogin;
 
-    public MainViewModel(AuthService auth, SettingsService settings, ToastService toast)
+    public MainViewModel(AuthService auth, SettingsService settings, ToastService toast, HostViewModel host, Action? onExit = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
+        _host = host;
+        _onExit = onExit;
     }
 
     public object? CurrentView
@@ -38,9 +43,12 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task InitializeAsync()
     {
+        // host.json 已绑定设备身份时，App 启动即开始 Punch 注册/心跳并可接受远控（与是否恢复控制端登录无关）。
+        await _host.EnsureStartedAsync().ConfigureAwait(true);
         var restored = await _auth.TryRestoreAsync().ConfigureAwait(true);
         if (restored is not null)
         {
+            await _host.SyncFromSessionAsync(restored.Session).ConfigureAwait(true);
             OpenShell(restored.Session, restored.Devices);
         }
         else
@@ -64,10 +72,16 @@ public sealed class MainViewModel : ObservableObject
 
     private async void HandleLoggedIn(AccountSession session)
     {
+        await _host.SyncFromSessionAsync(session).ConfigureAwait(true);
         IReadOnlyList<P2PRemote.Session.Auth.DeviceInfo>? devices = null;
         try
         {
             devices = await _auth.RefreshDevicesAsync().ConfigureAwait(true);
+            if (_auth.Session is not null)
+            {
+                session = _auth.Session;
+                await _host.SyncFromSessionAsync(session).ConfigureAwait(true);
+            }
         }
         catch
         {
@@ -90,7 +104,9 @@ public sealed class MainViewModel : ObservableObject
                 ShowLogin();
             },
             onOpenRemote: OpenRemoteWindow,
-            onOpenSettingsTab: null);
+            onOpenSettingsTab: null,
+            host: _host,
+            onExit: _onExit);
         CurrentView = shell;
         if (_openAssistAfterLogin)
         {

@@ -99,6 +99,8 @@ public sealed class ClipboardSessionOptions
 {
     public ClipboardHostPolicy? Policy { get; init; }
     public bool SameAccount { get; init; } = true;
+    /// <summary>自动同步是否允许发送敏感内容（默认 false；显式手动发送不受限）。</summary>
+    public bool AllowSensitiveAutoSend { get; init; }
     public int ReassemblyTimeoutMs { get; init; } = ClipboardLimits.ReassemblyTimeoutMs;
     public int DedupCapacity { get; init; } = ClipboardLimits.DedupLruCapacity;
     public int DedupTtlMs { get; init; } = ClipboardLimits.DedupTtlMs;

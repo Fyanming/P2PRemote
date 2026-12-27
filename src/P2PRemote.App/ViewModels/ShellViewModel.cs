@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
@@ -10,6 +12,7 @@ public sealed class ShellViewModel : ObservableObject
 {
     private readonly AuthService _auth;
     private readonly Action _onLogout;
+    private readonly Action? _onExit;
     private object _currentPage;
     private bool _isAccountMenuOpen;
     private string _syncText;
@@ -23,21 +26,31 @@ public sealed class ShellViewModel : ObservableObject
         IReadOnlyList<DeviceInfo>? initialDevices,
         Action onLogout,
         Action<RemoteRequest> onOpenRemote,
-        Action<int>? onOpenSettingsTab)
+        Action<int>? onOpenSettingsTab,
+        HostViewModel? host = null,
+        Action? onExit = null)
     {
         _auth = auth;
         _onLogout = onLogout;
+        _onExit = onExit;
         Session = session;
         Toast = toast;
+        HostPage = host;
 
-        DevicesPage = new DevicesViewModel(auth, settings, toast, session, initialDevices, onOpenRemote);
+        DevicesPage = new DevicesViewModel(auth, settings, toast, session, initialDevices, onOpenRemote, host);
         SettingsPage = new SettingsViewModel(auth, settings, toast);
         _currentPage = DevicesPage;
         _syncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
         DevicesPage.SyncCompleted += (_, _) => SyncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
+        if (host is not null)
+        {
+            host.PropertyChanged += OnHostPropertyChanged;
+        }
 
         ShowDevicesCommand = new RelayCommand(ShowDevices);
+        ShowHostCommand = new RelayCommand(ShowHost);
         ShowSettingsCommand = new RelayCommand(() => ShowSettings(0));
+        ExitAppCommand = new RelayCommand(() => _onExit?.Invoke());
         StartAssistCommand = new RelayCommand(() =>
         {
             ShowDevices();
@@ -93,11 +106,14 @@ public sealed class ShellViewModel : ObservableObject
     public ToastService Toast { get; }
     public DevicesViewModel DevicesPage { get; }
     public SettingsViewModel SettingsPage { get; }
+    public HostViewModel? HostPage { get; }
 
     public ObservableCollection<DeviceModel> SidebarDevices => DevicesPage.AllDevices;
 
     public RelayCommand ShowDevicesCommand { get; }
+    public RelayCommand ShowHostCommand { get; }
     public RelayCommand ShowSettingsCommand { get; }
+    public RelayCommand ExitAppCommand { get; }
     public RelayCommand StartAssistCommand { get; }
     public RelayCommand FavoritesCommand { get; }
     public RelayCommand HistoryCommand { get; }
@@ -136,6 +152,7 @@ public sealed class ShellViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(IsSettingsPage));
                 OnPropertyChanged(nameof(IsDevicesPage));
+                OnPropertyChanged(nameof(IsHostPage));
                 OnPropertyChanged(nameof(BreadcrumbRoot));
                 OnPropertyChanged(nameof(BreadcrumbLeaf));
             }
@@ -144,8 +161,11 @@ public sealed class ShellViewModel : ObservableObject
 
     public bool IsSettingsPage => CurrentPage is SettingsViewModel;
     public bool IsDevicesPage => CurrentPage is DevicesViewModel;
-    public string BreadcrumbRoot => IsSettingsPage ? "偏好" : "设备";
-    public string BreadcrumbLeaf => IsSettingsPage ? "设置" : "我的设备";
+    public bool IsHostPage => HostPage is not null && ReferenceEquals(CurrentPage, HostPage);
+    public string BreadcrumbRoot => IsSettingsPage ? "偏好" : IsHostPage ? "本机" : "设备";
+    public string BreadcrumbLeaf => IsSettingsPage ? "设置" : IsHostPage ? "被控端" : "我的设备";
+    public string HostStatusText => HostPage?.StatusText ?? "未启用";
+    public bool HostSessionActive => HostPage?.IsSessionActive == true;
 
     public bool IsAccountMenuOpen
     {
@@ -191,6 +211,28 @@ public sealed class ShellViewModel : ObservableObject
             OnPropertyChanged(nameof(AllDevicesCount));
             OnPropertyChanged(nameof(AccountDevicesText));
             OnPropertyChanged(nameof(DeviceCountText));
+        }
+    }
+
+    public void ShowHost()
+    {
+        if (HostPage is null)
+        {
+            return;
+        }
+        if (!ReferenceEquals(CurrentPage, HostPage))
+        {
+            CurrentPage = HostPage;
+            IsAccountMenuOpen = false;
+        }
+    }
+
+    private void OnHostPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(HostViewModel.StatusText) or nameof(HostViewModel.IsSessionActive) or nameof(HostViewModel.StatusBrush))
+        {
+            OnPropertyChanged(nameof(HostStatusText));
+            OnPropertyChanged(nameof(HostSessionActive));
         }
     }
 

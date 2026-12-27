@@ -1,61 +1,236 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Windows;
+using P2PRemote.App.Host;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
 using P2PRemote.App.Views;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
+using P2PRemote.Session.Host;
 
 namespace P2PRemote.App;
 
 public partial class App : Application
 {
+    private readonly AppStartupOptions _options;
     private AuthService? _auth;
+    private HostViewModel? _host;
+    private MainWindow? _mainWindow;
+    private MainViewModel? _mainViewModel;
+    private TrayService? _tray;
+    private NamedMutexLock? _instanceLock;
+    private EventWaitHandle? _activateEvent;
+    private Thread? _activateThread;
+    private string _instanceKey = string.Empty;
+    private bool _allowClose;
+    private bool _exiting;
+
+    public App() : this(new AppStartupOptions())
+    {
+    }
+
+    public App(AppStartupOptions options)
+    {
+        _options = options ?? new AppStartupOptions();
+    }
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         DispatcherUnhandledException += (_, args) =>
         {
-            if (!e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase))
+            if (!_options.SmokeTest)
             {
                 MessageBox.Show(args.Exception.Message, "P2PRemote", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             args.Handled = true;
         };
 
-        if (e.Args.Contains("--smoke-test", StringComparer.OrdinalIgnoreCase))
+        if (_options.SmokeTest)
         {
-            await RunSmokeTestAsync(e.Args).ConfigureAwait(true);
+            await RunSmokeTestAsync(_options.HostArgs.SmokeLogPath).ConfigureAwait(true);
             return;
         }
 
         var sessionStore = new SessionStore();
         var settingsService = new SettingsService(sessionStore);
-        _auth = new AuthService(sessionStore);
-        var toast = new ToastService();
+        var hostStore = new HostConfigStore(_options.HostArgs.ConfigPath);
+        _instanceKey = hostStore.FilePath + "|" + sessionStore.DataDirectory;
+        _instanceLock = new NamedMutexLock(HostLockNames.ForAppInstance(_instanceKey));
+        if (!_instanceLock.Acquired)
+        {
+            HostLockNames.SignalActivation(_instanceKey);
+            Shutdown(0);
+            return;
+        }
+        StartActivationListener();
 
-        var mainViewModel = new MainViewModel(_auth, settingsService, toast);
-        var window = new MainWindow { DataContext = mainViewModel };
-        MainWindow = window;
-        window.Show();
-        await mainViewModel.InitializeAsync();
+        _auth = new AuthService(sessionStore);
+        _auth.HostIdentityLookup = username =>
+        {
+            try
+            {
+                HostConfig cfg = hostStore.Load();
+                if (!string.IsNullOrEmpty(cfg.DeviceId) && !string.IsNullOrEmpty(cfg.DeviceSecret)
+                    && string.Equals(cfg.Username, username, StringComparison.Ordinal))
+                {
+                    return (cfg.DeviceId, cfg.DeviceSecret);
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        };
+        _host = new HostViewModel(_options.HostArgs, autoStart: false, settings: settingsService);
+        _host.ConnectionPasswordChanged += (_, _) => _auth?.MarkLocalPasswordSet();
+        var toast = new ToastService();
+        _mainViewModel = new MainViewModel(_auth, settingsService, toast, _host, RequestExit);
+        _mainWindow = new MainWindow { DataContext = _mainViewModel };
+        MainWindow = _mainWindow;
+        _mainWindow.Closing += OnMainWindowClosing;
+        _mainWindow.Closed += OnMainWindowClosed;
+
+        _tray = new TrayService(_mainWindow, _host, RequestExit);
+        _tray.EnsureTray();
+        _host.NotifyRequested += OnHostNotifyRequested;
+
+        bool startMinimized = _options.HostArgs.Minimized || _host.Config.StartMinimized;
+        if (!startMinimized || !_tray.Available)
+        {
+            _mainWindow.Show();
+        }
+        await _mainViewModel.InitializeAsync().ConfigureAwait(true);
+        if (startMinimized && _tray.Available && _mainViewModel.IsLogin)
+        {
+            // 未登录时必须让用户看到登录界面；已恢复会话时保持托盘最小化启动。
+            _mainWindow.Show();
+        }
+    }
+
+    private void OnHostNotifyRequested(string title, string text)
+    {
+        _tray?.ShowBalloon(title, text);
+    }
+
+    private void StartActivationListener()
+    {
+        try
+        {
+            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, HostLockNames.ForAppActivate(_instanceKey));
+            _activateThread = new Thread(() =>
+            {
+                while (!_exiting)
+                {
+                    try
+                    {
+                        if (!_activateEvent.WaitOne())
+                        {
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    if (_exiting)
+                    {
+                        break;
+                    }
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (_exiting)
+                        {
+                            return;
+                        }
+                        if (_tray is not null)
+                        {
+                            _tray.ShowMainWindow();
+                        }
+                        else if (_mainWindow is not null)
+                        {
+                            _mainWindow.Show();
+                            _mainWindow.Activate();
+                        }
+                    }));
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "P2PRemote.Activate",
+            };
+            _activateThread.Start();
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnMainWindowClosing(object? sender, CancelEventArgs e)
+    {
+        if (_allowClose || _tray?.Available != true)
+        {
+            return;
+        }
+        e.Cancel = true;
+        _mainWindow?.Hide();
+        _tray.ShowMinimizedHintOnce();
+    }
+
+    private void OnMainWindowClosed(object? sender, EventArgs e)
+    {
+        if (!_exiting)
+        {
+            RequestExit();
+        }
+    }
+
+    /// <summary>统一退出：先异步停止被控端并释放锁，再关闭应用。</summary>
+    private async void RequestExit()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        _exiting = true;
+        _allowClose = true;
+        try
+        {
+            if (_host is not null)
+            {
+                await _host.DisposeAsync().ConfigureAwait(true);
+            }
+        }
+        catch
+        {
+        }
+        try
+        {
+            _tray?.Dispose();
+        }
+        catch
+        {
+        }
+        Shutdown(0);
     }
 
     /// <summary>
     /// 启动冒烟验证（--smoke-test [logPath]）：在无桌面/自动构建环境里实例化全部视图与远程窗口，
     /// 捕获缺失资源、模板与绑定构造错误，并将结果写入日志文件后退出。
     /// </summary>
-    private async Task RunSmokeTestAsync(string[] args)
+    private async Task RunSmokeTestAsync(string? smokeLogPath)
     {
-        int index = Array.FindIndex(args, a => string.Equals(a, "--smoke-test", StringComparison.OrdinalIgnoreCase));
-        string logPath = index >= 0 && index + 1 < args.Length && !args[index + 1].StartsWith("--")
-            ? args[index + 1]
-            : Path.Combine(AppContext.BaseDirectory, "smoke-test.log");
+        string logPath = string.IsNullOrWhiteSpace(smokeLogPath)
+            ? Path.Combine(AppContext.BaseDirectory, "smoke-test.log")
+            : Path.GetFullPath(smokeLogPath);
         var log = new StringBuilder();
         AuthService? auth = null;
+        HostViewModel? hostVm = null;
+        string tempDir = Path.Combine(Path.GetTempPath(), "p2p-app-smoke-" + Guid.NewGuid().ToString("N"));
         void Step(string message)
         {
             log.AppendLine(message);
@@ -70,7 +245,8 @@ public partial class App : Application
         try
         {
             Step("smoke start");
-            var store = new SessionStore();
+            Directory.CreateDirectory(tempDir);
+            var store = new SessionStore(tempDir);
             var settings = new SettingsService(store);
             auth = new AuthService(store);
             var toast = new ToastService();
@@ -89,12 +265,33 @@ public partial class App : Application
                 new() { DeviceId = "987654321", Created = now },
             };
 
+            string hostConfigPath = Path.Combine(tempDir, "host.json");
+            File.WriteAllText(hostConfigPath,
+                "{\"device_id\":\"123456789\",\"device_secret\":\"smoke-secret\",\"username\":\"smoke_user\",\"connection_password\":\"Smoke#12345\",\"access_policy\":\"ask\"}",
+                Encoding.UTF8);
+            hostVm = new HostViewModel(HostArguments.Parse(new[] { "--config", hostConfigPath, "--no-autostart" }), autoStart: false, settings: settings);
+            if (hostVm.DeviceCodeText != "123 456 789" || hostVm.PolicyIndex != 1 || !hostVm.IsProvisioned)
+            {
+                throw new InvalidOperationException("HostViewModel 设备码/准入策略加载错误");
+            }
+            if (settings.Current.FileTransferEnabled != hostVm.Config.FileTransferEnabled
+                || settings.Current.ConfirmBeforeControl != (hostVm.Config.AccessPolicyValue == P2PRemote.Session.Host.HostAccessPolicy.Ask))
+            {
+                throw new InvalidOperationException("Host 配置与 App 共享设置未同步");
+            }
+            var hostView = new HostView { DataContext = hostVm };
+            Measure(hostView, 1280, 860);
+            Step("HostView OK");
+            var approval = new ApprovalWindow("测试确认", "来自测试设备的远程连接请求", TimeSpan.FromSeconds(3), CancellationToken.None);
+            Measure(approval.Content as FrameworkElement, 470, 260);
+            Step("ApprovalWindow OK");
+
             var loginVm = new LoginViewModel(auth, toast, _ => { }, () => { });
             var loginView = new LoginView { DataContext = loginVm };
             Measure(loginView, 1240, 790);
             Step("LoginView OK");
 
-            var shellVm = new ShellViewModel(auth, settings, toast, session, infos, () => { }, _ => { }, null);
+            var shellVm = new ShellViewModel(auth, settings, toast, session, infos, () => { }, _ => { }, null, hostVm);
             var shellView = new ShellView { DataContext = shellVm };
             Measure(shellView, 1280, 860);
             Step("ShellView/DevicesView OK");
@@ -105,6 +302,13 @@ public partial class App : Application
                 shellView.UpdateLayout();
                 Step($"SettingsView tab {tab} OK");
             }
+            shellVm.ShowHost();
+            shellView.UpdateLayout();
+            if (!shellVm.IsHostPage || !ReferenceEquals(shellVm.CurrentPage, hostVm))
+            {
+                throw new InvalidOperationException("ShellView 切换到本机被控页失败");
+            }
+            Step("HostView in Shell OK");
             shellVm.ShowDevices();
             shellView.UpdateLayout();
             shellVm.OpenConnectDialog();
@@ -277,6 +481,13 @@ public partial class App : Application
             Step("FirstFrameWaitRegression OK");
 
             await auth.DisposeAsync().ConfigureAwait(true);
+            auth = null;
+            await hostVm.DisposeAsync().ConfigureAwait(true);
+            hostVm = null;
+            if (_options.HostMode)
+            {
+                Step("HOST_SMOKE PASS");
+            }
             Step("SMOKE PASS");
             Shutdown(0);
         }
@@ -285,10 +496,44 @@ public partial class App : Application
             Step("SMOKE FAIL: " + ex);
             Shutdown(1);
         }
+        finally
+        {
+            try
+            {
+                if (auth is not null)
+                {
+                    await auth.DisposeAsync().ConfigureAwait(true);
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                if (hostVm is not null)
+                {
+                    await hostVm.DisposeAsync().ConfigureAwait(true);
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                Directory.Delete(tempDir, true);
+            }
+            catch
+            {
+            }
+        }
     }
 
-    private static void Measure(FrameworkElement element, double width, double height)
+    private static void Measure(FrameworkElement? element, double width, double height)
     {
+        if (element is null)
+        {
+            return;
+        }
         element.ApplyTemplate();
         element.Measure(new Size(width, height));
         element.Arrange(new Rect(0, 0, width, height));
@@ -297,16 +542,51 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        if (_auth is not null)
+        _exiting = true;
+        try
         {
-            try
-            {
-                _auth.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-            catch
-            {
-            }
+            _activateEvent?.Set();
         }
+        catch
+        {
+        }
+        try
+        {
+            _tray?.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _host?.DisposeForExit();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _auth?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _instanceLock?.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _activateEvent?.Dispose();
+        }
+        catch
+        {
+        }
+        _instanceLock = null;
+        _activateEvent = null;
         base.OnExit(e);
     }
 }

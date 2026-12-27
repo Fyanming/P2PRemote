@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
+using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
@@ -15,6 +16,7 @@ public sealed class DevicesViewModel : ObservableObject
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
+    private readonly HostViewModel? _host;
     private readonly Action<RemoteRequest> _openRemote;
     private readonly Dictionary<string, DevicePresence> _observedPresence = new();
 
@@ -44,11 +46,13 @@ public sealed class DevicesViewModel : ObservableObject
         ToastService toast,
         AccountSession session,
         IReadOnlyList<DeviceInfo>? initialDevices,
-        Action<RemoteRequest> openRemote)
+        Action<RemoteRequest> openRemote,
+        HostViewModel? host = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
+        _host = host;
         _openRemote = openRemote;
         _session = session;
 
@@ -537,7 +541,9 @@ public sealed class DevicesViewModel : ObservableObject
         IsLocalPasswordBusy = true;
         try
         {
-            var result = await _auth.SetLocalDevicePasswordAsync(LocalPasswordInput).ConfigureAwait(true);
+            DevicePasswordResult result = _host is { IsProvisioned: true }
+                ? await _host.SetConnectionPasswordAsync(LocalPasswordInput).ConfigureAwait(true)
+                : await _auth.SetLocalDevicePasswordAsync(LocalPasswordInput).ConfigureAwait(true);
             if (result.Ok)
             {
                 string verb = result.Updated ? "已更新" : "已设置";
@@ -546,6 +552,10 @@ public sealed class DevicesViewModel : ObservableObject
                 _toast.Show($"{verb}本机连接密码，旧票据已失效", ToastKind.Success);
                 OnPropertyChanged(nameof(LocalPasswordIsSet));
                 OnPropertyChanged(nameof(LocalPasswordStatusText));
+                if (_host is not null)
+                {
+                    OnPropertyChanged(nameof(LocalDeviceCodeText));
+                }
             }
             else
             {

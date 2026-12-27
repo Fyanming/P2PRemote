@@ -64,6 +64,7 @@ public sealed class ClipboardSession : IAsyncDisposable
         _sourceDeviceId = sourceDeviceId;
         _options = options ?? new ClipboardSessionOptions();
         _policy = _options.Policy ?? (_options.SameAccount ? ClipboardHostPolicy.Allow : ClipboardHostPolicy.Ask);
+        AllowSensitiveAutoSend = _options.AllowSensitiveAutoSend;
         _dedup = new ClipboardDeduplicator(_options.DedupCapacity, _options.DedupTtlMs, _options.TimeProvider);
     }
 

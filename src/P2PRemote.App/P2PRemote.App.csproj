@@ -3,8 +3,11 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>P2PRemote.App</RootNamespace>
     <AssemblyName>P2PRemote.App</AssemblyName>
+    <StartupObject>P2PRemote.App.Program</StartupObject>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <Version>0.2.0</Version>
     <Product>P2PRemote</Product>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -15,6 +18,12 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 仅托盘使用 WinForms NotifyIcon；移除其隐式 using 以免与 WPF 类型歧义 -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />

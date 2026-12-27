@@ -10,14 +10,21 @@ public sealed class SessionStore
     private readonly string _dir;
     private readonly string _sessionPath;
 
-    public SessionStore()
+    public SessionStore(string? dataDirectory = null)
     {
-        string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (string.IsNullOrWhiteSpace(root))
+        if (!string.IsNullOrWhiteSpace(dataDirectory))
         {
-            root = Path.Combine(Path.GetTempPath(), "P2PRemote");
+            _dir = Path.GetFullPath(dataDirectory);
         }
-        _dir = Path.Combine(root, "P2PRemote");
+        else
+        {
+            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                root = Path.Combine(Path.GetTempPath(), "P2PRemote");
+            }
+            _dir = Path.Combine(root, "P2PRemote");
+        }
         _sessionPath = Path.Combine(_dir, "session.json");
     }
 

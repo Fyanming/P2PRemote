@@ -76,6 +76,8 @@ public sealed class SettingsViewModel : ObservableObject
         FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
+        _settings.Changed += (_, _) => NotifyHostSettingsChanged();
+
         Shortcuts = new ObservableCollection<ShortcutItem>
         {
             new() { Action = "全屏 / 退出全屏", Keys = new[] { "Ctrl", "Alt", "F" } },
@@ -186,6 +188,19 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(LanAdmissionPolicyIndex));
         OnPropertyChanged(nameof(LanProfileText));
         OnPropertyChanged(nameof(ConnectionPolicyText));
+    }
+
+    /// <summary>被控端页修改共享设置（同步写入 settings.json）后，刷新设置页绑定值。</summary>
+    private void NotifyHostSettingsChanged()
+    {
+        OnPropertyChanged(nameof(ConfirmBeforeControl));
+        OnPropertyChanged(nameof(FileTransferEnabled));
+        OnPropertyChanged(nameof(ClipboardSyncEnabled));
+        OnPropertyChanged(nameof(ClipboardHostPolicy));
+        OnPropertyChanged(nameof(ClipboardAllowSensitiveContent));
+        OnPropertyChanged(nameof(PortMappingAllowNonLoopback));
+        OnPropertyChanged(nameof(PortMappingAllowedHosts));
+        NotifyLanChanged();
     }
 
     public string CurrentDeviceText

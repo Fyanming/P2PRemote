@@ -1,7 +1,7 @@
 using System.IO;
 using System.Text;
 
-namespace P2PRemote.Host;
+namespace P2PRemote.App.Host;
 
 /// <summary>Host 日志：同时写控制台（若可用）与可选日志文件；不记录剪贴板内容/密码/密钥。</summary>
 public sealed class HostLog

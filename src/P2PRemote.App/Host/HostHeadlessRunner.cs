@@ -4,7 +4,7 @@ using P2PRemote.Media.Windows;
 using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
 
-namespace P2PRemote.Host;
+namespace P2PRemote.App.Host;
 
 /// <summary>无头 Host 运行器：用于计划任务/服务形态与联调（不创建窗口，日志写控制台/文件）。</summary>
 public static class HostHeadlessRunner
@@ -19,6 +19,12 @@ public static class HostHeadlessRunner
             config.AccessPolicy = args.PolicyOverride.Trim().ToLowerInvariant();
         }
         HostLog log = new(args.ResolveLogPath(store.DirectoryPath));
+        using var hostLock = new NamedMutexLock(HostLockNames.ForHostConfig(store.FilePath));
+        if (!hostLock.Acquired)
+        {
+            log.Write($"[host] 另一个 P2PRemote 实例已占用配置 {store.FilePath}，不再重复监听；本进程退出");
+            return 2;
+        }
         log.Write($"[host] 启动无头模式 配置={store.FilePath} 设备={config.DeviceId} 策略={config.AccessPolicy} 账号={config.Username}");
 
         using var cts = new CancellationTokenSource();
