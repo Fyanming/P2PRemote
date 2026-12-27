@@ -1,24 +1,42 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Threading;
 using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
+using P2PRemote.Session;
 using P2PRemote.Session.Auth;
+using P2PRemote.Session.Presence;
 
 namespace P2PRemote.App.ViewModels;
 
-public sealed class DevicesViewModel : ObservableObject
+public sealed class DevicesViewModel : ObservableObject, IDisposable
 {
+    private const int PresenceProbeIntervalMs = 2000;
+    private const int OfflineFailureThreshold = 3;
+    private static readonly TimeSpan PresenceProbeTimeout = TimeSpan.FromMilliseconds(700);
+    private static readonly TimeSpan PresenceOnlineTtl = TimeSpan.FromSeconds(15);
+
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
     private readonly HostViewModel? _host;
     private readonly Action<RemoteRequest> _openRemote;
     private readonly Dictionary<string, DevicePresence> _observedPresence = new();
+    private readonly PresenceProbeClient _probeClient;
+    private readonly DispatcherTimer _presenceTimer;
+    private readonly Dictionary<string, PresenceStabilizer> _presenceTracks = new(StringComparer.Ordinal);
+    private readonly object _presenceGate = new();
+    private bool _pageActive;
+    private bool _windowVisible = true;
+    private bool _disposed;
+    private int _pollInFlight;
+    private long _lastImmediateProbeTicks;
 
     private DeviceModel? _selectedDevice;
     private DeviceModel? _localDevice;
@@ -47,7 +65,8 @@ public sealed class DevicesViewModel : ObservableObject
         AccountSession session,
         IReadOnlyList<DeviceInfo>? initialDevices,
         Action<RemoteRequest> openRemote,
-        HostViewModel? host = null)
+        HostViewModel? host = null,
+        PresenceProbeClient? probeClient = null)
     {
         _auth = auth;
         _settings = settings;
@@ -55,6 +74,7 @@ public sealed class DevicesViewModel : ObservableObject
         _host = host;
         _openRemote = openRemote;
         _session = session;
+        _probeClient = probeClient ?? new PresenceProbeClient(ServerEndpoints.Default);
 
         AllDevices = new ObservableCollection<DeviceModel>();
         OtherDevices = new ObservableCollection<DeviceModel>();
@@ -103,6 +123,19 @@ public sealed class DevicesViewModel : ObservableObject
         CopyDeviceCodeCommand = new RelayCommand(CopyLocalDeviceCode);
 
         _settings.Changed += (_, _) => ApplyWallpaperSetting();
+        _presenceTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(PresenceProbeIntervalMs),
+        };
+        _presenceTimer.Tick += (_, _) => _ = PollPresenceAsync();
+        try
+        {
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
+            NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        }
+        catch
+        {
+        }
         LoadDevices(initialDevices, session);
     }
 
@@ -185,7 +218,9 @@ public sealed class DevicesViewModel : ObservableObject
 
     public bool HasSelectedRemote => SelectedDevice is { IsLocal: false };
     public bool IsLocalSelected => SelectedDevice is { IsLocal: true };
-    public bool SelectedCanConnect => SelectedDevice is { IsLocal: false, IsOffline: false };
+
+    /// <summary>远端设备始终允许发起连接（离线仅作状态提示，不锁死连接按钮）。</summary>
+    public bool SelectedCanConnect => SelectedDevice is { IsLocal: false };
     public string SelectedDisplayName => SelectedDevice?.DisplayName ?? "我的设备";
 
     public int FilterMode
@@ -372,15 +407,32 @@ public sealed class DevicesViewModel : ObservableObject
         IsConnectDialogOpen = true;
     }
 
-    public void MarkDevicePresence(string deviceId, bool online)
+    public void MarkDevicePresence(string deviceId, DevicePresence presence)
     {
         var device = AllDevices.FirstOrDefault(d => d.DeviceId == deviceId && !d.IsLocal);
         if (device is null)
         {
             return;
         }
-        device.Presence = online ? DevicePresence.Online : DevicePresence.Offline;
-        _observedPresence[deviceId] = device.Presence;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_presenceGate)
+        {
+            PresenceStabilizer track = GetTrackLocked(deviceId);
+            if (presence == DevicePresence.Online)
+            {
+                track.ConfirmOnline(now);
+            }
+            else if (presence == DevicePresence.Offline)
+            {
+                // 仅服务端明确“目标设备不在线”或探测连续失败时调用；保留探测自动恢复能力。
+                track.ConfirmOffline(now);
+            }
+        }
+        if (presence is DevicePresence.Online or DevicePresence.Offline)
+        {
+            device.Presence = presence;
+            _observedPresence[deviceId] = presence;
+        }
         if (ReferenceEquals(device, SelectedDevice))
         {
             OnPropertyChanged(nameof(SelectedCanConnect));
@@ -412,17 +464,12 @@ public sealed class DevicesViewModel : ObservableObject
             _toast.Show("本机设备不能远程连接自己；可把本机设备码与密码告诉对方发起协助", ToastKind.Info);
             return;
         }
-        if (device.IsOffline)
-        {
-            _toast.Show("该设备当前离线，暂时无法发起远控", ToastKind.Warning);
-            return;
-        }
         _openRemote(new RemoteRequest
         {
             Device = device,
             IsViewOnly = viewOnly,
             IsAssist = false,
-            ReportDevicePresence = (id, online) => MarkDevicePresence(id, online),
+            ReportDevicePresence = (id, presence) => MarkDevicePresence(id, presence),
         });
     }
 
@@ -587,6 +634,7 @@ public sealed class DevicesViewModel : ObservableObject
             var devices = await _auth.RefreshDevicesAsync().ConfigureAwait(true);
             LoadDevices(devices, _auth.Session ?? _session);
             SyncCompleted?.Invoke(this, EventArgs.Empty);
+            RequestImmediateProbe(force: true);
             _toast.Show("设备列表已刷新", ToastKind.Success, 1800);
         }
         catch (Exception ex)
@@ -602,7 +650,14 @@ public sealed class DevicesViewModel : ObservableObject
     private void LoadDevices(IReadOnlyList<DeviceInfo>? infos, AccountSession session)
     {
         string? previousSelectedId = SelectedDevice?.DeviceId;
-        _observedPresence.Clear();
+        var previousPresence = new Dictionary<string, DevicePresence>(StringComparer.Ordinal);
+        foreach (var d in AllDevices)
+        {
+            if (!d.IsLocal)
+            {
+                previousPresence[d.DeviceId] = d.Presence;
+            }
+        }
         foreach (var d in AllDevices)
         {
             d.PropertyChanged -= OnDevicePropertyChanged;
@@ -628,9 +683,24 @@ public sealed class DevicesViewModel : ObservableObject
                          .OrderBy(i => i.Created))
             {
                 var device = CreateRemoteDevice(info);
+                if (previousPresence.TryGetValue(device.DeviceId, out DevicePresence presence))
+                {
+                    device.Presence = presence;
+                }
                 AllDevices.Add(device);
             }
         }
+        // 清理已移除设备的探测状态，避免长期累积。
+        lock (_presenceGate)
+        {
+            var keep = new HashSet<string>(AllDevices.Where(d => !d.IsLocal).Select(d => d.DeviceId), StringComparer.Ordinal);
+            foreach (string id in _presenceTracks.Keys.Where(k => !keep.Contains(k)).ToList())
+            {
+                _presenceTracks.Remove(id);
+            }
+        }
+        MarkStaleOnlineAsUnknown();
+        RestartPresenceTimerIfActive();
 
         foreach (var d in AllDevices)
         {
@@ -740,6 +810,309 @@ public sealed class DevicesViewModel : ObservableObject
         foreach (var d in AllDevices)
         {
             d.ApplyWallpaper(enabled);
+        }
+    }
+
+    // ===== 在线状态探测与自动刷新 =====
+
+    /// <summary>设备页是否在前台（由 ShellViewModel 切换页面时维护）。</summary>
+    public void SetPageActive(bool active)
+    {
+        if (_pageActive == active)
+        {
+            return;
+        }
+        _pageActive = active;
+        if (active)
+        {
+            OnPageBecameActive();
+        }
+        else
+        {
+            _presenceTimer.Stop();
+        }
+    }
+
+    /// <summary>主窗口是否可见（最小化到托盘时暂停轮询，恢复可见时立即探测）。</summary>
+    public void SetWindowVisible(bool visible)
+    {
+        if (_windowVisible == visible)
+        {
+            return;
+        }
+        _windowVisible = visible;
+        if (IsPresencePollingActive)
+        {
+            OnPageBecameActive();
+        }
+        else
+        {
+            _presenceTimer.Stop();
+        }
+    }
+
+    public void OnPageActivated()
+    {
+        if (!_pageActive)
+        {
+            _pageActive = true;
+        }
+        OnPageBecameActive();
+    }
+
+    public void NotifyWindowActivated()
+    {
+        if (IsPresencePollingActive)
+        {
+            RequestImmediateProbe();
+        }
+    }
+
+    private bool IsPresencePollingActive => _pageActive && _windowVisible && !_disposed;
+
+    private void OnPageBecameActive()
+    {
+        MarkStaleOnlineAsUnknown();
+        RestartPresenceTimerIfActive();
+        RequestImmediateProbe();
+    }
+
+    private void RestartPresenceTimerIfActive()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        if (IsPresencePollingActive && AllDevices.Any(d => !d.IsLocal))
+        {
+            if (!_presenceTimer.IsEnabled)
+            {
+                _presenceTimer.Start();
+            }
+        }
+        else
+        {
+            _presenceTimer.Stop();
+        }
+    }
+
+    private void MarkStaleOnlineAsUnknown()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        lock (_presenceGate)
+        {
+            foreach (var device in AllDevices)
+            {
+                if (device.IsLocal || device.Presence != DevicePresence.Online)
+                {
+                    continue;
+                }
+                if (_presenceTracks.TryGetValue(device.DeviceId, out PresenceStabilizer? track) &&
+                    track.IsStale(now))
+                {
+                    // 超过 TTL 未再确认：不继续展示陈旧的“在线”，回到未知等待下一轮探测。
+                    device.Presence = DevicePresence.Unknown;
+                }
+            }
+        }
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs e)
+    {
+        if (_disposed || !IsPresencePollingActive)
+        {
+            return;
+        }
+        void Trigger()
+        {
+            if (IsPresencePollingActive)
+            {
+                RequestImmediateProbe();
+            }
+        }
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+        {
+            Trigger();
+        }
+        else
+        {
+            dispatcher.BeginInvoke(new Action(Trigger));
+        }
+    }
+
+    private void RequestImmediateProbe(bool force = false)
+    {
+        if (_disposed || !IsPresencePollingActive)
+        {
+            return;
+        }
+        long now = Environment.TickCount64;
+        if (!force && now - _lastImmediateProbeTicks < 500)
+        {
+            return;
+        }
+        _lastImmediateProbeTicks = now;
+        _ = PollPresenceAsync();
+    }
+
+    private async Task PollPresenceAsync()
+    {
+        if (_disposed || Interlocked.Exchange(ref _pollInFlight, 1) != 0)
+        {
+            return;
+        }
+        try
+        {
+            DeviceModel[] targets = AllDevices.Where(d => !d.IsLocal).ToArray();
+            if (targets.Length == 0)
+            {
+                return;
+            }
+            Task[] tasks = targets.Select(d => ProbeDeviceAsync(d.DeviceId)).ToArray();
+            await Task.WhenAll(tasks).ConfigureAwait(true);
+            MarkStaleOnlineAsUnknown();
+            RestartPresenceTimerIfActive();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+            // 探测失败按单设备连续失败计数处理，不影响界面。
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pollInFlight, 0);
+        }
+    }
+
+    private async Task ProbeDeviceAsync(string deviceId)
+    {
+        PresenceProbeOutcome outcome = PresenceProbeOutcome.Unknown;
+        try
+        {
+            outcome = await _probeClient.ProbeWithOutcomeAsync(deviceId, PresenceProbeTimeout).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+            outcome = PresenceProbeOutcome.Unknown;
+        }
+        ApplyProbeResult(deviceId, outcome);
+    }
+
+    private void ApplyProbeResult(string deviceId, PresenceProbeOutcome outcome)
+    {
+        void Apply()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            DeviceModel? device = AllDevices.FirstOrDefault(d => d.DeviceId == deviceId && !d.IsLocal);
+            if (device is null)
+            {
+                return;
+            }
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            lock (_presenceGate)
+            {
+                PresenceStabilizer track = GetTrackLocked(deviceId);
+                PresenceChange change;
+                if (outcome == PresenceProbeOutcome.Online)
+                {
+                    change = track.OnProbe(true, now, device.Presence == DevicePresence.Online);
+                }
+                else if (outcome == PresenceProbeOutcome.Offline)
+                {
+                    change = track.OnProbe(false, now, device.Presence == DevicePresence.Online);
+                }
+                else
+                {
+                    // 中继/本机网络不可达：无法判定目标离线，不累计失败；在线状态超过 TTL 后降级为未知。
+                    change = device.Presence == DevicePresence.Online && track.IsStale(now)
+                        ? PresenceChange.Unknown
+                        : PresenceChange.None;
+                }
+                switch (change)
+                {
+                    case PresenceChange.Online:
+                        MarkDevicePresenceCore(device, DevicePresence.Online, deviceId);
+                        break;
+                    case PresenceChange.Offline:
+                        MarkDevicePresenceCore(device, DevicePresence.Offline, deviceId);
+                        break;
+                    case PresenceChange.Unknown:
+                        MarkDevicePresenceCore(device, DevicePresence.Unknown, deviceId);
+                        break;
+                }
+            }
+            if (ReferenceEquals(device, SelectedDevice))
+            {
+                OnPropertyChanged(nameof(SelectedCanConnect));
+            }
+        }
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+        {
+            Apply();
+        }
+        else
+        {
+            dispatcher.BeginInvoke(new Action(Apply));
+        }
+    }
+
+    private void MarkDevicePresenceCore(DeviceModel device, DevicePresence presence, string deviceId)
+    {
+        if (device.Presence != presence)
+        {
+            device.Presence = presence;
+        }
+        _observedPresence[deviceId] = presence;
+    }
+
+    private PresenceStabilizer GetTrackLocked(string deviceId)
+    {
+        if (!_presenceTracks.TryGetValue(deviceId, out PresenceStabilizer? track))
+        {
+            track = new PresenceStabilizer(OfflineFailureThreshold, PresenceOnlineTtl);
+            _presenceTracks[deviceId] = track;
+        }
+        return track;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        try
+        {
+            _presenceTimer.Stop();
+        }
+        catch
+        {
+        }
+        try
+        {
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        }
+        catch
+        {
+        }
+        try
+        {
+            _probeClient.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        catch
+        {
         }
     }
 }

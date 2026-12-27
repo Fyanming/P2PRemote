@@ -696,6 +696,59 @@ internal sealed class MockPunchServer : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
     private readonly Dictionary<string, DeviceRecord> _devices = new();
+    private readonly object _statsGate = new();
+    private readonly Dictionary<string, int> _registerCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _heartbeatCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _unregisterCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IPEndPoint> _lastIncomingEndpoints = new(StringComparer.Ordinal);
+
+    public int GetRegisterCount(string deviceId)
+    {
+        lock (_statsGate)
+        {
+            return _registerCounts.TryGetValue(deviceId, out int n) ? n : 0;
+        }
+    }
+
+    public int GetHeartbeatCount(string deviceId)
+    {
+        lock (_statsGate)
+        {
+            return _heartbeatCounts.TryGetValue(deviceId, out int n) ? n : 0;
+        }
+    }
+
+    public int GetUnregisterCount(string deviceId)
+    {
+        lock (_statsGate)
+        {
+            return _unregisterCounts.TryGetValue(deviceId, out int n) ? n : 0;
+        }
+    }
+
+    public IPEndPoint? GetDeviceEndpoint(string deviceId)
+    {
+        lock (_statsGate)
+        {
+            return _devices.TryGetValue(deviceId, out DeviceRecord? record) ? record.EndPoint : null;
+        }
+    }
+
+    public IPEndPoint? GetLastIncomingEndpoint(string deviceId)
+    {
+        lock (_statsGate)
+        {
+            return _lastIncomingEndpoints.TryGetValue(deviceId, out IPEndPoint? ep) ? ep : null;
+        }
+    }
+
+    private void Increment(Dictionary<string, int> map, string deviceId)
+    {
+        lock (_statsGate)
+        {
+            map[deviceId] = (map.TryGetValue(deviceId, out int n) ? n : 0) + 1;
+        }
+    }
 
     public MockPunchServer(MockAuthState auth, int authPort, IPEndPoint relayEndPoint, bool directFail, bool asymmetricProbe)
     {
@@ -761,6 +814,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
             if (type == "heartbeat")
             {
                 string deviceId = GetString(root, "device_id") ?? string.Empty;
+                Increment(_heartbeatCounts, deviceId);
                 if (!_devices.TryGetValue(deviceId, out var record))
                 {
                     SendJson(new Dictionary<string, object?>
@@ -779,6 +833,12 @@ internal sealed class MockPunchServer : IAsyncDisposable
                 }, source);
                 return;
             }
+            if (type == "unregister")
+            {
+                string deviceId = GetString(root, "device_id") ?? string.Empty;
+                Increment(_unregisterCounts, deviceId);
+                return;
+            }
             if (type == "register")
             {
                 string deviceId = GetString(root, "device_id") ?? string.Empty;
@@ -794,6 +854,7 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     return;
                 }
                 _devices[deviceId] = new DeviceRecord(source, Environment.TickCount64);
+                Increment(_registerCounts, deviceId);
                 SendJson(new Dictionary<string, object?>
                 {
                     ["type"] = "registered",
@@ -852,6 +913,10 @@ internal sealed class MockPunchServer : IAsyncDisposable
                     ["relay_port"] = RelayEndPoint.Port,
                     ["initiator"] = true,
                 }, source);
+                lock (_statsGate)
+                {
+                    _lastIncomingEndpoints[dstId] = dst.EndPoint;
+                }
                 SendJson(new Dictionary<string, object?>
                 {
                     ["type"] = "incoming",

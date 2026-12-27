@@ -296,39 +296,17 @@
                                     </StackPanel>
                                 </Border>
 
-                                <!-- 居中 CTA / 状态 -->
+                                <!-- 居中 CTA / 状态（离线也可点击重试，不再锁死连接按钮） -->
                                 <Button Style="{StaticResource HeroCta}" Height="44" Padding="22,0" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"
                                         Visibility="{Binding SelectedDevice.CanConnect, Converter={StaticResource BoolToVis}}"
                                         Command="{Binding ConnectDeviceCommand}" CommandParameter="{Binding SelectedDevice}">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="进入桌面" FontSize="14.5" FontWeight="SemiBold"/>
-                                        <TextBlock Text="→" FontSize="14.5" FontWeight="SemiBold" Margin="7,0,0,0"/>
-                                    </StackPanel>
+                                    <TextBlock Text="{Binding SelectedDevice.HeroCtaText}" FontSize="14.5" FontWeight="SemiBold"/>
                                 </Button>
 
                                 <Border HorizontalAlignment="Center" VerticalAlignment="Center" Height="36" CornerRadius="18" Padding="16,0"
                                         Background="#8C0F1724" BorderBrush="#40FFFFFF" BorderThickness="1"
                                         Visibility="{Binding IsLocalSelected, Converter={StaticResource BoolToVis}}">
                                     <TextBlock Text="{Binding SelectedDevice.HeroCapsuleText}" Foreground="White" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                </Border>
-
-                                <Border Height="36" CornerRadius="18" Padding="16,0" Background="#A60F1724"
-                                        BorderBrush="#40FFFFFF" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                    <Border.Style>
-                                        <Style TargetType="Border">
-                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                            <Style.Triggers>
-                                                <MultiDataTrigger>
-                                                    <MultiDataTrigger.Conditions>
-                                                        <Condition Binding="{Binding HasSelectedRemote}" Value="True"/>
-                                                        <Condition Binding="{Binding SelectedCanConnect}" Value="False"/>
-                                                    </MultiDataTrigger.Conditions>
-                                                    <Setter Property="Visibility" Value="Visible"/>
-                                                </MultiDataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Border.Style>
-                                    <TextBlock Text="设备离线 · 暂不可用" Foreground="White" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                 </Border>
                             </Grid>
 
@@ -626,40 +604,14 @@
                                                 <Style TargetType="Button">
                                                     <Setter Property="Visibility" Value="Collapsed"/>
                                                     <Style.Triggers>
-                                                        <MultiDataTrigger>
-                                                            <MultiDataTrigger.Conditions>
-                                                                <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button, AncestorLevel=1}}" Value="True"/>
-                                                                <Condition Binding="{Binding IsOffline}" Value="False"/>
-                                                            </MultiDataTrigger.Conditions>
+                                                        <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button, AncestorLevel=1}}" Value="True">
                                                             <Setter Property="Visibility" Value="Visible"/>
-                                                        </MultiDataTrigger>
+                                                        </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
                                             </Button.Style>
-                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                <TextBlock Text="进入桌面" FontSize="11.5" FontWeight="Bold"/>
-                                                <TextBlock Text="→" FontSize="11.5" FontWeight="Bold" Margin="4,0,0,0"/>
-                                            </StackPanel>
+                                            <TextBlock Text="{Binding HeroCtaText}" FontSize="11.5" FontWeight="Bold" VerticalAlignment="Center"/>
                                         </Button>
-
-                                        <Border HorizontalAlignment="Center" VerticalAlignment="Center" Height="30" CornerRadius="15" Padding="12,0"
-                                                Background="#A60F1724" BorderBrush="#40FFFFFF" BorderThickness="1">
-                                            <Border.Style>
-                                                <Style TargetType="Border">
-                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                    <Style.Triggers>
-                                                        <MultiDataTrigger>
-                                                            <MultiDataTrigger.Conditions>
-                                                                <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Button}}" Value="True"/>
-                                                                <Condition Binding="{Binding IsOffline}" Value="True"/>
-                                                            </MultiDataTrigger.Conditions>
-                                                            <Setter Property="Visibility" Value="Visible"/>
-                                                        </MultiDataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Border.Style>
-                                            <TextBlock Text="离线 · 暂不可用" Foreground="White" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                        </Border>
                                     </Grid>
                                 </Button>
                             </DataTemplate>

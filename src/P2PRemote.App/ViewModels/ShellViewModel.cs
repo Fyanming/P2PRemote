@@ -8,7 +8,7 @@ using P2PRemote.Session.Auth;
 
 namespace P2PRemote.App.ViewModels;
 
-public sealed class ShellViewModel : ObservableObject
+public sealed class ShellViewModel : ObservableObject, IDisposable
 {
     private readonly AuthService _auth;
     private readonly Action _onLogout;
@@ -40,6 +40,7 @@ public sealed class ShellViewModel : ObservableObject
         DevicesPage = new DevicesViewModel(auth, settings, toast, session, initialDevices, onOpenRemote, host);
         SettingsPage = new SettingsViewModel(auth, settings, toast);
         _currentPage = DevicesPage;
+        DevicesPage.SetPageActive(true);
         _syncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
         DevicesPage.SyncCompleted += (_, _) => SyncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
         if (host is not null)
@@ -155,8 +156,33 @@ public sealed class ShellViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsHostPage));
                 OnPropertyChanged(nameof(BreadcrumbRoot));
                 OnPropertyChanged(nameof(BreadcrumbLeaf));
+                DevicesPage.SetPageActive(ReferenceEquals(_currentPage, DevicesPage));
             }
         }
+    }
+
+    /// <summary>主窗口激活时触发设备在线状态立即刷新。</summary>
+    public void NotifyWindowActivated()
+    {
+        if (ReferenceEquals(CurrentPage, DevicesPage))
+        {
+            DevicesPage.NotifyWindowActivated();
+        }
+    }
+
+    /// <summary>主窗口可见性变化（最小化到托盘时暂停轮询，恢复时立即刷新）。</summary>
+    public void NotifyWindowVisibility(bool visible)
+    {
+        DevicesPage.SetWindowVisible(visible);
+    }
+
+    public void Dispose()
+    {
+        if (HostPage is not null)
+        {
+            HostPage.PropertyChanged -= OnHostPropertyChanged;
+        }
+        DevicesPage.Dispose();
     }
 
     public bool IsSettingsPage => CurrentPage is SettingsViewModel;
@@ -211,6 +237,12 @@ public sealed class ShellViewModel : ObservableObject
             OnPropertyChanged(nameof(AllDevicesCount));
             OnPropertyChanged(nameof(AccountDevicesText));
             OnPropertyChanged(nameof(DeviceCountText));
+            DevicesPage.OnPageActivated();
+        }
+        else
+        {
+            // 切回设备页时主动刷新在线状态（即使页签未变化）。
+            DevicesPage.OnPageActivated();
         }
     }
 

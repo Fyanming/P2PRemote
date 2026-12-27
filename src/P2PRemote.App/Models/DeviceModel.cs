@@ -71,8 +71,10 @@ public sealed class DeviceModel : ObservableObject
     public bool IsOnline => Presence == DevicePresence.Online;
     public bool IsOffline => Presence == DevicePresence.Offline;
     public bool IsUnknown => Presence == DevicePresence.Unknown;
-    public bool IsConnectable => !IsOffline;
-    public bool CanConnect => !IsLocal && !IsOffline;
+
+    /// <summary>在线状态仅作提示，不再因一次失败禁用连接入口（离线也可点击重试）。</summary>
+    public bool IsConnectable => !IsLocal;
+    public bool CanConnect => !IsLocal;
 
     public string StatusKind => Presence switch
     {
@@ -94,12 +96,12 @@ public sealed class DeviceModel : ObservableObject
         ? $"本机设备 · {FormattedCode}"
         : Presence switch
         {
-            DevicePresence.Online => "在线 · 最近连接成功",
-            DevicePresence.Offline => "离线 · 暂不可用",
-            _ => "同账号 · 免密连接",
+            DevicePresence.Online => "在线 · 可发起远控",
+            DevicePresence.Offline => "离线 · 点击可重试",
+            _ => "同账号 · 检测中",
         };
 
-    public string HeroCtaText => !IsLocal && IsOffline ? "离线 · 暂不可用" : "进入桌面  →";
+    public string HeroCtaText => !IsLocal && IsOffline ? "重试连接  →" : "进入桌面  →";
 
     public static string FormatDeviceCode(string deviceId)
     {

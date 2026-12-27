@@ -8,5 +8,7 @@ public sealed class RemoteRequest
     public string? ConnectionPassword { get; init; }
     public bool IsViewOnly { get; init; }
     public bool IsAssist { get; init; }
-    public Action<string, bool>? ReportDevicePresence { get; init; }
+
+    /// <summary>连接结果回写设备在线状态（Online 仅连接成功；Offline 仅服务端明确判定离线）。</summary>
+    public Action<string, DevicePresence>? ReportDevicePresence { get; init; }
 }

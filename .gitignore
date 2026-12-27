@@ -10,3 +10,5 @@ server/**/data.json
 server/**/logs/
 server/**/*.bak
 server/**/*.new
+
+dist/

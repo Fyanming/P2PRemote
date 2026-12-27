@@ -6,6 +6,7 @@ using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.Input;
 using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
+using P2PRemote.Session.Presence;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -60,6 +61,9 @@ public sealed class HostAgent : IAsyncDisposable
     private bool _inputAvailable;
     private int _started;
     private int _disposed;
+    private LocalDeviceEndpoint? _endpoint;
+    private PresenceBeacon? _presenceBeacon;
+    private string _endpointKey = string.Empty;
 
     public HostAgent(HostAgentOptions options)
     {
@@ -162,6 +166,7 @@ public sealed class HostAgent : IAsyncDisposable
                 if (cfg.AccessPolicyValue == HostAccessPolicy.Off ||
                     string.IsNullOrEmpty(cfg.DeviceId) || string.IsNullOrEmpty(cfg.DeviceSecret))
                 {
+                    await ReleaseEndpointAsync().ConfigureAwait(false);
                     lock (_gate)
                     {
                         _listening = false;
@@ -181,6 +186,23 @@ public sealed class HostAgent : IAsyncDisposable
 
                 await EnsureOwnerAsync(cfg, token).ConfigureAwait(false);
 
+                LanDirectOptions? lanOptions = BuildLanOptions(cfg);
+                LocalDeviceEndpoint endpoint;
+                try
+                {
+                    endpoint = await EnsureEndpointAsync(cfg, lanOptions).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"[host] 创建设备常驻端点失败: {ex.GetType().Name}: {ex.Message}");
+                    lock (_gate)
+                    {
+                        _lastError = ex.Message;
+                    }
+                    await DelayAsync(_options.AcceptRetryDelay, token).ConfigureAwait(false);
+                    continue;
+                }
+
                 using var listenerCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 lock (_gate)
                 {
@@ -190,7 +212,7 @@ public sealed class HostAgent : IAsyncDisposable
                     _currentSession = null;
                 }
                 PublishStatus();
-                _log?.Invoke($"[host] 开始监听：设备={cfg.DeviceId} 策略={HostPolicyNames.ToWire(cfg.AccessPolicyValue)} LAN={cfg.LanMode} 服务端={_endpoints.PunchHost}:{_endpoints.PunchPort}");
+                _log?.Invoke($"[host] 开始监听（常驻端点单 socket）：设备={cfg.DeviceId} 策略={HostPolicyNames.ToWire(cfg.AccessPolicyValue)} LAN={cfg.LanMode} 服务端={_endpoints.PunchHost}:{_endpoints.PunchPort} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
 
                 ArqConnection? conn = null;
                 IVideoCapture? capture = null;
@@ -217,9 +239,8 @@ public sealed class HostAgent : IAsyncDisposable
                         _log?.Invoke(msg);
                     };
 
-                    LanDirectOptions? lanOptions = BuildLanOptions(cfg);
                     await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lanOptions);
-                    conn = await negotiator.AcceptAsync(cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
+                    conn = await negotiator.AcceptOnEndpointAsync(endpoint, cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
                     string path = negotiator.LastPath ?? pathFromLog ?? "unknown";
                     var info = new HostSessionInfo
                     {
@@ -390,6 +411,13 @@ public sealed class HostAgent : IAsyncDisposable
         }
         finally
         {
+            try
+            {
+                await ReleaseEndpointAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
             lock (_gate)
             {
                 _listening = false;
@@ -399,6 +427,54 @@ public sealed class HostAgent : IAsyncDisposable
             }
             PublishStatus();
         }
+    }
+
+    private async Task<LocalDeviceEndpoint> EnsureEndpointAsync(HostConfig cfg, LanDirectOptions? lanOptions)
+    {
+        string key = BuildEndpointKey(cfg, lanOptions);
+        if (_endpoint is not null && string.Equals(_endpointKey, key, StringComparison.Ordinal))
+        {
+            return _endpoint;
+        }
+        await ReleaseEndpointAsync().ConfigureAwait(false);
+        LocalDeviceEndpoint endpoint = LocalDeviceEndpointRegistry.Acquire(cfg.DeviceId, cfg.DeviceSecret, _endpoints, lanOptions, _log);
+        var beacon = new PresenceBeacon(_endpoints, cfg.DeviceId, _log);
+        beacon.Start();
+        _endpoint = endpoint;
+        _presenceBeacon = beacon;
+        _endpointKey = key;
+        return endpoint;
+    }
+
+    private async Task ReleaseEndpointAsync()
+    {
+        PresenceBeacon? beacon = _presenceBeacon;
+        _presenceBeacon = null;
+        if (beacon is not null)
+        {
+            try
+            {
+                await beacon.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        LocalDeviceEndpoint? endpoint = _endpoint;
+        _endpoint = null;
+        _endpointKey = string.Empty;
+        if (endpoint is not null)
+        {
+            LocalDeviceEndpointRegistry.Release(endpoint, _log);
+        }
+    }
+
+    private string BuildEndpointKey(HostConfig cfg, LanDirectOptions? lan)
+    {
+        string lanKey = lan is null
+            ? "lan:off"
+            : $"lan:{lan.BindAddress}:{lan.Port}:{lan.AdmissionPolicy}:{lan.IncludeLoopbackInterfaces}:{string.Join(',', lan.ExtraDiscoveryEndpoints)}";
+        return $"{cfg.DeviceId}|{cfg.DeviceSecret}|{cfg.AuthHost}:{cfg.AuthPort}|{cfg.PunchHost}:{cfg.PunchPort}|{cfg.RelayHost}:{cfg.RelayPort}|{lanKey}";
     }
 
     private HostSessionOptions BuildSessionOptions(

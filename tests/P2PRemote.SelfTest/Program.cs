@@ -8,6 +8,7 @@ using System.Threading.Channels;
 using P2PRemote.Session;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.Lan;
+using P2PRemote.Session.Presence;
 using P2PRemote.Session.Relay;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -58,6 +59,7 @@ internal static class Program
         await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);
         await Run("输入控制端闸门/暂停释放/快捷键开关", InputTests.TestInputControllerGateAndRelease);
         await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
+        await Run("中继在线信标/探测（上线可见/下线判定/快速重启/去抖与 TTL）", TestRelayPresence);
         await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
         await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
 
@@ -1088,6 +1090,94 @@ internal static class Program
         Assert(display.RestoreCalls >= 1, "会话结束未调用显示恢复");
         Assert(!display.State.ModeTemporary && display.State.Width == 320 && display.State.Height == 180 && !display.State.MonitorOff,
             $"会话结束显示状态未恢复: {display.State.Width}x{display.State.Height} temp={display.State.ModeTemporary} off={display.State.MonitorOff}");
+    }
+
+    private static async Task TestRelayPresence()
+    {
+        await using var relay = new FakeRelayServer();
+        var endpoints = new ServerEndpoints { RelayHost = "127.0.0.1", RelayPort = relay.EndPoint.Port };
+        const string hostId = "555555555";
+        await using var probe = new PresenceProbeClient(endpoints);
+
+        // 1) 上线可见耗时
+        var beacon = new PresenceBeacon(endpoints, hostId);
+        var sw = Stopwatch.StartNew();
+        beacon.Start();
+        bool online = false;
+        while (sw.ElapsedMilliseconds < 3000)
+        {
+            if (await probe.ProbeAsync(hostId, TimeSpan.FromMilliseconds(700)))
+            {
+                online = true;
+                break;
+            }
+        }
+        Assert(online, "信标启动后探测未上线");
+        long onlineMs = sw.ElapsedMilliseconds;
+        Console.WriteLine($"       presence: 信标启动→探测在线耗时 {onlineMs}ms（单次探测超时 700ms）");
+
+        // 2) 稳定在线探测
+        for (int i = 0; i < 3; i++)
+        {
+            Assert(await probe.ProbeAsync(hostId, TimeSpan.FromMilliseconds(700)), $"在线稳定探测失败 #{i}");
+        }
+
+        // 3) 去抖/TTL 逻辑：单次或两次失败不转离线，连续 3 次才离线；超过 TTL 未确认降级为未知
+        var stab = new PresenceStabilizer(offlineThreshold: 3, onlineTtl: TimeSpan.FromSeconds(15));
+        var t0 = DateTimeOffset.UtcNow;
+        Assert(stab.OnProbe(true, t0, false) == PresenceChange.Online, "首次成功应转在线");
+        Assert(stab.OnProbe(false, t0.AddSeconds(1), true) == PresenceChange.None, "单次失败不应转离线");
+        Assert(stab.OnProbe(false, t0.AddSeconds(2), true) == PresenceChange.None, "两次失败不应转离线");
+        Assert(stab.OnProbe(true, t0.AddSeconds(3), true) == PresenceChange.Online, "抖动后恢复应在线");
+        Assert(stab.OnProbe(false, t0.AddSeconds(4), true) == PresenceChange.None, "抖动 1");
+        Assert(stab.OnProbe(false, t0.AddSeconds(5), true) == PresenceChange.None, "抖动 2");
+        Assert(stab.OnProbe(true, t0.AddSeconds(6), true) == PresenceChange.Online, "抖动恢复");
+        Assert(stab.OnProbe(false, t0.AddSeconds(7), true) == PresenceChange.None, "连续失败 1");
+        Assert(stab.OnProbe(false, t0.AddSeconds(8), true) == PresenceChange.None, "连续失败 2");
+        Assert(stab.OnProbe(false, t0.AddSeconds(9), true) == PresenceChange.Offline, "连续 3 次失败应转离线");
+        var stale = new PresenceStabilizer(3, TimeSpan.FromSeconds(15));
+        Assert(stale.OnProbe(true, t0, false) == PresenceChange.Online, "TTL 准备失败");
+        Assert(stale.OnProbe(false, t0.AddSeconds(16), true) == PresenceChange.Unknown, "超过 TTL 未确认应降级为未知");
+        Assert(stab.OnProbe(true, t0.AddSeconds(30), true) == PresenceChange.Online, "离线后成功探测应自动恢复在线");
+
+        // 4) 下线判定耗时（中继可达但目标无应答 → Offline）
+        await beacon.DisposeAsync();
+        sw.Restart();
+        PresenceProbeOutcome offlineOutcome = await probe.ProbeWithOutcomeAsync(hostId, TimeSpan.FromMilliseconds(700));
+        long offlineProbeMs = sw.ElapsedMilliseconds;
+        Assert(offlineOutcome == PresenceProbeOutcome.Offline, $"信标停止后应判 Offline，实际 {offlineOutcome}");
+        Assert(!await probe.ProbeAsync(hostId, TimeSpan.FromMilliseconds(700)), "信标停止后 ProbeAsync 仍返回在线");
+        Console.WriteLine($"       presence: 信标停止→单次探测判离线 {offlineProbeMs}ms；连续 {stab.OfflineThreshold} 次失败≈{offlineProbeMs * stab.OfflineThreshold}ms");
+
+        // 4.1) 中继不可达时不误判为离线（返回 Unknown），等待探测网络恢复
+        var unreachable = new ServerEndpoints { RelayHost = "127.0.0.1", RelayPort = 9 };
+        await using var probeUnreachable = new PresenceProbeClient(unreachable);
+        PresenceProbeOutcome unreachableOutcome = await probeUnreachable.ProbeWithOutcomeAsync(hostId, TimeSpan.FromMilliseconds(400));
+        Assert(unreachableOutcome == PresenceProbeOutcome.Unknown, $"中继不可达应返回 Unknown，实际 {unreachableOutcome}");
+        Console.WriteLine("       presence: 中继不可达→返回 Unknown（不误判离线）");
+
+        // 5) 同时间桶快速重启（旧信标残留一侧）→ 时间桶轮换后应自愈
+        var beacon2 = new PresenceBeacon(endpoints, hostId);
+        sw.Restart();
+        beacon2.Start();
+        bool restartOnline = await WaitProbeOnlineAsync(probe, hostId, 10_000);
+        Assert(restartOnline, "快速重启后信标未能恢复在线");
+        Console.WriteLine($"       presence: 快速重启恢复在线耗时 {sw.ElapsedMilliseconds}ms（时间桶 {RelayPresenceProtocol.BucketMs}ms）");
+        await beacon2.DisposeAsync();
+    }
+
+    private static async Task<bool> WaitProbeOnlineAsync(PresenceProbeClient probe, string deviceId, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (await probe.ProbeAsync(deviceId, TimeSpan.FromMilliseconds(700)))
+            {
+                return true;
+            }
+            await Task.Delay(100);
+        }
+        return false;
     }
 
     private static void CreatePipelineOptions(out VideoPipelineOptions options)

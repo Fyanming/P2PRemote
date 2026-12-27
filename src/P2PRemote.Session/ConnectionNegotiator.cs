@@ -220,6 +220,73 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 通过进程内常驻设备端点发起连接（与被控端监听共用同一 socket / 注册，避免临时 socket 覆盖常驻端点）。
+    /// 调用方负责持有端点会话租约（LocalDeviceEndpoint.AcquireSessionAsync）并在会话结束/失败时释放。
+    /// </summary>
+    public async Task<ArqConnection> ConnectOnEndpointAsync(
+        LocalDeviceEndpoint endpoint,
+        string deviceId,
+        string deviceSecret,
+        string targetDeviceId,
+        string? connectionPassword,
+        CancellationToken ct = default)
+    {
+        LastPath = null;
+        LastPathKind = ConnectionPath.Unknown;
+        LastAuthMode = null;
+        LastControllerDeviceId = null;
+        LastPeerEndPoint = null;
+        LastSameOwner = null;
+        LanDirectOptions? lan = endpoint.LanOptions ?? _lan;
+        bool lanActive = lan is { Enabled: true } && lan.Identity is not null && lan.Identity.DeviceId == deviceId && endpoint.Transport.LanEnabled;
+        if (lanActive && lan!.Identity is { } identity)
+        {
+            try
+            {
+                var lanClient = new LanDiscoveryClient(endpoint.Transport, lan, identity, _log);
+                ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在发现局域网设备…");
+                LanPeerInfo? peer = await lanClient.DiscoverAsync(targetDeviceId, allowCache: true, ct).ConfigureAwait(false);
+                if (peer is not null)
+                {
+                    _log?.Invoke($"[negotiate] LAN 发现目标 {targetDeviceId} @ {peer.EndPoint}，尝试 LAN 直连");
+                    ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在建立局域网直连…");
+                    ArqConnection? lanConnection = await lanClient.ConnectAsync(peer, connectionPassword, _transportOptions, ct, takeTransportOwnership: false).ConfigureAwait(false);
+                    if (lanConnection is not null)
+                    {
+                        LastPath = "lan";
+                        LastPathKind = ConnectionPath.LanDirect;
+                        LastAuthMode = string.IsNullOrEmpty(connectionPassword) ? LanConstants.AuthToken : LanConstants.AuthPassword;
+                        LastSameOwner = string.IsNullOrEmpty(connectionPassword);
+                        LastPeerEndPoint = peer.EndPoint;
+                        return lanConnection;
+                    }
+                    _log?.Invoke("[negotiate] LAN 直连建链超时/失败，回退 WAN 打洞");
+                    ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网直连失败，切换 WAN 打洞…");
+                }
+                else
+                {
+                    _log?.Invoke("[negotiate] LAN 未发现目标（800ms 窗口），回退 WAN 打洞");
+                    ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网未发现目标，切换 WAN 打洞…");
+                }
+            }
+            catch (LanConnectException)
+            {
+                // 被拒/忙/公钥不一致/签名失败：按策略不回退 WAN/中继。
+                throw;
+            }
+        }
+
+        ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在向打洞服务器登记…");
+        if (!await endpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false))
+        {
+            throw new TimeoutException("等待打洞服务 registered 响应超时");
+        }
+        _log?.Invoke($"[negotiate] 复用常驻设备端点发起连接 device={deviceId} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
+        PunchOffer offer = await RequestPunchWithAuthorizationAsync(deviceId, targetDeviceId, connectionPassword, endpoint.Punch, ct).ConfigureAwait(false);
+        return await EstablishAsync(endpoint.Transport, endpoint.Punch, offer, initiator: true, deviceId, ct, () => { }, sharedMode: true).ConfigureAwait(false);
+    }
+
     private async Task<PunchOffer> RequestPunchWithAuthorizationAsync(
         string deviceId,
         string targetDeviceId,
@@ -476,6 +543,182 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 通过进程内常驻设备端点等待入站连接（Punch 常驻注册/心跳与 LAN 监听共用同一 socket）。
+    /// 会话期间心跳持续；入站会话通过端点会话租约保证同进程内同一时刻只有一个活动会话。
+    /// </summary>
+    public async Task<ArqConnection> AcceptOnEndpointAsync(
+        LocalDeviceEndpoint endpoint,
+        string deviceId,
+        string deviceSecret,
+        CancellationToken ct = default,
+        TimeSpan? punchWaitTimeout = null)
+    {
+        _hostBusy = false;
+        LastPath = null;
+        LastPathKind = ConnectionPath.Unknown;
+        LastAuthMode = null;
+        LastControllerDeviceId = null;
+        LastPeerEndPoint = null;
+        LastSameOwner = null;
+        LanDirectOptions? lan = endpoint.LanOptions ?? _lan;
+        bool lanActive = lan is { Enabled: true, AdmissionPolicy: not LanAdmissionPolicy.Off }
+                         && lan.Identity is not null && lan.Identity.DeviceId == deviceId
+                         && endpoint.Transport.LanEnabled;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<LanAcceptResult?>? lanTask = null;
+            if (lanActive)
+            {
+                try
+                {
+                    var listener = new LanHostListener(endpoint.Transport, lan!, lan!.Identity!, _log, () => endpoint.IsSessionBusy || _hostBusy);
+                    lanTask = Task.Run(() => listener.WaitForConnectionAsync(attemptCts.Token), CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"[negotiate] 启动 LAN 监听失败，仅使用 WAN: {ex.Message}");
+                    lanActive = false;
+                }
+            }
+            Task<PunchOffer> punchTask = endpoint.WaitIncomingAsync(punchWaitTimeout ?? TimeSpan.FromSeconds(20), attemptCts.Token);
+
+            Task completed = lanTask is null ? punchTask : await Task.WhenAny(lanTask, punchTask).ConfigureAwait(false);
+            if (lanTask is not null && ReferenceEquals(completed, lanTask))
+            {
+                LanAcceptResult? las = null;
+                try
+                {
+                    las = await lanTask.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                if (las is null)
+                {
+                    attemptCts.Cancel();
+                    if (ct.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(ct);
+                    }
+                    continue;
+                }
+                attemptCts.Cancel();
+                IDisposable? lanLease = endpoint.TryAcquireSession();
+                if (lanLease is null)
+                {
+                    _log?.Invoke("[negotiate] 本机会话占用中，丢弃 LAN 入站请求");
+                    continue;
+                }
+                bool lanTransferred = false;
+                try
+                {
+                    ArqConnection lanConn = await AcceptLanArqSharedAsync(endpoint, las, lanLease, () => lanTransferred = true, ct).ConfigureAwait(false);
+                    return lanConn;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    if (!lanTransferred) lanLease.Dispose();
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"[negotiate] LAN 入站建链失败，继续监听: {ex.Message}");
+                    if (!lanTransferred) lanLease.Dispose();
+                    continue;
+                }
+            }
+
+            PunchOffer offer;
+            try
+            {
+                offer = await punchTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (attemptCts.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                continue;
+            }
+            attemptCts.Cancel();
+            IDisposable? sessionLease = endpoint.TryAcquireSession();
+            if (sessionLease is null)
+            {
+                _log?.Invoke($"[negotiate] 本机会话占用中，丢弃入站连接 offer session={offer.Session}");
+                continue;
+            }
+            bool transferred = false;
+            try
+            {
+                ArqConnection conn = await EstablishAsync(
+                    endpoint.Transport,
+                    endpoint.Punch,
+                    offer,
+                    initiator: false,
+                    deviceId,
+                    ct,
+                    () => { },
+                    sharedMode: true,
+                    attachLease: link =>
+                    {
+                        link.SetOnDisposed(sessionLease.Dispose);
+                        transferred = true;
+                    }).ConfigureAwait(false);
+                return conn;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (!transferred) sessionLease.Dispose();
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[negotiate] 入站连接建立失败，继续监听: {ex.Message}");
+                if (!transferred) sessionLease.Dispose();
+                continue;
+            }
+        }
+    }
+
+    private async Task<ArqConnection> AcceptLanArqSharedAsync(
+        LocalDeviceEndpoint endpoint,
+        LanAcceptResult accepted,
+        IDisposable lease,
+        Action markTransferred,
+        CancellationToken ct)
+    {
+        var transport = endpoint.Transport;
+        LanDirectOptions? lan = endpoint.LanOptions ?? _lan;
+        var link = transport.CreateDirectLink(accepted.PeerEndPoint);
+        link.RemoteEndPoint = accepted.PeerEndPoint;
+        int timeoutMs = Math.Max(100, lan?.EstablishTimeoutMs ?? LanConstants.EstablishTimeoutMs);
+        TransportOptions options = WithConnectTimeout(_transportOptions, Math.Min(timeoutMs, LanConstants.EstablishTimeoutMs));
+        using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        acceptCts.CancelAfter(timeoutMs);
+        try
+        {
+            ArqConnection conn = await ArqConnection.AcceptAsync(link, options, acceptCts.Token).ConfigureAwait(false);
+            link.SetOnDisposed(lease.Dispose);
+            markTransferred();
+            LastPath = "lan";
+            LastPathKind = ConnectionPath.LanDirect;
+            LastAuthMode = accepted.AuthMode;
+            LastControllerDeviceId = accepted.ControllerDeviceId;
+            LastPeerEndPoint = accepted.PeerEndPoint;
+            LastSameOwner = accepted.AuthMode == LanConstants.AuthToken;
+            _log?.Invoke($"[negotiate] LAN 直连成功（被控端） peer={accepted.ControllerDeviceId} @ {accepted.PeerEndPoint}");
+            return conn;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"LAN 直连 ARQ 握手超时（{timeoutMs} ms）");
+        }
+        catch (TimeoutException ex)
+        {
+            throw new TimeoutException($"LAN 直连 ARQ 握手失败: {ex.Message}");
+        }
+    }
+
     private async Task<ArqConnection> CompleteLanAcceptAsync(
         UnifiedUdpTransport transport,
         PunchClient punch,
@@ -556,7 +799,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         bool initiator,
         string deviceId,
         CancellationToken ct,
-        Action markHandedOff)
+        Action markHandedOff,
+        bool sharedMode = false,
+        Action<UdpMuxLink>? attachLease = null)
     {
         LastSameOwner = offer.SameOwner;
         LastAuthMode = offer.SameOwner ? "same_owner" : "ticket";
@@ -567,7 +812,10 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");
             ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在打洞探测…");
             bool punched = await punch.ProbeAsync(offer.PeerEndPoint, SessionTag(offer.Session), TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
-            await punch.DetachLinkAsync().ConfigureAwait(false);
+            if (!sharedMode)
+            {
+                await punch.DetachLinkAsync().ConfigureAwait(false);
+            }
             if (punched)
             {
                 _log?.Invoke("[negotiate] 打洞探测成功，尝试建立直连 ARQ");
@@ -587,7 +835,14 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                         directCts.CancelAfter(DirectHandshakeTimeoutMs);
                         direct = await ArqConnection.AcceptAsync(directLink, _transportOptions, directCts.Token).ConfigureAwait(false);
                     }
-                    directLink.TakeTransportOwnership();
+                    if (sharedMode)
+                    {
+                        attachLease?.Invoke(directLink);
+                    }
+                    else
+                    {
+                        directLink.TakeTransportOwnership();
+                    }
                     markHandedOff();
                     LastPath = "direct";
                     LastPathKind = ConnectionPath.WanDirect;
@@ -618,7 +873,10 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         }
         else
         {
-            await punch.DetachLinkAsync().ConfigureAwait(false);
+            if (!sharedMode)
+            {
+                await punch.DetachLinkAsync().ConfigureAwait(false);
+            }
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，使用中继 {offer.RelayEndPoint}");
             ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
         }
@@ -636,7 +894,14 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             ArqConnection relayConn = initiator
                 ? await ArqConnection.ConnectAsync(relay, _transportOptions, ct).ConfigureAwait(false)
                 : await ArqConnection.AcceptAsync(relay, _transportOptions, ct).ConfigureAwait(false);
-            relayInner.TakeTransportOwnership();
+            if (sharedMode)
+            {
+                attachLease?.Invoke(relayInner);
+            }
+            else
+            {
+                relayInner.TakeTransportOwnership();
+            }
             markHandedOff();
             LastPath = "relay";
             LastPathKind = ConnectionPath.Relay;

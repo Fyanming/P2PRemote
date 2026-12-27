@@ -33,7 +33,9 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
     private readonly UnifiedUdpOptions _options;
     private readonly Channel<ReceivedDatagram> _jsonChannel = Channel.CreateUnbounded<ReceivedDatagram>(
         new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
-    private readonly Channel<ReceivedDatagram> _lanChannel = Channel.CreateUnbounded<ReceivedDatagram>(
+    private readonly Channel<ReceivedDatagram> _lanHostChannel = Channel.CreateUnbounded<ReceivedDatagram>(
+        new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
+    private readonly Channel<ReceivedDatagram> _lanClientChannel = Channel.CreateUnbounded<ReceivedDatagram>(
         new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
     private readonly object _gate = new();
     private readonly HashSet<string> _relayEndPoints = new(StringComparer.Ordinal);
@@ -187,7 +189,11 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
 
     public ChannelReader<ReceivedDatagram> JsonIncoming => _jsonChannel.Reader;
 
-    public ChannelReader<ReceivedDatagram> LanIncoming => _lanChannel.Reader;
+    /// <summary>被控端侧 LAN 消息（lan.query / lan.connect）；与客户端侧通道分开，允许同进程同时作为被控端与控制端。</summary>
+    public ChannelReader<ReceivedDatagram> LanHostIncoming => _lanHostChannel.Reader;
+
+    /// <summary>控制端侧 LAN 消息（lan.reply / lan.accept / lan.reject）。</summary>
+    public ChannelReader<ReceivedDatagram> LanClientIncoming => _lanClientChannel.Reader;
 
     /// <summary>Punch 协调使用的链路视图（不拥有 socket）。</summary>
     public UdpMuxLink CreatePunchLink(IPEndPoint punchEndPoint) =>
@@ -426,7 +432,8 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
             }
         }
         _jsonChannel.Writer.TryComplete();
-        _lanChannel.Writer.TryComplete();
+        _lanHostChannel.Writer.TryComplete();
+        _lanClientChannel.Writer.TryComplete();
         lock (_gate)
         {
             _directChannel.Writer.TryComplete();
@@ -442,7 +449,8 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
         {
             if (type.StartsWith("lan.", StringComparison.Ordinal))
             {
-                _lanChannel.Writer.TryWrite(datagram);
+                bool hostSide = type is LanConstants.Query or LanConstants.Connect;
+                (hostSide ? _lanHostChannel : _lanClientChannel).Writer.TryWrite(datagram);
             }
             else
             {
@@ -506,7 +514,8 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
         {
         }
         _jsonChannel.Writer.TryComplete();
-        _lanChannel.Writer.TryComplete();
+        _lanHostChannel.Writer.TryComplete();
+        _lanClientChannel.Writer.TryComplete();
         lock (_gate)
         {
             _directChannel.Writer.TryComplete();
@@ -531,6 +540,7 @@ public sealed class UdpMuxLink : IDatagramLink
     private readonly object _gate = new();
     private EndPoint? _remoteEndPoint;
     private bool _ownsTransport;
+    private Action? _onDisposed;
     private int _disposed;
 
     internal UdpMuxLink(UnifiedUdpTransport transport, Channel<ReceivedDatagram> channel, UdpLinkKind kind, bool ownsTransport, IPEndPoint? remoteEndPoint)
@@ -575,6 +585,19 @@ public sealed class UdpMuxLink : IDatagramLink
         }
     }
 
+    /// <summary>链路释放时回调（用于释放端点会话租约；共享端点模式下不转移 socket 所有权）。</summary>
+    public void SetOnDisposed(Action callback)
+    {
+        lock (_gate)
+        {
+            _onDisposed = callback;
+        }
+    }
+
+    /// <summary>绕过 RemoteEndPoint 直接向指定地址发送（共享 socket 上打洞探测用，不改变控制面默认目标）。</summary>
+    public ValueTask SendToAsync(IPEndPoint destination, ReadOnlyMemory<byte> datagram, CancellationToken ct = default)
+        => _transport.SendToAsync(datagram, destination, ct);
+
     public ValueTask SendAsync(ReadOnlyMemory<byte> datagram, CancellationToken ct = default)
     {
         EndPoint? remote;
@@ -611,10 +634,20 @@ public sealed class UdpMuxLink : IDatagramLink
         {
             Channel.Writer.TryComplete();
         }
+        Action? onDisposed;
         bool owns;
         lock (_gate)
         {
+            onDisposed = _onDisposed;
+            _onDisposed = null;
             owns = _ownsTransport;
+        }
+        try
+        {
+            onDisposed?.Invoke();
+        }
+        catch
+        {
         }
         if (owns)
         {

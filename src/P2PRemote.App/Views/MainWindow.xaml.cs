@@ -36,6 +36,8 @@ public partial class MainWindow : Window
             }
         };
         Closing += (_, _) => SaveWindowPlacement();
+        Activated += (_, _) => _vm?.NotifyWindowActivated();
+        IsVisibleChanged += (_, _) => _vm?.NotifyWindowVisibility(IsVisible);
         StateChanged += OnWindowStateChanged;
         DpiChanged += (_, _) => Dispatcher.BeginInvoke(new Action(() => MainWindowPlacement.FitToCurrentMonitor(this)), DispatcherPriority.Loaded);
     }
@@ -50,6 +52,7 @@ public partial class MainWindow : Window
         if (_vm is not null)
         {
             _vm.PropertyChanged += OnViewModelPropertyChanged;
+            _vm.NotifyWindowVisibility(IsVisible);
         }
         ApplyViewForCurrentView();
     }

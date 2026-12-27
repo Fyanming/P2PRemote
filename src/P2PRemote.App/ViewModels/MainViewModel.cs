@@ -6,7 +6,7 @@ using P2PRemote.App.Views;
 
 namespace P2PRemote.App.ViewModels;
 
-public sealed class MainViewModel : ObservableObject
+public sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
@@ -32,9 +32,51 @@ public sealed class MainViewModel : ObservableObject
         {
             if (SetProperty(ref _currentView, value))
             {
+                if (ReferenceEquals(_currentView, value) && _previousShell is not null && !ReferenceEquals(_previousShell, _currentView))
+                {
+                    _previousShell.Dispose();
+                    _previousShell = null;
+                }
+                if (value is ShellViewModel shell)
+                {
+                    _previousShell = shell;
+                }
                 OnPropertyChanged(nameof(IsShell));
                 OnPropertyChanged(nameof(IsLogin));
             }
+        }
+    }
+
+    private ShellViewModel? _previousShell;
+    private bool _windowVisible;
+
+    public void NotifyWindowActivated()
+    {
+        if (CurrentView is ShellViewModel shell)
+        {
+            shell.NotifyWindowActivated();
+        }
+    }
+
+    public void NotifyWindowVisibility(bool visible)
+    {
+        _windowVisible = visible;
+        if (CurrentView is ShellViewModel shell)
+        {
+            shell.NotifyWindowVisibility(visible);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_previousShell is not null)
+        {
+            _previousShell.Dispose();
+            _previousShell = null;
+        }
+        else if (CurrentView is ShellViewModel shell)
+        {
+            shell.Dispose();
         }
     }
 
@@ -107,6 +149,7 @@ public sealed class MainViewModel : ObservableObject
             onOpenSettingsTab: null,
             host: _host,
             onExit: _onExit);
+        shell.NotifyWindowVisibility(_windowVisible);
         CurrentView = shell;
         if (_openAssistAfterLogin)
         {

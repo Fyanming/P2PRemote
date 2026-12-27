@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Lan;
+using P2PRemote.Session.Presence;
 using P2PRemote.Session.Punch;
 using P2PRemote.Session.Relay;
 using P2PRemote.Transport;
@@ -35,6 +36,7 @@ internal static class Program
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
                 "agent-e2e" => await AgentE2E.RunAsync(),
+                "presence-check" => await RunPresenceCheckAsync(options),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
             };
         }
@@ -70,6 +72,9 @@ internal static class Program
                   本地协议桩 + HostAgent 全链路联调：同账号免密 / 跨账号设备码+密码票据 /
                   Ask 接受与拒绝 / Off / LAN 同账号 token，以及视频/剪贴板/文件/端口映射/输入/显示控制。
 
+              ProtocolIT presence-check --relay host:port [--device ID] [--probe-timeout-ms 700]
+                  在线信标/探测实测（可对公网中继）：测量上线可见耗时、下线判定耗时、快速重启恢复耗时、抖动误判次数。
+
               ProtocolIT host --punch host:port --relay host:port --device-id ID --device-secret SECRET [--auth host:port] [--relay-only] [--timeout 40]
                   被控方：注册打洞 → 等待 incoming → 打洞探测失败回退中继（或 --relay-only）→ ARQ 收发校验。
 
@@ -86,6 +91,67 @@ internal static class Program
                 --lan-identity file      Ed25519 种子持久化文件（默认临时）
                 --token T                guest 同账号 token（未给 --password 时使用）
             """);
+    }
+
+    private static async Task<int> RunPresenceCheckAsync(CliOptions o)
+    {
+        IPEndPoint relay = ParseEndPoint(o.Require("relay"));
+        string deviceId = o.TryGet("device", out string? d) && !string.IsNullOrEmpty(d)
+            ? d
+            : "9" + RandomNumberGenerator.GetInt32(10000000, 99999999).ToString();
+        int probeTimeoutMs = o.GetInt("probe-timeout-ms", 700);
+        TimeSpan probeTimeout = TimeSpan.FromMilliseconds(probeTimeoutMs);
+        var endpoints = new ServerEndpoints
+        {
+            RelayHost = relay.Address.ToString(),
+            RelayPort = relay.Port,
+            PunchHost = relay.Address.ToString(),
+            PunchPort = 3478,
+            AuthHost = relay.Address.ToString(),
+            AuthPort = 10163,
+        };
+        Console.WriteLine($"PRESENCE_CHECK relay={relay} device={deviceId} probe_timeout={probeTimeoutMs}ms bucket={RelayPresenceProtocol.BucketMs}ms");
+        await using var probe = new PresenceProbeClient(endpoints, msg => Console.WriteLine("PROBE " + msg));
+
+        async Task<(long Ms, bool Online)> WaitOnlineAsync(int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (await probe.ProbeAsync(deviceId, probeTimeout)) return (sw.ElapsedMilliseconds, true);
+                await Task.Delay(50);
+            }
+            return (sw.ElapsedMilliseconds, false);
+        }
+
+        var beacon = new PresenceBeacon(endpoints, deviceId, msg => Console.WriteLine("BEACON " + msg));
+        beacon.Start();
+        var (onlineMs, onlineOk) = await WaitOnlineAsync(10_000);
+        Console.WriteLine($"PRESENCE_ONLINE ms={onlineMs} ok={onlineOk}");
+
+        // 连续 10 次探测（间隔 300ms）：验证稳定性与误判
+        int okCount = 0, failCount = 0;
+        for (int i = 0; i < 10; i++)
+        {
+            if (await probe.ProbeAsync(deviceId, probeTimeout)) okCount++; else failCount++;
+            await Task.Delay(300);
+        }
+        Console.WriteLine($"PRESENCE_STABLE ok={okCount} fail={failCount}");
+
+        await beacon.DisposeAsync();
+        var swOff = System.Diagnostics.Stopwatch.StartNew();
+        PresenceProbeOutcome outcome = await probe.ProbeWithOutcomeAsync(deviceId, probeTimeout);
+        long offlineMs = swOff.ElapsedMilliseconds;
+        Console.WriteLine($"PRESENCE_OFFLINE single_probe_ms={offlineMs} outcome={outcome} ui_3_fail_estimate_ms={offlineMs * 3}");
+
+        // 快速重启（同一时间桶内）：验证时间桶轮换自愈
+        var beacon2 = new PresenceBeacon(endpoints, deviceId, msg => Console.WriteLine("BEACON2 " + msg));
+        beacon2.Start();
+        var (restartMs, restartOk) = await WaitOnlineAsync(10_000);
+        Console.WriteLine($"PRESENCE_RESTART ms={restartMs} ok={restartOk}");
+        await beacon2.DisposeAsync();
+        await Task.Delay(100);
+        return onlineOk && okCount == 10 && outcome == PresenceProbeOutcome.Offline && restartOk ? 0 : 1;
     }
 
     private static async Task<int> RunMockServerAsync(CliOptions o)

@@ -8,6 +8,7 @@ using P2PRemote.Session.Display;
 using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
 using P2PRemote.Session.Lan;
+using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 using P2PRemote.Video.Synthetic;
@@ -51,6 +52,7 @@ internal static class AgentE2E
         Task? agentTask = null;
         var injector = new RecordingInputInjector();
         await using var echo = new EchoServer();
+        string hostIdForUnregister = string.Empty;
         var logs = new List<string>();
         Action<string> log = msg =>
         {
@@ -86,6 +88,7 @@ internal static class AgentE2E
                 return Print(checks);
             }
             string hostId = hostDev.DeviceId!;
+            hostIdForUnregister = hostId;
             string hostSecret = hostDev.DeviceSecret!;
             string sameGuestId = sameDev.DeviceId!;
             string sameGuestSecret = sameDev.DeviceSecret!;
@@ -140,6 +143,10 @@ internal static class AgentE2E
             agentTask = Task.Run(() => agent.RunAsync(agentCts.Token));
             bool listening = await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
             Check("host-listening", listening, $"policy={agent.Status.Policy} err={agent.Status.LastError}");
+            bool hostRegistered = await WaitForAsync(() => punch.GetDeviceEndpoint(hostId) is not null, TimeSpan.FromSeconds(4));
+            Check("host-punch-registered", hostRegistered, $"endpoint={punch.GetDeviceEndpoint(hostId)}");
+            IPEndPoint? hostEndpointBefore = punch.GetDeviceEndpoint(hostId);
+            int hostRegisterBase = punch.GetRegisterCount(hostId);
 
             // 1) 同账号免密（WAN 打洞/中继自动选路）+ 全功能探针
             GuestConnect c1 = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, cts.Token, log);
@@ -148,6 +155,18 @@ internal static class AgentE2E
                 Check("same-account-connected", c1.Path is "direct" or "relay" && c1.SameOwner == true, $"path={c1.Path} same_owner={c1.SameOwner} auth={c1.AuthMode}");
                 RemoteSessionProbeResult result = await RunProbeAsync(conn, sameGuestId, true, echo.Port, HostClipboardText, full: true, cts.Token);
                 Check("same-account-full-probe", result.Ok, result.Error ?? $"frames={result.FramesRendered} clipboard={result.ClipboardSent}/{result.ClipboardReceivedExpected} file={result.FileRoundTripOk} port={result.PortMappingOk} input={result.InputEventsSent} display={result.DisplayStateOk}");
+                Check("incoming-delivered-to-registered-endpoint",
+                    hostEndpointBefore is not null && hostEndpointBefore.Equals(punch.GetLastIncomingEndpoint(hostId)),
+                    $"registered={hostEndpointBefore} incoming={punch.GetLastIncomingEndpoint(hostId)}");
+                // 会话保持 >1 个心跳周期：验证会话期间持续心跳、不重新注册、端点不变（单 socket 常驻）。
+                int heartbeatsBefore = punch.GetHeartbeatCount(hostId);
+                await Task.Delay(6_200, cts.Token);
+                Check("heartbeat-during-session", punch.GetHeartbeatCount(hostId) > heartbeatsBefore,
+                    $"before={heartbeatsBefore} after={punch.GetHeartbeatCount(hostId)}");
+                Check("single-socket-endpoint-stable",
+                    punch.GetRegisterCount(hostId) == hostRegisterBase &&
+                    hostEndpointBefore is not null && hostEndpointBefore.Equals(punch.GetDeviceEndpoint(hostId)),
+                    $"registers={hostRegisterBase}->{punch.GetRegisterCount(hostId)} endpoint={hostEndpointBefore}->{punch.GetDeviceEndpoint(hostId)}");
                 await conn.DisposeAsync();
                 Check("host-session-completed", await WaitListeningAsync(agent, TimeSpan.FromSeconds(8)), $"sessions={agent.Status.SessionsServed}");
                 Check("host-input-received", injector.Count >= 6, $"injector={injector.Count}");
@@ -200,6 +219,57 @@ internal static class AgentE2E
                 await conn.DisposeAsync();
             }
             await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
+
+            // 3.5) 同进程常驻端点复用：同一 device_id 单 socket 注册，连接不触发额外注册；会话租约互斥；释放后仍常驻。
+            {
+                LocalDeviceEndpoint endpoint = LocalDeviceEndpointRegistry.Acquire(sameGuestId, sameGuestSecret, endpoints, null, log);
+                try
+                {
+                    bool endpointRegistered = await endpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), cts.Token);
+                    IPEndPoint? endpointBefore = punch.GetDeviceEndpoint(sameGuestId);
+                    int registerBase = punch.GetRegisterCount(sameGuestId);
+                    Check("endpoint-registered", endpointRegistered && endpointBefore is not null, $"ep={endpointBefore}");
+
+                    IDisposable lease = await endpoint.AcquireSessionAsync(TimeSpan.FromSeconds(1), cts.Token);
+                    bool busyRejected = false;
+                    try
+                    {
+                        using IDisposable second = await endpoint.AcquireSessionAsync(TimeSpan.FromMilliseconds(150), cts.Token);
+                    }
+                    catch (DeviceEndpointBusyException)
+                    {
+                        busyRejected = true;
+                    }
+                    Check("endpoint-session-exclusive", busyRejected, "第二会话租约应被拒绝");
+
+                    var endpointNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg));
+                    ArqConnection conn = await endpointNegotiator.ConnectOnEndpointAsync(
+                        endpoint, sameGuestId, sameGuestSecret, hostId, null, cts.Token);
+                    await using (conn)
+                    {
+                        RemoteSessionProbeResult probe = await RunProbeAsync(conn, sameGuestId, true, echo.Port, null, full: false, cts.Token);
+                        Check("endpoint-connect-probe", probe.Ok, probe.Error ?? $"frames={probe.FramesRendered}");
+                        Check("endpoint-connect-uses-same-socket",
+                            punch.GetRegisterCount(sameGuestId) == registerBase &&
+                            endpointBefore is not null && endpointBefore.Equals(punch.GetDeviceEndpoint(sameGuestId)),
+                            $"registers={registerBase}->{punch.GetRegisterCount(sameGuestId)} ep={endpointBefore}->{punch.GetDeviceEndpoint(sameGuestId)}");
+                    }
+                    lease.Dispose();
+                    Check("endpoint-stays-registered-after-session", endpoint.IsRegistered, $"registered={endpoint.IsRegistered}");
+                    Check("endpoint-registered-endpoint-unchanged",
+                        punch.GetRegisterCount(sameGuestId) == registerBase &&
+                        endpointBefore is not null && endpointBefore.Equals(punch.GetDeviceEndpoint(sameGuestId)),
+                        $"registers={registerBase}->{punch.GetRegisterCount(sameGuestId)}");
+                }
+                finally
+                {
+                    LocalDeviceEndpointRegistry.Release(endpoint, log);
+                }
+                await WaitForAsync(() => punch.GetUnregisterCount(sameGuestId) > 0, TimeSpan.FromSeconds(2));
+                Check("endpoint-unregister-on-release", punch.GetUnregisterCount(sameGuestId) > 0,
+                    $"unregisters={punch.GetUnregisterCount(sameGuestId)}");
+                await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
+            }
 
             // 4) Off 策略：停止监听
             HostConfig offConfig = agent.CurrentConfig;
@@ -288,6 +358,12 @@ internal static class AgentE2E
                 }
             }
             agentCts?.Dispose();
+            if (!string.IsNullOrEmpty(hostIdForUnregister))
+            {
+                await WaitForAsync(() => punch.GetUnregisterCount(hostIdForUnregister) > 0, TimeSpan.FromSeconds(2));
+                Check("host-unregister-on-dispose", punch.GetUnregisterCount(hostIdForUnregister) > 0,
+                    $"unregisters={punch.GetUnregisterCount(hostIdForUnregister)}");
+            }
             try
             {
                 Directory.Delete(tempDir, true);

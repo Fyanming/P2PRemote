@@ -44,7 +44,7 @@ public sealed class LanHostListener
     {
         try
         {
-            await foreach (var datagram in _transport.LanIncoming.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var datagram in _transport.LanHostIncoming.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 if (datagram.Source is not IPEndPoint source)
                 {
@@ -339,7 +339,7 @@ public sealed class LanDiscoveryClient
         Task senderTask = SendQueriesLoopAsync(payload, windowCts.Token);
         try
         {
-            await foreach (var datagram in _transport.LanIncoming.ReadAllAsync(windowCts.Token).ConfigureAwait(false))
+            await foreach (var datagram in _transport.LanClientIncoming.ReadAllAsync(windowCts.Token).ConfigureAwait(false))
             {
                 if (datagram.Source is not IPEndPoint source)
                 {
@@ -407,7 +407,8 @@ public sealed class LanDiscoveryClient
         LanPeerInfo peer,
         string? connectionPassword,
         TransportOptions transportOptions,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool takeTransportOwnership = true)
     {
         string authMode;
         string credential;
@@ -464,7 +465,7 @@ public sealed class LanDiscoveryClient
         Task senderTask = ResendConnectLoopAsync(payload, peer.EndPoint, waitCts.Token);
         try
         {
-            await foreach (var datagram in _transport.LanIncoming.ReadAllAsync(waitCts.Token).ConfigureAwait(false))
+            await foreach (var datagram in _transport.LanClientIncoming.ReadAllAsync(waitCts.Token).ConfigureAwait(false))
             {
                 if (datagram.Source is not IPEndPoint source)
                 {
@@ -511,7 +512,7 @@ public sealed class LanDiscoveryClient
                 }
                 waitCts.Cancel();
                 int remainingMs = (int)Math.Max(150, _options.EstablishTimeoutMs - sw.ElapsedMilliseconds);
-                return await ConnectArqAsync(peer, transportOptions, remainingMs, ct).ConfigureAwait(false);
+                return await ConnectArqAsync(peer, transportOptions, remainingMs, ct, takeTransportOwnership).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -532,7 +533,7 @@ public sealed class LanDiscoveryClient
         return null;
     }
 
-    private async Task<ArqConnection?> ConnectArqAsync(LanPeerInfo peer, TransportOptions transportOptions, int timeoutMs, CancellationToken ct)
+    private async Task<ArqConnection?> ConnectArqAsync(LanPeerInfo peer, TransportOptions transportOptions, int timeoutMs, CancellationToken ct, bool takeTransportOwnership)
     {
         var link = _transport.CreateDirectLink(peer.EndPoint);
         link.RemoteEndPoint = peer.EndPoint;
@@ -540,7 +541,10 @@ public sealed class LanDiscoveryClient
         try
         {
             ArqConnection conn = await ArqConnection.ConnectAsync(link, options, ct).ConfigureAwait(false);
-            link.TakeTransportOwnership();
+            if (takeTransportOwnership)
+            {
+                link.TakeTransportOwnership();
+            }
             _log?.Invoke($"[negotiate] LAN 直连成功 {peer.DeviceId} @ {peer.EndPoint}");
             return conn;
         }

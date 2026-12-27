@@ -208,6 +208,13 @@ public partial class App : Application
         }
         try
         {
+            _mainViewModel?.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
             if (_host is not null)
             {
                 await _host.DisposeAsync().ConfigureAwait(true);

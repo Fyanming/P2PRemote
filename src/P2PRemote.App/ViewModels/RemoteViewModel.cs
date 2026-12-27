@@ -50,6 +50,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     private CancellationTokenSource? _cts;
     private ArqConnection? _connection;
+    private LocalDeviceEndpoint? _localEndpoint;
+    private IDisposable? _endpointSessionLease;
     private MftH264Decoder? _decoder;
     private RemoteVideoRenderer? _renderer;
     private RemoteSessionController? _controller;
@@ -1240,11 +1242,21 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             LanDirectOptions? lanOptions = BuildLanOptions(session);
             int capturedAttempt = attemptId;
+            // 复用进程内同一 device_id 的常驻设备端点（与被控端监听共用单 socket / 注册，避免临时 socket 覆盖常驻端点）。
+            LocalDeviceEndpoint endpoint = LocalDeviceEndpointRegistry.Acquire(
+                session.DeviceId,
+                session.DeviceSecret,
+                ServerEndpoints.Default,
+                lanOptions,
+                HandleLog);
+            _localEndpoint = endpoint;
+            _endpointSessionLease = await endpoint.AcquireSessionAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(true);
             var negotiator = new ConnectionNegotiator(
                 log: HandleLog,
                 lan: lanOptions,
                 onProgress: progress => OnUi(() => ApplyConnectionProgress(capturedAttempt, progress)));
-            var conn = await negotiator.ConnectAsync(
+            var conn = await negotiator.ConnectOnEndpointAsync(
+                endpoint,
                 session.DeviceId,
                 session.DeviceSecret,
                 _request.Device.DeviceId,
@@ -1262,7 +1274,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             ConnectionPath path = negotiator.LastPathKind != ConnectionPath.Unknown
                 ? negotiator.LastPathKind
                 : ConnectionPathExtensions.FromLastPath(negotiator.LastPath);
-            _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, true);
+            _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, DevicePresence.Online);
             ConnectionTypeText = path.ToConnectionTypeText();
             AdvanceWaitState(capturedAttempt, machine =>
                 machine.TransportConnected(path, _sameAccount, negotiator.LastAuthMode, Now()));
@@ -1677,29 +1689,35 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 message = lanEx.Message;
                 hint = "请检查局域网发现端口 UDP 47820 与防火墙（仅专用网络放行）。";
                 break;
+            case DeviceEndpointBusyException busyEx:
+                title = "本机占用中";
+                message = busyEx.Message;
+                hint = "本机正在被远程控制或已有远程会话，请关闭当前会话后重试。";
+                break;
             case PunchException punchEx:
                 title = "无法建立连接";
                 message = punchEx.Message;
                 hint = "请确认对方设备在线并运行 P2PRemote；同账号免密或跨账号设备码+密码授权后均可发起。";
-                _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, false);
+                // 仅当服务端明确判定目标设备不在线时才标记离线；本机未注册、限速、服务端异常等不代表目标离线。
+                if (punchEx.ServerError.Contains("目标设备不在线", StringComparison.Ordinal))
+                {
+                    _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, DevicePresence.Offline);
+                }
                 break;
             case TimeoutException:
                 title = "连接超时";
                 message = ex.Message;
                 hint = "被控端可能未上线或网络不可达；将自动尝试打洞并回退中继，请稍后重试。";
-                _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, false);
                 break;
             case HttpRequestException or SocketException:
                 title = "网络不可达";
                 message = ex.Message;
                 hint = "无法访问 P2PRemote 服务端，请检查本机网络与防火墙。";
-                _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, false);
                 break;
             default:
                 title = "连接失败";
                 message = ex.Message;
                 hint = "请确认被控端在线，并检查网络与打洞/中继服务状态。";
-                _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, false);
                 break;
         }
 
@@ -2385,6 +2403,21 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         _connection = null;
         _controller = null;
+        IDisposable? sessionLease = _endpointSessionLease;
+        _endpointSessionLease = null;
+        try
+        {
+            sessionLease?.Dispose();
+        }
+        catch
+        {
+        }
+        LocalDeviceEndpoint? endpoint = _localEndpoint;
+        _localEndpoint = null;
+        if (endpoint is not null)
+        {
+            LocalDeviceEndpointRegistry.Release(endpoint, HandleLog);
+        }
         cts?.Dispose();
     }
 
