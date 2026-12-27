@@ -28,10 +28,11 @@
             <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
         </Style>
         <Style x:Key="MetaValue" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontSize" Value="11.5"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Foreground" Value="{StaticResource Brush.Ink900}"/>
             <Setter Property="HorizontalAlignment" Value="Right"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
         </Style>
         <Style x:Key="SectionLabel" TargetType="TextBlock">
             <Setter Property="FontSize" Value="12.5"/>
@@ -86,13 +87,13 @@
     </UserControl.Resources>
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <Grid Margin="28,20,28,28" MaxWidth="1220" HorizontalAlignment="Stretch">
+        <Grid Margin="18,14,18,18" MaxWidth="1220" HorizontalAlignment="Stretch">
             <StackPanel>
 
                 <!-- 标题行 -->
                 <Grid>
                     <StackPanel>
-                        <TextBlock Text="设置" FontSize="24" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                        <TextBlock Text="设置" FontSize="22" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
                         <TextBlock Text="偏好会自动保存并同步到当前账号，下次远控自动生效。" FontSize="12.5" Foreground="{StaticResource Brush.Text3}" Margin="0,5,0,0"/>
                     </StackPanel>
                     <Button Style="{StaticResource LinkButton}" HorizontalAlignment="Right" VerticalAlignment="Center" Command="{Binding HelpCommand}" Foreground="{StaticResource Brush.Text2}" FontWeight="Normal">
@@ -103,20 +104,20 @@
                     </Button>
                 </Grid>
 
-                <TabControl Style="{StaticResource DesignTabControl}" Margin="0,14,0,0" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+                <TabControl Style="{StaticResource DesignTabControl}" Margin="0,10,0,0" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
                     <!-- ================= Tab 1：显示与画质 ================= -->
                     <TabItem Style="{StaticResource DesignTabItem}" Header="显示与画质">
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="1.56*"/>
-                                <ColumnDefinition Width="16"/>
-                                <ColumnDefinition Width="0.94*" MinWidth="300"/>
+                                <ColumnDefinition Width="1.7*"/>
+                                <ColumnDefinition Width="14"/>
+                                <ColumnDefinition Width="0.8*" MinWidth="230"/>
                             </Grid.ColumnDefinitions>
 
                             <!-- 左列 -->
                             <StackPanel Grid.Column="0">
                                 <!-- 显示 -->
-                                <Border Style="{StaticResource Card}" Padding="16,14">
+                                <Border Style="{StaticResource Card}" Padding="14,12">
                                     <StackPanel>
                                         <Grid>
                                             <StackPanel Orientation="Horizontal">
@@ -149,8 +150,8 @@
                                                         <Ellipse Style="{StaticResource RatioIndicator}"/>
                                                     </Grid>
                                                     <StackPanel Grid.Row="1" VerticalAlignment="Bottom">
-                                                        <TextBlock Text="自适应" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                                        <TextBlock Text="跟随被控端 · 16:10" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                                                        <TextBlock Text="自适应" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="跟随被控端" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </RadioButton>
@@ -161,8 +162,8 @@
                                                     <Border Grid.Row="0" Width="20" Height="12" CornerRadius="2" BorderBrush="{StaticResource Brush.Line3}" BorderThickness="1.5" HorizontalAlignment="Left" VerticalAlignment="Center"/>
                                                         <Ellipse Style="{StaticResource RatioIndicator}"/>
                                                     <StackPanel Grid.Row="1" VerticalAlignment="Bottom">
-                                                        <TextBlock Text="1920 × 1080" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                                        <TextBlock Text="全高清 · 16:9" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                                                        <TextBlock Text="1920 × 1080" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="16:9 全高清" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </RadioButton>
@@ -173,8 +174,8 @@
                                                     <Border Grid.Row="0" Width="20" Height="13" CornerRadius="2" BorderBrush="{StaticResource Brush.Line3}" BorderThickness="1.5" HorizontalAlignment="Left" VerticalAlignment="Center"/>
                                                         <Ellipse Style="{StaticResource RatioIndicator}"/>
                                                     <StackPanel Grid.Row="1" VerticalAlignment="Bottom">
-                                                        <TextBlock Text="2560 × 1600" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                                        <TextBlock Text="2K+ · 16:10" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                                                        <TextBlock Text="2560 × 1600" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="16:10 2K+" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </RadioButton>
@@ -185,8 +186,8 @@
                                                     <Border Grid.Row="0" Width="20" Height="12" CornerRadius="2" BorderBrush="{StaticResource Brush.Line3}" BorderThickness="1.5" HorizontalAlignment="Left" VerticalAlignment="Center"/>
                                                         <Ellipse Style="{StaticResource RatioIndicator}"/>
                                                     <StackPanel Grid.Row="1" VerticalAlignment="Bottom">
-                                                        <TextBlock Text="3840 × 2160" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                                        <TextBlock Text="4K UHD · 16:9" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                                                        <TextBlock Text="3840 × 2160" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="16:9 4K UHD" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </RadioButton>
@@ -221,7 +222,7 @@
                                 </Border>
 
                                 <!-- 画质与性能 -->
-                                <Border Style="{StaticResource Card}" Padding="16,14" Margin="0,14,0,0">
+                                <Border Style="{StaticResource Card}" Padding="14,12" Margin="0,10,0,0">
                                     <StackPanel>
                                         <Grid>
                                             <StackPanel Orientation="Horizontal">
@@ -231,8 +232,8 @@
                                             <TextBlock Text="4K 60fps · 硬件加速优先" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                         </Grid>
 
-                                        <Grid Margin="0,14,0,0">
-                                            <StackPanel Margin="0,0,200,0">
+                                        <Grid Margin="0,10,0,0">
+                                            <StackPanel Margin="0,0,208,0">
                                                 <TextBlock Text="帧率上限" Style="{StaticResource RowTitle}"/>
                                                 <TextBlock Text="4K 下最高 60 fps；120 fps 需被控端与网络同时支持" Style="{StaticResource RowDesc}"/>
                                             </StackPanel>
@@ -262,7 +263,7 @@
                                         <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
 
                                         <Grid Margin="0,12,0,0">
-                                            <StackPanel Margin="0,0,230,0">
+                                            <StackPanel Margin="0,0,252,0">
                                                 <TextBlock Text="画质模式" Style="{StaticResource RowTitle}"/>
                                                 <TextBlock Text="自动按带宽调节；真彩为 4:4:4 采样，文字更锐利，适合设计审稿" Style="{StaticResource RowDesc}"/>
                                             </StackPanel>
@@ -300,7 +301,7 @@
                             </StackPanel>
 
                             <!-- 右列：实时预览 -->
-                            <Border Grid.Column="2" Style="{StaticResource Card}" Padding="16,14" VerticalAlignment="Top">
+                            <Border Grid.Column="2" Style="{StaticResource Card}" Padding="14,12" VerticalAlignment="Top">
                                 <StackPanel>
                                     <Grid>
                                         <StackPanel Orientation="Horizontal">
@@ -314,7 +315,7 @@
                                     </Grid>
 
                                     <!-- 预览舞台 -->
-                                    <Border Height="188" CornerRadius="12" Margin="0,12,0,0" Background="#0F1B2C" ClipToBounds="True">
+                                    <Border Height="156" CornerRadius="12" Margin="0,10,0,0" Background="#0F1B2C" ClipToBounds="True">
                                         <Grid>
                                             <Border Background="{StaticResource Brush.BrandGradient}" Opacity="0.25"/>
                                             <Border Width="{Binding PreviewImageWidth}" Height="{Binding PreviewImageHeight}" CornerRadius="9" ClipToBounds="True"
@@ -340,8 +341,8 @@
                                     <Grid Margin="0,12,0,0">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                                         <Grid.RowDefinitions>
-                                            <RowDefinition Height="26"/><RowDefinition Height="26"/><RowDefinition Height="26"/>
-                                            <RowDefinition Height="26"/><RowDefinition Height="26"/><RowDefinition Height="26"/>
+                                            <RowDefinition Height="22"/><RowDefinition Height="22"/><RowDefinition Height="22"/>
+                                            <RowDefinition Height="22"/><RowDefinition Height="22"/><RowDefinition Height="22"/>
                                         </Grid.RowDefinitions>
                                         <TextBlock Grid.Row="0" Grid.Column="0" Text="分辨率" Style="{StaticResource MetaLabel}"/>
                                         <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding PreviewResolutionText}" Style="{StaticResource MetaValue}"/>
@@ -358,10 +359,14 @@
                                     </Grid>
 
                                     <Border Background="{StaticResource Brush.Brand50}" BorderBrush="#263A7BFC" BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,8,0,0">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Path Data="{StaticResource Icon.Shield}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Brand500}" VerticalAlignment="Top" Margin="0,1,0,0"/>
-                                            <TextBlock Text="4K 60fps 需要被控端 GPU 支持 HEVC / H.264 硬编；不支持时自动回退至 60fps 软编或较低分辨率。" Foreground="{StaticResource Brush.Text2}" FontSize="11.5" Margin="6,0,0,0" TextWrapping="Wrap"/>
-                                        </StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Path Grid.Column="0" Data="{StaticResource Icon.Shield}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Brand500}" VerticalAlignment="Top" Margin="0,1,0,0"/>
+                                            <TextBlock Grid.Column="1" Text="4K 60fps 需要被控端 GPU 支持 HEVC / H.264 硬编；不支持时自动回退至 60fps 软编或较低分辨率。" Foreground="{StaticResource Brush.Text2}" FontSize="11" Margin="6,0,0,0" TextWrapping="Wrap"/>
+                                        </Grid>
                                     </Border>
 
                                     <Grid Margin="0,12,0,0">
@@ -382,7 +387,7 @@
                     <!-- ================= Tab 2：远控与安全 ================= -->
                     <TabItem Style="{StaticResource DesignTabItem}" Header="远控与安全">
                         <StackPanel MaxWidth="900" HorizontalAlignment="Left">
-                            <Border Style="{StaticResource Card}" Padding="16,14">
+                            <Border Style="{StaticResource Card}" Padding="14,12">
                                 <StackPanel>
                                     <Grid>
                                         <StackPanel Orientation="Horizontal">
@@ -425,7 +430,7 @@
                                 </StackPanel>
                             </Border>
 
-                            <Border Style="{StaticResource Card}" Padding="16,14" Margin="0,14,0,0">
+                            <Border Style="{StaticResource Card}" Padding="14,12" Margin="0,10,0,0">
                                 <StackPanel>
                                     <StackPanel Orientation="Horizontal">
                                         <Path Data="{StaticResource Icon.Shield}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
@@ -528,7 +533,7 @@
                             </Border>
 
                             <!-- 局域网直连 -->
-                            <Border Style="{StaticResource Card}" Padding="16,14" Margin="0,14,0,0">
+                            <Border Style="{StaticResource Card}" Padding="14,12" Margin="0,10,0,0">
                                 <StackPanel>
                                     <Grid>
                                         <StackPanel Orientation="Horizontal">
@@ -538,7 +543,7 @@
                                         <TextBlock Text="{Binding LanProfileText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                     </Grid>
                                     <Grid Margin="0,14,0,0">
-                                        <StackPanel Margin="0,0,250,0">
+                                        <StackPanel Margin="0,0,214,0">
                                             <TextBlock Text="LAN 直连开关" Style="{StaticResource RowTitle}"/>
                                             <TextBlock Text="自动：专用网络默认开启、公用网络默认关闭；也可显式开启/关闭。选路 LAN Direct &gt; WAN Direct &gt; Relay。" Style="{StaticResource RowDesc}"/>
                                         </StackPanel>
@@ -555,7 +560,7 @@
                                     </Grid>
                                     <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
                                     <Grid Margin="0,12,0,0">
-                                        <StackPanel Margin="0,0,330,0">
+                                        <StackPanel Margin="0,0,284,0">
                                             <TextBlock Text="LAN 准入策略" Style="{StaticResource RowTitle}"/>
                                             <TextBlock Text="控制端先校验被控端 Ed25519 公钥（服务端注册值或 TOFU），再发送 token/密码；被拒/忙/公钥不一致不回退 WAN/中继。" Style="{StaticResource RowDesc}"/>
                                         </StackPanel>
@@ -575,7 +580,7 @@
                             </Border>
 
                             <!-- 网络 -->
-                            <Border Style="{StaticResource Card}" Padding="16,14" Margin="0,14,0,0">
+                            <Border Style="{StaticResource Card}" Padding="14,12" Margin="0,10,0,0">
                                 <StackPanel>
                                     <Grid>
                                         <StackPanel Orientation="Horizontal">
@@ -603,7 +608,7 @@
 
                     <!-- ================= Tab 3：快捷键 ================= -->
                     <TabItem Style="{StaticResource DesignTabItem}" Header="快捷键">
-                        <Border Style="{StaticResource Card}" Padding="16,14" MaxWidth="900" HorizontalAlignment="Left">
+                        <Border Style="{StaticResource Card}" Padding="14,12" MaxWidth="900" HorizontalAlignment="Left">
                             <StackPanel>
                                 <Grid>
                                     <StackPanel Orientation="Horizontal">
@@ -648,7 +653,7 @@
 
                     <!-- ================= Tab 4：关于 ================= -->
                     <TabItem Style="{StaticResource DesignTabItem}" Header="关于">
-                        <Border Style="{StaticResource Card}" Padding="24,22" MaxWidth="720" HorizontalAlignment="Left">
+                        <Border Style="{StaticResource Card}" Padding="20,18" MaxWidth="720" HorizontalAlignment="Left">
                             <StackPanel>
                                 <StackPanel Orientation="Horizontal">
                                     <Border Width="58" Height="58" CornerRadius="17" Background="{StaticResource Brush.LogoGradient}">
@@ -659,7 +664,7 @@
                                         <TextBlock Text="基于 RustDesk 内核改造 · .NET 10 自包含部署" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,4,0,0"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                                             <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.Brand50}">
-                                                <TextBlock Text="v0.2.2" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
+                                                <TextBlock Text="{Binding VersionText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
                                             </Border>
                                             <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.OnlineSoft}" Margin="6,0,0,0">
                                                 <TextBlock Text="M2c 联调" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>

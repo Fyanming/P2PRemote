@@ -33,5 +33,8 @@ public sealed class AppSettings
     // LAN 准入策略：off / same_account_only / same_account_and_device_code
     public string LanAdmissionPolicy { get; set; } = "same_account_and_device_code";
 
+    // 主窗口尺寸/位置记忆（缺失时使用紧凑默认尺寸并居中）
+    public WindowPlacement Window { get; set; } = new();
+
     public AppSettings Clone() => (AppSettings)MemberwiseClone();
 }

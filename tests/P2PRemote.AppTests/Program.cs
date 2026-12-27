@@ -17,6 +17,7 @@ using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
 using P2PRemote.App.Views;
 using P2PRemote.Session;
+using P2PRemote.Session.Auth;
 
 namespace P2PRemote.AppTests;
 
@@ -52,6 +53,8 @@ internal static class Program
         Run("登录/注册密码框双向绑定、占位、显隐与一致性校验", TestLoginPasswordBoxes);
         Run("设备页本机密码与跨账号临时密码框绑定、占位、显隐", TestDevicePasswordBoxes);
         Run("输入框模板单次 Padding 与设备码连接按钮布局", TestInputPaddingAndAssistButtonLayout);
+        Run("主窗口紧凑尺寸/DPI 位置记忆换算与持久化", TestMainWindowPlacement);
+        Run("主窗口紧凑尺寸下登录/设备/设置/被控页布局", TestCompactWindowLayouts);
 
         Console.WriteLine();
         if (_failed == 0)
@@ -934,8 +937,8 @@ internal static class Program
         var window = new Window
         {
             Content = view,
-            Width = 1240,
-            Height = 790,
+            Width = 1024,
+            Height = 700,
             Left = -4000,
             Top = -4000,
             WindowStyle = WindowStyle.None,
@@ -946,7 +949,7 @@ internal static class Program
         {
             window.Show();
             Pump();
-            Measure(window, 1240, 790);
+            Measure(window, 1024, 700);
 
             PasswordBox passwordBox = FindBoundPassword(view, "Password");
             PasswordBox confirmBox = FindBoundPassword(view, "ConfirmPassword");
@@ -998,7 +1001,7 @@ internal static class Program
             // 注册模式：确认密码框占位与实时写回
             vm.ToggleModeCommand.Execute(null);
             Pump();
-            Measure(window, 1240, 790);
+            Measure(window, 1024, 700);
             Check(confirmBox.Padding == new Thickness(40, 0, 14, 0), $"确认密码框 Padding 应为 40,0,14,0，实际 {confirmBox.Padding}");
             Check(confirmPlaceholder.Margin == new Thickness(40, 0, 14, 0), $"确认密码占位 Margin 应对齐，实际 {confirmPlaceholder.Margin}");
             Check(confirmPlaceholder.Visibility == Visibility.Visible, "确认密码为空时占位应可见");
@@ -1054,8 +1057,8 @@ internal static class Program
         var window = new Window
         {
             Content = view,
-            Width = 1280,
-            Height = 860,
+            Width = 1024,
+            Height = 700,
             Left = -4000,
             Top = -4000,
             WindowStyle = WindowStyle.None,
@@ -1066,7 +1069,7 @@ internal static class Program
         {
             window.Show();
             Pump();
-            Measure(window, 1280, 860);
+            Measure(window, 1024, 700);
 
             PasswordBox localBox = FindBoundPassword(view, "LocalPasswordInput");
             PasswordBox connectBox = FindBoundPassword(view, "ConnectPassword");
@@ -1074,8 +1077,8 @@ internal static class Program
             TextBlock localPlaceholder = FindOverlayText(view, "设置连接密码（6-128 位）");
             TextBlock connectPlaceholder = FindOverlayText(view, "请输入对方提供的临时密码");
 
-            Check(localBox.Padding == new Thickness(12, 0, 12, 0), $"本机密码框 Padding 应为 12,0,12,0，实际 {localBox.Padding}");
-            Check(localPlaceholder.Margin == new Thickness(12, 0, 12, 0), $"本机密码占位 Margin 应与 Padding 对齐，实际 {localPlaceholder.Margin}");
+            Check(localBox.Padding == new Thickness(10, 0, 10, 0), $"本机密码框 Padding 应为 10,0,10,0，实际 {localBox.Padding}");
+            Check(localPlaceholder.Margin == new Thickness(10, 0, 10, 0), $"本机密码占位 Margin 应与 Padding 对齐，实际 {localPlaceholder.Margin}");
             Check(localPlaceholder.Visibility == Visibility.Visible, "本机密码为空时占位应可见");
             localBox.Password = "local-pw";
             Pump();
@@ -1133,8 +1136,8 @@ internal static class Program
         var window = new Window
         {
             Content = view,
-            Width = 1240,
-            Height = 790,
+            Width = 1024,
+            Height = 700,
             Left = -4000,
             Top = -4000,
             WindowStyle = WindowStyle.None,
@@ -1145,7 +1148,7 @@ internal static class Program
         {
             window.Show();
             Pump();
-            Measure(window, 1240, 790);
+            Measure(window, 1024, 700);
 
             // 模板不得把 Padding 再叠到 PART_ContentHost.Margin 上（否则文字/占位双倍偏移）
             PasswordBox passwordBox = FindBoundPassword(view, "Password");
@@ -1186,6 +1189,267 @@ internal static class Program
             Pump();
             try { auth.DisposeAsync().AsTask().Wait(2000); } catch { }
         }
+    }
+
+    private static void TestMainWindowPlacement()
+    {
+        var monitor100 = new MonitorWorkArea(@"\\.\DISPLAY1", 0, 0, 2560, 1600, 96);
+        PixelBounds b = WindowPlacementMath.Resolve(
+            null, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, monitor100);
+        Check(b.Width == 1024 && b.Height == 700, $"100% 默认尺寸应为 1024×700，实际 {b.Width}×{b.Height}");
+        Check(b.Left == 768 && b.Top == 450, $"100% 应居中，实际 ({b.Left},{b.Top})");
+
+        // 系统缩放 150%：同一 DIP 逻辑尺寸等比放大为 1.5 倍物理像素，不裁切且居中
+        var monitor150 = new MonitorWorkArea(@"\\.\DISPLAY1", 0, 0, 2560, 1600, 144);
+        b = WindowPlacementMath.Resolve(
+            null, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, monitor150);
+        Check(b.Width == 1536 && b.Height == 1050, $"150% 默认尺寸应等比放大到 1536×1050，实际 {b.Width}×{b.Height}");
+        Check(b.Left == 512 && b.Top == 275, $"150% 应居中，实际 ({b.Left},{b.Top})");
+        Check(b.Left >= 0 && b.Top >= 0 && b.Left + b.Width <= 2560 && b.Top + b.Height <= 1600, "150% 窗口超出工作区");
+
+        // 200%：2560×1600 逻辑工作区 1280×800，1024×700 仍完整可见
+        var monitor200 = new MonitorWorkArea(@"\\.\DISPLAY1", 0, 0, 2560, 1600, 192);
+        b = WindowPlacementMath.Resolve(
+            null, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, monitor200);
+        Check(b.Width == 2048 && b.Height == 1400, $"200% 默认尺寸应为 2048×1400，实际 {b.Width}×{b.Height}");
+        Check(b.Left == 256 && b.Top == 100, $"200% 应居中，实际 ({b.Left},{b.Top})");
+
+        // 小屏 + 高缩放（1024×768@150%，逻辑工作区约 683×512）：夹紧到工作区，不超出屏幕
+        var small = new MonitorWorkArea(@"\\.\DISPLAY1", 0, 0, 1024, 768, 144);
+        b = WindowPlacementMath.Resolve(
+            null, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, small);
+        Check(b.Width <= 1024 && b.Height <= 768 && b.Left >= 0 && b.Top >= 0, $"小屏高缩放未夹紧: {b}");
+        Check(b.Width == 1024 && b.Height == 768, $"小屏高缩放应铺满可用工作区，实际 {b}");
+
+        // 已保存位置在 DPI 变化后保持相同 DIP 逻辑尺寸并等比缩放物理像素
+        var saved = new WindowPlacement
+        {
+            Saved = true, MonitorDevice = @"\\.\DISPLAY1", Left = 100, Top = 50, Width = 1000, Height = 680,
+        };
+        b = WindowPlacementMath.Resolve(saved, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, monitor150);
+        Check(b.Left == 150 && b.Top == 75 && b.Width == 1500 && b.Height == 1020,
+            $"150% 恢复已保存位置应等比缩放: {b}");
+        saved.Left = 5000;
+        saved.Top = -200;
+        b = WindowPlacementMath.Resolve(saved, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, monitor100);
+        Check(b.Left == 2560 - 1000 && b.Top == 0 && b.Width == 1000 && b.Height == 680,
+            $"离屏位置应夹回工作区: {b}");
+
+        // Capture → Resolve 往返
+        WindowPlacement captured = WindowPlacementMath.Capture(monitor150, new PixelBounds(150, 75, 1500, 1020), true);
+        Check(captured.Saved && captured.Maximized && Math.Abs(captured.Left - 100) < 0.01
+            && Math.Abs(captured.Top - 50) < 0.01 && Math.Abs(captured.Width - 1000) < 0.01
+            && Math.Abs(captured.Height - 680) < 0.01, $"Capture 换算错误: {captured.Left},{captured.Top},{captured.Width},{captured.Height}");
+        b = WindowPlacementMath.Resolve(captured, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight, monitor150);
+        Check(b.Left == 150 && b.Top == 75 && b.Width == 1500 && b.Height == 1020, $"Capture/Resolve 往返不一致: {b}");
+
+        // FitToWorkArea 缩放夹紧
+        var (fw, fh) = WindowPlacementMath.FitToWorkArea(1024, 700, 900, 600, 682.67, 512);
+        Check(Math.Abs(fw - 682.67) < 0.1 && fh == 512, $"FitToWorkArea 错误: {fw}×{fh}");
+
+        // 持久化：SettingsService 往返 + 旧配置缺少 Window 字段兼容
+        string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "p2p-placement-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settings = new SettingsService(new SessionStore(tempDir));
+            Check(settings.Current.Window is not null && !settings.Current.Window.Saved, "默认 Window 记忆应为空");
+            settings.Current.Window.Saved = true;
+            settings.Current.Window.Maximized = true;
+            settings.Current.Window.MonitorDevice = @"\\.\DISPLAY1";
+            settings.Current.Window.Left = 120.5;
+            settings.Current.Window.Top = 64;
+            settings.Current.Window.Width = 1000;
+            settings.Current.Window.Height = 680;
+            settings.Save();
+            var reloaded = new SettingsService(new SessionStore(tempDir));
+            Check(reloaded.Current.Window is { Saved: true, Maximized: true, Width: 1000, Height: 680 }
+                && Math.Abs(reloaded.Current.Window.Left - 120.5) < 0.01
+                && reloaded.Current.Window.MonitorDevice == @"\\.\DISPLAY1",
+                "窗口位置记忆持久化失败");
+
+            System.IO.File.WriteAllText(System.IO.Path.Combine(tempDir, "settings.json"), "{}");
+            var legacy = new SettingsService(new SessionStore(tempDir));
+            Check(legacy.Current.Window is not null && !legacy.Current.Window.Saved, "旧版 settings.json 缺少 Window 字段时应回退默认");
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    private static void TestCompactWindowLayouts()
+    {
+        var mw = new MainWindow();
+        Check(mw.Width == MainWindowMetrics.DefaultWidth && mw.Height == MainWindowMetrics.DefaultHeight,
+            $"MainWindow 默认尺寸应为 1024×700，实际 {mw.Width}×{mw.Height}");
+        Check(mw.MinWidth == MainWindowMetrics.MinWidth && mw.MinHeight == MainWindowMetrics.MinHeight,
+            $"MainWindow 最小尺寸应为 900×600，实际 {mw.MinWidth}×{mw.MinHeight}");
+        Check(WindowPlacementMath.Resolve(null, MainWindowMetrics.DefaultWidth, MainWindowMetrics.DefaultHeight,
+            MainWindowMetrics.MinWidth, MainWindowMetrics.MinHeight,
+            new MonitorWorkArea("m", 0, 0, 1024, 768, 96)).Width == 1024, "1024×768 屏幕应能完整容纳默认窗口");
+
+        var store = new SessionStore();
+        var settings = new SettingsService(store);
+        var auth = new AuthService(store);
+        var toast = new ToastService();
+        var session = new AccountSession
+        {
+            Token = "smoke-token",
+            Username = "smoke_user",
+            DeviceId = "123456789",
+            DeviceSecret = "smoke-secret",
+            Remember = false,
+        };
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var infos = new List<DeviceInfo>
+        {
+            new() { DeviceId = "123456789", Created = now - 86400000 },
+            new() { DeviceId = "987654321", Created = now - 3600000 },
+            new() { DeviceId = "111222333", Created = now - 1800000 },
+        };
+        try
+        {
+            // 登录页：1024×700 与 900×600 下左右栏、表单与设备码协助按钮不裁切
+            var loginVm = new LoginViewModel(auth, toast, _ => { }, () => { });
+            var loginView = new LoginView { DataContext = loginVm };
+            var loginWindow = CreateOffscreenWindow(loginView, 1024, 700);
+            try
+            {
+                loginWindow.Show();
+                Pump();
+                foreach ((double w, double h) in new[] { (1024.0, 700.0), (900.0, 600.0) })
+                {
+                    Measure(loginWindow, w, h);
+                    Check(loginView.ActualWidth >= w - 24, $"LoginView 宽度未随 {w} 布局: {loginView.ActualWidth}");
+                    Button? assist = Collect<Button>(loginView).FirstOrDefault(b =>
+                        b.Content is DependencyObject c && CollectLogical<TextBlock>(c).Any(t => t.Text == "使用设备码连接"));
+                    Check(assist is not null, "登录页缺少设备码协助按钮");
+                    Rect assistRect = BoundsIn(assist!, loginView);
+                    Check(assistRect.Left >= 0 && assistRect.Right <= loginView.ActualWidth + 0.5 && assist!.ActualWidth >= 300,
+                        $"登录页 {w}×{h} 协助按钮被裁切: {assistRect}, view={loginView.ActualWidth}");
+                    TextBlock? title = Collect<TextBlock>(loginView).FirstOrDefault(t => t.Text == "你的电脑，" || t.Text == "随时都在手边。");
+                    if (title is not null)
+                    {
+                        Rect titleRect = BoundsIn(title, loginView);
+                        Check(titleRect.Right <= loginView.ActualWidth / 2 + 1, $"登录页 {w}×{h} 左栏标题溢出: {titleRect}");
+                    }
+                }
+            }
+            finally
+            {
+                loginWindow.Close();
+                Pump();
+            }
+
+            // 外壳/设备页：1024×700 与 900×600 下功能条 6 项、本机密码区、跨账号提示、设置页分辨率卡不溢出
+            var shellVm = new ShellViewModel(auth, settings, toast, session, infos, () => { }, _ => { }, null);
+            var shellView = new ShellView { DataContext = shellVm };
+            var shellWindow = CreateOffscreenWindow(shellView, 1024, 700);
+            try
+            {
+                shellWindow.Show();
+                Pump();
+                foreach ((double w, double h) in new[] { (1024.0, 700.0), (900.0, 600.0) })
+                {
+                    shellVm.ShowDevices();
+                    Pump();
+                    Measure(shellWindow, w, h);
+                    double viewWidth = shellView.ActualWidth;
+                    Check(viewWidth >= w - 24, $"ShellView 宽度未随 {w} 布局: {viewWidth}");
+
+                    // 功能条 6 项内容不超出按钮
+                    string[] stripLabels = { "远程控制", "远程观看", "远程命令行", "文件传输", "虚拟屏", "关闭被控显示器" };
+                    foreach (string label in stripLabels)
+                    {
+                        Button? strip = Collect<Button>(shellView).FirstOrDefault(b =>
+                            b.Content is DependencyObject c && CollectLogical<TextBlock>(c).Any(t => t.Text == label));
+                        Check(strip is not null, $"未找到功能条按钮 {label}");
+                        FrameworkElement content = (FrameworkElement)strip!.Content;
+                        Check(content.ActualWidth <= strip.ActualWidth + 0.5,
+                            $"{w}×{h} 功能条「{label}」内容溢出: content={content.ActualWidth:F1}, button={strip.ActualWidth:F1}");
+                        Rect r = BoundsIn(strip, shellView);
+                        Check(r.Left >= 0 && r.Right <= viewWidth + 0.5, $"{w}×{h} 功能条「{label}」超出页面: {r}");
+                    }
+
+                    // 设备码连接按钮不与标题区域重叠/不出界
+                    Button? connectBtn = Collect<Button>(shellView).FirstOrDefault(b =>
+                        b.Content is DependencyObject c && CollectLogical<TextBlock>(c).Any(t => t.Text == "设备码连接"));
+                    Check(connectBtn is not null, "未找到设备码连接按钮");
+                    Rect connectRect = BoundsIn(connectBtn!, shellView);
+                    Check(connectRect.Left >= 0 && connectRect.Right <= viewWidth + 0.5, $"{w}×{h} 设备码连接按钮越界: {connectRect}");
+
+                    // 本机密码输入 + 设置密码按钮在卡片内
+                    PasswordBox localBox = Collect<PasswordBox>(shellView).FirstOrDefault(b =>
+                        GetBindingPath(b, PasswordBoxHelper.BoundPasswordProperty) == "LocalPasswordInput")
+                        ?? throw new Exception("未找到本机密码框 LocalPasswordInput");
+                    Rect boxRect = BoundsIn(localBox, shellView);
+                    Check(boxRect.Right <= viewWidth + 0.5 && localBox.ActualWidth >= 140,
+                        $"{w}×{h} 本机密码框被裁切: {boxRect}, width={localBox.ActualWidth}");
+
+                    // 设置页 4 张分辨率卡完整显示
+                    shellVm.ShowSettings(0);
+                    Pump();
+                    Measure(shellWindow, w, h);
+                    var resTitles = new[] { "自适应", "1920 × 1080", "2560 × 1600", "3840 × 2160" };
+                    foreach (string res in resTitles)
+                    {
+                        TextBlock? t = Collect<TextBlock>(shellView).FirstOrDefault(x => x.Text == res && IsEffectivelyVisible(x));
+                        Check(t is not null, $"{w}×{h} 设置页缺少分辨率选项 {res}");
+                        Rect tr = BoundsIn(t!, shellView);
+                        Check(tr.Left >= 0 && tr.Right <= viewWidth + 0.5, $"{w}×{h} 分辨率卡「{res}」越界: {tr}");
+                        FrameworkElement card = FindAncestorRadio(t!);
+                        Check(t.ActualWidth <= card.ActualWidth + 0.5, $"{w}×{h} 分辨率卡「{res}」文本溢出: text={t.ActualWidth:F1}, card={card.ActualWidth:F1}");
+                    }
+                }
+                shellVm.ShowDevices();
+                Pump();
+            }
+            finally
+            {
+                shellWindow.Close();
+                Pump();
+            }
+        }
+        finally
+        {
+            try { auth.DisposeAsync().AsTask().Wait(2000); } catch { }
+        }
+    }
+
+    private static Window CreateOffscreenWindow(object content, double width, double height) => new()
+    {
+        Content = content,
+        Width = width,
+        Height = height,
+        Left = -4000,
+        Top = -4000,
+        WindowStyle = WindowStyle.None,
+        ShowInTaskbar = false,
+        ShowActivated = false,
+    };
+
+    private static Rect BoundsIn(FrameworkElement element, Visual ancestor)
+    {
+        Point topLeft = element.TransformToAncestor(ancestor).Transform(new Point(0, 0));
+        return new Rect(topLeft.X, topLeft.Y, element.ActualWidth, element.ActualHeight);
+    }
+
+    private static FrameworkElement FindAncestorRadio(DependencyObject element)
+    {
+        DependencyObject? current = element;
+        while (current is not null && current is not RadioButton)
+        {
+            current = LogicalTreeHelper.GetParent(current) ?? (current is Visual ? VisualTreeHelper.GetParent(current) : null);
+        }
+        return current as FrameworkElement ?? throw new Exception("分辨率卡文本未位于 RadioButton 内");
     }
 
     private static string? GetBindingPath(DependencyObject obj, DependencyProperty dp)

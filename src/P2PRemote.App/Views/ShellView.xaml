@@ -21,7 +21,7 @@
 
         <Style x:Key="SidebarDeviceButton" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Height" Value="40"/>
+            <Setter Property="Height" Value="36"/>
             <Setter Property="Margin" Value="0,0,0,2"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -52,7 +52,7 @@
 
         <Style x:Key="NavRowButton" TargetType="{x:Type Button}">
             <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="Height" Value="36"/>
+            <Setter Property="Height" Value="34"/>
             <Setter Property="Margin" Value="0,0,0,2"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -79,7 +79,7 @@
         </Style>
 
         <Style x:Key="SettingsNavButton" TargetType="{x:Type Button}" BasedOn="{StaticResource NavRowButton}">
-            <Setter Property="Height" Value="38"/>
+            <Setter Property="Height" Value="36"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Template">
                         <Setter.Value>
@@ -101,7 +101,7 @@
         </Style>
 
         <Style x:Key="HostNavButton" TargetType="{x:Type Button}" BasedOn="{StaticResource NavRowButton}">
-            <Setter Property="Height" Value="38"/>
+            <Setter Property="Height" Value="36"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -123,7 +123,7 @@
         </Style>
 
         <Style x:Key="PopoverItemButton" TargetType="{x:Type Button}">
-            <Setter Property="Height" Value="36"/>
+            <Setter Property="Height" Value="34"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Foreground" Value="{StaticResource Brush.Ink800}"/>
@@ -163,36 +163,36 @@
 
     <Grid>
         <Grid.RowDefinitions>
-            <RowDefinition Height="56"/>
+            <RowDefinition Height="54"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="232"/>
+            <ColumnDefinition Width="204"/>
             <ColumnDefinition Width="*"/>
         </Grid.ColumnDefinitions>
 
         <!-- ================= 侧栏 ================= -->
         <Grid Grid.RowSpan="2" Grid.Column="0" Background="{StaticResource Brush.BgWindow}">
             <Grid.RowDefinitions>
-                <RowDefinition Height="56"/>
+                <RowDefinition Height="54"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="22,0,0,0">
-                <Border Width="28" Height="28" CornerRadius="8" Background="{StaticResource Brush.LogoGradient}">
-                    <Path Data="{StaticResource Icon.Logo}" Fill="White" Width="15" Height="15" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="15,0,0,0">
+                <Border Width="26" Height="26" CornerRadius="8" Background="{StaticResource Brush.LogoGradient}">
+                    <Path Data="{StaticResource Icon.Logo}" Fill="White" Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
-                <TextBlock Text="P2PRemote" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="8,0,0,0" VerticalAlignment="Center"/>
-                <Border Background="{StaticResource Brush.Brand50}" CornerRadius="6" Padding="5,2" Margin="7,0,0,0" VerticalAlignment="Center">
+                <TextBlock Text="P2PRemote" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                <Border Background="{StaticResource Brush.Brand50}" CornerRadius="6" Padding="5,2" Margin="6,0,0,0" VerticalAlignment="Center">
                     <TextBlock Text="远程" Foreground="{StaticResource Brush.Brand600}" FontSize="10" FontWeight="SemiBold"/>
                 </Border>
             </StackPanel>
 
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="12,2,12,8">
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="10,2,10,6">
                 <StackPanel>
                     <!-- 我的设备 -->
-                    <Button Style="{StaticResource NavRowButton}" Height="36" Command="{Binding ToggleDeviceGroupCommand}" Foreground="{StaticResource Brush.Ink900}" FontWeight="SemiBold" FontSize="14">
+                    <Button Style="{StaticResource NavRowButton}" Height="34" Command="{Binding ToggleDeviceGroupCommand}" Foreground="{StaticResource Brush.Ink900}" FontWeight="SemiBold" FontSize="14">
                         <Grid>
                             <StackPanel Orientation="Horizontal">
                                 <Path Data="{StaticResource Icon.Monitor}" Width="18" Height="18" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center"/>
@@ -304,8 +304,8 @@
                     </Button>
 
                     <!-- 远程协助 -->
-                    <StackPanel Margin="0,14,0,0">
-                        <Grid Height="36" Margin="10,0">
+                    <StackPanel Margin="0,12,0,0">
+                        <Grid Height="32" Margin="10,0">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="{StaticResource Icon.Link}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                 <TextBlock Text="远程协助" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" Margin="9,0,0,0" VerticalAlignment="Center"/>
@@ -334,9 +334,9 @@
             </ScrollViewer>
 
             <!-- 底部：同步状态 + 设置 -->
-            <StackPanel Grid.Row="2" Margin="12,0,12,12">
-                <Border Height="1" Background="{StaticResource Brush.Line}" Margin="6,0,6,10"/>
-                <StackPanel Orientation="Horizontal" Margin="10,0,0,8">
+            <StackPanel Grid.Row="2" Margin="10,0,10,10">
+                <Border Height="1" Background="{StaticResource Brush.Line}" Margin="6,0,6,8"/>
+                <StackPanel Orientation="Horizontal" Margin="10,0,0,6">
                     <Ellipse Width="6" Height="6" Fill="{StaticResource Brush.Online}" VerticalAlignment="Center"/>
                     <TextBlock Text="{Binding SyncText}" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
@@ -351,7 +351,7 @@
 
         <!-- ================= 标题栏 ================= -->
         <Grid Grid.Row="0" Grid.Column="1" Background="{StaticResource Brush.BgWindow}" MouseLeftButtonDown="TitleBar_MouseDown">
-            <Grid Margin="28,0,12,0">
+            <Grid Margin="18,0,10,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="{Binding BreadcrumbRoot}" FontSize="12.5" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center"/>
                     <TextBlock Text=" / " FontSize="12.5" Foreground="{StaticResource Brush.Text4}" VerticalAlignment="Center"/>
@@ -399,7 +399,7 @@
                 <!-- 账号菜单 -->
                 <Border Background="Transparent" Visibility="{Binding IsAccountMenuOpen, Converter={StaticResource BoolToVis}}"
                         MouseLeftButtonDown="AccountBackdrop_MouseDown" Panel.ZIndex="70"/>
-                <Border x:Name="AccountMenu" Width="252" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,14,0"
+                <Border x:Name="AccountMenu" Width="240" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,8,14,0"
                         Background="#FAFFFFFF" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="14"
                         Effect="{StaticResource Shadow.Pop}" Padding="8" Panel.ZIndex="75"
                         Visibility="{Binding IsAccountMenuOpen, Converter={StaticResource BoolToVis}}">

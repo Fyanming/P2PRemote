@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using P2PRemote.App.Host;
+using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
@@ -90,7 +91,7 @@ public partial class App : Application
         _host.ConnectionPasswordChanged += (_, _) => _auth?.MarkLocalPasswordSet();
         var toast = new ToastService();
         _mainViewModel = new MainViewModel(_auth, settingsService, toast, _host, RequestExit);
-        _mainWindow = new MainWindow { DataContext = _mainViewModel };
+        _mainWindow = new MainWindow(settingsService) { DataContext = _mainViewModel };
         MainWindow = _mainWindow;
         _mainWindow.Closing += OnMainWindowClosing;
         _mainWindow.Closed += OnMainWindowClosed;
@@ -200,6 +201,13 @@ public partial class App : Application
         _allowClose = true;
         try
         {
+            _mainWindow?.SaveWindowPlacement();
+        }
+        catch
+        {
+        }
+        try
+        {
             if (_host is not null)
             {
                 await _host.DisposeAsync().ConfigureAwait(true);
@@ -245,6 +253,16 @@ public partial class App : Application
         try
         {
             Step("smoke start");
+            int sessionId = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            Step($"DPI awareness: {DpiAwareness.Describe()} session={sessionId}");
+            if (DpiAwareness.ThreadAwareness < 2)
+            {
+                throw new InvalidOperationException("进程未启用 Per-Monitor DPI 感知: " + DpiAwareness.Describe());
+            }
+            if (sessionId > 0 && !DpiAwareness.IsPerMonitorV2)
+            {
+                throw new InvalidOperationException("交互会话未处于 Per-Monitor V2 DPI 感知: " + DpiAwareness.Describe());
+            }
             Directory.CreateDirectory(tempDir);
             var store = new SessionStore(tempDir);
             var settings = new SettingsService(store);
@@ -280,7 +298,8 @@ public partial class App : Application
                 throw new InvalidOperationException("Host 配置与 App 共享设置未同步");
             }
             var hostView = new HostView { DataContext = hostVm };
-            Measure(hostView, 1280, 860);
+            Measure(hostView, 1024, 700);
+            Measure(hostView, 900, 600);
             Step("HostView OK");
             var approval = new ApprovalWindow("测试确认", "来自测试设备的远程连接请求", TimeSpan.FromSeconds(3), CancellationToken.None);
             Measure(approval.Content as FrameworkElement, 470, 260);
@@ -288,12 +307,14 @@ public partial class App : Application
 
             var loginVm = new LoginViewModel(auth, toast, _ => { }, () => { });
             var loginView = new LoginView { DataContext = loginVm };
-            Measure(loginView, 1240, 790);
+            Measure(loginView, 1024, 700);
+            Measure(loginView, 900, 600);
             Step("LoginView OK");
 
             var shellVm = new ShellViewModel(auth, settings, toast, session, infos, () => { }, _ => { }, null, hostVm);
             var shellView = new ShellView { DataContext = shellVm };
-            Measure(shellView, 1280, 860);
+            Measure(shellView, 1024, 700);
+            Measure(shellView, 900, 600);
             Step("ShellView/DevicesView OK");
 
             for (int tab = 0; tab < 4; tab++)

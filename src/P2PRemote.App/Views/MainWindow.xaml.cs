@@ -1,18 +1,43 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Threading;
+using P2PRemote.App.Infrastructure;
+using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
 
 namespace P2PRemote.App.Views;
 
 public partial class MainWindow : Window
 {
+    private readonly SettingsService? _settings;
     private MainViewModel? _vm;
+    private bool _placementApplied;
+    private bool _isMaximized;
 
-    public MainWindow()
+    public MainWindow() : this(null)
     {
+    }
+
+    public MainWindow(SettingsService? settings)
+    {
+        _settings = settings;
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
-        Loaded += (_, _) => ApplyViewportForCurrentView(center: true);
+        SourceInitialized += (_, _) => RestoreInitialPlacement();
+        Loaded += (_, _) =>
+        {
+            if (!_placementApplied)
+            {
+                RestoreInitialPlacement();
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(new Action(() => MainWindowPlacement.FitToCurrentMonitor(this)), DispatcherPriority.Loaded);
+            }
+        };
+        Closing += (_, _) => SaveWindowPlacement();
+        StateChanged += OnWindowStateChanged;
+        DpiChanged += (_, _) => Dispatcher.BeginInvoke(new Action(() => MainWindowPlacement.FitToCurrentMonitor(this)), DispatcherPriority.Loaded);
     }
 
     private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -26,38 +51,68 @@ public partial class MainWindow : Window
         {
             _vm.PropertyChanged += OnViewModelPropertyChanged;
         }
+        ApplyViewForCurrentView();
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(MainViewModel.CurrentView))
         {
-            ApplyViewportForCurrentView(center: true);
+            ApplyViewForCurrentView();
         }
     }
 
-    private void ApplyViewportForCurrentView(bool center)
+    private void OnWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (WindowState == WindowState.Maximized)
+        {
+            _isMaximized = true;
+        }
+        else if (WindowState == WindowState.Normal)
+        {
+            _isMaximized = false;
+        }
+        if (_placementApplied && WindowState != WindowState.Minimized)
+        {
+            SaveWindowPlacement();
+        }
+    }
+
+    private void RestoreInitialPlacement()
+    {
+        if (_placementApplied)
+        {
+            return;
+        }
+        var saved = _settings?.Current.Window;
+        _placementApplied = MainWindowPlacement.ApplyInitial(this, saved is { Saved: true } ? saved : null);
+        if (_placementApplied)
+        {
+            _isMaximized = WindowState == WindowState.Maximized;
+        }
+    }
+
+    private void ApplyViewForCurrentView()
     {
         if (_vm?.CurrentView is LoginViewModel)
         {
-            MinWidth = 1040;
-            MinHeight = 690;
-            Width = 1240;
-            Height = 790;
-            Title = "P2PRemote · 登录";
+            Title = MainWindowMetrics.LoginTitle;
         }
         else if (_vm?.CurrentView is ShellViewModel)
         {
-            MinWidth = 1000;
-            MinHeight = 640;
-            Width = 1280;
-            Height = 860;
-            Title = "P2PRemote";
+            Title = MainWindowMetrics.ShellTitle;
         }
-        if (center && WindowState == WindowState.Normal)
+    }
+
+    public void SaveWindowPlacement()
+    {
+        if (_settings is null || !_placementApplied)
         {
-            Left = (SystemParameters.WorkArea.Width - Width) / 2 + SystemParameters.WorkArea.Left;
-            Top = (SystemParameters.WorkArea.Height - Height) / 2 + SystemParameters.WorkArea.Top;
+            return;
         }
+        bool maximized = WindowState == WindowState.Maximized
+            || (WindowState == WindowState.Minimized && _isMaximized);
+        MainWindowPlacement.Save(this, _settings.Current.Window, maximized);
+        _settings.Save();
     }
 }
