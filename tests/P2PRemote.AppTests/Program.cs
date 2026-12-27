@@ -1,6 +1,8 @@
 using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Automation;
@@ -46,6 +48,7 @@ internal static class Program
         Run("流程线程亲和性（清理门竞争时后台线程停止计时器/标量通知）", TestBackgroundThreadAffinity);
         Run("覆盖层真实 Closing 转发（FFW-01/M2，离屏窗口）", TestOverlayCloseLifecycle);
         Run("RemoteWindow 覆盖层跟随/最小化/Fading/重建（FFW-01/02，离屏）", TestRemoteWindowOverlayLifecycle);
+        Run("远控顶栏命中/热区/视频布局稳定/原生子窗口命中回归（v0.2.2）", TestRemoteWindowFixRegression);
         Run("登录/注册密码框双向绑定、占位、显隐与一致性校验", TestLoginPasswordBoxes);
         Run("设备页本机密码与跨账号临时密码框绑定、占位、显隐", TestDevicePasswordBoxes);
         Run("输入框模板单次 Padding 与设备码连接按钮布局", TestInputPaddingAndAssistButtonLayout);
@@ -684,27 +687,28 @@ internal static class Program
         {
             window.Show();
             Pump();
+            var root = (FrameworkElement?)window.FindName("Root");
             var videoArea = (FrameworkElement?)window.FindName("VideoArea");
-            Check(videoArea is not null && videoArea.ActualWidth > 100 && videoArea.ActualHeight > 100,
+            Check(root is not null && videoArea is not null && videoArea.ActualWidth > 100 && videoArea.ActualHeight > 100,
                 $"视频区布局异常: {videoArea?.ActualWidth}x{videoArea?.ActualHeight}");
             Check(OwnedOverlays(window).Count == 0, "Idle 时不应创建等待覆盖层");
 
-            // 进入等待：立即创建覆盖层并覆盖 VideoArea，不抢焦点。
+            // 进入等待：立即创建覆盖层并覆盖顶栏以下可见区域，不抢焦点。
             vm.Wait.Apply(1, Snap(FirstFrameWaitState.Connecting, ConnectionStage.Direct, ConnectionPath.LanDirect, null, 1, false, false, "正在发现局域网设备…"));
             Pump();
             var overlays = OwnedOverlays(window);
             Check(overlays.Count == 1 && overlays[0].IsVisible && !overlays[0].IsClosed, "等待态应显示唯一覆盖层");
             FirstFrameWaitOverlayWindow overlay = overlays[0];
             Check(overlay.ShowActivated == false && overlay.Owner == window, "覆盖层应为 owned 且不抢初始激活");
-            Check(Math.Abs(overlay.Width - videoArea!.ActualWidth) < 1 && Math.Abs(overlay.Height - videoArea.ActualHeight) < 1,
-                $"覆盖层尺寸应匹配 VideoArea: overlay={overlay.Width}x{overlay.Height} area={videoArea.ActualWidth}x{videoArea.ActualHeight}");
+            Check(Math.Abs(overlay.Width - root!.ActualWidth) < 1 && Math.Abs(overlay.Height - (root.ActualHeight - 48)) < 1,
+                $"覆盖层尺寸应匹配顶栏以下区域: overlay={overlay.Width}x{overlay.Height} root={root.ActualWidth}x{root.ActualHeight}");
 
             // 尺寸变化跟随（不重触发新等待层）
             window.Width = 1000;
             window.Height = 640;
             Pump();
-            Check(Math.Abs(overlay.Width - videoArea.ActualWidth) < 1 && Math.Abs(overlay.Height - videoArea.ActualHeight) < 1,
-                $"窗口缩放后覆盖层应跟随: overlay={overlay.Width}x{overlay.Height} area={videoArea.ActualWidth}x{videoArea.ActualHeight}");
+            Check(Math.Abs(overlay.Width - root.ActualWidth) < 1 && Math.Abs(overlay.Height - (root.ActualHeight - 48)) < 1,
+                $"窗口缩放后覆盖层应跟随: overlay={overlay.Width}x{overlay.Height} root={root.ActualWidth}x{root.ActualHeight}");
             Check(OwnedOverlays(window).Count == 1 && ReferenceEquals(OwnedOverlays(window)[0], overlay), "窗口缩放不应重建/新增等待层");
 
             // 最小化隐藏，恢复重显（等待态）
@@ -775,6 +779,148 @@ internal static class Program
             {
             }
         }
+    }
+
+    private const uint WmNcHitTest = 0x0084;
+    private const uint WmEraseBkgnd = 0x0014;
+    private const int GwlStyle = -16;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int index);
+
+    private static void TestRemoteWindowFixRegression()
+    {
+        var store = new SessionStore();
+        var settings = new SettingsService(store);
+        var auth = new AuthService(store);
+        var toast = new ToastService();
+        var target = new DeviceModel
+        {
+            DeviceId = "987654321",
+            IsLocal = false,
+            DisplayName = "设备 4321",
+            SpecText = "设备码 987 654 321",
+            SecondaryText = "同账号设备",
+            Presence = DevicePresence.Unknown,
+            WallpaperKey = "home",
+        };
+        target.ApplyWallpaper(true);
+        var vm = new RemoteViewModel(
+            new RemoteRequest { Device = target, IsViewOnly = false, IsAssist = false },
+            auth,
+            settings,
+            toast)
+        {
+            SuppressAutoStart = true,
+        };
+        var window = new RemoteWindow
+        {
+            DataContext = vm,
+            Left = -4000,
+            Top = -4000,
+            Width = 1280,
+            Height = 800,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+        };
+        try
+        {
+            window.Show();
+            Pump();
+            var root = (FrameworkElement?)window.FindName("Root");
+            var videoArea = (FrameworkElement?)window.FindName("VideoArea");
+            var topBar = (FrameworkElement?)window.FindName("TopBar");
+            var topHotspot = (Border?)window.FindName("TopHotspot");
+            Check(root is not null && videoArea is not null && topBar is not null && topHotspot is not null,
+                "RemoteWindow 关键元素缺失");
+
+            // 缺陷 1：顶栏可见时热区不得拦截命中；控制中心按钮视觉中心（y≈24）必须命中按钮本身。
+            var controlCenter = Collect<Button>(window).FirstOrDefault(b => ReferenceEquals(b.Command, vm.ToggleControlCenterCommand));
+            Check(controlCenter is not null, "未找到控制中心按钮");
+            Point buttonCenter = new(controlCenter!.ActualWidth / 2, controlCenter.ActualHeight / 2);
+            Point centerInRoot = controlCenter.TransformToAncestor(root!).Transform(buttonCenter);
+            Check(centerInRoot.Y < 28, $"控制中心按钮中心应落在原 28px 热区内: y={centerInRoot.Y:F1}");
+            Check(!topHotspot!.IsHitTestVisible, "顶栏可见时 TopHotspot 不应可命中");
+            IInputElement? hit = root!.InputHitTest(centerInRoot);
+            Check(hit is DependencyObject hitObj && IsDescendantOf(hitObj, controlCenter),
+                $"控制中心按钮中心命中了 {hit?.GetType().Name ?? "null"} 而非按钮");
+            // 其它顶栏按钮上半部分同样可命中
+            Point topBarCenter = new(centerInRoot.X, 12);
+            IInputElement? hitTop = root.InputHitTest(topBarCenter);
+            Check(hitTop is DependencyObject topHitObj && !ReferenceEquals(topHitObj, topHotspot) && IsDescendantOf(topHitObj, topBar!),
+                $"顶栏 y=12 命中了 {hitTop?.GetType().Name ?? "null"} 而非顶栏控件");
+
+            // 缺陷 2：顶栏显隐不得改变 VideoArea 尺寸/位置（覆盖层布局，无重排）。
+            Rect videoBefore = videoArea!.TransformToAncestor(root).TransformBounds(new Rect(0, 0, videoArea.ActualWidth, videoArea.ActualHeight));
+            vm.IsChromeVisible = false;
+            Pump();
+            Check(topHotspot.IsHitTestVisible, "顶栏隐藏时 TopHotspot 应可命中以唤出顶栏");
+            Rect videoHidden = videoArea.TransformToAncestor(root).TransformBounds(new Rect(0, 0, videoArea.ActualWidth, videoArea.ActualHeight));
+            Check(Math.Abs(videoBefore.X - videoHidden.X) < 0.1 && Math.Abs(videoBefore.Y - videoHidden.Y) < 0.1
+                && Math.Abs(videoBefore.Width - videoHidden.Width) < 0.1 && Math.Abs(videoBefore.Height - videoHidden.Height) < 0.1,
+                $"顶栏显隐引起画面区重排: before={videoBefore} after={videoHidden}");
+            vm.IsChromeVisible = true;
+            Pump();
+            Check(!topHotspot.IsHitTestVisible, "顶栏恢复可见后 TopHotspot 应再次禁用命中");
+
+            // 缺陷 3：原生视频子窗口必须能命中（HTCLIENT）、无 GDI 黑底擦除，键盘焦点可被 SetFocus。
+            var hwndField = typeof(RemoteWindow).GetField("_videoHwnd", BindingFlags.Instance | BindingFlags.NonPublic);
+            Check(hwndField is not null, "未找到 _videoHwnd 字段");
+            IntPtr videoHwnd = (IntPtr)(hwndField!.GetValue(window) ?? IntPtr.Zero);
+            Check(videoHwnd != IntPtr.Zero, "原生视频子窗口未创建");
+            long style = GetWindowLongPtrW(videoHwnd, GwlStyle).ToInt64();
+            Check((style & 0x4) == 0, $"原生视频子窗口不应带 SS_BLACKRECT 黑底样式: style=0x{style:X}");
+            IntPtr hitResult = SendMessageW(videoHwnd, WmNcHitTest, IntPtr.Zero, new IntPtr((20 << 16) | 20));
+            Check(hitResult.ToInt64() == 1, $"原生视频子窗口 WM_NCHITTEST 应为 HTCLIENT(1)，实际 {hitResult}");
+            IntPtr eraseResult = SendMessageW(videoHwnd, WmEraseBkgnd, IntPtr.Zero, IntPtr.Zero);
+            Check(eraseResult.ToInt64() == 1, $"原生视频子窗口 WM_ERASEBKGND 应返回 1，实际 {eraseResult}");
+        }
+        finally
+        {
+            try
+            {
+                window.Close();
+            }
+            catch
+            {
+            }
+            try
+            {
+                Pump();
+                vm.DisposeAsync().AsTask().Wait(5000);
+            }
+            catch
+            {
+            }
+            try
+            {
+                auth.DisposeAsync().AsTask().Wait(2000);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor)
+    {
+        DependencyObject? current = node;
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor))
+            {
+                return true;
+            }
+            DependencyObject? parent = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : null;
+            parent ??= LogicalTreeHelper.GetParent(current);
+            current = parent;
+        }
+        return false;
     }
 
     private static void TestLoginPasswordBoxes()

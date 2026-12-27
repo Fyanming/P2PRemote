@@ -460,7 +460,7 @@ public sealed class SettingsViewModel : ObservableObject
     public bool LocalPasswordIsSet => _auth.Session?.LocalPasswordSet ?? false;
     public string LocalPasswordStateText => LocalPasswordIsSet ? "已设置连接密码" : "未设置连接密码";
     public string LocalDeviceSummaryText => $"本机设备码 {LocalDeviceCodeText} · 连接密码状态：{LocalPasswordStateText}";
-    public string VersionText => $"v{typeof(App).Assembly.GetName().Version?.ToString(3) ?? "0.2.1"}";
+    public string VersionText => $"v{typeof(App).Assembly.GetName().Version?.ToString(3) ?? "0.2.2"}";
     public string VersionLineText => $"{VersionText} · M2c · Windows x64";
     public string KernelText => "ARQ 可靠 UDP · 混流信道";
     public string PipelineText => "DXGI Desktop Duplication → NV12 → H.264（硬编优先 / 软编回退）";

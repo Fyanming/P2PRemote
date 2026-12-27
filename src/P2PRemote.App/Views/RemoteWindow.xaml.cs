@@ -16,13 +16,16 @@ public partial class RemoteWindow : Window
 {
     private const int WsChild = 0x40000000;
     private const int WsClipSiblings = 0x04000000;
-    private const int SsBlackRect = 0x00000004;
+    private const int SsNotify = 0x00000100;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
     private const int SwShowNoActivate = 4;
     private const int SwHide = 0;
     private const int GwlWndProc = -4;
+    private const string VideoWindowClassName = "P2PRemoteVideoSurface";
 
+    private const uint WmEraseBkgnd = 0x0014;
+    private const uint WmNcHitTest = 0x0084;
     private const uint WmKeyDown = 0x0100;
     private const uint WmKeyUp = 0x0101;
     private const uint WmSysKeyDown = 0x0104;
@@ -39,9 +42,15 @@ public partial class RemoteWindow : Window
     private const uint WmXButtonDown = 0x020B;
     private const uint WmXButtonUp = 0x020C;
 
+    private const int HtClient = 1;
+    private const int IdcArrow = 32512;
+
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
     private const int VkF = 0x46;
+
+    private const double TopBarHeightDip = 48;
+    private const double TopHotspotHeightDip = 28;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PointStruct
@@ -59,13 +68,41 @@ public partial class RemoteWindow : Window
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WndClassEx
+    {
+        public int Size;
+        public uint Style;
+        public IntPtr WndProc;
+        public int ClassExtra;
+        public int WindowExtra;
+        public IntPtr Instance;
+        public IntPtr Icon;
+        public IntPtr Cursor;
+        public IntPtr Background;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? MenuName;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? ClassName;
+        public IntPtr SmallIcon;
+    }
+
     private delegate IntPtr ChildWndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    private static readonly ChildWndProcDelegate VideoClassWndProc = StaticVideoWindowProc;
+    private static bool _videoClassRegistered;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateWindowExW(
         int exStyle, string className, string windowName, int style,
         int x, int y, int width, int height,
         IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassExW(ref WndClassEx wc);
+
+    [DllImport("user32.dll", EntryPoint = "DefWindowProcW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern bool DestroyWindow(IntPtr hwnd);
@@ -112,6 +149,12 @@ public partial class RemoteWindow : Window
     [DllImport("user32.dll")]
     private static extern short GetKeyState(int virtualKey);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetModuleHandleW(string? moduleName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadCursorW(IntPtr instance, IntPtr cursorName);
+
     private readonly DispatcherTimer _cursorTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private RemoteViewModel? _vm;
     private IntPtr _videoHwnd;
@@ -121,6 +164,15 @@ public partial class RemoteWindow : Window
     private ChildWndProcDelegate? _childWndProc;
     private IntPtr _oldChildWndProc;
     private bool _inputHooked;
+    private int _lastVideoX = int.MinValue;
+    private int _lastVideoY = int.MinValue;
+    private int _lastVideoW = -1;
+    private int _lastVideoH = -1;
+    private bool _hasVideoRegion;
+    private int _lastClipLeft;
+    private int _lastClipTop;
+    private int _lastClipRight;
+    private int _lastClipBottom;
     private FirstFrameWaitOverlayWindow? _waitOverlay;
     private int _waitFadeAttemptId = -1;
     private bool _windowClosed;
@@ -147,6 +199,7 @@ public partial class RemoteWindow : Window
         LocationChanged += (_, _) => UpdateWaitOverlayBounds();
         StateChanged += (_, _) => OnWindowStateChanged();
         PreviewKeyDown += OnRemotePreviewKeyDown;
+        PreviewMouseUp += (_, _) => RestoreVideoFocusAfterInteraction();
         DpiChanged += (_, _) =>
         {
             UpdateVideoBounds();
@@ -164,11 +217,12 @@ public partial class RemoteWindow : Window
         }
 
         var windowHandle = new WindowInteropHelper(this).Handle;
+        bool customClass = EnsureVideoWindowClass();
         _videoHwnd = CreateWindowExW(
             0,
-            "static",
+            customClass ? VideoWindowClassName : "static",
             string.Empty,
-            WsChild | WsClipSiblings | SsBlackRect,
+            customClass ? WsChild | WsClipSiblings : WsChild | WsClipSiblings | SsNotify,
             0, 0, 1, 1,
             windowHandle,
             IntPtr.Zero,
@@ -193,7 +247,6 @@ public partial class RemoteWindow : Window
         _vm.PropertyChanged += OnVmPropertyChanged;
         _vm.Wait.PropertyChanged += OnWaitPropertyChanged;
 
-        TopRow.Height = new GridLength(_vm.IsChromeVisible ? 48 : 0);
         UpdateLayoutDepended();
         UpdateVideoBounds();
         _cursorTimer.Start();
@@ -276,12 +329,25 @@ public partial class RemoteWindow : Window
         else if (e.PropertyName == nameof(RemoteViewModel.IsPlaceholderOpen))
         {
             UpdatePopupOffsets();
+            if (!IsOverlayPanelOpen && _vm.CanSendInput)
+            {
+                FocusVideoSurface();
+            }
         }
         else if (e.PropertyName == nameof(RemoteViewModel.IsChromeVisible))
         {
-            TopRow.Height = new GridLength(_vm.IsChromeVisible ? 48 : 0);
+            // 顶栏为覆盖层：仅更新原生子窗口 region 裁剪（不移动/缩放视频窗口，不改变布局）。
             UpdateVideoBounds();
             UpdateWaitOverlayBounds();
+        }
+        else if (e.PropertyName is nameof(RemoteViewModel.IsControlCenterOpen)
+                     or nameof(RemoteViewModel.IsFileTransferOpen)
+                     or nameof(RemoteViewModel.IsPortMapOpen))
+        {
+            if (!IsOverlayPanelOpen && _vm.CanSendInput)
+            {
+                FocusVideoSurface();
+            }
         }
         else if (e.PropertyName == nameof(RemoteViewModel.ScaleFactor))
         {
@@ -290,6 +356,10 @@ public partial class RemoteWindow : Window
         else if (e.PropertyName == nameof(RemoteViewModel.IsShortcutsOpen))
         {
             UpdatePopupOffsets();
+            if (!IsOverlayPanelOpen && _vm.CanSendInput)
+            {
+                FocusVideoSurface();
+            }
         }
         else if (e.PropertyName == nameof(RemoteViewModel.IsFailed))
         {
@@ -327,11 +397,35 @@ public partial class RemoteWindow : Window
         }
     }
 
+    private bool IsOverlayPanelOpen => _vm is not null
+        && (_vm.IsControlCenterOpen || _vm.IsPlaceholderOpen || _vm.IsShortcutsOpen
+            || _vm.IsFileTransferOpen || _vm.IsPortMapOpen);
+
+    private bool CanFocusVideoSurface => _vm is { CanSendInput: true }
+        && !_windowClosed && _videoHwnd != IntPtr.Zero && IsActive
+        && WindowState != WindowState.Minimized && IsVisible
+        && !_vm.Wait.IsVisible && !IsOverlayPanelOpen;
+
     private void FocusVideoSurface()
     {
         Dispatcher.BeginInvoke(new Action(() =>
         {
-            if (_vm is not null && !_windowClosed && _vm.CanSendInput && _videoHwnd != IntPtr.Zero)
+            if (CanFocusVideoSurface)
+            {
+                SetFocus(_videoHwnd);
+            }
+        }), DispatcherPriority.Input);
+    }
+
+    private void RestoreVideoFocusAfterInteraction()
+    {
+        if (_vm is null || _windowClosed || !_vm.CanSendInput)
+        {
+            return;
+        }
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (CanFocusVideoSurface)
             {
                 SetFocus(_videoHwnd);
             }
@@ -402,6 +496,10 @@ public partial class RemoteWindow : Window
             {
                 _focusWaitDefaultOnShow = false;
                 CloseWaitOverlay();
+                if (_vm.CanSendInput)
+                {
+                    FocusVideoSurface();
+                }
             }
         }
         else if (e.PropertyName == nameof(FirstFrameWaitViewModel.IsFading) && wait.IsFading)
@@ -471,6 +569,11 @@ public partial class RemoteWindow : Window
         if (_pendingTimeoutFocus && _vm.Wait.IsTimedOut)
         {
             FocusTimeoutDefault();
+            return;
+        }
+        if (_vm.CanSendInput && !_vm.Wait.IsVisible)
+        {
+            FocusVideoSurface();
         }
     }
 
@@ -828,22 +931,24 @@ public partial class RemoteWindow : Window
         }
         try
         {
-            double widthDip = VideoArea.ActualWidth;
-            double heightDip = VideoArea.ActualHeight;
-            if (widthDip < 1 || heightDip < 1)
+            double widthDip = Root.ActualWidth;
+            double heightDip = Root.ActualHeight;
+            double topOffsetDip = _vm?.IsChromeVisible == true ? TopBarHeightDip : 0;
+            double overlayHeightDip = heightDip - topOffsetDip;
+            if (widthDip < 1 || overlayHeightDip < 1)
             {
                 return;
             }
             var dpi = VisualTreeHelper.GetDpi(this);
-            Point areaTopLeft = VideoArea.PointToScreen(new Point(0, 0));
-            int x = (int)Math.Round(areaTopLeft.X);
-            int y = (int)Math.Round(areaTopLeft.Y);
+            Point rootTopLeft = Root.PointToScreen(new Point(0, 0));
+            int x = (int)Math.Round(rootTopLeft.X);
+            int y = (int)Math.Round(rootTopLeft.Y + topOffsetDip * dpi.DpiScaleY);
             int w = Math.Max(1, (int)Math.Round(widthDip * dpi.DpiScaleX));
-            int h = Math.Max(1, (int)Math.Round(heightDip * dpi.DpiScaleY));
+            int h = Math.Max(1, (int)Math.Round(overlayHeightDip * dpi.DpiScaleY));
             _waitOverlay.Left = x / dpi.DpiScaleX;
             _waitOverlay.Top = y / dpi.DpiScaleY;
             _waitOverlay.Width = widthDip;
-            _waitOverlay.Height = heightDip;
+            _waitOverlay.Height = overlayHeightDip;
             IntPtr hwnd = new WindowInteropHelper(_waitOverlay).Handle;
             if (hwnd != IntPtr.Zero && _waitOverlay.IsVisible)
             {
@@ -912,28 +1017,92 @@ public partial class RemoteWindow : Window
             int h = Math.Max(1, (int)Math.Round(areaH * factor));
             int vx = x + (areaW - w) / 2;
             int vy = y + (areaH - h) / 2;
-            SetWindowPos(_videoHwnd, IntPtr.Zero, vx, vy, w, h, SwpNoZOrder | SwpNoActivate);
-            // 本机缩放 >100% 时把原生视频子窗口裁剪在视频区域内，避免遮挡工具栏。
-            if (w != areaW || h != areaH)
+            if (vx != _lastVideoX || vy != _lastVideoY || w != _lastVideoW || h != _lastVideoH)
             {
-                IntPtr region = CreateRectRgn(x - vx, y - vy, x + areaW - vx, y + areaH - vy);
+                SetWindowPos(_videoHwnd, IntPtr.Zero, vx, vy, w, h, SwpNoZOrder | SwpNoActivate);
+                _lastVideoX = vx;
+                _lastVideoY = vy;
+                _lastVideoW = w;
+                _lastVideoH = h;
+            }
+
+            // 可见区域：本机缩放 >100% 时裁剪在视频区内；顶栏可见时顶部 48px 让给顶栏（原生子窗口在 WPF 之上）。
+            int visibleTop = y + (_vm?.IsChromeVisible == true ? (int)Math.Round(TopBarHeightDip * dpi.DpiScaleY) : 0);
+            int clipLeft = Math.Max(0, x - vx);
+            int clipTop = Math.Max(0, visibleTop - vy);
+            int clipRight = Math.Min(w, x + areaW - vx);
+            int clipBottom = Math.Min(h, y + areaH - vy);
+            bool needsRegion = clipLeft > 0 || clipTop > 0 || clipRight < w || clipBottom < h;
+            if (needsRegion && clipRight <= clipLeft)
+            {
+                clipRight = Math.Min(w, clipLeft + 1);
+            }
+            if (needsRegion && clipBottom <= clipTop)
+            {
+                clipBottom = Math.Min(h, clipTop + 1);
+            }
+            if (!needsRegion)
+            {
+                if (_hasVideoRegion)
+                {
+                    SetWindowRgn(_videoHwnd, IntPtr.Zero, false);
+                    _hasVideoRegion = false;
+                }
+            }
+            else if (!_hasVideoRegion
+                     || clipLeft != _lastClipLeft || clipTop != _lastClipTop
+                     || clipRight != _lastClipRight || clipBottom != _lastClipBottom)
+            {
+                IntPtr region = CreateRectRgn(clipLeft, clipTop, clipRight, clipBottom);
                 if (region != IntPtr.Zero)
                 {
-                    if (SetWindowRgn(_videoHwnd, region, true) == 0)
+                    // region 变更不强制重绘：视频持续 Present，由下一帧覆盖；避免 GDI 擦除闪黑。
+                    if (SetWindowRgn(_videoHwnd, region, false) != 0)
+                    {
+                        _hasVideoRegion = true;
+                        _lastClipLeft = clipLeft;
+                        _lastClipTop = clipTop;
+                        _lastClipRight = clipRight;
+                        _lastClipBottom = clipBottom;
+                    }
+                    else
                     {
                         DeleteObject(region);
                     }
                 }
-            }
-            else
-            {
-                SetWindowRgn(_videoHwnd, IntPtr.Zero, true);
             }
         }
         catch
         {
         }
     }
+
+    private bool TryGetCursorInWindow(out double relX, out double relY)
+    {
+        relX = relY = 0;
+        if (!GetCursorPos(out PointStruct p))
+        {
+            return false;
+        }
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            Point topLeft = this.PointToScreen(new Point(0, 0));
+            relY = (p.Y - topLeft.Y) / dpi.DpiScaleY;
+            relX = (p.X - topLeft.X) / dpi.DpiScaleX;
+            return relX >= 0 && relX <= ActualWidth && relY >= 0 && relY <= ActualHeight;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryGetCursorInTopHotspot()
+        => TryGetCursorInWindow(out _, out double relY) && relY <= TopHotspotHeightDip;
+
+    private bool TryGetCursorInTopBar()
+        => TryGetCursorInWindow(out _, out double relY) && relY <= TopBarHeightDip;
 
     private void OnCursorTick()
     {
@@ -951,7 +1120,8 @@ public partial class RemoteWindow : Window
 
         if (_vm.IsChromeVisible)
         {
-            if (moved)
+            // 光标停留在顶栏区域时持续续期，避免顶栏在按钮上自动隐藏后被热区立即唤出形成 2.2s 循环。
+            if (moved || TryGetCursorInTopBar())
             {
                 _vm.KeepChromeAlive();
             }
@@ -959,19 +1129,9 @@ public partial class RemoteWindow : Window
         }
 
         // 工具栏隐藏时：鼠标进入窗口顶部 28px 唤出（即使光标位于原生视频子窗口上也能检测）
-        try
+        if (TryGetCursorInTopHotspot())
         {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            Point topLeft = this.PointToScreen(new Point(0, 0));
-            double relY = (p.Y - topLeft.Y) / dpi.DpiScaleY;
-            double relX = (p.X - topLeft.X) / dpi.DpiScaleX;
-            if (relY >= 0 && relY <= 28 && relX >= 0 && relX <= ActualWidth)
-            {
-                _vm.ShowChrome();
-            }
-        }
-        catch
-        {
+            _vm.ShowChrome();
         }
     }
 
@@ -982,7 +1142,7 @@ public partial class RemoteWindow : Window
             return;
         }
         var position = e.GetPosition(Root);
-        if (position.Y <= 28)
+        if (position.Y <= TopHotspotHeightDip)
         {
             _vm.ShowChrome();
         }
@@ -1046,12 +1206,61 @@ public partial class RemoteWindow : Window
         }
     }
 
+    private static bool EnsureVideoWindowClass()
+    {
+        if (_videoClassRegistered)
+        {
+            return true;
+        }
+        var wc = new WndClassEx
+        {
+            Size = Marshal.SizeOf<WndClassEx>(),
+            Style = 0,
+            WndProc = Marshal.GetFunctionPointerForDelegate(VideoClassWndProc),
+            Instance = GetModuleHandleW(null),
+            Cursor = LoadCursorW(IntPtr.Zero, new IntPtr(IdcArrow)),
+            Background = IntPtr.Zero,
+            ClassName = VideoWindowClassName,
+        };
+        ushort atom = RegisterClassExW(ref wc);
+        if (atom == 0 && Marshal.GetLastWin32Error() != 1410)
+        {
+            return false;
+        }
+        _videoClassRegistered = true;
+        return true;
+    }
+
+    private static IntPtr StaticVideoWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        => DefWindowProc(hWnd, msg, wParam, lParam);
+
+    private bool HandleHiddenTopHotspot(RemoteViewModel vm)
+    {
+        if (vm.IsChromeVisible || !TryGetCursorInTopHotspot())
+        {
+            return false;
+        }
+        vm.ShowChrome();
+        return true;
+    }
+
     private IntPtr VideoChildWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
         RemoteViewModel? vm = _vm;
         switch (msg)
         {
+            case WmNcHitTest:
+                return new IntPtr(HtClient);
+
+            case WmEraseBkgnd:
+                // 不使用 GDI 背景擦除，避免覆盖 D3D11 交换链已呈现画面造成黑闪。
+                return new IntPtr(1);
+
             case WmMouseMove:
+                if (vm is not null && HandleHiddenTopHotspot(vm))
+                {
+                    return IntPtr.Zero;
+                }
                 if (vm is not null && vm.CanSendInput && TryGetNormalizedPoint(hWnd, lParam, out int moveX, out int moveY))
                 {
                     vm.OnRemoteMouseMove(moveX, moveY);
@@ -1063,6 +1272,10 @@ public partial class RemoteWindow : Window
             case WmRightButtonDown:
             case WmMiddleButtonDown:
             case WmXButtonDown:
+                if (vm is not null && HandleHiddenTopHotspot(vm))
+                {
+                    return IntPtr.Zero;
+                }
                 SetFocus(hWnd);
                 if (vm is not null && vm.CanSendInput && TryGetNormalizedPoint(hWnd, lParam, out int downX, out int downY))
                 {

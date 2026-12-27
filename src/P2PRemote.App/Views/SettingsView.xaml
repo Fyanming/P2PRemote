@@ -659,7 +659,7 @@
                                         <TextBlock Text="基于 RustDesk 内核改造 · .NET 10 自包含部署" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,4,0,0"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
                                             <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.Brand50}">
-                                                <TextBlock Text="v0.2.1" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
+                                                <TextBlock Text="v0.2.2" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
                                             </Border>
                                             <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.OnlineSoft}" Margin="6,0,0,0">
                                                 <TextBlock Text="M2c 联调" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>

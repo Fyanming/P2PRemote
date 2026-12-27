@@ -132,13 +132,8 @@
 
     <Grid x:Name="Root" ClipToBounds="True" Background="#0B1422"
           MouseMove="Root_MouseMove" PreviewMouseDown="Root_PreviewMouseDown">
-        <Grid.RowDefinitions>
-            <RowDefinition x:Name="TopRow" Height="48"/>
-            <RowDefinition Height="*"/>
-        </Grid.RowDefinitions>
-
-        <!-- ===== 顶部工具栏 ===== -->
-        <Border x:Name="TopBar" Grid.Row="0" Height="48" Background="{StaticResource Brush.ToolbarGradient}"
+        <!-- ===== 顶部工具栏（覆盖层，显隐不改变视频区尺寸/位置，避免原生视频子窗口重排重绘） ===== -->
+        <Border x:Name="TopBar" Height="48" VerticalAlignment="Top" Background="{StaticResource Brush.ToolbarGradient}"
                 BorderBrush="#94FFFFFF" BorderThickness="0,0,0,1" MouseLeftButtonDown="TopBar_MouseDown" Panel.ZIndex="40">
             <Border.RenderTransform>
                 <TranslateTransform x:Name="TopBarMove" Y="0"/>
@@ -312,8 +307,8 @@
             </Grid>
         </Border>
 
-        <!-- ===== 画面区 ===== -->
-        <Grid Grid.Row="1" x:Name="VideoArea" ClipToBounds="True">
+        <!-- ===== 画面区（铺满客户区；顶栏可见时由原生子窗口 region 裁剪出顶部 48px） ===== -->
+        <Grid x:Name="VideoArea" ClipToBounds="True" Panel.ZIndex="10">
             <Border Background="{StaticResource Brush.BrandGradient}"/>
             <Image Source="{Binding BackdropWallpaperUri}" Stretch="UniformToFill" Opacity="0.96"
                    Visibility="{Binding HasBackdropWallpaper, Converter={StaticResource BoolToVis}}"/>
@@ -371,9 +366,20 @@
             </Border>
         </Grid>
 
-        <!-- 顶部 28px 唤出热区（工具栏隐藏时出现） -->
-        <Border x:Name="TopHotspot" Grid.RowSpan="2" VerticalAlignment="Top" Height="28" Background="Transparent"
-                Panel.ZIndex="55" MouseEnter="Hotspot_MouseEnter"/>
+        <!-- 顶部 28px 唤出热区（仅工具栏隐藏时可命中，工具栏可见时不得遮挡顶栏按钮） -->
+        <Border x:Name="TopHotspot" VerticalAlignment="Top" Height="28" Background="Transparent"
+                Panel.ZIndex="55" MouseEnter="Hotspot_MouseEnter">
+            <Border.Style>
+                <Style TargetType="Border">
+                    <Setter Property="IsHitTestVisible" Value="True"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsChromeVisible}" Value="True">
+                            <Setter Property="IsHitTestVisible" Value="False"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+        </Border>
 
         <!-- ===== 会话胶囊 ===== -->
         <Popup x:Name="SessionPopup" IsOpen="{Binding ShowSessionCapsule, Mode=OneWay}" StaysOpen="True" AllowsTransparency="True"
