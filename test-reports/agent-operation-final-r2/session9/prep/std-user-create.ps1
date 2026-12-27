@@ -15,7 +15,7 @@ if ($existing) {
 } else {
     $secure = ConvertTo-SecureString $Password -AsPlainText -Force
     New-LocalUser -Name $UserName -Password $secure -AccountNeverExpires -PasswordNeverExpires `
-        -Description 'P2PRemote temporary standard test user (delete after acceptance)' | Out-Null
+        -Description 'P2PRemote temp std user' | Out-Null
     Write-Output "CREATED $UserName"
 }
 Add-LocalGroupMember -Group 'Users' -Member $UserName -ErrorAction SilentlyContinue

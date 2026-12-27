@@ -1,0 +1,52 @@
+﻿CREATED P2PRmStd
+ENABLED=True IN_USERS=True IS_ADMIN=False OUTFILE=C:\tmp\p2prm-r6\std-user.json
+SECPOL_ADDED sid=S-1-5-21-4217106389-3257734219-1390156782-1008
+SCHTASKS_CREATE=SUCCESS: The scheduled task "P2PRmR6StdHost" has successfully been created.
+SCHTASKS_RUN=SUCCESS: Attempted to run the scheduled task "P2PRmR6StdHost".
+STD_HOST_PROC=pid=15912 session=0
+STD_SESSION_HTTP=201 BODY={"sessionId":"ses_b3c38d53eb2e","deviceId":"741798722","state":"connected","reused":false,"createdAt":"2026-12-27T03:03:32.864Z","lastActivityAt":"2026-12-27T03:03:33.639Z","capabilities":{"exec":true,"pty":false,"adminAllowed":true,"requirePerCommandConfirm":true,"unattendedAllowed":false,"maxConcurrentJobs":1,"maxOutputBytes":1048576,"maxTimeoutMs":300000,"elevated":false,"restrictedToken":false},"policy":{"agentEnabled":true,"policyVersion":1},"adminMode":"disabled","ok":true}
+ADMIN_REQUEST_HTTP=403 BODY=
+ADMIN_EXEC_HTTP=202 BODY={"jobId":"job_34cb8aeb9a5c","sessionId":"ses_b3c38d53eb2e","state":"queued","createdAt":"2026-12-27T03:03:35.885Z","ok":true}
+ADMIN_EXEC_JOB={"job":{"jobId":"job_34cb8aeb9a5c","sessionId":"ses_b3c38d53eb2e","deviceId":"741798722","state":"denied","exitCode":null,"signal":null,"startedAt":null,"finishedAt":"2026-12-27T03:03:36.122Z","durationMs":null,"outputBytes":0,"truncated":false,"hostAuditId":"ha_b3aff53b68bb","confirm":null,"error":{"code":"ADMIN_REQUIRED","message":"需要当前会话开启管理员模式"}},"ok":true}
+NORMAL_EXEC_HTTP=202 BODY={"jobId":"job_1dbc15c809fb","sessionId":"ses_b3c38d53eb2e","state":"queued","createdAt":"2026-12-27T03:03:36.292Z","ok":true}
+NORMAL_EXEC_JOB={"job":{"jobId":"job_1dbc15c809fb","sessionId":"ses_b3c38d53eb2e","deviceId":"741798722","state":"exited","exitCode":0,"signal":null,"startedAt":"2026-12-27T03:03:36.484Z","finishedAt":"2026-12-27T03:03:36.770Z","durationMs":286,"outputBytes":1498,"truncated":false,"hostAuditId":"ha_e4a31716eb44","confirm":{"confirmId":"cf_56e7a769","result":"allowed","decidedAt":"2026-12-27T03:03:36.492Z"},"error":null},"ok":true}
+NORMAL_OUTPUT_HAS_ADMIN_SID=False HAS_MEDIUM=True OUTPUT_TAIL=t, Enabled group | NT AUTHORITY\NTLM Authentication       Well-known group S-1-5-64-10  Mandatory group, Enabled by default, Enabled group | Mandatory Label\Medium Mandatory Level Label            S-1-16-8192                                                     | 
+=== STD HOST LOG ===
+HOST_READY device=741798722 identityFingerprint=eff6b4df0b18abca… audit=C:\tmp\p2prm-r6\std\host-audit
+[host 11:03:25] [identity] 设备身份公钥已登记 device=741798722 updated=False
+[host 11:03:25] [host-agent] 就绪 device=741798722 auth=8.163.29.60:10163 punch=47.114.87.165:3478 relay=8.163.29.60:63187 e2eRequired=True historyShared=True maxSessions=4
+[host 11:03:25] [negotiate] 统一 UDP socket 已绑定 0.0.0.0:52936（LAN=off）
+[host 11:03:25] [negotiate] 打洞注册成功 observed=39.186.45.20:7496 device=741798722
+[host 11:03:33] [negotiate] 会话 0c8f8d5ecd1acc3882bc0e823b1a82d7，尝试打洞直连 39.186.45.20:7595
+[host 11:03:33] [negotiate] 打洞探测成功，尝试建立直连 ARQ
+[host 11:03:33] [negotiate] PPE1 握手成功（直连），对端身份指纹=20f7019816d18d15…
+[host 11:03:33] [negotiate] 打洞成功，建立直连 ARQ
+[host 11:03:33] [negotiate] 统一 UDP socket 已绑定 0.0.0.0:52938（LAN=off）
+[host 11:03:33] [host-agent] 会话已建立 connectionSession=ses_host_c0ca67216961 peer=249569664 sameOwner=True e2e=True path=direct ppe1=True
+[P2PRemote Host 可见指示] 11:03:33 会话可见指示：AI 智能体已连接（来源设备 249569664）
+[host 11:03:33] [negotiate] 打洞注册成功 observed=39.186.45.20:7599 device=741798722
+[P2PRemote Host 可见指示] 11:03:36 当前作业：cmd: whoami /groups（风险 normal）
+================ P2PRemote 被控端命令确认 ================
+来源设备: 249569664
+Shell: cmd  Cwd: (默认)  风险: normal
+命令: whoami /groups
+调用方(自报): agentId=p2prm-agent-api agentName=Harness
+确认倒计时至: 03:04:36（默认拒绝；超时拒绝）
+允许执行？输入 y 确认，其他任意输入/回车拒绝: [P2PRemote Host 可见指示] 11:03:36 当前作业：cmd: whoami /groups（执行中）（风险 normal）
+[host 11:03:36] [executor] 尝试执行 job=job_1dbc15c809fb mode=standard-user admin=False restricted=false
+[P2PRemote Host 可见指示] 11:03:36 当前无运行作业
+[P2PRemote Host 可见指示] 11:03:37 会话结束（来源设备 ses_host_c0ca67216961），可见指示关闭
+[P2PRemote Host 可见指示] 11:03:37 当前无运行作业
+[host 11:03:37] [host-agent] 会话结束 connectionSession=ses_host_c0ca67216961
+=== AUDIT VERIFY ===
+VERIFY_EXIT=1 OUT=P2PRemote.AgentCli.exe : AUDIT_VERIFY FAIL type=host entries=0 files=0 error=KEY_MISSING_OR_INVALID | 所在位置 C:\tmp\r6-std.ps1:66 字符: 7 | + $vf = & 'C:\tmp\p2prm-r6\art\agentcli\P2PRemote.AgentCli.exe' verify- ... | +       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ |     + CategoryInfo          : NotSpecified: (AUDIT_VERIFY FA...SING_OR_INVALID:String) [], RemoteException |     + FullyQualifiedErrorId : NativeCommandError |   |   - DPAPI 调用失败 (Win32 -2146893813) | 
+=== AUDIT ACL ===
+C:\tmp\p2prm-r6\std\host-audit DESKTOP-DTQG6M1\P2PRmStd:(OI)(CI)(F)
+BUILTIN\Administrators:(OI)(CI)(F)
+NT AUTHORITY\SYSTEM:(OI)(CI)(F)
+=== DELETE STD USER ===
+DELETED_USER P2PRmStd
+VERIFY userExists=0 profileCount=1 dirExists=True
+DELETE_EXIT=1
+SECPOL_RESTORED=1
+STD_TEST_DONE

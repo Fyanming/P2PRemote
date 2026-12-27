@@ -1,0 +1,16 @@
+﻿HOST_OBSERVED_PORT=7465
+FW_ADDED P2PRmR6BlockDirect_7465
+10:53:43 hostCpu=1035.1% clientCpu=29.5% sysCpu=26% gpuMax=99
+10:53:46 hostCpu=0% clientCpu=4.1% sysCpu=39% gpuMax=99
+10:53:49 hostCpu=0% clientCpu=1.7% sysCpu=33% gpuMax=100
+10:53:51 hostCpu=0% clientCpu=1.1% sysCpu=24% gpuMax=100
+10:53:54 hostCpu=0% clientCpu=1.1% sysCpu=30% gpuMax=100
+FW_DELETED 7465
+MAX hostCpu=1035.1% clientCpu=29.5% sysCpu=39% gpu=100(OK)
+=== GUEST2 LOG ===
+LOG [identity] 设备身份公钥已登记 device=249569664 updated=False
+LOG [negotiate] 统一 UDP socket 已绑定 0.0.0.0:50524（LAN=off）
+LOG [negotiate] 打洞注册成功 observed=39.186.45.20:7661 device=249569664
+LOG [negotiate] 会话 042b45f931601c9a5f2a1f9fd251fa59，尝试打洞直连 39.186.45.20:7465
+LOG [negotiate] 打洞失败，回退中继
+GUEST_E2E_RESULT FAIL path=unknown TimeoutException: 等待中继会话就绪超时

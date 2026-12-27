@@ -1,0 +1,18 @@
+{
+  "device_id": "286342033",
+  "device_secret": "3bf18b4daf68fd88f8564148c2fb5cde98187e73f9572360",
+  "username": "r6_77cd8bbc",
+  "account_token": "f1ce230ae6e1e1e1aed9566c48fd62a20899e998dc433b28",
+  "connection_password": "",
+  "device_name": "GPU-R6-Host",
+  "access_policy": "allow",
+  "clipboard_policy": "off",
+  "lan_mode": "off",
+  "input_injection_enabled": false,
+  "agent_enabled": true,
+  "agent_admin_allowed": false,
+  "agent_confirm_timeout_sec": 60,
+  "agent_audit_directory": "C:\\tmp\\p2prm-r6\\host-audit",
+  "start_minimized": true,
+  "bit_rate": 20000000
+}

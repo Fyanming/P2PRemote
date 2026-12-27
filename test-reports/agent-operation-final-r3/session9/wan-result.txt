@@ -1,0 +1,47 @@
+﻿CTRL_OBSERVED=
+HOST_OBSERVED=observed=39.186.45.20:7437
+FW_ADDED P2PRmR6BlockDirect_7437
+SESSION_HTTP=201 ms=5368 BODY={"sessionId":"ses_3577e4af7da2","deviceId":"286342033","state":"connected","reused":false,"createdAt":"2026-12-27T02:51:28.815Z","lastActivityAt":"2026-12-27T02:51:33.454Z","capabilities":{"exec":true,"pty":false,"adminAllowed":false,"requirePerCommandConfirm":true,"unattendedAllowed":false,"maxConcurrentJobs":1,"maxOutputBytes":1048576,"maxTimeoutMs":300000,"elevated":false,"restrictedToken":false},"policy":{"agentEnabled":true,"policyVersion":1},"adminMode":"disabled","ok":true}
+FW_DELETED 7437
+=== HOST LOG TAIL ===
+10:51:11.219 [host] 输入统计: 收到=0 注入=0 忽略=0 丢弃=0 非法=0 失败=0
+10:51:11.220 [host] 功能信道先结束（index=1/4，状态=RanToCompletion），收尾视频任务
+10:51:11.222 [host] 视频任务结束异常: 连接已关闭
+10:51:11.267 [host-agent] 信道4会话结束 connection=ses_host_5d767f3dc75e
+10:51:11.274 [host] 会话结束：采集=0 编码=0 关键帧=0 fps=0.0 码率=0.00Mbps 输入收到=0 输入注入=0
+10:51:29.100 [negotiate] 会话 eaa6ffb1cd0cd91af3b4e29b15ae6c4f，尝试打洞直连 39.186.45.20:7563
+10:51:32.104 [negotiate] 打洞失败，回退中继
+10:51:32.691 [negotiate] 中继会话就绪 8.163.29.60:63187 session=eaa6ffb1cd0cd91af3b4e29b15ae6c4f
+10:51:32.898 [negotiate] PPE1 握手成功（中继），对端身份指纹=1eaf5dafea54c8ab…
+10:51:32.900 [host] 收到入站连接：路径=relay 认证=same_owner 同账号=True e2e=True 控制端=249569664 对端=39.186.45.20:7563
+10:51:32.900 [negotiate] 统一 UDP socket 已绑定 0.0.0.0:64754（LAN=off）
+10:51:32.915 [negotiate] 打洞注册成功 observed=39.186.45.20:7590 device=286342033
+10:51:32.992 [host] 抓屏源: DXGI Desktop Duplication AMD Radeon 780M Graphics / \\.\DISPLAY1 (0,0 2560x1600) 格式=2560x1600@60
+10:51:33.271 [encoder] 使用 MFT: AMDh264Encoder (hardware=True, async=True, providesSamples=True)
+10:51:33.280 [encoder] ICodecAPI 码率控制支持=True
+10:51:33.281 [encoder] ICodecAPI 设置平均码率=20000000 bps
+10:51:33.282 [encoder] ICodecAPI 查询码率控制模式可修改性失败: IsModifiable 0x80004001
+10:51:33.282 [encoder] ICodecAPI 回读码率控制模式失败: GetValue 0x80070057
+10:51:33.283 [encoder] ICodecAPI 设置码率控制模式失败: SetValue(int) 0x80040314
+10:51:33.284 [encoder] ICodecAPI 设置 GOP=120
+10:51:33.334 [host] 编码器: AMDh264Encoder 硬件=True 回退=无
+10:51:33.348 [host] 输入注入: Win32 SendInput 可用=True 原因=无
+10:51:33.350 [host][clipboard] 本机剪贴板桥接已启动（文本/PNG）
+10:51:33.350 [host] 会话模块就绪：路径=relay 认证=same_owner 同账号=True 剪贴板=True 文件=True 端口映射=True 输入注入=True 信道4=True
+10:51:33.351 [host] 输入注入已禁用（配置/权限）
+10:51:33.351 [host-agent] 信道4会话建立 connection=ses_host_fe1fff4cc760 peer=249569664 sameOwner=True e2e=True path=relay auth=same_owner
+10:51:33.801 [host] 功能信道先结束（index=0/4，状态=RanToCompletion），收尾视频任务
+10:51:33.801 [host] 输入统计: 收到=0 注入=0 忽略=0 丢弃=0 非法=0 失败=0
+10:51:33.816 [host-agent] 信道4会话结束 connection=ses_host_fe1fff4cc760
+10:51:33.817 [host] 会话结束：采集=0 编码=0 关键帧=0 fps=0.0 码率=0.00Mbps 输入收到=0 输入注入=0
+=== CTRL LOG TAIL ===
+[controller] 账号 token 来源=login；log 中不输出账号 token/设备密钥
+[controller 10:51:21] [identity] 设备身份公钥已登记 device=249569664 updated=False
+[controller 10:51:21] [agent-controller] 本机 API 已启动 url=http://127.0.0.1:47863 device=249569664 allowed=[286342033] audit=C:\tmp\p2prm-r6\ctrl-audit
+AGENT_API_READY url=http://127.0.0.1:47863 token=adf4c0a46c46ceaad86e88623b4607e34d2d68f8359ddb22b964137f18725010 controller=249569664
+[controller 10:51:28] [negotiate] 统一 UDP socket 已绑定 0.0.0.0:64753（LAN=off）
+[controller 10:51:28] [negotiate] 打洞注册成功 observed=39.186.45.20:7563 device=249569664
+[controller 10:51:29] [negotiate] 会话 eaa6ffb1cd0cd91af3b4e29b15ae6c4f，尝试打洞直连 39.186.45.20:7657
+[controller 10:51:32] [negotiate] 打洞失败，回退中继
+[controller 10:51:32] [negotiate] 中继会话就绪 8.163.29.60:63187 session=eaa6ffb1cd0cd91af3b4e29b15ae6c4f
+[controller 10:51:32] [negotiate] PPE1 握手成功（中继），对端身份指纹=363e811db468107e…
