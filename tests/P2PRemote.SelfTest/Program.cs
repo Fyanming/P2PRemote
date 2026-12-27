@@ -10,6 +10,7 @@ using P2PRemote.Session;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.Lan;
 using P2PRemote.Session.Presence;
+using P2PRemote.Session.Punch;
 using P2PRemote.Session.Relay;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -50,6 +51,7 @@ internal static class Program
         await Run("文件传输权限与大小/数量限额", FeatureTests.TestFileTransferLimits);
         await Run("端口映射端到端（多映射/限额/非回环授权）", FeatureTests.TestPortMappingEndToEnd);
         await Run("LAN 发现/TOFU/密码准入/直连（单机回环 47820）", TestLanDirectEndToEnd);
+        await Run("LAN 同 device_id 双角色 + 同账号 token 直连（回归）", TestLanDualRoleSameAccountToken);
         await Run("LAN 被拒/忙/公钥不一致/策略 Off 不回退", TestLanRejections);
         await Run("LAN 发现缓存 10 分钟", TestLanCacheTtl);
         await Run("控制信道显示控制请求/回执/临时模式恢复", TestDisplayControlSession);
@@ -62,6 +64,7 @@ internal static class Program
         await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
         await Run("中继在线信标/探测（上线可见/下线判定/快速重启/去抖与 TTL）", TestRelayPresence);
         await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
+        await Run("HostAgent LAN 选项携带同账号 AccountToken（回归）", HostAgentTests.TestHostAgentLanOptionsIncludeAccountToken);
         await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
 
         Console.WriteLine();
@@ -485,9 +488,13 @@ internal static class Program
         public bool AllowPassword { get; set; } = true;
         public bool AllowSameAccount { get; set; } = true;
         public int Calls;
+        public int SameAccountCalls;
+        public string? LastSameAccountToken;
         public Task<LanAdmissionDecision> VerifySameAccountAsync(string controllerDeviceId, string accountToken, CancellationToken ct = default)
         {
             Interlocked.Increment(ref Calls);
+            Interlocked.Increment(ref SameAccountCalls);
+            LastSameAccountToken = accountToken;
             return Task.FromResult(AllowSameAccount ? LanAdmissionDecision.Allow : LanAdmissionDecision.Deny("auth_failed", "账号不一致"));
         }
         public Task<LanAdmissionDecision> VerifyPasswordAsync(string controllerDeviceId, string password, CancellationToken ct = default)
@@ -640,6 +647,175 @@ internal static class Program
         }
         catch
         {
+        }
+    }
+
+    private static async Task TestLanDualRoleSameAccountToken()
+    {
+        const int localPort = 47840;
+        const int targetPort = 47840;
+        const string localId = "555555555";
+        const string targetId = "666666666";
+        const string localSecret = "secret-local";
+        const string targetSecret = "secret-target";
+        const string accountToken = "same-account-token-dual-role";
+
+        var localIdentity = LanIdentity.Create(localId);
+        var targetIdentity = LanIdentity.Create(targetId);
+        var localTrust = new LanTrustStore(TempPath("dual-local-trust.json"));
+        var localCache = new LanPeerCache();
+        var targetTrust = new LanTrustStore(TempPath("dual-target-trust.json"));
+        var targetVerifier = new FakeLanVerifier();
+        var logs = new List<string>();
+        object logGate = new();
+        Action<string> log = msg => { lock (logGate) logs.Add(msg); };
+
+        // 模拟 HostAgent 先以被控端身份创建常驻端点（Host 选项通常先于控制端选项创建，且其 Verifier 非空）。
+        var hostOptions = new LanDirectOptions
+        {
+            Enabled = true,
+            BindAddress = IPAddress.Parse("127.0.0.1"),
+            Port = localPort,
+            AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+            Identity = localIdentity,
+            TrustStore = localTrust,
+            Cache = localCache,
+            Verifier = new FakeLanVerifier(),
+            DeviceName = "dual-host",
+            ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.2"), targetPort) },
+            IncludeLoopbackInterfaces = true,
+            ReuseAddress = true,
+            MulticastLoopback = true,
+        };
+        // 控制端自己的 LAN 选项带同账号 token；双角色同 device_id 共用同一常驻端点。
+        var clientOptions = new LanDirectOptions
+        {
+            Enabled = true,
+            BindAddress = IPAddress.Parse("127.0.0.1"),
+            Port = localPort,
+            AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+            Identity = localIdentity,
+            TrustStore = localTrust,
+            Cache = localCache,
+            AccountToken = accountToken,
+            DeviceName = "dual-client",
+            ExtraDiscoveryEndpoints = new[] { new IPEndPoint(IPAddress.Parse("127.0.0.2"), targetPort) },
+            IncludeLoopbackInterfaces = true,
+            ReuseAddress = true,
+            MulticastLoopback = true,
+            DiscoveryWindowMs = 400,
+        };
+        var targetLan = new LanDirectOptions
+        {
+            Enabled = true,
+            BindAddress = IPAddress.Parse("127.0.0.2"),
+            Port = targetPort,
+            AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+            Identity = targetIdentity,
+            TrustStore = targetTrust,
+            Verifier = targetVerifier,
+            DeviceName = "dual-target",
+            IncludeLoopbackInterfaces = true,
+            ReuseAddress = true,
+            MulticastLoopback = true,
+        };
+
+        var endpoints = UnreachableEndpoints();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var targetNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, targetLan);
+        LocalDeviceEndpoint? endpointHost = null;
+        LocalDeviceEndpoint? endpointClient = null;
+        ArqConnection? clientConn = null;
+        ArqConnection? targetConn = null;
+        ConnectionNegotiator? localHostNegotiator = null;
+        Task<ArqConnection>? localAcceptTask = null;
+        try
+        {
+            // 1) 先以被控端身份占用本机常驻端点，并同时开启入站监听（模拟 App 内置 HostAgent 与远端控制同进程）。
+            endpointHost = LocalDeviceEndpointRegistry.Acquire(localId, localSecret, endpoints, hostOptions, log);
+            localHostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, hostOptions);
+            localAcceptTask = localHostNegotiator.AcceptOnEndpointAsync(
+                endpointHost, localId, localSecret, cts.Token, TimeSpan.FromSeconds(10));
+
+            // 2) 目标设备（另一 device_id）以被控端身份在局域网监听。
+            Task<ArqConnection> targetTask = targetNegotiator.AcceptAsync(targetId, targetSecret, cts.Token);
+            await Task.Delay(150, cts.Token);
+
+            // 3) 同一 device_id 控制端再次 Acquire：必须复用同一端点并合并控制端 token/DeviceName。
+            endpointClient = LocalDeviceEndpointRegistry.Acquire(localId, localSecret, endpoints, clientOptions, log);
+            Assert(ReferenceEquals(endpointHost, endpointClient), "同 device_id 双角色应复用同一常驻端点");
+
+            var clientNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, clientOptions);
+            try
+            {
+                clientConn = await clientNegotiator.ConnectOnEndpointAsync(
+                    endpointClient, localId, localSecret, targetId, connectionPassword: null, cts.Token);
+                targetConn = await targetTask.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+            }
+            catch
+            {
+                lock (logGate)
+                {
+                    Console.WriteLine("  [dual-role logs]\n    " + string.Join("\n    ", logs));
+                }
+                throw;
+            }
+
+            Assert(clientNegotiator.LastPathKind == ConnectionPath.LanDirect,
+                $"同账号应走 LAN 直连，实际 {clientNegotiator.LastPathKind}/{clientNegotiator.LastPath}");
+            Assert(clientNegotiator.LastAuthMode == LanConstants.AuthToken,
+                $"同账号 LAN 认证方式应为 token，实际 {clientNegotiator.LastAuthMode}");
+            Assert(targetNegotiator.LastPathKind == ConnectionPath.LanDirect, "被控端应确认 LAN 直连");
+            Assert(Volatile.Read(ref targetVerifier.SameAccountCalls) == 1,
+                $"被控端 token 准入校验次数应为 1，实际 {targetVerifier.SameAccountCalls}");
+            Assert(targetVerifier.LastSameAccountToken == accountToken, "被控端未收到控制端同账号 token");
+            Assert(endpointClient.LanOptions is { } merged &&
+                   merged.AccountToken == accountToken &&
+                   merged.DeviceName == "dual-client" &&
+                   merged.Verifier is not null,
+                "共用端点合并选项应保留控制端 token/DeviceName 与被控端 Verifier");
+            lock (logGate)
+            {
+                Assert(!logs.Any(m => m.Contains("跳过 LAN 凭据发送", StringComparison.Ordinal)),
+                    "不应因缺少 token 跳过 LAN 凭据并回退 WAN");
+            }
+
+            // 4) 双角色同一 socket 上控制信道收发正常。
+            var clientControl = clientConn.GetChannel(MuxChannelIds.Control);
+            var targetControl = targetConn.GetChannel(MuxChannelIds.Control);
+            await clientControl.SendAsync(Encoding.UTF8.GetBytes("DUAL_LAN_HELLO"));
+            byte[]? received = await targetControl.ReceiveAsync(cts.Token);
+            Assert(received is not null && Encoding.UTF8.GetString(received) == "DUAL_LAN_HELLO", "LAN 控制信道消息不一致");
+        }
+        finally
+        {
+            cts.Cancel();
+            if (clientConn is not null)
+            {
+                await clientConn.DisposeAsync();
+            }
+            if (targetConn is not null)
+            {
+                await targetConn.DisposeAsync();
+            }
+            if (localAcceptTask is not null)
+            {
+                try
+                {
+                    await localAcceptTask.WaitAsync(TimeSpan.FromSeconds(1));
+                }
+                catch
+                {
+                }
+            }
+            if (endpointClient is not null)
+            {
+                LocalDeviceEndpointRegistry.Release(endpointClient, log);
+            }
+            if (endpointHost is not null)
+            {
+                LocalDeviceEndpointRegistry.Release(endpointHost, log);
+            }
         }
     }
 

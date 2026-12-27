@@ -238,7 +238,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
-        LanDirectOptions? lan = endpoint.LanOptions ?? _lan;
+        // 控制端优先使用自己的 LAN 选项（含同账号 AccountToken/DeviceName），与 v0.2.2 行为一致；
+        // 未提供时回退到常驻端点上的选项，避免被被控端口令覆盖导致同账号 LAN 凭据缺失。
+        LanDirectOptions? lan = _lan ?? endpoint.LanOptions;
         bool lanActive = lan is { Enabled: true } && lan.Identity is not null && lan.Identity.DeviceId == deviceId && endpoint.Transport.LanEnabled;
         if (lanActive && lan!.Identity is { } identity)
         {

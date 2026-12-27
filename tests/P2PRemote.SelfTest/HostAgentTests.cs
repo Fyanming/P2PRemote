@@ -5,7 +5,9 @@ using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.Host;
+using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
+using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 using P2PRemote.Video.Synthetic;
@@ -58,6 +60,86 @@ internal static class HostAgentTests
         }
         finally
         {
+            try
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    public static async Task TestHostAgentLanOptionsIncludeAccountToken()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "p2p-host-lan-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(dir, "host.json");
+        const string deviceId = "777654321";
+        const string deviceSecret = "secret-host-lan";
+        const string token = "host-same-account-token";
+        var store = new HostConfigStore(path);
+        var config = new HostConfig
+        {
+            DeviceId = deviceId,
+            DeviceSecret = deviceSecret,
+            Username = "owner",
+            AccountToken = token,
+            AccessPolicy = "allow",
+            LanMode = "on",
+            LanBindAddress = "127.0.0.1",
+            LanPort = 47842,
+            LanIncludeLoopbackInterfaces = true,
+            LanAdmissionPolicy = "same_account_and_device_code",
+        };
+        store.Save(config);
+        var endpoints = new ServerEndpoints
+        {
+            AuthHost = "127.0.0.1",
+            AuthPort = 9,
+            PunchHost = "127.0.0.1",
+            PunchPort = 9,
+            RelayHost = "127.0.0.1",
+            RelayPort = 9,
+        };
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var agent = new HostAgent(new HostAgentOptions
+        {
+            ConfigStore = store,
+            Config = config,
+            Endpoints = endpoints,
+            ApprovalCallback = (_, _) => Task.FromResult(true),
+            PunchWaitTimeout = TimeSpan.FromSeconds(10),
+            AcceptRetryDelay = TimeSpan.FromMilliseconds(200),
+        });
+        Task runTask = Task.Run(() => agent.RunAsync(cts.Token));
+        LocalDeviceEndpoint? endpoint = null;
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!agent.Status.Listening && sw.ElapsedMilliseconds < 5000)
+            {
+                await Task.Delay(30);
+            }
+            Assert(agent.Status.Listening, $"HostAgent 未进入监听: {agent.Status.LastError}");
+            endpoint = LocalDeviceEndpointRegistry.Acquire(deviceId, deviceSecret, endpoints, null);
+            Assert(endpoint.LanOptions is not null, "HostAgent 常驻端点缺少 LAN 选项");
+            Assert(endpoint.LanOptions!.AccountToken == token, "HostAgent.BuildLanOptions 未携带 AccountToken");
+            Assert(endpoint.LanOptions.Verifier is not null, "HostAgent LAN 选项应带准入校验器");
+        }
+        finally
+        {
+            LocalDeviceEndpointRegistry.Release(endpoint);
+            cts.Cancel();
+            try
+            {
+                await runTask.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            catch
+            {
+            }
             try
             {
                 if (Directory.Exists(dir))

@@ -72,8 +72,8 @@ public sealed class HostAgent : IAsyncDisposable
         _config = options.Config.Clone();
         _endpoints = options.Endpoints ?? _config.BuildEndpoints();
         _log = options.Log;
-        _trust = options.LanTrustStore ?? new LanTrustStore(options.ConfigStore.LanTrustPath);
-        _cache = options.LanPeerCache ?? new LanPeerCache();
+        _trust = options.LanTrustStore ?? LanTrustStore.Shared;
+        _cache = options.LanPeerCache ?? LanPeerCache.Shared;
         _inputAvailable = options.InputInjector?.IsAvailable == true;
     }
 
@@ -434,6 +434,7 @@ public sealed class HostAgent : IAsyncDisposable
         string key = BuildEndpointKey(cfg, lanOptions);
         if (_endpoint is not null && string.Equals(_endpointKey, key, StringComparison.Ordinal))
         {
+            _endpoint.MergeLanOptions(lanOptions);
             return _endpoint;
         }
         await ReleaseEndpointAsync().ConfigureAwait(false);
@@ -605,6 +606,7 @@ public sealed class HostAgent : IAsyncDisposable
             TrustStore = _trust,
             Cache = _cache,
             Verifier = verifier,
+            AccountToken = string.IsNullOrWhiteSpace(cfg.AccountToken) ? null : cfg.AccountToken.Trim(),
             DeviceName = cfg.DeviceName,
             ExtraDiscoveryEndpoints = extra,
             IncludeLoopbackInterfaces = cfg.LanIncludeLoopbackInterfaces,

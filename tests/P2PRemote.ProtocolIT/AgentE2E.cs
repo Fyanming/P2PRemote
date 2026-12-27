@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Clipboard;
@@ -318,6 +319,68 @@ internal static class AgentE2E
                     RemoteSessionProbeResult result = await RunProbeAsync(conn, sameGuestId, true, echo.Port, null, full: false, cts.Token);
                     Check("lan-probe", result.Ok, result.Error ?? $"frames={result.FramesRendered}");
                     await conn.DisposeAsync();
+                }
+            }
+
+            // 6) 同进程常驻端点 + 强制中继：验证 v0.2.3 单 socket 常驻端点的中继回退链路不退化。
+            {
+                await using var punchRelay = new MockPunchServer(authState, auth.Port, relay.EndPoint, directFail: true, asymmetricProbe: false);
+                var relayEndpoints = new ServerEndpoints
+                {
+                    AuthHost = endpoints.AuthHost,
+                    AuthPort = endpoints.AuthPort,
+                    PunchHost = "127.0.0.1",
+                    PunchPort = punchRelay.EndPoint.Port,
+                    RelayHost = endpoints.RelayHost,
+                    RelayPort = endpoints.RelayPort,
+                };
+                AuthResult relayDev = await authClient.CreateDeviceAsync(loginHost.Token!, cts.Token);
+                Check("relay-device-created", relayDev.Ok, relayDev.Error);
+                if (relayDev.Ok)
+                {
+                    string relayHostId = relayDev.DeviceId!;
+                    string relayHostSecret = relayDev.DeviceSecret!;
+                    LocalDeviceEndpoint? hostEndpoint = null;
+                    LocalDeviceEndpoint? guestEndpoint = null;
+                    try
+                    {
+                        hostEndpoint = LocalDeviceEndpointRegistry.Acquire(relayHostId, relayHostSecret, relayEndpoints, null, log);
+                        bool hostReg = await hostEndpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), cts.Token);
+                        Check("relay-host-endpoint-registered", hostReg, $"registered={hostEndpoint.IsRegistered}");
+                        var hostNegotiator = new ConnectionNegotiator(relayEndpoints, new TransportOptions(), msg => log("[relay-host] " + msg));
+                        Task<ArqConnection> acceptTask = hostNegotiator.AcceptOnEndpointAsync(
+                            hostEndpoint, relayHostId, relayHostSecret, cts.Token, TimeSpan.FromSeconds(20));
+
+                        guestEndpoint = LocalDeviceEndpointRegistry.Acquire(sameGuestId, sameGuestSecret, relayEndpoints, null, log);
+                        bool guestReg = await guestEndpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), cts.Token);
+                        Check("relay-guest-endpoint-registered", guestReg, $"registered={guestEndpoint.IsRegistered}");
+                        using IDisposable guestLease = await guestEndpoint.AcquireSessionAsync(TimeSpan.FromSeconds(2), cts.Token);
+                        var guestNegotiator = new ConnectionNegotiator(relayEndpoints, new TransportOptions(), msg => log("[relay-guest] " + msg));
+                        ArqConnection guestConn = await guestNegotiator.ConnectOnEndpointAsync(
+                            guestEndpoint, sameGuestId, sameGuestSecret, relayHostId, null, cts.Token);
+                        await using (guestConn)
+                        {
+                            ArqConnection hostConn = await acceptTask.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+                            await using (hostConn)
+                            {
+                                Check("shared-endpoint-relay-path",
+                                    guestNegotiator.LastPathKind == ConnectionPath.Relay && hostNegotiator.LastPathKind == ConnectionPath.Relay,
+                                    $"guest={guestNegotiator.LastPathKind}/{guestNegotiator.LastPath} host={hostNegotiator.LastPathKind}/{hostNegotiator.LastPath}");
+                                var guestControl = guestConn.GetChannel(MuxChannelIds.Control);
+                                var hostControl = hostConn.GetChannel(MuxChannelIds.Control);
+                                await guestControl.SendAsync(Encoding.UTF8.GetBytes("RELAY_SHARED_HELLO"), cts.Token);
+                                byte[]? relayGot = await hostControl.ReceiveAsync(cts.Token);
+                                Check("shared-endpoint-relay-control",
+                                    relayGot is not null && Encoding.UTF8.GetString(relayGot) == "RELAY_SHARED_HELLO",
+                                    $"len={relayGot?.Length}");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        LocalDeviceEndpointRegistry.Release(guestEndpoint, log);
+                        LocalDeviceEndpointRegistry.Release(hostEndpoint, log);
+                    }
                 }
             }
         }

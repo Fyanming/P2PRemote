@@ -77,11 +77,63 @@ public sealed class LocalDeviceEndpoint : IAsyncDisposable
         lock (_gate)
         {
             // 被控端选项带准入校验器；控制端选项没有。若端点由控制端先创建，被控端接入时升级为带校验器的选项。
-            if (_lanOptions is null || (_lanOptions.Verifier is null && lan.Verifier is not null))
+            // 双角色共用端点时保留控制端凭据字段（AccountToken/DeviceName），避免被被控端选项覆盖后丢失。
+            if (_lanOptions is null)
             {
                 _lanOptions = lan;
+                return;
+            }
+            LanDirectOptions existing = _lanOptions;
+            LanDirectOptions host = lan.Verifier is not null ? lan : existing;
+            LanDirectOptions? client = lan.Verifier is null
+                ? lan
+                : (existing.Verifier is null ? existing : null);
+            string? accountToken = FirstNonEmpty(client?.AccountToken, lan.AccountToken, existing.AccountToken);
+            string? deviceName = FirstNonEmpty(client?.DeviceName, lan.DeviceName, existing.DeviceName);
+            LanTrustStore? trustStore = lan.TrustStore ?? existing.TrustStore;
+            LanPeerCache? cache = lan.Cache ?? existing.Cache;
+            bool unchanged = ReferenceEquals(host, existing)
+                && string.Equals(accountToken, existing.AccountToken, StringComparison.Ordinal)
+                && string.Equals(deviceName, existing.DeviceName, StringComparison.Ordinal)
+                && ReferenceEquals(trustStore, existing.TrustStore)
+                && ReferenceEquals(cache, existing.Cache);
+            if (unchanged)
+            {
+                return;
+            }
+            _lanOptions = new LanDirectOptions
+            {
+                Enabled = host.Enabled,
+                Port = host.Port,
+                BindAddress = host.BindAddress,
+                AdmissionPolicy = host.AdmissionPolicy,
+                DiscoveryWindowMs = host.DiscoveryWindowMs,
+                EstablishTimeoutMs = host.EstablishTimeoutMs,
+                CacheTtl = host.CacheTtl,
+                ExtraDiscoveryEndpoints = host.ExtraDiscoveryEndpoints,
+                IncludeLoopbackInterfaces = host.IncludeLoopbackInterfaces,
+                MulticastLoopback = host.MulticastLoopback,
+                ReuseAddress = host.ReuseAddress,
+                TrustStore = trustStore,
+                Cache = cache,
+                Identity = host.Identity,
+                AccountToken = accountToken,
+                DeviceName = deviceName,
+                Verifier = host.Verifier,
+            };
+        }
+    }
+
+    private static string? FirstNonEmpty(params string?[] values)
+    {
+        foreach (string? value in values)
+        {
+            if (!string.IsNullOrEmpty(value))
+            {
+                return value;
             }
         }
+        return null;
     }
 
     private static UnifiedUdpOptions BuildUdpOptions(string deviceId, LanDirectOptions? lan)
