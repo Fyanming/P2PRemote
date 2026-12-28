@@ -26,7 +26,7 @@ public sealed class HostAgentOptions
     public Func<ClipboardOffer, Task<bool>>? ClipboardApprovalCallback { get; init; }
     public IInputInjector? InputInjector { get; init; }
     public Action<string>? Log { get; init; }
-    public TimeSpan ApprovalTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    public TimeSpan ApprovalTimeout { get; init; } = HostAgent.DefaultApprovalTimeout;
     public TimeSpan AcceptRetryDelay { get; init; } = TimeSpan.FromSeconds(2);
     /// <summary>等待打洞 incoming 的超时；常驻 Host 使用长等待以保持同一 UDP socket / LAN 监听不中断。</summary>
     public TimeSpan PunchWaitTimeout { get; init; } = TimeSpan.FromDays(1);
@@ -44,6 +44,9 @@ public sealed class HostAgentOptions
 /// </summary>
 public sealed class HostAgent : IAsyncDisposable
 {
+    /// <summary>Ask 策略本机确认预算（10 秒），与 ARQ 握手 5 秒、首帧 15 秒相互独立。</summary>
+    public static readonly TimeSpan DefaultApprovalTimeout = TimeSpan.FromSeconds(10);
+
     private readonly HostAgentOptions _options;
     private readonly ServerEndpoints _endpoints;
     private readonly Action<string>? _log;
@@ -151,9 +154,9 @@ public sealed class HostAgent : IAsyncDisposable
         {
             old = _config;
             identityChanged = old.DeviceId != config.DeviceId || old.DeviceSecret != config.DeviceSecret;
-            lanChanged = !string.Equals(old.LanMode, config.LanMode, StringComparison.Ordinal)
-                || !string.Equals(old.LanAdmissionPolicy, config.LanAdmissionPolicy, StringComparison.Ordinal)
-                || !string.Equals(old.LanBindAddress, config.LanBindAddress, StringComparison.Ordinal)
+            lanChanged = old.LanMode != config.LanMode
+                || old.LanAdmissionPolicy != config.LanAdmissionPolicy
+                || old.LanBindAddress != config.LanBindAddress
                 || old.LanPort != config.LanPort
                 || old.LanIncludeLoopbackInterfaces != config.LanIncludeLoopbackInterfaces
                 || !(old.LanExtraDiscovery ?? new List<string>()).SequenceEqual(config.LanExtraDiscovery ?? new List<string>());
@@ -172,8 +175,14 @@ public sealed class HostAgent : IAsyncDisposable
         }
         else if (lanChanged)
         {
-            // 服务模式热更新：LAN 开关/准入/端口/地址变化时重启监听并重建端点。
-            _log?.Invoke("[host] LAN 配置变化，重启监听/重建端点");
+            // 服务模式热更新：LAN 开关/准入/端口/地址变化时重启监听并重建端点（无需重启进程）。
+            _log?.Invoke($"[host] LAN 配置变化（mode={config.LanMode} policy={config.LanAdmissionPolicy} port={config.LanPort}），重启监听并重建 LAN 端点");
+            DiagnosticLog.Write("host", "lan_rebuild_requested", null, null,
+                ("device", DiagnosticMask.DeviceId(config.DeviceId)),
+                ("reason", "config_changed"),
+                ("lan_mode", config.LanMode),
+                ("lan_admission_policy", config.LanAdmissionPolicy),
+                ("lan_port", config.LanPort));
             CancelListener();
         }
         PublishStatus();
@@ -271,18 +280,33 @@ public sealed class HostAgent : IAsyncDisposable
                 PublishStatus();
                 _readyTcs.TrySetResult();
                 _log?.Invoke($"[host] 开始监听（常驻端点单 socket）：设备={cfg.DeviceId} 策略={HostPolicyNames.ToWire(cfg.AccessPolicyValue)} LAN={cfg.LanMode} 服务端={_endpoints.PunchHost}:{_endpoints.PunchPort} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
+                LanEffectiveState lanState = LanNetworkProfile.Resolve(cfg.LanMode, LanAdmissionPolicyNames.Parse(cfg.LanAdmissionPolicy), LanNetworkProfile.Detect(forceRefresh: true));
+                IReadOnlyList<string> lanConflicts = endpoint.Transport.FindSameSubnetConflicts();
                 DiagnosticLog.Write("host", "host_listen_start", null, null,
                     ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
                     ("policy", HostPolicyNames.ToWire(cfg.AccessPolicyValue)),
                     ("lan_mode", cfg.LanMode),
                     ("lan_admission_policy", cfg.LanAdmissionPolicy),
                     ("lan_enabled", lanOptions is not null && endpoint.Transport.LanEnabled),
+                    ("lan_effective_enabled", lanState.Enabled),
+                    ("lan_status", lanState.StatusText),
                     ("lan_port", lanOptions?.Port ?? 0),
                     ("local_endpoint", endpoint.LocalEndPoint.ToString()),
                     ("registered", endpoint.IsRegistered),
-                    ("network_profile", LanNetworkProfile.Detect().ToString()),
+                    ("network_profile", lanState.Profile.ToString()),
+                    ("subnet_conflicts", string.Join(";", lanConflicts)),
                     ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
                     ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
+                if (lanConflicts.Count > 0)
+                {
+                    _log?.Invoke($"[host] 检测到同网段多网卡（{string.Join("；", lanConflicts)}），LAN 发现将按活动接口发送定向广播/组播");
+                    DiagnosticLog.Write("host", "lan_subnet_conflict", null, DiagnosticCodes.LanSubnetConflict,
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("conflicts", string.Join(";", lanConflicts)),
+                        ("note", "同网段多网卡时广播可能只从主接口发出"));
+                }
+                using var lanWatchCts = CancellationTokenSource.CreateLinkedTokenSource(listenerCts.Token);
+                Task lanWatchTask = WatchLanProfileAsync(cfg.DeviceId, lanState.Profile, lanWatchCts.Token);
 
                 ArqConnection? conn = null;
                 IVideoCapture? capture = null;
@@ -489,6 +513,20 @@ public sealed class HostAgent : IAsyncDisposable
                 }
                 finally
                 {
+                    try
+                    {
+                        lanWatchCts.Cancel();
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        await lanWatchTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
                     lock (_gate)
                     {
                         _listening = false;
@@ -727,6 +765,38 @@ public sealed class HostAgent : IAsyncDisposable
             }
         }
         DisconnectCurrentSession();
+    }
+
+    /// <summary>监测网络位置（公用/专用）变化：变化时取消当前监听，循环内按新网络位置重建 LAN 端点（无需重启进程）。</summary>
+    private async Task WatchLanProfileAsync(string deviceId, LanNetworkProfileKind initialProfile, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(3000, ct).ConfigureAwait(false);
+                LanNetworkProfileKind current = LanNetworkProfile.Detect(forceRefresh: true);
+                if (current == initialProfile)
+                {
+                    continue;
+                }
+                HostConfig cfg = CurrentConfig;
+                LanEffectiveState state = LanNetworkProfile.Resolve(cfg.LanMode, LanAdmissionPolicyNames.Parse(cfg.LanAdmissionPolicy), current);
+                _log?.Invoke($"[host] 网络位置变化 {initialProfile} -> {current}：{state.StatusText}，无需重启，正在重建 LAN 端点");
+                DiagnosticLog.Write("host", "lan_profile_changed", null, null,
+                    ("device", DiagnosticMask.DeviceId(deviceId)),
+                    ("from_profile", initialProfile.ToString()),
+                    ("to_profile", current.ToString()),
+                    ("lan_mode", cfg.LanMode),
+                    ("lan_effective_enabled", state.Enabled),
+                    ("lan_status", state.StatusText));
+                CancelListener();
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     private async Task<LocalDeviceEndpoint> EnsureEndpointAsync(HostConfig cfg, LanDirectOptions? lanOptions)
@@ -1065,6 +1135,10 @@ public sealed class HostAgent : IAsyncDisposable
                 Updating = updating ? true : null,
                 RetryAfterMs = retryAfterMs,
             }, cts.Token).ConfigureAwait(false);
+            DiagnosticLog.Write("host", "host_error_sent", null, code,
+                ("code", code),
+                ("retryable", retryable),
+                ("message", DiagnosticMask.SafeText(message)));
             await Task.Delay(200, cts.Token).ConfigureAwait(false);
         }
         catch

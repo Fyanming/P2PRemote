@@ -47,6 +47,9 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     private bool _hardwareAcceleration;
     private bool _isApplying;
     private bool _isExportingDiagnostics;
+    private bool _isLanBusy;
+    private string _lanFirewallText = "防火墙规则：检测中…";
+    private LanNetworkProfileKind _lanProfile = LanNetworkProfile.Detect();
 
     private static readonly (int Width, int Height, string Name, string Detail)[] Resolutions =
     {
@@ -107,12 +110,20 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         RefreshAutoStartCommand = new AsyncRelayCommand(RefreshAutoStartAsync, () => !AutoStartBusy);
         OpenLogsCommand = new RelayCommand(OpenLogs);
         ExportDiagnosticsCommand = new AsyncRelayCommand(ExportDiagnosticsAsync, () => !IsExportingDiagnostics);
+        EnableLanOneClickCommand = new AsyncRelayCommand(EnableLanOneClickAsync, () => !IsLanBusy);
+        RefreshLanCommand = new AsyncRelayCommand(RefreshLanAsync);
+        OpenNetworkSettingsCommand = new RelayCommand(OpenNetworkSettings);
         FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
         _settings.Changed += (_, _) => NotifyHostSettingsChanged();
+        if (_host is not null)
+        {
+            _host.LanStateChanged += OnHostLanStateChanged;
+        }
 
         _ = RefreshAutoStartAsync();
+        _ = RefreshLanFirewallAsync();
         Shortcuts = new ObservableCollection<ShortcutItem>
         {
             new() { Action = "全屏 / 退出全屏", Keys = new[] { "Ctrl", "Alt", "F" } },
@@ -137,6 +148,9 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public RelayCommand SkipUpdateCommand { get; }
     public RelayCommand OpenLogsCommand { get; }
     public AsyncRelayCommand ExportDiagnosticsCommand { get; }
+    public AsyncRelayCommand EnableLanOneClickCommand { get; }
+    public AsyncRelayCommand RefreshLanCommand { get; }
+    public RelayCommand OpenNetworkSettingsCommand { get; }
     public RelayCommand FeedbackCommand { get; }
     public RelayCommand HelpCommand { get; }
     public ObservableCollection<ShortcutItem> Shortcuts { get; }
@@ -234,8 +248,33 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(LanModeIndex));
         OnPropertyChanged(nameof(LanAdmissionPolicyIndex));
         OnPropertyChanged(nameof(LanProfileText));
+        OnPropertyChanged(nameof(LanDisabledByPublic));
+        OnPropertyChanged(nameof(LanWarningText));
+        OnPropertyChanged(nameof(LanEnableButtonText));
+        OnPropertyChanged(nameof(LanFirewallText));
+        OnPropertyChanged(nameof(LanConflictText));
         OnPropertyChanged(nameof(ConnectionPolicyText));
     }
+
+    private void OnHostLanStateChanged()
+    {
+        RefreshLanState(force: false);
+    }
+
+    private void RefreshLanState(bool force)
+    {
+        LanNetworkProfileKind profile = LanNetworkProfile.Detect(force);
+        bool changed = profile != _lanProfile;
+        _lanProfile = profile;
+        if (changed || force)
+        {
+            NotifyLanChanged();
+        }
+    }
+
+    private LanEffectiveState CurrentLanState() =>
+        LanNetworkProfile.Resolve(_settings.Current.LanMode,
+            LanAdmissionPolicyNames.Parse(_settings.Current.LanAdmissionPolicy), _lanProfile);
 
     /// <summary>被控端页修改共享设置（同步写入 settings.json）后，刷新设置页绑定值。</summary>
     private void NotifyHostSettingsChanged()
@@ -778,25 +817,132 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     {
         get
         {
-            LanNetworkProfileKind profile = LanNetworkProfile.Detect();
-            string profileName = profile switch
+            LanEffectiveState state = CurrentLanState();
+            string profileName = _lanProfile switch
             {
                 LanNetworkProfileKind.Private => "专用网络",
                 LanNetworkProfileKind.Public => "公用网络",
                 _ => "未知网络",
             };
-            bool defaultOn = LanNetworkProfile.IsLanEnabledByDefault(profile);
-            bool enabled = _settings.Current.LanMode switch
-            {
-                "on" => true,
-                "off" => false,
-                _ => defaultOn,
-            };
-            return $"当前网络位置：{profileName}（默认{(defaultOn ? "开启" : "关闭")}）· 当前 LAN 直连：{(enabled ? "开启" : "关闭")}";
+            return $"当前网络位置：{profileName} · {state.StatusText}";
         }
     }
 
-    public string LanHintText => "单 UDP socket UDP 47820 广播 + 组播 239.255.42.99（TTL=1）；发现窗口 800ms、建链 1200ms、缓存 10 分钟。防火墙仅专用网络放行 UDP 47820（见 scripts/windows/install-lan-firewall.ps1）。";
+    /// <summary>Public+auto 不再静默关闭：显性提示并提供一键启用。</summary>
+    public bool LanDisabledByPublic => CurrentLanState().DisabledByPublicNetwork;
+
+    public string LanWarningText => CurrentLanState().DisabledByPublicNetwork
+        ? "LAN 直连已关闭（网络位置=公用）。公用网络下自动模式会关闭局域网直连：可点击「一键启用 LAN 直连」由管理员放行 UDP 47820（仅本地子网），或在 Windows 设置中将当前网络改为专用网络；修改后无需重启，LAN 端点会自动重建。"
+        : string.Empty;
+
+    public bool IsLanBusy
+    {
+        get => _isLanBusy;
+        private set
+        {
+            if (SetProperty(ref _isLanBusy, value))
+            {
+                EnableLanOneClickCommand.RaiseCanExecuteChanged();
+                OnPropertyChanged(nameof(LanEnableButtonText));
+            }
+        }
+    }
+
+    public string LanEnableButtonText => IsLanBusy ? "正在请求管理员权限…" : "一键启用 LAN 直连";
+    public string LanFirewallText => _lanFirewallText;
+    public string LanConflictText => !string.IsNullOrEmpty(_host?.LanConflictHint)
+        ? _host!.LanConflictHint
+        : (LanNetworkProfile.FindSameSubnetConflicts() is { Count: > 0 } c ? "检测到同网段多网卡：" + string.Join("；", c) : string.Empty);
+
+    public string LanHintText => "单 UDP socket UDP 47820 独占绑定 + 按活动接口发送子网定向广播/组播（239.255.42.99）；发现 800ms、LAN 应答/准入 5s、ARQ 握手 5s、Ask 确认 10s、首帧 15s、缓存 10 分钟。公用网络防火墙规则仅限本地子网（见 scripts/windows/install-lan-firewall.ps1）。";
+
+    private async Task RefreshLanFirewallAsync()
+    {
+        try
+        {
+            LanFirewallStatus status = await LanFirewallService.DetectAsync().ConfigureAwait(true);
+            _lanFirewallText = status.Summary;
+            OnPropertyChanged(nameof(LanFirewallText));
+        }
+        catch (Exception ex)
+        {
+            _lanFirewallText = "防火墙规则：检测失败（" + ex.Message + "）";
+            OnPropertyChanged(nameof(LanFirewallText));
+        }
+    }
+
+    private async Task RefreshLanAsync()
+    {
+        RefreshLanState(force: true);
+        await RefreshLanFirewallAsync();
+    }
+
+    private async Task EnableLanOneClickAsync()
+    {
+        if (IsLanBusy)
+        {
+            return;
+        }
+        LanEffectiveState state = CurrentLanState();
+        string profileName = LanNetworkProfile.ProfileDisplayName(_lanProfile);
+        string scope = _lanProfile == LanNetworkProfileKind.Public ? "（公用网络仅允许本地子网 LocalSubnet）" : string.Empty;
+        MessageBoxResult confirm = MessageBox.Show(
+            Application.Current?.MainWindow,
+            $"将为当前网络（{profileName}网络）添加 UDP 47820 入站防火墙规则{scope}，并开启 LAN 直连。\n\n此操作会弹出管理员权限（UAC）确认；是否继续？",
+            "启用 LAN 直连",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.OK)
+        {
+            return;
+        }
+        IsLanBusy = true;
+        try
+        {
+            LanFirewallInstallResult result = await LanFirewallService.InstallForCurrentProfileAsync(Environment.ProcessPath).ConfigureAwait(true);
+            if (result.Cancelled)
+            {
+                _toast.Show("已取消管理员授权，未修改防火墙规则", ToastKind.Warning, 4000);
+                return;
+            }
+            if (!result.Ok)
+            {
+                _toast.Show(result.Summary, ToastKind.Warning, 6000);
+                await RefreshLanFirewallAsync();
+                return;
+            }
+            if (_settings.Current.LanMode != "on")
+            {
+                _settings.Current.LanMode = "on";
+                _settings.Save();
+            }
+            RefreshLanState(force: true);
+            NotifyLanChanged();
+            await RefreshLanFirewallAsync();
+            string profileNote = _lanProfile == LanNetworkProfileKind.Public ? "公用网络规则仅限本地子网" : "当前网络已放行 UDP 47820";
+            _toast.Show($"LAN 直连已启用：{profileNote}，无需重启，端点已自动重建", ToastKind.Success, 6000);
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"启用 LAN 直连失败：{ex.Message}", ToastKind.Warning, 5000);
+        }
+        finally
+        {
+            IsLanBusy = false;
+        }
+    }
+
+    private void OpenNetworkSettings()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:network-status") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"无法打开 Windows 网络设置：{ex.Message}", ToastKind.Warning);
+        }
+    }
     public string AccountText => string.IsNullOrEmpty(_auth.Session?.Username) ? "-" : _auth.Session!.Username;
     public string LocalDeviceCodeText => string.IsNullOrEmpty(_auth.Session?.DeviceId) ? "未注册" : DeviceModel.FormatDeviceCode(_auth.Session!.DeviceId);
     public bool LocalPasswordIsSet => _auth.Session?.LocalPasswordSet ?? false;
@@ -1100,6 +1246,10 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         if (_update is not null)
         {
             _update.StateChanged -= OnUpdateStateChanged;
+        }
+        if (_host is not null)
+        {
+            _host.LanStateChanged -= OnHostLanStateChanged;
         }
     }
 

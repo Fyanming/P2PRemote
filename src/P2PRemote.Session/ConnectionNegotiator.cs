@@ -62,7 +62,10 @@ public sealed class ConnectionAuthorizationException : InvalidOperationException
 /// </summary>
 public sealed class ConnectionNegotiator : IAsyncDisposable
 {
-    private const int DirectHandshakeTimeoutMs = 3000;
+    /// <summary>WAN 直连/中继 ARQ 握手的独立预算（与 LAN accept/Auth、Ask 确认、首帧预算分离）。</summary>
+    private const int ArqHandshakeTimeoutMs = LanConstants.ArqHandshakeTimeoutMs;
+    private const int DirectHandshakeTimeoutMs = ArqHandshakeTimeoutMs;
+    private const int RelayReadyTimeoutMs = 10_000;
     private static readonly TimeSpan PunchRequestTimeout = TimeSpan.FromSeconds(8);
     private const string CrossAccountTicketRequiredError = "跨账号连接需要设备密码授权票据";
     private const string TicketRejectedError = "连接授权无效或已过期";
@@ -71,6 +74,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private readonly ServerEndpoints _endpoints;
     private readonly TransportOptions _transportOptions;
     private readonly TransportOptions _directTransportOptions;
+    private readonly TransportOptions _arqHandshakeOptions;
     private readonly Action<string>? _log;
     private readonly LanDirectOptions? _lan;
     private readonly Action<ConnectionProgress>? _onProgress;
@@ -123,6 +127,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
         _transportOptions = transportOptions ?? new TransportOptions();
+        _arqHandshakeOptions = WithConnectTimeout(_transportOptions, ArqHandshakeTimeoutMs);
         _directTransportOptions = WithConnectTimeout(_transportOptions, DirectHandshakeTimeoutMs);
         _log = log;
         _lan = lan;
@@ -925,8 +930,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LanDirectOptions? lan = endpoint.LanOptions ?? _lan;
         var link = transport.CreateDirectLink(accepted.PeerEndPoint);
         link.RemoteEndPoint = accepted.PeerEndPoint;
-        int timeoutMs = Math.Max(100, lan?.EstablishTimeoutMs ?? LanConstants.EstablishTimeoutMs);
-        TransportOptions options = WithConnectTimeout(_transportOptions, Math.Min(timeoutMs, LanConstants.EstablishTimeoutMs));
+        int timeoutMs = Math.Max(500, lan?.ArqHandshakeTimeoutMs ?? LanConstants.ArqHandshakeTimeoutMs);
+        TransportOptions options = WithConnectTimeout(_transportOptions, timeoutMs);
         using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         acceptCts.CancelAfter(timeoutMs);
         var arqSw = Stopwatch.StartNew();
@@ -1065,8 +1070,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     {
         var link = transport.CreateDirectLink(accepted.PeerEndPoint);
         link.RemoteEndPoint = accepted.PeerEndPoint;
-        int timeoutMs = Math.Max(100, _lan?.EstablishTimeoutMs ?? LanConstants.EstablishTimeoutMs);
-        TransportOptions options = WithConnectTimeout(_transportOptions, Math.Min(timeoutMs, LanConstants.EstablishTimeoutMs));
+        int timeoutMs = Math.Max(500, _lan?.ArqHandshakeTimeoutMs ?? LanConstants.ArqHandshakeTimeoutMs);
+        TransportOptions options = WithConnectTimeout(_transportOptions, timeoutMs);
         using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         acceptCts.CancelAfter(timeoutMs);
         var arqSw = Stopwatch.StartNew();
@@ -1241,17 +1246,23 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             Diag("relay_wait_ready_start", null, ("punch_session", offer.Session), ("relay_endpoint", offer.RelayEndPoint.ToString()));
             try
             {
-                await relay.WaitReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                await relay.WaitReadyAsync(TimeSpan.FromMilliseconds(RelayReadyTimeoutMs), ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                Diag("relay_wait_ready_failed", DiagnosticCodes.FromException(ex),
+                Diag("relay_wait_ready_failed", DiagnosticCodes.RelayReadyTimeout,
                     ("punch_session", offer.Session),
                     ("relay_endpoint", offer.RelayEndPoint.ToString()),
                     ("error_type", ex.GetType().Name),
                     ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("budget_ms", RelayReadyTimeoutMs),
                     ("elapsed_ms", readySw.ElapsedMilliseconds));
-                throw;
+                throw new ConnectionTimeoutException(
+                    DiagnosticCodes.RelayReadyTimeout,
+                    ConnectionPath.Relay,
+                    RelayReadyTimeoutMs,
+                    $"中继信令就绪超时（{RelayReadyTimeoutMs / 1000} 秒）：服务端未在预算内确认两侧已登记（0x03 ready=2）",
+                    ex);
             }
             _log?.Invoke($"[negotiate] 中继会话就绪 {offer.RelayEndPoint} session={offer.Session}");
             Diag("relay_ready_confirmed", null,
@@ -1264,18 +1275,32 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             try
             {
                 relayConn = initiator
-                    ? await ArqConnection.ConnectAsync(relay, _transportOptions, ct).ConfigureAwait(false)
-                    : await ArqConnection.AcceptAsync(relay, _transportOptions, ct).ConfigureAwait(false);
+                    ? await ArqConnection.ConnectAsync(relay, _arqHandshakeOptions, ct).ConfigureAwait(false)
+                    : await ArqConnection.AcceptAsync(relay, _arqHandshakeOptions, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                Diag("arq_handshake", DiagnosticCodes.FromException(ex),
+                bool timeout = ex is TimeoutException ||
+                               (ex is OperationCanceledException && !ct.IsCancellationRequested);
+                string code = timeout ? DiagnosticCodes.RelayArqTimeout : DiagnosticCodes.RelayArqFailed;
+                Diag("arq_handshake", code,
                     ("path", "relay"), ("ok", false), ("punch_session", offer.Session),
                     ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                    ("budget_ms", ArqHandshakeTimeoutMs),
                     ("error_type", ex.GetType().Name),
                     ("message", DiagnosticMask.SafeText(ex.Message)),
                     ("elapsed_ms", relayArqSw.ElapsedMilliseconds));
-                throw;
+                if (timeout)
+                {
+                    throw new ConnectionTimeoutException(
+                        DiagnosticCodes.RelayArqTimeout,
+                        ConnectionPath.Relay,
+                        ArqHandshakeTimeoutMs,
+                        $"中继 ARQ 握手超时（{ArqHandshakeTimeoutMs / 1000} 秒）：中继信令已就绪（两侧 ready=2），但数据通道未完成可靠连接握手",
+                        ex);
+                }
+                throw new ConnectionTimeoutException(code, ConnectionPath.Relay, ArqHandshakeTimeoutMs,
+                    $"中继 ARQ 握手失败：{ex.Message}", ex);
             }
             if (sharedMode)
             {
@@ -1337,6 +1362,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             Port = _lan.Port,
             EnableLan = true,
             ReuseAddress = _lan.ReuseAddress,
+            ExclusiveAddressUse = !_lan.ReuseAddress,
             MulticastLoopback = _lan.MulticastLoopback,
             IncludeLoopbackInterfaces = _lan.IncludeLoopbackInterfaces,
             LanPort = _lan.Port,

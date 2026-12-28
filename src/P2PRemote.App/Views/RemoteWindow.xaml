@@ -346,6 +346,8 @@
                         <TextBlock x:Name="FailureErrorTitleText" Text="{Binding ErrorTitle}" FontSize="19" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="0,14,0,0"
                                    AutomationProperties.LiveSetting="Polite"/>
                         <TextBlock Text="{Binding ErrorMessage}" FontSize="13" Foreground="{StaticResource Brush.Text2}" Margin="0,8,0,0" TextWrapping="Wrap" LineHeight="21"/>
+                        <TextBlock Text="{Binding ErrorCode, StringFormat=错误码：{0}}" FontSize="11" FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0"
+                                   Visibility="{Binding HasErrorCode, Converter={StaticResource BoolToVis}}"/>
                         <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,12,0,0"
                                 Visibility="{Binding HasErrorHint, Converter={StaticResource BoolToVis}}">
                             <StackPanel Orientation="Horizontal">

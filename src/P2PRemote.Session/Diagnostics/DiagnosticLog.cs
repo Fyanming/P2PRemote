@@ -115,6 +115,10 @@ public static class DiagnosticCodes
 {
     public const string LanNotFound = "LAN_NOT_FOUND";
     public const string LanTimeout = "LAN_TIMEOUT";
+    public const string LanAcceptTimeout = "LAN_ACCEPT_TIMEOUT";
+    public const string LanPortInUse = "LAN_PORT_IN_USE";
+    public const string LanPortBindFailed = "LAN_PORT_BIND_FAILED";
+    public const string LanSubnetConflict = "LAN_SUBNET_CONFLICT";
     public const string LanRejected = "LAN_REJECTED";
     public const string LanBusy = "LAN_BUSY";
     public const string LanSecurity = "LAN_SECURITY";
@@ -147,6 +151,9 @@ public static class DiagnosticCodes
 
     public const string HelloTimeout = "HELLO_TIMEOUT";
     public const string HelloRejected = "HELLO_REJECTED";
+    public const string ApprovalTimeout = "APPROVAL_TIMEOUT";
+    public const string ApprovalDenied = "APPROVAL_DENIED";
+    public const string ApprovalUnavailable = "APPROVAL_UNAVAILABLE";
     public const string FirstFrameTimeout = "FIRST_FRAME_TIMEOUT";
     public const string RenderError = "RENDER_ERROR";
     public const string NetworkUnreachable = "NETWORK_UNREACHABLE";
@@ -162,11 +169,28 @@ public static class DiagnosticCodes
         _ => AuthRejected,
     };
 
+    public static string NormalizeHostErrorCode(string? code) => (code ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "approval_timeout" => ApprovalTimeout,
+        "approval_denied" => ApprovalDenied,
+        "approval_unavailable" => ApprovalUnavailable,
+        "approval_failed" => "APPROVAL_FAILED",
+        "policy_off" => "HOST_POLICY_OFF",
+        var other when other.Length > 0 => other.ToUpperInvariant(),
+        _ => UnknownError,
+    };
+
     /// <summary>把连接/认证/传输异常映射为稳定错误码（不修改异常）。</summary>
     public static string FromException(Exception ex)
     {
         switch (ex)
         {
+            case ConnectionTimeoutException timeoutWithCode:
+                return timeoutWithCode.Code;
+            case HostErrorException hostError when !string.IsNullOrWhiteSpace(hostError.Code):
+                return NormalizeHostErrorCode(hostError.Code!);
+            case LanPortInUseException:
+                return LanPortInUse;
             case ConnectionAuthorizationException auth:
                 return auth.Failure switch
                 {

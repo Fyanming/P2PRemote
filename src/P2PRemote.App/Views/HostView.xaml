@@ -221,7 +221,12 @@
                                                          IsChecked="{Binding LanAdmissionPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
                                         </UniformGrid>
                                     </Border>
-                                    <TextBlock Text="选路 LAN Direct &gt; WAN Direct &gt; Relay；专用网络默认开启、公用网络默认关闭。" Style="{StaticResource RowDesc}" Margin="0,8,0,0"/>
+                                    <TextBlock Text="选路 LAN Direct &gt; WAN Direct &gt; Relay；专用网络开启、公用网络自动关闭并显性提示。" Style="{StaticResource RowDesc}" Margin="0,8,0,0"/>
+                                    <TextBlock Text="{Binding LanStatusText}" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding LanWarningText}" FontSize="11" Foreground="#8A4B08" Margin="0,4,0,0" TextWrapping="Wrap"
+                                               Visibility="{Binding HasLanWarning, Converter={StaticResource BoolToVis}}"/>
+                                    <TextBlock Text="{Binding LanConflictHint}" FontSize="11" Foreground="#8A4B08" Margin="0,4,0,0" TextWrapping="Wrap"
+                                               Visibility="{Binding LanConflictHint, Converter={StaticResource NotNullToVis}}"/>
 
                                     <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
 

@@ -548,7 +548,7 @@
                                     <Grid Margin="0,14,0,0">
                                         <StackPanel Margin="0,0,214,0">
                                             <TextBlock Text="LAN 直连开关" Style="{StaticResource RowTitle}"/>
-                                            <TextBlock Text="自动：专用网络默认开启、公用网络默认关闭；也可显式开启/关闭。选路 LAN Direct &gt; WAN Direct &gt; Relay。" Style="{StaticResource RowDesc}"/>
+                                            <TextBlock Text="自动：专用网络开启；公用网络自动关闭并显性提示（可一键启用或切专用网络）；也可显式开启/关闭。选路 LAN Direct &gt; WAN Direct &gt; Relay。" Style="{StaticResource RowDesc}"/>
                                         </StackPanel>
                                         <Border Background="{StaticResource Brush.SegmentTrack}" CornerRadius="10" Padding="3" HorizontalAlignment="Right" VerticalAlignment="Center">
                                             <StackPanel Orientation="Horizontal">
@@ -578,6 +578,23 @@
                                             </StackPanel>
                                         </Border>
                                     </Grid>
+                                    <Border Background="#FFF6E8" BorderBrush="#F2D3A8" BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="0,10,0,0"
+                                            Visibility="{Binding LanDisabledByPublic, Converter={StaticResource BoolToVis}}">
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding LanWarningText}" FontSize="11.5" Foreground="#8A4B08" TextWrapping="Wrap"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                                <Button Style="{StaticResource BtnInk}" Height="32" Padding="14,0" Content="{Binding LanEnableButtonText}" Command="{Binding EnableLanOneClickCommand}"/>
+                                                <Button Style="{StaticResource BtnSecondary}" Height="32" Padding="12,0" Content="打开 Windows 网络设置" Margin="8,0,0,0" Command="{Binding OpenNetworkSettingsCommand}"/>
+                                                <Button Style="{StaticResource BtnGhost}" Height="32" Padding="12,0" Content="刷新网络状态" Margin="8,0,0,0" Command="{Binding RefreshLanCommand}"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+                                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                        <TextBlock Text="{Binding LanFirewallText}" FontSize="11" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                        <Button Style="{StaticResource BtnGhost}" Height="26" Padding="8,0" Content="刷新" Margin="8,0,0,0" Command="{Binding RefreshLanCommand}"/>
+                                    </StackPanel>
+                                    <TextBlock Text="{Binding LanConflictText}" FontSize="11" Foreground="#8A4B08" Margin="0,6,0,0" TextWrapping="Wrap"
+                                               Visibility="{Binding LanConflictText, Converter={StaticResource NotNullToVis}}"/>
                                     <TextBlock Text="{Binding LanHintText}" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,10,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>

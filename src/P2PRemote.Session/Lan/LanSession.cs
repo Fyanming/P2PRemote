@@ -387,6 +387,7 @@ public sealed class LanDiscoveryClient
         int sentQueries = 0;
         int repliesReceived = 0;
         IReadOnlyList<string> targets = _transport.BuildDiscoveryEndPoints().Select(ep => ep.ToString()).ToList();
+        IReadOnlyList<string> conflicts = _transport.FindSameSubnetConflicts();
         DiagnosticLog.Write("controller", "lan_discovery_start", _diagSession, null,
             ("local_device", DiagnosticMask.DeviceId(_identity.DeviceId)),
             ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
@@ -394,7 +395,15 @@ public sealed class LanDiscoveryClient
             ("lan_port", _options.Port),
             ("window_ms", _options.DiscoveryWindowMs),
             ("targets", string.Join(";", targets)),
-            ("subnets", string.Join(";", _transport.DescribeSubnets())));
+            ("subnets", string.Join(";", _transport.DescribeSubnets())),
+            ("subnet_conflicts", string.Join(";", conflicts)));
+        if (conflicts.Count > 0)
+        {
+            DiagnosticLog.Write("controller", "lan_subnet_conflict", _diagSession, null,
+                ("local_device", DiagnosticMask.DeviceId(_identity.DeviceId)),
+                ("conflicts", string.Join(";", conflicts)),
+                ("note", "同网段多网卡可能只从主接口收到广播，已按接口发送定向广播/组播"));
+        }
         Task senderTask = SendQueriesLoopAsync(payload, windowCts.Token, () => Interlocked.Increment(ref sentQueries));
         try
         {
@@ -547,9 +556,10 @@ public sealed class LanDiscoveryClient
             ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
             ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
             ("auth_mode", authMode),
-            ("establish_timeout_ms", _options.EstablishTimeoutMs));
+            ("accept_timeout_ms", _options.AcceptTimeoutMs),
+            ("arq_handshake_timeout_ms", _options.ArqHandshakeTimeoutMs));
         using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        waitCts.CancelAfter(Math.Max(100, _options.EstablishTimeoutMs));
+        waitCts.CancelAfter(Math.Max(100, _options.AcceptTimeoutMs));
         // 重复发送几次（同一 nonce 由被控端去重），避免单个 UDP 包丢失。
         Task senderTask = ResendConnectLoopAsync(payload, peer.EndPoint, waitCts.Token);
         try
@@ -618,17 +628,18 @@ public sealed class LanDiscoveryClient
                     ("auth_mode", authMode),
                     ("elapsed_ms", sw.ElapsedMilliseconds));
                 waitCts.Cancel();
-                int remainingMs = (int)Math.Max(150, _options.EstablishTimeoutMs - sw.ElapsedMilliseconds);
-                return await ConnectArqAsync(peer, transportOptions, remainingMs, ct, takeTransportOwnership).ConfigureAwait(false);
+                // ARQ 握手使用独立 5s 预算，不与 lan.accept（含被控端 Auth 准入校验）共用 1200ms。
+                return await ConnectArqAsync(peer, transportOptions, _options.ArqHandshakeTimeoutMs, ct, takeTransportOwnership).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            _log?.Invoke($"[lan] 等待 lan.accept 超时（{_options.EstablishTimeoutMs}ms）");
-            DiagnosticLog.Write("controller", "lan_connect_result", _diagSession, DiagnosticCodes.LanTimeout,
+            _log?.Invoke($"[lan] 等待 lan.accept 超时（{_options.AcceptTimeoutMs}ms，含被控端准入校验）");
+            DiagnosticLog.Write("controller", "lan_connect_result", _diagSession, DiagnosticCodes.LanAcceptTimeout,
                 ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
                 ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
                 ("ok", false),
+                ("accept_timeout_ms", _options.AcceptTimeoutMs),
                 ("elapsed_ms", sw.ElapsedMilliseconds));
             return null;
         }
@@ -649,7 +660,8 @@ public sealed class LanDiscoveryClient
     {
         var link = _transport.CreateDirectLink(peer.EndPoint);
         link.RemoteEndPoint = peer.EndPoint;
-        TransportOptions options = WithConnectTimeout(transportOptions, Math.Max(150, Math.Min(timeoutMs, _options.EstablishTimeoutMs)));
+        int budgetMs = Math.Max(500, timeoutMs > 0 ? timeoutMs : _options.ArqHandshakeTimeoutMs);
+        TransportOptions options = WithConnectTimeout(transportOptions, budgetMs);
         var sw = Stopwatch.StartNew();
         try
         {

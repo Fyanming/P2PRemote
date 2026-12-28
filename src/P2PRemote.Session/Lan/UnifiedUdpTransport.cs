@@ -13,6 +13,8 @@ public sealed class UnifiedUdpOptions
     public int Port { get; init; } = 0;
     public bool EnableLan { get; init; }
     public bool ReuseAddress { get; init; } = true;
+    /// <summary>独占绑定（UDP 47820 生产默认启用，避免多实例/其他程序共享同一端口导致发现包被分流）。</summary>
+    public bool ExclusiveAddressUse { get; init; }
     public bool MulticastLoopback { get; init; } = true;
     public bool IncludeLoopbackInterfaces { get; init; }
     public int LanPort { get; init; } = LanConstants.DefaultPort;
@@ -63,6 +65,16 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
             {
             }
         }
+        else if (_options.ExclusiveAddressUse && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                _socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ExclusiveAddressUse, true);
+            }
+            catch
+            {
+            }
+        }
         try
         {
             // Windows 上关闭 SIO_UDP_CONNRESET，避免对端端口不可达时 Receive 抛 ConnectionReset。
@@ -75,6 +87,21 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
         try
         {
             _socket.Bind(new IPEndPoint(_options.BindAddress, _options.Port));
+        }
+        catch (SocketException ex)
+        {
+            _socket.Dispose();
+            if (_options.EnableLan || _options.Port == LanConstants.DefaultPort)
+            {
+                int port = _options.Port > 0 ? _options.Port : LanConstants.DefaultPort;
+                if (ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+                {
+                    throw new LanPortInUseException(port,
+                        $"LAN 直连端口 UDP {port} 独占绑定失败：端口已被其他程序或 P2PRemote 实例占用（{ex.SocketErrorCode}）", ex);
+                }
+                throw new LanPortInUseException(port, $"LAN 直连端口 UDP {port} 绑定失败（{ex.SocketErrorCode}）：{ex.Message}", ex);
+            }
+            throw;
         }
         catch
         {
@@ -104,6 +131,106 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
         {
             _relayEndPoints.Add(endPoint.ToString());
         }
+    }
+
+    public sealed record LanInterfaceProbe(string Name, int Index, IPAddress Address, IPAddress Mask, IPAddress Broadcast, int PrefixLength);
+
+    /// <summary>枚举当前活动 IPv4 接口（用于按接口发送发现包及同网段冲突检测）。</summary>
+    public IReadOnlyList<LanInterfaceProbe> DescribeActiveInterfaces()
+    {
+        var list = new List<LanInterfaceProbe>();
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+                if (!_options.IncludeLoopbackInterfaces && nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+                int index = 0;
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                    {
+                        index = nic.GetIPProperties().GetIPv4Properties()?.Index ?? 0;
+                    }
+                }
+                catch
+                {
+                }
+                foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork || unicast.IPv4Mask is null)
+                    {
+                        continue;
+                    }
+                    byte[] ip = unicast.Address.GetAddressBytes();
+                    byte[] mask = unicast.IPv4Mask.GetAddressBytes();
+                    if (ip.Length != 4 || mask.Length != 4)
+                    {
+                        continue;
+                    }
+                    var broadcast = new byte[4];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        broadcast[i] = (byte)(ip[i] | (byte)~mask[i]);
+                    }
+                    int prefix = 0;
+                    foreach (byte b in mask)
+                    {
+                        for (int bit = 7; bit >= 0; bit--)
+                        {
+                            if ((b & (1 << bit)) != 0)
+                            {
+                                prefix++;
+                            }
+                        }
+                    }
+                    list.Add(new LanInterfaceProbe(nic.Name, index, unicast.Address, unicast.IPv4Mask, new IPAddress(broadcast), prefix));
+                }
+            }
+        }
+        catch
+        {
+        }
+        return list;
+    }
+
+    /// <summary>同网段多网卡检测：返回冲突描述（例如两张网卡同为 192.168.1.0/24）。</summary>
+    public IReadOnlyList<string> FindSameSubnetConflicts()
+    {
+        var conflicts = new List<string>();
+        var interfaces = DescribeActiveInterfaces();
+        var groups = new Dictionary<string, List<LanInterfaceProbe>>(StringComparer.Ordinal);
+        foreach (LanInterfaceProbe iface in interfaces)
+        {
+            byte[] ip = iface.Address.GetAddressBytes();
+            byte[] mask = iface.Mask.GetAddressBytes();
+            var network = new byte[4];
+            for (int i = 0; i < 4; i++)
+            {
+                network[i] = (byte)(ip[i] & mask[i]);
+            }
+            string key = $"{new IPAddress(network)}/{iface.PrefixLength}";
+            if (!groups.TryGetValue(key, out List<LanInterfaceProbe>? list))
+            {
+                list = new List<LanInterfaceProbe>();
+                groups[key] = list;
+            }
+            list.Add(iface);
+        }
+        foreach (KeyValuePair<string, List<LanInterfaceProbe>> kv in groups)
+        {
+            if (kv.Value.Count > 1)
+            {
+                conflicts.Add($"{kv.Key}: " + string.Join(" 与 ", kv.Value.Select(i => $"{i.Name}({i.Address}/{i.PrefixLength})")));
+            }
+        }
+        return conflicts;
     }
 
     public IReadOnlyList<IPEndPoint> BuildDiscoveryEndPoints()
@@ -145,41 +272,9 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
     public IReadOnlyList<string> DescribeSubnets()
     {
         var list = new List<string>();
-        try
+        foreach (LanInterfaceProbe iface in DescribeActiveInterfaces())
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up)
-                {
-                    continue;
-                }
-                if (!_options.IncludeLoopbackInterfaces && nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                {
-                    continue;
-                }
-                foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
-                {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork || unicast.IPv4Mask is null)
-                    {
-                        continue;
-                    }
-                    byte[] ip = unicast.Address.GetAddressBytes();
-                    byte[] mask = unicast.IPv4Mask.GetAddressBytes();
-                    if (ip.Length != 4 || mask.Length != 4)
-                    {
-                        continue;
-                    }
-                    var broadcast = new byte[4];
-                    for (int i = 0; i < 4; i++)
-                    {
-                        broadcast[i] = (byte)(ip[i] | (byte)~mask[i]);
-                    }
-                    list.Add($"{nic.Name}:{unicast.Address}/{unicast.IPv4Mask}->{new IPAddress(broadcast)}");
-                }
-            }
-        }
-        catch
-        {
+            list.Add($"{iface.Name}:{iface.Address}/{iface.Mask}->{iface.Broadcast}");
         }
         return list;
     }
@@ -187,27 +282,122 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
     public async ValueTask<int> SendLanDiscoveryAsync(ReadOnlyMemory<byte> payload, CancellationToken ct = default)
     {
         int sent = 0;
-        foreach (var endPoint in BuildDiscoveryEndPoints())
+        bool TrySend(IPEndPoint endPoint)
+        {
+            try
+            {
+                _socket.SendTo(payload.Span, SocketFlags.None, endPoint);
+                return true;
+            }
+            catch (SocketException)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        foreach (IPEndPoint extra in _options.ExtraDiscoveryEndpoints)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return sent;
+            }
+            if (TrySend(extra))
+            {
+                sent++;
+            }
+            await Task.Yield();
+        }
+        if (!_options.EnableLan)
+        {
+            return sent;
+        }
+        int port = DiscoveryPort;
+        IPEndPoint? multicast = null;
+        try
+        {
+            multicast = new IPEndPoint(IPAddress.Parse(LanConstants.MulticastGroup), port);
+        }
+        catch
+        {
+        }
+        var interfaces = DescribeActiveInterfaces();
+        if (interfaces.Count == 0)
+        {
+            if (multicast is not null && TrySend(multicast))
+            {
+                sent++;
+            }
+            if (TrySend(new IPEndPoint(IPAddress.Broadcast, port)))
+            {
+                sent++;
+            }
+            return sent;
+        }
+
+        // 按活动接口发送：每个接口发其子网定向广播（/31 及以上点对点跳过），组播通过 IP_MULTICAST_IF 固定出口，
+        // 避免多网卡时 255.255.255.255 被系统默认路由只从错误接口发出。
+        var seenBroadcast = new HashSet<string>(StringComparer.Ordinal);
+        bool multicastSentWithScope = false;
+        foreach (LanInterfaceProbe iface in interfaces)
         {
             if (ct.IsCancellationRequested)
             {
                 break;
             }
-            try
+            if (iface.PrefixLength <= 30 && !iface.Broadcast.Equals(iface.Address) && seenBroadcast.Add(iface.Broadcast.ToString()))
             {
-                _socket.SendTo(payload.Span, SocketFlags.None, endPoint);
-                sent++;
+                if (TrySend(new IPEndPoint(iface.Broadcast, port)))
+                {
+                    sent++;
+                }
             }
-            catch (SocketException)
+            if (multicast is not null && TrySetMulticastInterface(iface))
             {
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
+                if (TrySend(multicast))
+                {
+                    sent++;
+                }
+                multicastSentWithScope = true;
             }
             await Task.Yield();
         }
+        if (multicast is not null && !multicastSentWithScope && TrySend(multicast))
+        {
+            sent++;
+        }
+        if (sent == 0 && TrySend(new IPEndPoint(IPAddress.Broadcast, port)))
+        {
+            sent++;
+        }
         return sent;
+    }
+
+    private bool TrySetMulticastInterface(LanInterfaceProbe iface)
+    {
+        try
+        {
+            _socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, iface.Address.GetAddressBytes());
+            return true;
+        }
+        catch
+        {
+        }
+        try
+        {
+            if (iface.Index > 0)
+            {
+                _socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, iface.Index);
+                return true;
+            }
+        }
+        catch
+        {
+        }
+        return false;
     }
 
     public ValueTask SendToAsync(ReadOnlyMemory<byte> datagram, IPEndPoint destination, CancellationToken ct = default)

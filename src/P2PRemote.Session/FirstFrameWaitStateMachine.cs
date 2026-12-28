@@ -205,13 +205,28 @@ public sealed class FirstFrameWaitStateMachine
         }
     }
 
-    /// <summary>收到被控端 hello：更新详情，不结束等待；兼容 hello 字段缺失。</summary>
-    public void HostHelloReceived(int? width, int? height, int? fps, string? encoder, bool? hardware, string? reason)
+    /// <summary>
+    /// 收到被控端 hello：更新详情，不结束等待；兼容 hello 字段缺失。
+    /// restartAt 非空时把首帧 15s 预算重新计时（用于把 ARQ 5s / Ask 10s / 首帧 15s 拆分为独立预算）。
+    /// </summary>
+    public void HostHelloReceived(int? width, int? height, int? fps, string? encoder, bool? hardware, string? reason, TimeSpan? restartAt = null)
     {
         if (_state is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut
             or FirstFrameWaitState.WaitingForDesktop
             && _stage == ConnectionStage.WaitingFirstFrame)
         {
+            if (restartAt is TimeSpan now)
+            {
+                _startedAt = now;
+                _elapsed = TimeSpan.Zero;
+                _isSlow = false;
+                _timeoutAcknowledged = false;
+                if (_state == FirstFrameWaitState.TimedOut && _confirmedPath is not null)
+                {
+                    _state = FirstFrameWaitState.WaitingFirstFrame;
+                    _stage = ConnectionStage.WaitingFirstFrame;
+                }
+            }
             // 旧 Host 可能缺少编码器/分辨率字段：统一退化为安全文案，不影响超时/重试。
             _detail = "已收到被控端信息，等待视频首帧…";
         }

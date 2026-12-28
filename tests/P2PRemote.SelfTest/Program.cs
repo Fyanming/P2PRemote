@@ -96,6 +96,10 @@ internal static class Program
         await Run("被控端更新通知（session.updating + bye updating）与剪贴板暂停闸门", SessionPauseTests.TestClipboardPauseGate);
         await Run("诊断脱敏/错误码映射", DiagnosticsTests.TestMasking);
         await Run("诊断导出（zip/manifest/脱敏/排除私钥）", DiagnosticsTests.TestExporter);
+        await Run("v0.2.5 LAN 状态显性提示/超时预算常量", LanV025Tests.TestLanEffectiveState);
+        await Run("v0.2.5 UDP 独占绑定冲突与错误码", LanV025Tests.TestExclusiveBindConflict);
+        await Run("v0.2.5 ARQ/Relay/Ask 超时错误码区分", LanV025Tests.TestTimeoutAndHostErrorMapping);
+        await Run("v0.2.5 GUI 滚动文本日志与脱敏", LanV025Tests.TestRollingTextLog);
 
         Console.WriteLine();
         if (_failed == 0)

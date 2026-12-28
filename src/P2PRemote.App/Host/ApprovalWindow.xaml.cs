@@ -31,7 +31,24 @@ public partial class ApprovalWindow : Window, INotifyPropertyChanged
                 Close();
             }
         })));
-        Loaded += (_, _) => _timer.Start();
+        Loaded += (_, _) =>
+        {
+            _timer.Start();
+            // 确保交互会话中 Ask 弹窗可见（即使主窗口最小化到托盘或未激活也置顶并抢焦点）。
+            try
+            {
+                if (WindowState == WindowState.Minimized)
+                {
+                    WindowState = WindowState.Normal;
+                }
+                Topmost = true;
+                Activate();
+                Focus();
+            }
+            catch
+            {
+            }
+        };
         Closed += (_, _) =>
         {
             _timer.Stop();

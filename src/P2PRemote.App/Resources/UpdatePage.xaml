@@ -15,7 +15,11 @@
     4. 本片段不修改任何 ViewModel / 协议 / 状态机逻辑；强制徽标、灰度提示、错误重试均消费现有绑定。
 -->
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure">
+
+    <!-- 模板内 StaticResource 在模板加载时无法回溯到 App.xaml 顶层资源，需在本字典内声明 -->
+    <infra:BoolToVisibilityConverter x:Key="BoolToVis"/>
 
     <!-- 更新页局部 Token（与 tokens.css v1.1 新增变量同值；如已加入 Tokens.xaml 可删除重复定义） -->
     <SolidColorBrush x:Key="Upd.TrackBrush" Color="#EAF0F5"/>

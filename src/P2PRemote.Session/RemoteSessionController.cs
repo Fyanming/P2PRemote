@@ -186,7 +186,9 @@ public sealed class RemoteSessionController : IAsyncDisposable
                                 }, msg.Capabilities);
                                 continue;
                             }
-                            throw new InvalidOperationException(msg.Message ?? "被控端拒绝连接");
+                            string? errorCode = msg.ErrorCode ?? msg.Code;
+                            _log?.Invoke($"[controller] 被控端拒绝/中止连接 code={errorCode ?? "无"} message={msg.Message ?? "无"} retryable={msg.Retryable == true}");
+                            throw new HostErrorException(errorCode, msg.Message ?? "被控端拒绝连接", msg.Retryable == true);
                         }
                     }
                 }

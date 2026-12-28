@@ -14,6 +14,7 @@ public sealed class TrayService : IDisposable
     private readonly Action _exit;
     private WinForms.NotifyIcon? _tray;
     private WinForms.ToolStripMenuItem? _statusItem;
+    private WinForms.ToolStripMenuItem? _lanItem;
     private WinForms.ToolStripMenuItem? _disconnectItem;
     private bool _hintShown;
     private bool _disposed;
@@ -46,6 +47,8 @@ public sealed class TrayService : IDisposable
             menu.Items.Add(new WinForms.ToolStripSeparator());
             _statusItem = new WinForms.ToolStripMenuItem { Enabled = false };
             menu.Items.Add(_statusItem);
+            _lanItem = new WinForms.ToolStripMenuItem("LAN 状态", null, (_, _) => ShowMainWindow());
+            menu.Items.Add(_lanItem);
             _disconnectItem = new WinForms.ToolStripMenuItem("断开当前被控会话", null, (_, _) => _host.DisconnectSessionCommand.Execute(null));
             menu.Items.Add(_disconnectItem);
             menu.Items.Add(new WinForms.ToolStripSeparator());
@@ -119,7 +122,7 @@ public sealed class TrayService : IDisposable
 
     private void OnHostPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(HostViewModel.StatusText) or nameof(HostViewModel.IsSessionActive) or nameof(HostViewModel.AgentRunning))
+        if (e.PropertyName is nameof(HostViewModel.StatusText) or nameof(HostViewModel.IsSessionActive) or nameof(HostViewModel.AgentRunning) or nameof(HostViewModel.LanStatusText) or nameof(HostViewModel.HasLanWarning))
         {
             if (_window.Dispatcher.CheckAccess())
             {
@@ -158,6 +161,11 @@ public sealed class TrayService : IDisposable
         if (_statusItem is not null)
         {
             _statusItem.Text = $"被控端：{_host.StatusText}（设备码 {_host.DeviceCodeText}）";
+        }
+        if (_lanItem is not null)
+        {
+            _lanItem.Text = _host.LanStatusText;
+            _lanItem.ForeColor = _host.HasLanWarning ? Color.FromArgb(0xB4, 0x5F, 0x06) : System.Drawing.SystemColors.ControlText;
         }
         if (_disconnectItem is not null)
         {

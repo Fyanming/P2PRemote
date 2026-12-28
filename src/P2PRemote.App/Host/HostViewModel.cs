@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Windows;
 using System.Windows.Media;
 using MediaBrush = System.Windows.Media.Brush;
@@ -13,7 +14,9 @@ using P2PRemote.Media.Windows;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Clipboard;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Host;
+using P2PRemote.Session.Lan;
 
 namespace P2PRemote.App.Host;
 
@@ -53,6 +56,10 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     private bool _suppressSettingsSync;
     private bool _updateForcedPending;
     private bool _disposed;
+    private System.Threading.Timer? _lanMonitorTimer;
+    private LanNetworkProfileKind _lanProfile = LanNetworkProfileKind.Unknown;
+    private LanEffectiveState? _lanState;
+    private string _lanConflictText = string.Empty;
 
     private bool _passwordVisible;
     private string _setupUsername = string.Empty;
@@ -135,11 +142,115 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         }
 
         ApplyConfigToProperties();
+        InitLanMonitor();
         if (autoStart && _args.AutoStart && IsProvisioned)
         {
             _ = StartAgentAsync();
         }
     }
+
+    private void InitLanMonitor()
+    {
+        RefreshLanState(force: true, notify: false);
+        _lanMonitorTimer = new System.Threading.Timer(_ => RefreshLanState(force: true, notify: true), null,
+            TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e) => RefreshLanState(force: true, notify: true);
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => RefreshLanState(force: true, notify: true);
+
+    private void DisposeLanMonitor()
+    {
+        try
+        {
+            _lanMonitorTimer?.Dispose();
+            _lanMonitorTimer = null;
+        }
+        catch
+        {
+        }
+        try
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+        }
+        catch
+        {
+        }
+    }
+
+    private void RefreshLanState(bool force, bool notify)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        LanNetworkProfileKind profile = LanNetworkProfile.Detect(force);
+        LanEffectiveState state = LanNetworkProfile.Resolve(_config.LanMode, LanAdmissionPolicyNames.Parse(_config.LanAdmissionPolicy), profile);
+        bool profileChanged = _lanProfile != LanNetworkProfileKind.Unknown && _lanProfile != profile;
+        bool changed = _lanState is null
+            || _lanState.Enabled != state.Enabled
+            || _lanState.Profile != state.Profile
+            || _lanState.StatusText != state.StatusText;
+        _lanProfile = profile;
+        _lanState = state;
+        IReadOnlyList<string> conflicts = LanNetworkProfile.FindSameSubnetConflicts();
+        string conflictText = conflicts.Count > 0
+            ? "检测到同网段多网卡：" + string.Join("；", conflicts) + "（LAN 发现已按接口发送定向广播/组播）"
+            : string.Empty;
+        bool conflictChanged = _lanConflictText != conflictText;
+        _lanConflictText = conflictText;
+        if (profileChanged)
+        {
+            _log.Write($"[host][ui] 网络位置变化 {profile}：{state.StatusText}；无需重启，正在重建 LAN 端点");
+            DiagnosticLog.Write("host", "lan_profile_changed", null, null,
+                ("device", DiagnosticMask.DeviceId(_config.DeviceId)),
+                ("to_profile", profile.ToString()),
+                ("lan_mode", _config.LanMode),
+                ("lan_effective_enabled", state.Enabled),
+                ("lan_status", state.StatusText));
+            if (!_serviceBacked && _agent is not null)
+            {
+                _agent.RestartListener();
+            }
+            else if (_serviceBacked)
+            {
+                NotifyConfigChanged();
+            }
+        }
+        if (!notify || (!changed && !profileChanged && !conflictChanged))
+        {
+            return;
+        }
+        RunOnUi(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            OnPropertyChanged(nameof(LanStatusText));
+            OnPropertyChanged(nameof(LanDisabledByPublic));
+            OnPropertyChanged(nameof(HasLanWarning));
+            OnPropertyChanged(nameof(LanWarningText));
+            OnPropertyChanged(nameof(LanConflictHint));
+            LanStateChanged?.Invoke();
+        });
+    }
+
+    /// <summary>LAN 有效状态显性文案（Public+auto 不再静默关闭）。</summary>
+    public string LanStatusText => _lanState?.StatusText ?? "LAN 状态检测中…";
+    public bool LanDisabledByPublic => _lanState?.DisabledByPublicNetwork == true;
+    public bool HasLanWarning => _lanState?.DisabledByPublicNetwork == true;
+    public string LanWarningText => _lanState?.DisabledByPublicNetwork == true
+        ? "LAN 直连已关闭（网络位置=公用）：自动模式在公用网络下会关闭局域网直连，可在「设置 → 远控与安全」一键启用。"
+        : string.Empty;
+    public string LanConflictHint => _lanConflictText;
+
+    /// <summary>LAN 模式/网络位置变化时触发，供设置页/托盘同步刷新。</summary>
+    public event Action? LanStateChanged;
 
     public ObservableCollection<string> Logs { get; }
     public IReadOnlyList<string> ClipboardPolicyOptions { get; }
@@ -1062,6 +1173,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _disposed = true;
+        DisposeLanMonitor();
         if (_settings is not null)
         {
             _settings.Changed -= OnSettingsChanged;
@@ -1518,6 +1630,12 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(LanAdmissionPolicyIndex));
         OnPropertyChanged(nameof(PortMappingAllowNonLoopback));
         OnPropertyChanged(nameof(InputInjectionEnabled));
+        OnPropertyChanged(nameof(LanStatusText));
+        OnPropertyChanged(nameof(LanDisabledByPublic));
+        OnPropertyChanged(nameof(HasLanWarning));
+        OnPropertyChanged(nameof(LanWarningText));
+        OnPropertyChanged(nameof(LanConflictHint));
+        RefreshLanState(force: false, notify: true);
         DisconnectSessionCommand.RaiseCanExecuteChanged();
     }
 
@@ -1727,7 +1845,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
 
     private Task<bool> RequestApprovalAsync(HostApprovalRequest request, CancellationToken ct)
     {
-        return ShowApprovalDialogAsync("远程连接请求", request.Summary, TimeSpan.FromSeconds(10), ct);
+        return ShowApprovalDialogAsync("远程连接请求", request.Summary, HostAgent.DefaultApprovalTimeout, ct);
     }
 
     private Task<bool> RequestClipboardApprovalAsync(ClipboardOffer offer)
@@ -1817,6 +1935,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _disposed = true;
+        DisposeLanMonitor();
         if (_settings is not null)
         {
             _settings.Changed -= OnSettingsChanged;

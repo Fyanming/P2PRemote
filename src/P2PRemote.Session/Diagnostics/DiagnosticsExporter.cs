@@ -581,6 +581,9 @@ public static class DiagnosticsExporter
                 summary.AppendLine($"lan_extra_discovery={string.Join(",", cfg.LanExtraDiscovery)}");
                 summary.AppendLine($"lan_include_loopback_interfaces={cfg.LanIncludeLoopbackInterfaces}");
                 summary.AppendLine($"network_profile={LanNetworkProfile.Detect(true)}");
+                LanEffectiveState lanEffective = LanNetworkProfile.Resolve(cfg.LanMode, LanAdmissionPolicyNames.Parse(cfg.LanAdmissionPolicy));
+                summary.AppendLine($"lan_effective_status={lanEffective.StatusText}");
+                summary.AppendLine($"lan_firewall_hint=公用网络需为 UDP 47820 添加 Public LocalSubnet 入站规则（可在设置页一键启用或运行 scripts/windows/install-lan-firewall.ps1）");
                 summary.AppendLine($"auth={_endpoints.AuthHost}:{_endpoints.AuthPort}");
                 summary.AppendLine($"punch={_endpoints.PunchHost}:{_endpoints.PunchPort}");
                 summary.AppendLine($"relay={_endpoints.RelayHost}:{_endpoints.RelayPort}");

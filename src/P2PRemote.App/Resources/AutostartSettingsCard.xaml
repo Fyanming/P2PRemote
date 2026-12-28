@@ -18,7 +18,13 @@
 -->
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-                    xmlns:as="clr-namespace:P2PRemote.App.Autostart">
+                    xmlns:as="clr-namespace:P2PRemote.App.Autostart"
+                    xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure">
+
+    <!-- 模板内 StaticResource 在模板加载时无法回溯到 App.xaml 顶层资源，需在本字典内声明 -->
+    <infra:BoolToVisibilityConverter x:Key="BoolToVis"/>
+    <infra:BoolToVisibilityConverter x:Key="InvBoolToVis" Invert="True"/>
+    <infra:NullOrEmptyToVisibilityConverter x:Key="NotNullToVis" Invert="True"/>
 
     <!-- ===== 局部语义边/柔底（数值全部来自 tokens.css / Tokens.xaml，不新增品牌色） ===== -->
     <SolidColorBrush x:Key="Auto.BrandBorder" Color="#333A7BFC"/>

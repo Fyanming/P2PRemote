@@ -27,13 +27,17 @@ public sealed class LanDirectOptions
     public LanAdmissionPolicy AdmissionPolicy { get; init; } = LanAdmissionPolicy.SameAccountAndDeviceCode;
 
     public int DiscoveryWindowMs { get; init; } = LanConstants.DiscoveryWindowMs;
-    public int EstablishTimeoutMs { get; init; } = LanConstants.EstablishTimeoutMs;
+    /// <summary>等待被控端 lan.accept 的独立预算（含被控端 Auth 校验），默认 5 秒。</summary>
+    public int AcceptTimeoutMs { get; init; } = LanConstants.AcceptTimeoutMs;
+    /// <summary>ARQ 可靠连接握手独立预算，默认 5 秒。</summary>
+    public int ArqHandshakeTimeoutMs { get; init; } = LanConstants.ArqHandshakeTimeoutMs;
     public TimeSpan CacheTtl { get; init; } = LanConstants.CacheTtl;
 
     public IReadOnlyList<IPEndPoint> ExtraDiscoveryEndpoints { get; init; } = Array.Empty<IPEndPoint>();
     public bool IncludeLoopbackInterfaces { get; init; }
     public bool MulticastLoopback { get; init; } = true;
-    public bool ReuseAddress { get; init; } = true;
+    /// <summary>为兼容测试可显式开启端口复用；生产默认 false（UDP 47820 独占绑定）。</summary>
+    public bool ReuseAddress { get; init; }
 
     public LanTrustStore? TrustStore { get; init; }
     public LanPeerCache? Cache { get; init; }

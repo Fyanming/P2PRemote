@@ -35,7 +35,13 @@
     注：若暂未实现 IsRecoveryOverlay，可先只接入 Remote.FullDesktopWaitTemplate 与 Remote.LoginChromeTemplate。
 -->
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:infra="clr-namespace:P2PRemote.App.Infrastructure">
+
+    <!-- 模板内 StaticResource 在模板加载时无法回溯到 App.xaml 顶层资源，需在本字典内声明 -->
+    <infra:BoolToVisibilityConverter x:Key="BoolToVis"/>
+    <infra:BoolToVisibilityConverter x:Key="InvBoolToVis" Invert="True"/>
+    <infra:StringEqualsToVisibilityConverter x:Key="StringEqualsToVis"/>
 
     <!-- ===== 局部笔刷（复用 v1.0/v1.1 同值，不新增品牌色） ===== -->
     <SolidColorBrush x:Key="Remote.GlassDark" Color="#D90C131F"/>
@@ -206,7 +212,7 @@
         <Setter Property="CornerRadius" Value="14"/>
         <Setter Property="Padding" Value="10,0"/>
         <Setter Property="Background" Value="{StaticResource Brush.GlassDark}"/>
-        <Setter Property="BorderBrush" Value="{StaticResource Brush.GlassBorder}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Remote.GlassBorder}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Effect" Value="{StaticResource Shadow.Card}"/>
     </Style>

@@ -80,6 +80,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private FirstFrameWaitState? _lastPublishedWaitState;
     private int _attemptId;
     private double _transportConnectedAtMs = -1;
+    private double _helloAtMs = -1;
     private bool _retryInProgress;
     private bool _started;
     private bool _disposed;
@@ -116,6 +117,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private string _errorTitle = string.Empty;
     private string _errorMessage = string.Empty;
     private string _errorHint = string.Empty;
+    private string _errorCode = string.Empty;
     private string _renderErrorText = string.Empty;
     private string _statusText = "准备连接";
     private string _connectionTypeText = "连接中";
@@ -637,6 +639,21 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     }
 
     public bool HasErrorHint => !string.IsNullOrEmpty(ErrorHint);
+
+    /// <summary>可区分的错误码（如 APPROVAL_TIMEOUT / RELAY_ARQ_TIMEOUT / FIRST_FRAME_TIMEOUT / LAN_PORT_IN_USE）。</summary>
+    public string ErrorCode
+    {
+        get => _errorCode;
+        private set
+        {
+            if (SetProperty(ref _errorCode, value))
+            {
+                OnPropertyChanged(nameof(HasErrorCode));
+            }
+        }
+    }
+
+    public bool HasErrorCode => !string.IsNullOrEmpty(ErrorCode);
 
     public string RenderErrorText
     {
@@ -1513,7 +1530,23 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 if (msg.Updating == true)
                 {
                     OnUi(() => OnHostUpdating(capturedAttempt, msg));
+                    return;
                 }
+                string? errorCode = msg.ErrorCode ?? msg.Code;
+                if (string.IsNullOrEmpty(errorCode))
+                {
+                    return;
+                }
+                OnUi(() =>
+                {
+                    if (IsAttemptCurrent(capturedAttempt))
+                    {
+                        HandleConnectError(capturedAttempt, new HostErrorException(
+                            errorCode,
+                            msg.Message ?? "被控端报告会话错误",
+                            msg.Retryable == true));
+                    }
+                });
             };
 
             _runTask = Task.Run(async () =>
@@ -1623,7 +1656,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         if (_waitMachine.State is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut
             or FirstFrameWaitState.WaitingForDesktop)
         {
-            _waitMachine.HostHelloReceived(hello.Width, hello.Height, hello.Fps, hello.Encoder, hello.Hardware, hello.Reason);
+            _helloAtMs = Now().TotalMilliseconds;
+            _waitMachine.HostHelloReceived(hello.Width, hello.Height, hello.Fps, hello.Encoder, hello.Hardware, hello.Reason, Now());
             PublishWaitState(attemptId);
         }
         if (!string.IsNullOrEmpty(hello.Encoder))
@@ -1796,6 +1830,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             if (state == FirstFrameWaitState.TimedOut)
             {
+                ErrorCode = DiagnosticCodes.FirstFrameTimeout;
                 DiagEvent("first_frame_timeout", attemptId, DiagnosticCodes.FirstFrameTimeout,
                     ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
                     ("path", ConnectionTypeText),
@@ -2028,11 +2063,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsConnecting = false;
         IsConnected = false;
         _transportConnectedAtMs = -1;
+        _helloAtMs = -1;
         HasVideoFrame = false;
         ShowVideoSurface = false;
         ErrorTitle = string.Empty;
         ErrorMessage = string.Empty;
         ErrorHint = string.Empty;
+        ErrorCode = string.Empty;
         RenderErrorText = string.Empty;
         ConnectionTypeText = "连接中";
         LatencyText = "-- ms";
@@ -2152,10 +2189,66 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 message = lanRejEx.Message;
                 hint = "按策略，LAN 被拒/忙不会回退 WAN/中继；请稍后重试或检查双方 LAN 准入策略与凭据。";
                 break;
+            case LanPortInUseException portEx:
+                title = "LAN 端口被占用";
+                message = portEx.Message;
+                hint = "UDP 47820 被其他程序或另一 P2PRemote 实例占用（独占绑定）；请关闭占用程序，或在设置中将 LAN 直连设为关闭后重试。";
+                break;
             case LanConnectException lanEx:
                 title = "局域网连接失败";
                 message = lanEx.Message;
-                hint = "请检查局域网发现端口 UDP 47820 与防火墙（仅专用网络放行）。";
+                hint = "请检查局域网发现端口 UDP 47820 与防火墙（公用网络需放行本地子网规则，可在设置页一键启用）。";
+                break;
+            case HostErrorException hostErr:
+                string hostCode = (hostErr.Code ?? string.Empty).Trim().ToLowerInvariant();
+                (title, message, hint) = hostCode switch
+                {
+                    "approval_timeout" => (
+                        "被控端确认超时（10 秒）",
+                        hostErr.Message,
+                        "被控端在 10 秒内未点击「允许」。请让对方在看到弹窗时及时确认；若被控端未弹窗，请确认其处于交互桌面且 P2PRemote 弹窗可见（Ask 策略 10 秒预算）。"),
+                    "approval_denied" => (
+                        "被控端已拒绝连接",
+                        hostErr.Message,
+                        "请让对方重新发起允许，或将对方设备的准入策略调整为允许。"),
+                    "approval_unavailable" => (
+                        "被控端无人确认",
+                        hostErr.Message,
+                        "被控端为 Ask 策略但当前无交互桌面可弹窗（锁屏/无人值守）；请让对方登录桌面并保持 P2PRemote 运行，或改用 Allow 策略。"),
+                    "policy_off" => (
+                        "被控端已关闭连接策略",
+                        hostErr.Message,
+                        "请联系对方在被控端「被控」设置中开启连接策略。"),
+                    _ => (
+                        "被控端拒绝连接",
+                        hostErr.Message,
+                        $"请检查被控端策略与状态后重试（错误码：{DiagnosticCodes.NormalizeHostErrorCode(hostErr.Code)}）。"),
+                };
+                break;
+            case ConnectionTimeoutException timeoutWithCode:
+                (title, message, hint) = timeoutWithCode.Code switch
+                {
+                    DiagnosticCodes.RelayArqTimeout => (
+                        "中继数据通道握手超时（5 秒）",
+                        timeoutWithCode.Message,
+                        "打洞/中继信令已就绪（两侧 ready=2），但中继上的 ARQ 可靠握手未在 5 秒内完成：可能对端被防火墙拦截、NAT 映射失效或中继拥塞；请重试。"),
+                    DiagnosticCodes.RelayReadyTimeout => (
+                        "中继信令超时（10 秒）",
+                        timeoutWithCode.Message,
+                        "服务端未在 10 秒内确认双方已登记（0x03 ready=2）；请检查本机到打洞/中继服务端的 UDP 连通性后重试。"),
+                    DiagnosticCodes.LanArqTimeout => (
+                        "局域网直连握手超时（5 秒）",
+                        timeoutWithCode.Message,
+                        "LAN 发现与准入已通过，但 ARQ 可靠握手未在 5 秒内完成；可能被防火墙/AP 隔离拦截了回程 UDP，请检查网络后重试。"),
+                    DiagnosticCodes.ArqHandshakeTimeout => (
+                        "直连握手超时（5 秒）",
+                        timeoutWithCode.Message,
+                        "直连 ARQ 握手未在 5 秒预算内完成；请重试或检查双方防火墙。"),
+                    _ => (
+                        "连接超时",
+                        timeoutWithCode.Message,
+                        "请在预算时间内重试，并检查网络与防火墙。"),
+                };
                 break;
             case DeviceEndpointBusyException busyEx:
                 title = "本机占用中";
@@ -2189,8 +2282,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 break;
         }
 
-        HandleLog($"[错误] {ex.GetType().Name}: {ex.Message}");
-        DiagEvent("connect_attempt_failed", attemptId, DiagnosticCodes.FromException(ex),
+        string errorCode = DiagnosticCodes.FromException(ex);
+        HandleLog($"[错误] {ex.GetType().Name}: {ex.Message} (code={errorCode})");
+        DiagEvent("connect_attempt_failed", attemptId, errorCode,
             ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
             ("error_type", ex.GetType().Name),
             ("title", title),
@@ -2200,7 +2294,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         HasVideoFrame = false;
         ShowVideoSurface = false;
         FailWaitAttempt(attemptId, title, message, hint);
-        SetFailed(title, message, hint);
+        SetFailed(title, message, hint, errorCode);
     }
 
     private void OnSessionEnded(int attemptId, string title, string message, string hint)
@@ -2235,7 +2329,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         SetFailed(title, message, hint);
     }
 
-    private void SetFailed(string title, string message, string hint)
+    private void SetFailed(string title, string message, string hint, string? code = null)
     {
         IsConnecting = false;
         IsConnected = false;
@@ -2245,6 +2339,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         ErrorTitle = title;
         ErrorMessage = message;
         ErrorHint = hint;
+        ErrorCode = code ?? string.Empty;
         StatusText = title;
         IsChromeVisible = true;
         _hideTimer.Stop();
@@ -2360,6 +2455,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             OnPropertyChanged(nameof(DisplaySummary));
             double firstFrameElapsedMs = _waitMachine.Elapsed.TotalMilliseconds;
             double sinceConnectedMs = _transportConnectedAtMs >= 0 ? Math.Max(0, Now().TotalMilliseconds - _transportConnectedAtMs) : -1;
+            double sinceHelloMs = _helloAtMs >= 0 ? Math.Max(0, Now().TotalMilliseconds - _helloAtMs) : -1;
             DiagEvent("first_frame_presented", attemptId, null,
                 ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
                 ("path", ConnectionTypeText),
@@ -2367,6 +2463,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 ("height", height),
                 ("elapsed_ms", firstFrameElapsedMs),
                 ("since_transport_connected_ms", sinceConnectedMs),
+                ("since_hello_ms", sinceHelloMs),
                 ("host_encoder", HostEncoderText));
             _waitMachine.FirstFramePresented(Now());
             PublishWaitState(attemptId);
@@ -2512,6 +2609,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         string timestamp = DateTime.Now.ToString("HH:mm:ss");
         DiagnosticLog.Write("controller", "ui_log", null, null, ("message", DiagnosticMask.SanitizeLogLine(message)));
+        RollingTextLog.Write("client.log", $"{timestamp} {message}");
         OnUi(() =>
         {
             if (_disposed)
@@ -3209,6 +3307,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         ErrorTitle = string.Empty;
         ErrorMessage = string.Empty;
         ErrorHint = string.Empty;
+        ErrorCode = string.Empty;
         IsChromeVisible = true;
         _updateBannerText = "被控端正在更新，等待自动重连…";
         HandleLog($"[ui] 被控端正在更新，连接已暂停但按更新处理（非断线报错）；约 {Math.Max(1, retryMs / 1000)} 秒后自动重连");

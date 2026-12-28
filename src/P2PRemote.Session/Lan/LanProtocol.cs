@@ -12,7 +12,10 @@ public static class LanConstants
     public const byte MulticastTtl = 1;
     public const int ProtocolVersion = 1;
     public const int DiscoveryWindowMs = 800;
-    public const int EstablishTimeoutMs = 1200;
+    /// <summary>LAN 连接请求到被控端 lan.accept 的预算（含被控端 Auth 准入校验，独立于 ARQ 握手与旧 1200ms）。</summary>
+    public const int AcceptTimeoutMs = 5000;
+    /// <summary>LAN/WAN/中继 ARQ 可靠连接握手独立预算。</summary>
+    public const int ArqHandshakeTimeoutMs = 5000;
     public static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(10);
     public const int ClockSkewWindowMs = 120_000;
 
@@ -74,6 +77,18 @@ public sealed class LanRejectedException : LanConnectException
 public sealed class LanSecurityException : LanConnectException
 {
     public LanSecurityException(string reason, string message) : base(reason, message) { }
+}
+
+/// <summary>LAN 监听/直连 UDP 端口被占用或无法绑定（独占绑定冲突）。</summary>
+public sealed class LanPortInUseException : InvalidOperationException
+{
+    public LanPortInUseException(int port, string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+        Port = port;
+    }
+
+    public int Port { get; }
 }
 
 public sealed class LanQueryMessage
