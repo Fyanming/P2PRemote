@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Threading.Channels;
 using System.IO;
 using System.Threading;
 using P2PRemote.Media.Windows.Desktop;
@@ -23,6 +24,8 @@ internal sealed class HelperDesktopHost
     private VideoPipelineOptions _pipeline = new();
     private readonly object _videoGate = new();
     private readonly SemaphoreSlim _videoSignal = new(0, int.MaxValue);
+    private readonly Channel<HelperPipeFrame> _controlCommands = Channel.CreateUnbounded<HelperPipeFrame>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+    private readonly Channel<ControlOutgoing> _controlOutgoing = Channel.CreateUnbounded<ControlOutgoing>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly CancellationTokenSource _cts = new();
     private readonly TaskCompletionSource _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _videoActive;
@@ -33,6 +36,13 @@ internal sealed class HelperDesktopHost
     private ulong _videoSequence;
     private Task? _videoSendTask;
     private Task? _heartbeatTask;
+    private Task? _controlCommandTask;
+    private Task? _controlSendTask;
+    private bool _videoStarted;
+    private long _lastStatusDesktopGeneration = -1;
+    private bool _mediaSessionActive;
+
+    private sealed record ControlOutgoing(HelperMessageType Type, byte[] Payload, ulong RequestId, HelperPipeFlags Flags, TaskCompletionSource? Done);
     private long _clipboardOffers;
     private long _videoFramesSent;
     private long _videoFramesDropped;
@@ -117,6 +127,8 @@ internal sealed class HelperDesktopHost
             _media.Start();
             _videoSendTask = Task.Run(() => VideoSendLoopAsync(_cts.Token), CancellationToken.None);
             _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_cts.Token), CancellationToken.None);
+            _controlCommandTask = Task.Run(() => ControlCommandLoopAsync(_cts.Token), CancellationToken.None);
+            _controlSendTask = Task.Run(() => ControlSendLoopAsync(_cts.Token), CancellationToken.None);
             _log?.Invoke($"[helper] 启动完成 session={currentSession} generation={_args.Generation} servicePid={_args.ServicePid}");
 
             using var monitorCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
@@ -188,10 +200,10 @@ internal sealed class HelperDesktopHost
             {
                 if (_client is not null && !_client.Connection.IsClosed)
                 {
-                    await _client.Connection.SendJsonAsync(HelperMessageType.Heartbeat, new HeartbeatPayload
+                    await EnqueueControlAsync(HelperMessageType.Heartbeat, HelperPipeProtocol.EncodeJson(new HeartbeatPayload
                     {
                         TimestampMs = Environment.TickCount64,
-                    }, 0, HelperPipeFlags.None, ct).ConfigureAwait(false);
+                    }), 0, HelperPipeFlags.None).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
@@ -217,9 +229,13 @@ internal sealed class HelperDesktopHost
             return;
         }
         DesktopStatePayload payload = media.ToDesktopStatePayload();
-        if (!string.Equals(payload.State, "active", StringComparison.OrdinalIgnoreCase))
+        long desktopGen = payload.DesktopGeneration;
+        bool generationChanged = desktopGen != _lastStatusDesktopGeneration;
+        _lastStatusDesktopGeneration = desktopGen;
+        if (!string.Equals(payload.State, "active", StringComparison.OrdinalIgnoreCase) || generationChanged)
         {
-            // 切换/无桌面期间停止发送视频帧，等待服务重新 video_start/hello，避免旧桌面/切换瞬间帧提前输出。
+            // 切换/无桌面/桌面世代变化（含 active→active 的 Default↔Winlogon、分辨率/采集源变化）：
+            // 停止发送旧帧，等待服务根据新 desktop_state 下发 video_stop/video_start + 新 hello。
             lock (_videoGate)
             {
                 _videoActive = false;
@@ -229,7 +245,7 @@ internal sealed class HelperDesktopHost
                 _creditBytes = 0;
             }
         }
-        _ = SendFireAndForgetAsync(HelperMessageType.DesktopState, HelperPipeProtocol.EncodeJson(payload));
+        _ = EnqueueControlAsync(HelperMessageType.DesktopState, HelperPipeProtocol.EncodeJson(payload), 0, HelperPipeFlags.None);
     }
 
     private void OnMediaMetadataChanged(WindowsDesktopMediaService media)
@@ -251,7 +267,7 @@ internal sealed class HelperDesktopHost
             CaptureSource = media.CaptureSource,
             DesktopKind = media.DesktopKind,
         };
-        _ = SendFireAndForgetAsync(HelperMessageType.VideoReady, HelperPipeProtocol.EncodeJson(ready));
+        _ = EnqueueControlAsync(HelperMessageType.VideoReady, HelperPipeProtocol.EncodeJson(ready), 0, HelperPipeFlags.None);
     }
 
     private void OnMediaFrameEncoded(WindowsDesktopMediaService media, EncodedVideoFrame frame)
@@ -300,28 +316,12 @@ internal sealed class HelperDesktopHost
             case HelperMessageType.ServiceHelloAck:
                 break;
             case HelperMessageType.SessionConfig:
-            {
-                SessionConfigPayload? cfg = HelperPipeProtocol.DecodeJson<SessionConfigPayload>(frame.Payload);
-                if (cfg?.DisplayRefresh == true)
-                {
-                    _media?.TriggerDesktopRefresh();
-                }
-                break;
-            }
             case HelperMessageType.VideoStart:
-            {
-                VideoStartPayload? payload = HelperPipeProtocol.DecodeJson<VideoStartPayload>(frame.Payload);
-                if (payload is not null)
-                {
-                    _ = HandleVideoStartAsync(payload, frame.RequestId);
-                }
-                break;
-            }
             case HelperMessageType.VideoStop:
-            {
-                _ = HandleVideoStopAsync("video_stop");
+            case HelperMessageType.Shutdown:
+                // 控制面命令单消费者顺序执行，避免 VideoStop/VideoStart/SessionConfig 乱序。
+                _controlCommands.Writer.TryWrite(frame);
                 break;
-            }
             case HelperMessageType.VideoKeyframe:
                 _media?.RequestKeyFrame();
                 break;
@@ -368,10 +368,6 @@ internal sealed class HelperDesktopHost
                 _ = HandleClipboardApplyAsync(frame.Payload, frame.RequestId);
                 break;
             }
-            case HelperMessageType.Shutdown:
-                _log?.Invoke("[helper] 收到 service shutdown，准备退出");
-                RequestExit();
-                break;
             case HelperMessageType.Error:
                 _log?.Invoke("[helper] 收到服务 error 帧");
                 break;
@@ -385,6 +381,7 @@ internal sealed class HelperDesktopHost
             _media?.TriggerDesktopRefresh();
             lock (_videoGate)
             {
+                _videoStarted = true;
                 _videoActive = true;
                 _videoReadySent = false;
                 _pendingFrame = null;
@@ -393,7 +390,8 @@ internal sealed class HelperDesktopHost
             }
             VideoReadyPayload ready = await _media!.HandleVideoStartAsync(payload.Options, _cts.Token).ConfigureAwait(false);
             ready.Generation = _args.Generation;
-            await _client!.Connection.SendJsonAsync(HelperMessageType.VideoReady, ready, requestId).ConfigureAwait(false);
+            // 保证 video_ready 严格先于后续 video_frame 写入管道。
+            await EnqueueControlAsync(HelperMessageType.VideoReady, HelperPipeProtocol.EncodeJson(ready), requestId, HelperPipeFlags.None).ConfigureAwait(false);
             lock (_videoGate)
             {
                 _videoReadySent = true;
@@ -405,26 +403,18 @@ internal sealed class HelperDesktopHost
         {
             lock (_videoGate)
             {
+                _videoStarted = false;
                 _videoActive = false;
                 _videoReadySent = false;
                 _pendingFrame = null;
             }
             _log?.Invoke($"[helper] video_start 失败: {ex.Message}");
-            if (_client is not null)
+            await EnqueueControlAsync(HelperMessageType.Error, HelperPipeProtocol.EncodeJson(new ErrorPayload
             {
-                try
-                {
-                    await _client.Connection.SendJsonAsync(HelperMessageType.Error, new ErrorPayload
-                    {
-                        Code = "video_start_failed",
-                        Message = ex.Message,
-                        Fatal = false,
-                    }, requestId).ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-            }
+                Code = "video_start_failed",
+                Message = ex.Message,
+                Fatal = false,
+            }), requestId, HelperPipeFlags.None).ConfigureAwait(false);
         }
     }
 
@@ -432,6 +422,7 @@ internal sealed class HelperDesktopHost
     {
         lock (_videoGate)
         {
+            _videoStarted = false;
             _videoActive = false;
             _videoReadySent = false;
             _pendingFrame = null;
@@ -473,7 +464,7 @@ internal sealed class HelperDesktopHost
         {
             if (_client is not null && !_client.Connection.IsClosed)
             {
-                await _client.Connection.SendJsonAsync(HelperMessageType.DisplayResult, result, requestId).ConfigureAwait(false);
+                await EnqueueControlAsync(HelperMessageType.DisplayResult, HelperPipeProtocol.EncodeJson(result), requestId, HelperPipeFlags.None).ConfigureAwait(false);
             }
         }
         catch
@@ -507,12 +498,12 @@ internal sealed class HelperDesktopHost
         {
             if (_client is not null && !_client.Connection.IsClosed)
             {
-                await _client.Connection.SendJsonAsync(HelperMessageType.ClipboardAck, new ClipboardAckPayload
+                await EnqueueControlAsync(HelperMessageType.ClipboardAck, HelperPipeProtocol.EncodeJson(new ClipboardAckPayload
                 {
                     RequestId = requestId.ToString(),
                     Status = status,
                     Reason = reason,
-                }, requestId).ConfigureAwait(false);
+                }), requestId, HelperPipeFlags.None).ConfigureAwait(false);
             }
         }
         catch
@@ -612,23 +603,151 @@ internal sealed class HelperDesktopHost
         }
     }
 
-    private Task SendFireAndForgetAsync(HelperMessageType type, byte[] payload)
+    private async Task<bool> EnqueueControlAsync(HelperMessageType type, byte[] payload, ulong requestId, HelperPipeFlags flags)
     {
-        HelperPipeClient? client = _client;
-        if (client is null || client.Connection.IsClosed)
+        if (_cts.IsCancellationRequested)
         {
-            return Task.CompletedTask;
+            return false;
         }
-        return Task.Run(async () =>
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_controlOutgoing.Writer.TryWrite(new ControlOutgoing(type, payload, requestId, flags, done)))
         {
-            try
+            return false;
+        }
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await done.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private Task SendFireAndForgetAsync(HelperMessageType type, byte[] payload)
+        => EnqueueControlAsync(type, payload, 0, HelperPipeFlags.None);
+
+    private async Task ControlSendLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (await _controlOutgoing.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
             {
-                await client.Connection.SendAsync(type, payload, 0, HelperPipeFlags.None, _cts.Token).ConfigureAwait(false);
+                while (_controlOutgoing.Reader.TryRead(out ControlOutgoing? item))
+                {
+                    HelperPipeClient? client = _client;
+                    if (client is null || client.Connection.IsClosed)
+                    {
+                        item.Done?.TrySetResult();
+                        continue;
+                    }
+                    try
+                    {
+                        await client.Connection.SendAsync(item.Type, item.Payload, item.RequestId, item.Flags, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        item.Done?.TrySetResult();
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke($"[helper] 发送控制帧失败 type={item.Type}: {ex.Message}");
+                    }
+                    item.Done?.TrySetResult();
+                }
             }
-            catch
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ChannelClosedException)
+        {
+        }
+    }
+
+    private async Task ControlCommandLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (await _controlCommands.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
             {
+                while (_controlCommands.Reader.TryRead(out HelperPipeFrame? frame))
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        switch (frame.Type)
+                        {
+                            case HelperMessageType.SessionConfig:
+                            {
+                                SessionConfigPayload? cfg = HelperPipeProtocol.DecodeJson<SessionConfigPayload>(frame.Payload);
+                                if (cfg is not null)
+                                {
+                                    if (cfg.DisplayRefresh == true)
+                                    {
+                                        _media?.TriggerDesktopRefresh();
+                                    }
+                                    bool hasPolicy = cfg.SessionActive.HasValue || cfg.InputEnabled.HasValue || cfg.ClipboardEnabled.HasValue;
+                                    if (hasPolicy && _media is not null)
+                                    {
+                                        bool active = cfg.SessionActive ?? _mediaSessionActive;
+                                        _mediaSessionActive = active;
+                                        await _media.ApplySessionPolicyAsync(active, cfg.InputEnabled ?? true, cfg.ClipboardEnabled ?? true, ct).ConfigureAwait(false);
+                                    }
+                                }
+                                break;
+                            }
+                            case HelperMessageType.VideoStart:
+                            {
+                                VideoStartPayload? payload = HelperPipeProtocol.DecodeJson<VideoStartPayload>(frame.Payload);
+                                if (payload is not null)
+                                {
+                                    await HandleVideoStartAsync(payload, frame.RequestId).ConfigureAwait(false);
+                                }
+                                break;
+                            }
+                            case HelperMessageType.VideoStop:
+                                await HandleVideoStopAsync("video_stop").ConfigureAwait(false);
+                                break;
+                            case HelperMessageType.Shutdown:
+                                _log?.Invoke("[helper] 收到 service shutdown，优先释放输入/恢复显示后退出");
+                                if (_media is not null)
+                                {
+                                    try
+                                    {
+                                        await _media.PrepareShutdownAsync().ConfigureAwait(false);
+                                    }
+                                    catch
+                                    {
+                                    }
+                                }
+                                RequestExit();
+                                return;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke($"[helper] 控制命令处理异常 type={frame.Type}: {ex.Message}");
+                    }
+                }
             }
-        }, CancellationToken.None);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ChannelClosedException)
+        {
+        }
     }
 
     private async Task CleanupAsync()
@@ -677,6 +796,28 @@ internal sealed class HelperDesktopHost
             _client = null;
         }
         _log?.Invoke($"[helper] 退出（视频帧发送={Interlocked.Read(ref _videoFramesSent)} 丢弃={Interlocked.Read(ref _videoFramesDropped)} 剪贴板上报={Interlocked.Read(ref _clipboardOffers)}）");
+        _controlCommands.Writer.TryComplete();
+        _controlOutgoing.Writer.TryComplete();
+        if (_controlCommandTask is not null)
+        {
+            try
+            {
+                await _controlCommandTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        if (_controlSendTask is not null)
+        {
+            try
+            {
+                await _controlSendTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
         _videoSignal.Dispose();
         _cts.Dispose();
     }

@@ -315,6 +315,11 @@ internal static class AutostartServiceInstaller
         {
             return AutostartInstallResult.Fail("无法定位当前可执行文件");
         }
+        if (noStage && !string.Equals(Environment.GetEnvironmentVariable("P2PREMOTE_ALLOW_NOSTAGE"), "1", StringComparison.Ordinal))
+        {
+            return AutostartInstallResult.Fail("生产版本禁止 --no-stage（仅开发调试可设置 P2PREMOTE_ALLOW_NOSTAGE=1）");
+        }
+        ProgramDataSecurity.EnsureRoot(ownerSid);
         string version = typeof(AutostartServiceInstaller).Assembly.GetName().Version?.ToString(3) ?? "0.2.4";
         string serviceExe;
         try
@@ -325,8 +330,29 @@ internal static class AutostartServiceInstaller
         {
             return AutostartInstallResult.Fail($"部署到稳定目录失败: {ex.Message}");
         }
+        if (!IsSafeServiceBinaryPath(serviceExe, out string? pathError))
+        {
+            return AutostartInstallResult.Fail(pathError ?? "服务二进制路径不安全");
+        }
         string binaryPath = $"\"{serviceExe}\" --service --config \"{configPath}\" --owner-sid \"{ownerSid}\" --instance \"{instanceHash}\"";
         log?.Invoke($"[broker] 注册服务 {ServiceConstants.ServiceName}: exe={serviceExe} config={configPath}");
+
+        ServiceQueryResult prior = Query();
+        if (prior.Installed && prior.Win32Error != 0)
+        {
+            return AutostartInstallResult.Fail($"查询已有服务配置失败 Win32={prior.Win32Error}", prior.Win32Error);
+        }
+        bool existed = prior.Installed;
+        bool wasRunning = existed && prior.IsRunning;
+        if (wasRunning)
+        {
+            log?.Invoke($"[broker] 检测到运行中的已有服务，先停止以切换到新版本二进制（旧路径={prior.BinaryPath}）");
+            string? stopError = StopExistingService(TimeSpan.FromSeconds(15), out uint stateAfterStop);
+            if (stopError is not null)
+            {
+                return AutostartInstallResult.Fail($"停止旧服务失败，未修改配置: {stopError}", 0, StateName(stateAfterStop));
+            }
+        }
 
         IntPtr scm = OpenSCManagerW(null, null, ServiceConstants.ScManagerConnect | ServiceConstants.ScManagerCreateService);
         if (scm == IntPtr.Zero)
@@ -335,42 +361,56 @@ internal static class AutostartServiceInstaller
             return AutostartInstallResult.Fail($"OpenSCManager 失败 Win32={err} ({new Win32Exception(err).Message})", err);
         }
         IntPtr service = IntPtr.Zero;
+        bool createdNew = false;
         try
         {
-            service = CreateServiceW(
-                scm, ServiceConstants.ServiceName, ServiceConstants.DisplayName, ServiceConstants.ServiceAllAccess,
-                ServiceConstants.ServiceWin32OwnProcess, ServiceConstants.ServiceAutoStart, ServiceConstants.ServiceErrorNormal,
-                binaryPath, null, IntPtr.Zero, null, "LocalSystem", null);
-            if (service == IntPtr.Zero)
+            if (!existed)
             {
-                int err = Marshal.GetLastWin32Error();
-                if (err == ServiceConstants.ErrorServiceExists)
+                service = CreateServiceW(
+                    scm, ServiceConstants.ServiceName, ServiceConstants.DisplayName, ServiceConstants.ServiceAllAccess,
+                    ServiceConstants.ServiceWin32OwnProcess, ServiceConstants.ServiceAutoStart, ServiceConstants.ServiceErrorNormal,
+                    binaryPath, null, IntPtr.Zero, null, "LocalSystem", null);
+                if (service != IntPtr.Zero)
                 {
-                    service = OpenServiceW(scm, ServiceConstants.ServiceName, ServiceConstants.ServiceAllAccess);
-                    if (service == IntPtr.Zero)
-                    {
-                        int openErr = Marshal.GetLastWin32Error();
-                        return AutostartInstallResult.Fail($"OpenService 失败 Win32={openErr}", openErr);
-                    }
-                    if (!ChangeServiceConfigW(service,
-                            ServiceConstants.ServiceWin32OwnProcess,
-                            ServiceConstants.ServiceAutoStart,
-                            ServiceConstants.ServiceErrorNormal,
-                            binaryPath,
-                            null,
-                            IntPtr.Zero,
-                            null,
-                            "LocalSystem",
-                            null,
-                            ServiceConstants.DisplayName))
-                    {
-                        int cfgErr = Marshal.GetLastWin32Error();
-                        return AutostartInstallResult.Fail($"ChangeServiceConfig 失败 Win32={cfgErr}", cfgErr);
-                    }
+                    createdNew = true;
                 }
                 else
                 {
-                    return AutostartInstallResult.Fail($"CreateService 失败 Win32={err} ({new Win32Exception(err).Message})", err);
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == ServiceConstants.ErrorServiceExists)
+                    {
+                        existed = true;
+                        wasRunning = false;
+                    }
+                    else
+                    {
+                        return AutostartInstallResult.Fail($"CreateService 失败 Win32={err} ({new Win32Exception(err).Message})", err);
+                    }
+                }
+            }
+            if (!createdNew)
+            {
+                service = OpenServiceW(scm, ServiceConstants.ServiceName, ServiceConstants.ServiceAllAccess);
+                if (service == IntPtr.Zero)
+                {
+                    int openErr = Marshal.GetLastWin32Error();
+                    return AutostartInstallResult.Fail($"OpenService 失败 Win32={openErr}", openErr);
+                }
+                if (!ChangeServiceConfigW(service,
+                        ServiceConstants.ServiceWin32OwnProcess,
+                        ServiceConstants.ServiceAutoStart,
+                        ServiceConstants.ServiceErrorNormal,
+                        binaryPath,
+                        null,
+                        IntPtr.Zero,
+                        null,
+                        "LocalSystem",
+                        null,
+                        ServiceConstants.DisplayName))
+                {
+                    int cfgErr = Marshal.GetLastWin32Error();
+                    RollbackInstall(createdNew, service, prior, wasRunning, log);
+                    return AutostartInstallResult.Fail($"ChangeServiceConfig 失败 Win32={cfgErr}", cfgErr);
                 }
             }
             SetDescription(service);
@@ -380,14 +420,14 @@ internal static class AutostartServiceInstaller
                 int startErr = Marshal.GetLastWin32Error();
                 if (startErr != ServiceConstants.ErrorServiceAlreadyRunning)
                 {
-                    RollbackService(scm, service, log);
+                    RollbackInstall(createdNew, service, prior, wasRunning, log);
                     return AutostartInstallResult.Fail($"StartService 失败 Win32={startErr} ({new Win32Exception(startErr).Message})", startErr, "STOPPED");
                 }
             }
             string? runningError = WaitForState(service, ServiceConstants.Running, TimeSpan.FromSeconds(15), out uint state);
             if (runningError is not null)
             {
-                RollbackService(scm, service, log);
+                RollbackInstall(createdNew, service, prior, wasRunning, log);
                 return AutostartInstallResult.Fail(runningError, 0, StateName(state));
             }
             WriteMetadata(configPath, ownerSid, instanceHash, version);
@@ -408,6 +448,314 @@ internal static class AutostartServiceInstaller
         }
     }
 
+    /// <summary>检测旧版 P2PRemote 本机 Host 互斥锁（Local\P2PRemote.Host.&lt;hash12&gt;）是否仍被占用。</summary>
+    public static bool HasLegacyHostMutex(string configPath)
+    {
+        try
+        {
+            string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(configPath))))[..12];
+            string name = "P2PRemote.Host." + hash;
+            if (Mutex.TryOpenExisting(name, out Mutex? existing))
+            {
+                existing.Dispose();
+                return true;
+            }
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsServiceInstalled()
+    {
+        ServiceQueryResult q = Query();
+        return q.Installed && q.Win32Error == 0;
+    }
+
+    /// <summary>
+    /// 服务版本原子更新：校验并部署新版本单文件到受保护 versions 目录 → 停服务 → 切换 binaryPath → 启动 →
+    /// 等待控制管道健康检查（15s）→ 失败回滚旧 binaryPath 并重启旧版本；不触碰用户目录、不删除服务对象。
+    /// </summary>
+    public static AutostartInstallResult UpdateServiceBinary(
+        string packagePath,
+        string version,
+        string expectedSha256,
+        string configPath,
+        string ownerSid,
+        string instanceHash,
+        Action<string>? log)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return AutostartInstallResult.Fail("仅支持 Windows");
+        }
+        try
+        {
+            packagePath = Path.GetFullPath(packagePath);
+            if (!File.Exists(packagePath) || ProgramDataSecurity.IsPathReparsePoint(packagePath))
+            {
+                return AutostartInstallResult.Fail("更新包不存在或为非法重解析点");
+            }
+            var sha = System.Security.Cryptography.SHA256.Create();
+            string actual;
+            using (sha)
+            {
+                actual = Convert.ToHexString(sha.ComputeHash(File.ReadAllBytes(packagePath))).ToLowerInvariant();
+            }
+            if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return AutostartInstallResult.Fail("更新包 SHA-256 与清单不一致");
+            }
+            ProgramDataSecurity.EnsureRoot(ownerSid);
+            ServiceQueryResult prior = Query();
+            if (!prior.Installed)
+            {
+                return new AutostartInstallResult { Ok = true, ServiceState = "NOT_INSTALLED" };
+            }
+            if (string.IsNullOrWhiteSpace(prior.BinaryPath))
+            {
+                return AutostartInstallResult.Fail("既有服务缺少 binaryPath，拒绝更新");
+            }
+            string oldExe = ExtractExecutablePathFromCommandLine(prior.BinaryPath);
+            string oldArgs = prior.BinaryPath.StartsWith('"') && prior.BinaryPath.IndexOf('"', 1) is int end && end > 0
+                ? prior.BinaryPath[(end + 1)..].TrimStart()
+                : (prior.BinaryPath.IndexOf(' ') is int sp && sp > 0 ? prior.BinaryPath[sp..].TrimStart() : string.Empty);
+            string newExe;
+            try
+            {
+                newExe = StageSingleFile(packagePath, version, log);
+            }
+            catch (Exception ex)
+            {
+                return AutostartInstallResult.Fail($"部署新版本失败: {ex.Message}");
+            }
+            if (!IsSafeServiceBinaryPath(newExe, out string? pathError))
+            {
+                return AutostartInstallResult.Fail(pathError ?? "新版本二进制路径不安全");
+            }
+            string newBinaryPath = $"\"{newExe}\" {oldArgs}".TrimEnd();
+            log?.Invoke($"[broker][update] 更新服务二进制: {oldExe} -> {newExe}");
+
+            string? stopError = StopExistingService(TimeSpan.FromSeconds(15), out uint stateAfterStop);
+            if (stopError is not null)
+            {
+                return AutostartInstallResult.Fail($"停止服务失败: {stopError}", 0, StateName(stateAfterStop));
+            }
+            IntPtr scm = OpenSCManagerW(null, null, ServiceConstants.ScManagerConnect);
+            if (scm == IntPtr.Zero)
+            {
+                return AutostartInstallResult.Fail($"OpenSCManager 失败 Win32={Marshal.GetLastWin32Error()}");
+            }
+            IntPtr service = IntPtr.Zero;
+            try
+            {
+                service = OpenServiceW(scm, ServiceConstants.ServiceName, ServiceConstants.ServiceAllAccess);
+                if (service == IntPtr.Zero)
+                {
+                    return AutostartInstallResult.Fail($"OpenService 失败 Win32={Marshal.GetLastWin32Error()}");
+                }
+                if (!ChangeServiceConfigW(service, ServiceConstants.ServiceWin32OwnProcess, ServiceConstants.ServiceAutoStart,
+                        ServiceConstants.ServiceErrorNormal, newBinaryPath, null, IntPtr.Zero, null, "LocalSystem", null, null))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    TryRestartOldService(service, prior.BinaryPath, log);
+                    return AutostartInstallResult.Fail($"切换服务二进制失败 Win32={err}，已保持/重启旧版本", err);
+                }
+                if (!StartServiceW(service, 0, IntPtr.Zero))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != ServiceConstants.ErrorServiceAlreadyRunning)
+                    {
+                        TryRestartOldService(service, prior.BinaryPath, log);
+                        return AutostartInstallResult.Fail($"启动新版本服务失败 Win32={err}，已回滚旧版本", err);
+                    }
+                }
+                string? runError = WaitForState(service, ServiceConstants.Running, TimeSpan.FromSeconds(15), out uint state);
+                if (runError is not null)
+                {
+                    TryRestartOldService(service, prior.BinaryPath, log);
+                    return AutostartInstallResult.Fail($"新版本服务未进入 RUNNING: {runError}，已回滚旧版本", 0, StateName(state));
+                }
+                // 应用层健康检查：控制管道可读且服务已接管（非 STANDBY/UNKNOWN）。
+                ServiceStatusSnapshot? health = null;
+                for (int i = 0; i < 15; i++)
+                {
+                    health = ServiceControlClient.GetStatusAsync(instanceHash, TimeSpan.FromMilliseconds(800)).GetAwaiter().GetResult();
+                    if (health is not null
+                        && !string.Equals(health.ServiceState, "STANDBY", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(health.ServiceState, "UNKNOWN", StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+                    Thread.Sleep(1000);
+                }
+                if (health is null)
+                {
+                    log?.Invoke("[broker][update] 新版本服务健康检查失败（控制管道无响应），回滚旧版本");
+                    TryRestartOldService(service, prior.BinaryPath, log);
+                    return AutostartInstallResult.Fail("新版本服务健康检查失败，已回滚旧版本");
+                }
+                try
+                {
+                    string? dir = Path.GetDirectoryName(ProgramDataSecurity.RootDirectory + Path.DirectorySeparatorChar + "service.json");
+                    WriteMetadata(configPath, ownerSid, instanceHash, version);
+                }
+                catch
+                {
+                }
+                log?.Invoke($"[broker][update] 服务更新成功 v{version}，健康状态 service={health.ServiceState} helper={health.HelperState}");
+                return new AutostartInstallResult { Ok = true, ServiceState = "RUNNING", BinaryPath = newBinaryPath };
+            }
+            finally
+            {
+                if (service != IntPtr.Zero)
+                {
+                    CloseServiceHandle(service);
+                }
+                CloseServiceHandle(scm);
+            }
+        }
+        catch (Exception ex)
+        {
+            return AutostartInstallResult.Fail($"服务更新异常: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void TryRestartOldService(IntPtr service, string? oldBinaryPath, Action<string>? log)
+    {
+        try
+        {
+            IntPtr status = Marshal.AllocHGlobal(Marshal.SizeOf<ServiceStatus>());
+            try
+            {
+                ControlService(service, ServiceConstants.ControlStop, status);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(status);
+            }
+            WaitForState(service, ServiceConstants.Stopped, TimeSpan.FromSeconds(8), out _);
+            if (!string.IsNullOrWhiteSpace(oldBinaryPath))
+            {
+                ChangeServiceConfigW(service, ServiceConstants.ServiceWin32OwnProcess, ServiceConstants.ServiceAutoStart,
+                    ServiceConstants.ServiceErrorNormal, oldBinaryPath, null, IntPtr.Zero, null, "LocalSystem", null, null);
+            }
+            StartServiceW(service, 0, IntPtr.Zero);
+            log?.Invoke("[broker][update] 已回滚并重启旧版本服务");
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"[broker][update] 回滚旧版本失败: {ex.Message}");
+        }
+    }
+
+    private static string ExtractExecutablePathFromCommandLine(string binaryPath)
+    {
+        string trimmed = binaryPath.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            int end = trimmed.IndexOf('"', 1);
+            return end > 1 ? trimmed[1..end] : trimmed.Trim('"');
+        }
+        int space = trimmed.IndexOf(' ');
+        return space > 0 ? trimmed[..space] : trimmed;
+    }
+
+    private static string StageSingleFile(string packagePath, string version, Action<string>? log)
+    {
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string versionsRoot = Path.Combine(programFiles, "P2PRemote", "versions");
+        ProgramDataSecurity.EnsureRoot(null);
+        ProgramDataSecurity.EnsureDirectory(Path.Combine(programFiles, "P2PRemote"), null, false);
+        ProgramDataSecurity.EnsureDirectory(versionsRoot, null, false);
+        string targetDir = Path.Combine(versionsRoot, version);
+        string targetExe = Path.Combine(targetDir, Path.GetFileName(packagePath));
+        if (Directory.Exists(targetDir))
+        {
+            string existingExe = Path.Combine(targetDir, "P2PRemote.App.exe");
+            if (File.Exists(existingExe) && Sha256Match(packagePath, existingExe))
+            {
+                return existingExe;
+            }
+            throw new InvalidOperationException($"目标版本目录已存在且二进制不一致: {targetDir}");
+        }
+        string stagingDir = Path.Combine(versionsRoot, $"{version}.staging-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDir);
+        ProgramDataSecurity.EnsureDirectory(stagingDir, null, false);
+        try
+        {
+            string stagedExe = Path.Combine(stagingDir, Path.GetFileName(packagePath));
+            File.Copy(packagePath, stagedExe, overwrite: true);
+            ProgramDataSecurity.SecureFile(stagedExe);
+            if (!Sha256Match(packagePath, stagedExe))
+            {
+                throw new InvalidOperationException("复制后哈希校验失败");
+            }
+            Directory.Move(stagingDir, targetDir);
+            ProgramDataSecurity.EnsureDirectory(targetDir, null, false);
+            log?.Invoke($"[broker][update] 已部署新版本到 {targetDir}");
+            return Path.Combine(targetDir, Path.GetFileName(packagePath));
+        }
+        catch
+        {
+            TryDeleteDirectory(stagingDir);
+            throw;
+        }
+    }
+
+    private static string? StopExistingService(TimeSpan timeout, out uint lastState)
+    {
+        lastState = 0;
+        IntPtr scm = OpenSCManagerW(null, null, ServiceConstants.ScManagerConnect);
+        if (scm == IntPtr.Zero)
+        {
+            return $"OpenSCManager 失败 Win32={Marshal.GetLastWin32Error()}";
+        }
+        try
+        {
+            IntPtr service = OpenServiceW(scm, ServiceConstants.ServiceName, ServiceConstants.ServiceStop | ServiceConstants.ServiceQueryStatus);
+            if (service == IntPtr.Zero)
+            {
+                return $"OpenService(停止) 失败 Win32={Marshal.GetLastWin32Error()}";
+            }
+            try
+            {
+                int statusSize = Marshal.SizeOf<ServiceStatus>();
+                IntPtr statusPtr = Marshal.AllocHGlobal(statusSize);
+                try
+                {
+                    if (!ControlService(service, ServiceConstants.ControlStop, statusPtr))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (err != 1062 && err != 1061)
+                        {
+                            return $"ControlService(STOP) 失败 Win32={err}";
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(statusPtr);
+                }
+                return WaitForState(service, ServiceConstants.Stopped, timeout, out lastState);
+            }
+            finally
+            {
+                CloseServiceHandle(service);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
+    }
+
     public static AutostartInstallResult Uninstall(Action<string>? log)
     {
         if (!OperatingSystem.IsWindows())
@@ -420,7 +768,6 @@ internal static class AutostartServiceInstaller
             int err = Marshal.GetLastWin32Error();
             return AutostartInstallResult.Fail($"OpenSCManager 失败 Win32={err}", err);
         }
-        bool legacyRemoved = LegacyTaskMigration.Delete();
         try
         {
             IntPtr service = OpenServiceW(scm, ServiceConstants.ServiceName,
@@ -431,6 +778,7 @@ internal static class AutostartServiceInstaller
                 if (err == ServiceConstants.ErrorServiceDoesNotExist)
                 {
                     DeleteMetadata();
+                    LegacyTaskMigration.Delete();
                     return new AutostartInstallResult { Ok = true, ServiceState = "NOT_INSTALLED" };
                 }
                 return AutostartInstallResult.Fail($"OpenService 失败 Win32={err}", err);
@@ -439,33 +787,51 @@ internal static class AutostartServiceInstaller
             {
                 int statusSize = Marshal.SizeOf<ServiceStatusProcess>();
                 IntPtr statusPtr = Marshal.AllocHGlobal(statusSize);
+                uint currentState = 0;
+                bool queried = false;
                 try
                 {
                     if (QueryServiceStatusEx(service, ServiceConstants.ScStatusProcessInfo, statusPtr, statusSize, out _))
                     {
-                        var ssp = Marshal.PtrToStructure<ServiceStatusProcess>(statusPtr);
-                        if (ssp.CurrentState != ServiceConstants.Stopped)
-                        {
-                            IntPtr controlStatus = Marshal.AllocHGlobal(Marshal.SizeOf<ServiceStatus>());
-                            try
-                            {
-                                ControlService(service, ServiceConstants.ControlStop, controlStatus);
-                            }
-                            finally
-                            {
-                                Marshal.FreeHGlobal(controlStatus);
-                            }
-                            string? stopError = WaitForState(service, ServiceConstants.Stopped, TimeSpan.FromSeconds(10), out uint state);
-                            if (stopError is not null)
-                            {
-                                return AutostartInstallResult.Fail(stopError, 0, StateName(state));
-                            }
-                        }
+                        currentState = Marshal.PtrToStructure<ServiceStatusProcess>(statusPtr).CurrentState;
+                        queried = true;
                     }
                 }
                 finally
                 {
                     Marshal.FreeHGlobal(statusPtr);
+                }
+                if (!queried)
+                {
+                    int qErr = Marshal.GetLastWin32Error();
+                    return AutostartInstallResult.Fail($"QueryServiceStatusEx 失败 Win32={qErr}，不执行删除", qErr);
+                }
+                if (currentState != ServiceConstants.Stopped)
+                {
+                    if (currentState != ServiceConstants.StopPending)
+                    {
+                        IntPtr controlStatus = Marshal.AllocHGlobal(Marshal.SizeOf<ServiceStatus>());
+                        try
+                        {
+                            if (!ControlService(service, ServiceConstants.ControlStop, controlStatus))
+                            {
+                                int stopErr = Marshal.GetLastWin32Error();
+                                if (stopErr != 1062 && stopErr != 1061)
+                                {
+                                    return AutostartInstallResult.Fail($"ControlService(STOP) 失败 Win32={stopErr}", stopErr, StateName(currentState));
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(controlStatus);
+                        }
+                    }
+                    string? stopError = WaitForState(service, ServiceConstants.Stopped, TimeSpan.FromSeconds(10), out uint state);
+                    if (stopError is not null)
+                    {
+                        return AutostartInstallResult.Fail($"停止服务失败，未删除服务: {stopError}", 0, StateName(state));
+                    }
                 }
                 if (!DeleteService(service))
                 {
@@ -476,6 +842,7 @@ internal static class AutostartServiceInstaller
                     return AutostartInstallResult.Fail($"DeleteService 失败 Win32={delErr} ({hint})", delErr);
                 }
                 DeleteMetadata();
+                bool legacyRemoved = LegacyTaskMigration.Delete();
                 if (legacyRemoved)
                 {
                     log?.Invoke("[broker] 已清理旧计划任务 P2PRemote-HostAgent");
@@ -493,7 +860,7 @@ internal static class AutostartServiceInstaller
         }
     }
 
-    private static void RollbackService(IntPtr scm, IntPtr service, Action<string>? log)
+    private static void RollbackInstall(bool createdNew, IntPtr service, ServiceQueryResult prior, bool wasRunning, Action<string>? log)
     {
         try
         {
@@ -506,12 +873,72 @@ internal static class AutostartServiceInstaller
             {
                 Marshal.FreeHGlobal(status);
             }
-            DeleteService(service);
-            log?.Invoke("[broker] 安装失败已回滚（停止并删除服务）");
+            WaitForState(service, ServiceConstants.Stopped, TimeSpan.FromSeconds(5), out _);
+            if (createdNew)
+            {
+                DeleteService(service);
+                log?.Invoke("[broker] 安装失败已回滚：停止并删除本次新建服务");
+                return;
+            }
+            string startName = string.IsNullOrWhiteSpace(prior.AccountName) || prior.LocalSystemAccount ? "LocalSystem" : prior.AccountName!;
+            uint startType = prior.StartType == 0 ? ServiceConstants.ServiceAutoStart : prior.StartType;
+            uint serviceType = prior.ServiceType == 0 ? ServiceConstants.ServiceWin32OwnProcess : prior.ServiceType;
+            ChangeServiceConfigW(service, serviceType, startType, ServiceConstants.ServiceErrorNormal,
+                prior.BinaryPath, null, IntPtr.Zero, null, startName, null, prior.DisplayName);
+            if (wasRunning)
+            {
+                StartServiceW(service, 0, IntPtr.Zero);
+            }
+            log?.Invoke($"[broker] 安装失败已回滚：恢复既有服务配置（旧路径={prior.BinaryPath}, wasRunning={wasRunning}）");
         }
-        catch
+        catch (Exception ex)
         {
+            log?.Invoke($"[broker] 回滚既有服务配置失败: {ex.Message}");
         }
+    }
+
+    public static bool IsSafeServiceBinaryPath(string exePath, out string? error)
+    {
+        error = null;
+        string full;
+        try
+        {
+            full = Path.GetFullPath(exePath);
+        }
+        catch (Exception ex)
+        {
+            error = $"服务二进制路径非法: {ex.Message}";
+            return false;
+        }
+        if (!File.Exists(full))
+        {
+            error = $"服务二进制不存在: {full}";
+            return false;
+        }
+        if (ProgramDataSecurity.IsPathReparsePoint(full))
+        {
+            error = "服务二进制不能是重解析点/符号链接";
+            return false;
+        }
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string versionsRoot = Path.Combine(programFiles, "P2PRemote", "versions") + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(versionsRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"服务二进制必须位于受保护目录 {versionsRoot}（拒绝用户可写路径）";
+            return false;
+        }
+        string? directory = Path.GetDirectoryName(full);
+        if (string.IsNullOrEmpty(directory) || !ProgramDataSecurity.IsDirectoryAdminOnlyWritable(directory))
+        {
+            error = $"服务二进制目录 ACL 允许非管理员/SYSTEM 写入: {directory}";
+            return false;
+        }
+        if (!ProgramDataSecurity.IsFileSafeForSystemRead(full))
+        {
+            error = "服务二进制文件所有者/ACL 不安全（仅 Administrators/SYSTEM 可写）";
+            return false;
+        }
+        return true;
     }
 
     private static string? WaitForState(IntPtr service, uint desiredState, TimeSpan timeout, out uint lastState)
@@ -612,28 +1039,169 @@ internal static class AutostartServiceInstaller
 
     private static string StageExecutable(string sourceExe, string version, Action<string>? log)
     {
+        sourceExe = Path.GetFullPath(sourceExe);
         string sourceDir = Path.GetDirectoryName(sourceExe) ?? AppContext.BaseDirectory;
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        string targetDir = Path.Combine(programFiles, "P2PRemote", "versions", version);
+        string root = Path.Combine(programFiles, "P2PRemote");
+        string versionsRoot = Path.Combine(root, "versions");
+        string targetDir = Path.Combine(versionsRoot, version);
         if (string.Equals(Path.GetFullPath(sourceDir).TrimEnd(Path.DirectorySeparatorChar),
                 Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
         {
-            return Path.GetFullPath(sourceExe);
+            return sourceExe;
         }
-        Directory.CreateDirectory(targetDir);
-        foreach (string file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.AllDirectories))
+        ProgramDataSecurity.EnsureDirectory(root, null, allowOwnerWriteToDirectory: false);
+        ProgramDataSecurity.EnsureDirectory(versionsRoot, null, allowOwnerWriteToDirectory: false);
+        List<string> files = CollectPublishFiles(sourceExe, sourceDir);
+        if (files.Count == 0)
         {
-            string relative = Path.GetRelativePath(sourceDir, file);
-            string dest = Path.Combine(targetDir, relative);
-            string? destDir = Path.GetDirectoryName(dest);
-            if (!string.IsNullOrEmpty(destDir))
-            {
-                Directory.CreateDirectory(destDir);
-            }
-            File.Copy(file, dest, overwrite: true);
+            throw new InvalidOperationException("未识别到可部署的发布文件");
         }
-        log?.Invoke($"[broker] 已部署到稳定目录 {targetDir}");
-        return Path.Combine(targetDir, Path.GetFileName(sourceExe));
+        string stagingDir = Path.Combine(versionsRoot, $"{version}.staging-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDir);
+        ProgramDataSecurity.EnsureDirectory(stagingDir, null, allowOwnerWriteToDirectory: false);
+        try
+        {
+            foreach (string file in files)
+            {
+                string relative = Path.GetRelativePath(sourceDir, file);
+                string dest = Path.Combine(stagingDir, relative);
+                string? destDir = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(destDir))
+                {
+                    Directory.CreateDirectory(destDir);
+                }
+                File.Copy(file, dest, overwrite: true);
+                ProgramDataSecurity.SecureFile(dest);
+            }
+            string stagedExe = Path.Combine(stagingDir, Path.GetFileName(sourceExe));
+            if (!File.Exists(stagedExe) || !Sha256Match(sourceExe, stagedExe))
+            {
+                throw new InvalidOperationException("部署校验失败：复制后的可执行文件哈希与源文件不一致");
+            }
+            if (Directory.Exists(targetDir))
+            {
+                string existingExe = Path.Combine(targetDir, Path.GetFileName(sourceExe));
+                if (File.Exists(existingExe) && Sha256Match(sourceExe, existingExe))
+                {
+                    TryDeleteDirectory(stagingDir);
+                    return existingExe;
+                }
+                TryDeleteDirectory(stagingDir);
+                throw new InvalidOperationException($"目标版本目录已存在且二进制不一致: {targetDir}（请升级版本号，避免覆盖运行中的服务二进制）");
+            }
+            Directory.Move(stagingDir, targetDir);
+            ProgramDataSecurity.EnsureDirectory(targetDir, null, allowOwnerWriteToDirectory: false);
+            log?.Invoke($"[broker] 已原子部署到稳定目录 {targetDir}（文件数 {files.Count}）");
+            return Path.Combine(targetDir, Path.GetFileName(sourceExe));
+        }
+        catch
+        {
+            TryDeleteDirectory(stagingDir);
+            throw;
+        }
+    }
+
+    private static List<string> CollectPublishFiles(string sourceExe, string sourceDir)
+    {
+        var result = new List<string> { sourceExe };
+        bool singleFile = string.IsNullOrEmpty(typeof(AutostartServiceInstaller).Assembly.Location);
+        if (singleFile)
+        {
+            // 单文件自包含发布：仅复制当前 exe，绝不递归复制所在目录（避免把用户文件带入 Program Files）。
+            return result;
+        }
+        string baseName = Path.GetFileNameWithoutExtension(sourceExe);
+        string depsPath = Path.Combine(sourceDir, baseName + ".deps.json");
+        string runtimeConfigPath = Path.Combine(sourceDir, baseName + ".runtimeconfig.json");
+        if (File.Exists(depsPath))
+        {
+            result.Add(depsPath);
+        }
+        if (File.Exists(runtimeConfigPath))
+        {
+            result.Add(runtimeConfigPath);
+        }
+        if (File.Exists(depsPath))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(depsPath));
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (doc.RootElement.TryGetProperty("targets", out JsonElement targets))
+                {
+                    foreach (JsonProperty target in targets.EnumerateObject())
+                    {
+                        foreach (JsonProperty lib in target.Value.EnumerateObject())
+                        {
+                            if (lib.Value.ValueKind != JsonValueKind.Object)
+                            {
+                                continue;
+                            }
+                            foreach (string section in new[] { "runtime", "native" })
+                            {
+                                if (!lib.Value.TryGetProperty(section, out JsonElement files) || files.ValueKind != JsonValueKind.Object)
+                                {
+                                    continue;
+                                }
+                                foreach (JsonProperty file in files.EnumerateObject())
+                                {
+                                    string rel = file.Name.Replace('/', Path.DirectorySeparatorChar);
+                                    string candidate = Path.Combine(sourceDir, rel);
+                                    if (File.Exists(candidate))
+                                    {
+                                        names.Add(candidate);
+                                    }
+                                    else
+                                    {
+                                        string flat = Path.Combine(sourceDir, Path.GetFileName(rel));
+                                        if (File.Exists(flat))
+                                        {
+                                            names.Add(flat);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                result.AddRange(names);
+            }
+            catch
+            {
+                // 解析失败时仅复制主 exe 与已知配置文件（不递归目录）。
+            }
+        }
+        return result.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static bool Sha256Match(string a, string b)
+    {
+        try
+        {
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            byte[] ha = sha.ComputeHash(File.ReadAllBytes(a));
+            byte[] hb = sha.ComputeHash(File.ReadAllBytes(b));
+            return ha.AsSpan().SequenceEqual(hb);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+        }
     }
 
     public sealed class ServiceMetadata
@@ -668,6 +1236,7 @@ internal static class AutostartServiceInstaller
             {
                 Directory.CreateDirectory(dir);
             }
+            ProgramDataSecurity.EnsureRoot(ownerSid);
             string json = JsonSerializer.Serialize(new ServiceMetadata
             {
                 ConfigPath = configPath,
@@ -677,7 +1246,9 @@ internal static class AutostartServiceInstaller
             }, new JsonSerializerOptions { WriteIndented = true });
             string tmp = path + ".tmp";
             File.WriteAllText(tmp, json, Encoding.UTF8);
+            ProgramDataSecurity.SecureFile(tmp);
             File.Move(tmp, path, overwrite: true);
+            ProgramDataSecurity.SecureFile(path);
         }
         catch
         {
@@ -698,16 +1269,12 @@ internal static class AutostartServiceInstaller
         }
     }
 
-    public static string? WriteLastBrokerError(string? message)
+    public static string? WriteLastBrokerError(string? message, string? ownerSid = null)
     {
         try
         {
-            string root = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-            if (string.IsNullOrWhiteSpace(root))
-            {
-                root = Path.Combine(Path.GetTempPath(), "P2PRemote");
-            }
-            string dir = Path.Combine(root, "P2PRemote");
+            string dir = ProgramDataSecurity.RootDirectory;
+            ProgramDataSecurity.EnsureRoot(ownerSid);
             Directory.CreateDirectory(dir);
             string path = Path.Combine(dir, "last-broker-error.txt");
             if (string.IsNullOrEmpty(message))
@@ -720,6 +1287,7 @@ internal static class AutostartServiceInstaller
             else
             {
                 File.WriteAllText(path, message, Encoding.UTF8);
+                ProgramDataSecurity.SecureFile(path, ownerSid);
             }
             return path;
         }

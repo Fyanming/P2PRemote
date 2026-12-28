@@ -47,11 +47,17 @@ public static class DisplayRestoreJournal
                 string? dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir))
                 {
-                    Directory.CreateDirectory(dir);
+                    DisplayJournalSecurity.EnsureDirectory(dir);
+                }
+                if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return;
                 }
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(record, JsonOptions));
+                DisplayJournalSecurity.SecureFile(tmp);
                 File.Move(tmp, path, overwrite: true);
+                DisplayJournalSecurity.SecureFile(path);
             }
             catch
             {
@@ -86,7 +92,29 @@ public static class DisplayRestoreJournal
                 {
                     return null;
                 }
-                return JsonSerializer.Deserialize<DisplayRestoreRecord>(File.ReadAllText(path));
+                if (!DisplayJournalSecurity.IsFileTrusted(path))
+                {
+                    return null;
+                }
+                DisplayRestoreRecord? record = JsonSerializer.Deserialize<DisplayRestoreRecord>(File.ReadAllText(path));
+                if (record is null)
+                {
+                    return null;
+                }
+                if (record.Width is < 320 or > 16384 || record.Height is < 200 or > 16384
+                    || record.RefreshHz is < 1 or > 1000 || record.Width <= 0 || record.Height <= 0)
+                {
+                    return null;
+                }
+                if (!string.IsNullOrEmpty(record.DeviceName))
+                {
+                    NativeDisplay.DevMode probe = NativeDisplay.DevMode.Create();
+                    if (!NativeDisplay.EnumDisplaySettingsExW(record.DeviceName, NativeDisplay.EnumCurrentSettings, ref probe, 0))
+                    {
+                        return null;
+                    }
+                }
+                return record;
             }
             catch
             {

@@ -31,8 +31,8 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     private bool _autoStartBusy;
     private string _autoStartError = string.Empty;
     private readonly UpdateCoordinator? _update;
-    private string _skippedUpdateVersion = string.Empty;
     private readonly HostViewModel? _host;
+    private string _skippedUpdateVersion = string.Empty;
     private int _selectedTabIndex;
     private int _resolutionIndex;
     private int _scaleIndex;
@@ -323,6 +323,18 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             }
             AutostartStatus readback = await _autostart.ReadAsync().ConfigureAwait(true);
             ApplyAutoStartStatus(readback);
+            if (_host is not null)
+            {
+                try
+                {
+                    await _host.RefreshAutostartModeAsync().ConfigureAwait(true);
+                    readback = await _autostart.ReadAsync().ConfigureAwait(true);
+                    ApplyAutoStartStatus(readback);
+                }
+                catch
+                {
+                }
+            }
             if (shouldUninstall)
             {
                 if (readback.State == AutostartState.Off)

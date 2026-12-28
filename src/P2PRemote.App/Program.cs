@@ -25,6 +25,7 @@ public static class Program
                     case AutostartMode.BrokerInstall:
                     case AutostartMode.BrokerUninstall:
                     case AutostartMode.BrokerStatus:
+                    case AutostartMode.BrokerUpdate:
                         return AutostartBroker.RunAsync(autostart).GetAwaiter().GetResult();
                 }
             }

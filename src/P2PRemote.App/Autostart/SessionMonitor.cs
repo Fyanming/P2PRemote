@@ -40,9 +40,12 @@ public sealed class SessionMonitor : IDisposable
 
     private readonly CancellationTokenSource _cts = new();
     private readonly object _gate = new();
+    private readonly object _dispatchGate = new();
     private readonly Action<string>? _log;
     private Task? _pollTask;
     private uint _lastActiveSession;
+    private long _activeVersion;
+    private long _lastDispatchedVersion;
     private bool _started;
     private int _disposed;
 
@@ -132,11 +135,17 @@ public sealed class SessionMonitor : IDisposable
         {
             _log?.Invoke($"[session] 事件订阅者异常: {ex.Message}");
         }
-        if (kind is WtsSessionChangeKind.SessionCreate or WtsSessionChangeKind.SessionTerminate or WtsSessionChangeKind.Other)
+        if (kind is WtsSessionChangeKind.SessionTerminate)
+        {
+            // 控制台会话终止需立即重查，不能等待 1s 轮询。
+            RecheckActiveSession();
+            return;
+        }
+        if (kind is WtsSessionChangeKind.SessionCreate or WtsSessionChangeKind.Other)
         {
             return;
         }
-        // 事件只做提示，最终以 WTSGetActiveConsoleSessionId 轮询/重查为准（300ms debounce 由轮询节拍合并）。
+        // 事件只做提示，最终以 WTSGetActiveConsoleSessionId 轮询/重查为准。
         RecheckActiveSession();
     }
 
@@ -144,6 +153,7 @@ public sealed class SessionMonitor : IDisposable
     {
         uint active = GetActiveConsoleSessionIdSafe();
         uint previous;
+        long version;
         lock (_gate)
         {
             previous = _lastActiveSession;
@@ -152,15 +162,25 @@ public sealed class SessionMonitor : IDisposable
                 return;
             }
             _lastActiveSession = active;
+            version = ++_activeVersion;
         }
-        _log?.Invoke($"[session] 活动控制台会话变化: {previous} -> {active}");
-        try
+        // 串行投递并按版本丢弃过期事件，避免 SCM 回调与轮询并发乱序。
+        lock (_dispatchGate)
         {
-            ActiveConsoleSessionChanged?.Invoke(active);
-        }
-        catch (Exception ex)
-        {
-            _log?.Invoke($"[session] ActiveConsoleSessionChanged 订阅者异常: {ex.Message}");
+            if (version <= _lastDispatchedVersion)
+            {
+                return;
+            }
+            _lastDispatchedVersion = version;
+            _log?.Invoke($"[session] 活动控制台会话变化: {previous} -> {active}");
+            try
+            {
+                ActiveConsoleSessionChanged?.Invoke(active);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[session] ActiveConsoleSessionChanged 订阅者异常: {ex.Message}");
+            }
         }
     }
 

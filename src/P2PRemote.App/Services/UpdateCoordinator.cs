@@ -13,6 +13,8 @@ public enum UpdateCheckTrigger
     Manual,
 }
 
+public sealed record UpdateServiceResult(bool Handled, bool Ok, bool Cancelled = false, string? Error = null);
+
 public sealed class UpdateCoordinatorOptions
 {
     public required string DataDirectory { get; init; }
@@ -33,6 +35,8 @@ public sealed class UpdateCoordinatorOptions
     public HttpMessageHandler? HttpMessageHandler { get; init; }
     /// <summary>测试注入：替代复制 exe/启动辅助进程；返回是否成功提交替换任务。</summary>
     public Func<UpdateJob, CancellationToken, Task<bool>>? HelperLauncher { get; init; }
+    /// <summary>服务模式：若开机自启服务已安装，先经 UAC Broker 原子更新服务二进制并健康检查/回滚。</summary>
+    public Func<string, string, string, CancellationToken, Task<UpdateServiceResult>>? ServiceUpdater { get; init; }
     public Action<string>? Log { get; init; }
     public Action? ExitForInstall { get; set; }
 }
@@ -52,6 +56,11 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         public Func<string, int, CancellationToken, Task>? ReportProgress { get; init; }
         public Func<CancellationToken, Task>? Applying { get; init; }
         public Func<CancellationToken, Task>? Finalize { get; init; }
+    }
+
+    private sealed class InstallEarlyAbortException : Exception
+    {
+        public InstallEarlyAbortException(string message) : base(message) { }
     }
 
     private sealed class HookHandle : IDisposable
@@ -548,6 +557,28 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         return true;
     }
 
+    private static bool IsTargetDirectoryWritable(string targetExe)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(targetExe);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            {
+                return false;
+            }
+            string probe = Path.Combine(dir, $".p2p-update-probe-{Guid.NewGuid():N}.tmp");
+            using (var fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+            {
+                fs.WriteByte(0);
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private bool ShouldAutoInstall(UpdateManifest manifest) =>
         manifest.Force ? _options.AutoInstallForced : _options.AutoInstallOptional;
 
@@ -710,6 +741,43 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 return false;
             }
 
+            // 服务联动：GUI 运行于受保护目录时禁止静默失败；服务已安装时先更新服务版本（含健康检查与回滚）。
+            bool targetWritable = IsTargetDirectoryWritable(target);
+            bool serviceHandled = false;
+            if (_options.ServiceUpdater is not null)
+            {
+                UpdateServiceResult serviceResult;
+                try
+                {
+                    serviceResult = await _options.ServiceUpdater(staged, manifest.Version, manifest.Sha256, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    serviceResult = new UpdateServiceResult(true, false, false, ex.Message);
+                }
+                if (serviceResult.Handled)
+                {
+                    if (serviceResult.Cancelled)
+                    {
+                        throw new InstallEarlyAbortException("服务版本更新已取消（UAC 未授权），未替换当前版本");
+                    }
+                    if (!serviceResult.Ok)
+                    {
+                        throw new InstallEarlyAbortException($"服务版本更新失败：{serviceResult.Error}");
+                    }
+                    serviceHandled = true;
+                    Log($"[update] 开机自启服务已更新到 v{manifest.Version}");
+                }
+            }
+            if (!targetWritable)
+            {
+                if (serviceHandled)
+                {
+                    throw new InstallEarlyAbortException($"服务已更新到 v{manifest.Version}，但当前客户端位于受保护目录，无法自替换；请以管理员安装新版本或从新版本目录重启客户端");
+                }
+                throw new InstallEarlyAbortException("当前客户端位于受保护目录，无法自更新；请以管理员运行客户端或使用发布脚本更新");
+            }
+
             SetState(UpdatePhase.Installing, error: string.Empty);
             _installBanner = $"正在更新到 v{manifest.Version}…";
             NotifyStateChanged();
@@ -772,6 +840,17 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 _preparedHooks = null;
                 _preparedManifestVersion = null;
             }
+        }
+        catch (InstallEarlyAbortException abort)
+        {
+            if (!launched)
+            {
+                SetState(UpdatePhase.Failed, error: abort.Message);
+                preparedForResume ??= prepared;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
+            }
+            Log($"[update] 安装中止: {abort.Message}");
         }
         catch (Exception ex)
         {

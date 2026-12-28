@@ -338,7 +338,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public bool HasSasCapability => _hostCapabilities.Contains("sas", StringComparer.Ordinal);
     public bool CanSendSas => HasSasCapability && IsConnected && !IsFailed && !IsViewOnly && !_sasBusy;
     public string SasButtonTooltip => HasSasCapability
-        ? "发送 Ctrl+Alt+Del（由被控端 Session 0 服务调用 SendSAS）"
+        ? "发送 Ctrl+Alt+Del（由被控端 Session 0 服务调用 SendSAS，受系统安全策略限制）"
         : "当前被控端不支持 Ctrl+Alt+Del（需启用开机自启服务）";
     public string? HostDesktopStateText => _hostDesktopState?.State;
     public bool IsStreaming => _waitMachine?.State == FirstFrameWaitState.Streaming;
@@ -1605,7 +1605,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (result.Ok == true)
             {
                 HandleLog("[ui] 已发送 Ctrl+Alt+Del（SendSAS）");
-                _toast.Show("已发送 Ctrl+Alt+Del", ToastKind.Success, 2200);
+                _toast.Show("已调用 SendSAS（若系统策略允许将显示安全桌面）", ToastKind.Success, 2600);
             }
             else
             {

@@ -149,8 +149,8 @@ internal sealed class HelperPipeServer : IAsyncDisposable
             Generation = _generation,
             Options = new HelperOptionsPayload(),
             DisplayJournalPath = _displayJournalPath,
-            InputEnabled = true,
-            ClipboardEnabled = true,
+            InputEnabled = false,
+            ClipboardEnabled = false,
         };
         byte[] ackBytes = HelperPipeProtocol.EncodeJson(ack);
         var ackFrame = new HelperPipeFrame

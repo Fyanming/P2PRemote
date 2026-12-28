@@ -32,6 +32,8 @@ internal sealed class ServiceHostRuntime : IAsyncDisposable
     private volatile bool _configReloadRequested;
     private int _stopping;
     private int _disposed;
+    private readonly object _stopGate = new();
+    private Task? _stopTask;
 
     public ServiceHostRuntime(AutostartArguments args, ServiceLog log)
     {
@@ -58,21 +60,30 @@ internal sealed class ServiceHostRuntime : IAsyncDisposable
         }
     }
 
-    public async Task StopAsync(TimeSpan timeout)
+    public Task StopAsync(TimeSpan timeout)
     {
-        if (Interlocked.Exchange(ref _stopping, 1) != 0)
+        lock (_stopGate)
         {
-            return;
+            if (_stopTask is null)
+            {
+                _stopping = 1;
+                _serviceState = "STOP_PENDING";
+                _log.Write("[service] 收到停止请求，开始优雅清理");
+                try
+                {
+                    _cts.Cancel();
+                }
+                catch
+                {
+                }
+                _stopTask = StopCoreAsync(timeout);
+            }
+            return _stopTask;
         }
-        _serviceState = "STOP_PENDING";
-        _log.Write("[service] 收到停止请求，开始优雅清理");
-        try
-        {
-            _cts.Cancel();
-        }
-        catch
-        {
-        }
+    }
+
+    private async Task StopCoreAsync(TimeSpan timeout)
+    {
         Task? task = _runTask;
         if (task is not null)
         {
@@ -95,6 +106,15 @@ internal sealed class ServiceHostRuntime : IAsyncDisposable
         try
         {
             _log.Write($"[service] 启动 P2PRemoteAutostart v{_version} pid={Environment.ProcessId} session={System.Diagnostics.Process.GetCurrentProcess().SessionId} config={_args.ConfigPath} instance={_args.InstanceHash}");
+            try
+            {
+                ProgramDataSecurity.EnsureRoot(_args.OwnerSid);
+            }
+            catch (Exception ex)
+            {
+                _log.Write($"[service] ProgramData 目录 ACL 加固失败: {ex.Message}");
+            }
+            HelperProcessLauncher.EnableServicePrivileges(msg => _log.Write(msg));
             _store = new HostConfigStore(_args.ConfigPath);
             _config = _store.Load();
             _lastConfigWriteUtc = SafeLastWriteUtc(_store.FilePath);
@@ -106,7 +126,45 @@ internal sealed class ServiceHostRuntime : IAsyncDisposable
                 OnConfigChangeRequested,
                 () => _agent?.DisconnectCurrentSession(),
                 OnRestartHelperRequested,
-                msg => _log.Write(msg));
+                msg => _log.Write(msg),
+                onPauseUpdate: async ct =>
+                {
+                    HostAgent? agent = _agent;
+                    if (agent is null)
+                    {
+                        return false;
+                    }
+                    bool paused = await agent.PauseForUpdateAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                    _log.Write($"[service][update] 暂停入站会话 handshake={(paused ? "ok" : "failed")}");
+                    return paused;
+                },
+                onResumeUpdate: async ct =>
+                {
+                    HostAgent? agent = _agent;
+                    if (agent is not null)
+                    {
+                        await agent.ResumeAfterUpdateCanceledAsync(ct).ConfigureAwait(false);
+                    }
+                },
+                onUpdating: async (state, progress, version, ct) =>
+                {
+                    HostAgent? agent = _agent;
+                    if (agent is not null)
+                    {
+                        TimeSpan? retry = string.Equals(state, "applying", StringComparison.OrdinalIgnoreCase)
+                            ? TimeSpan.FromSeconds(4)
+                            : null;
+                        await agent.BroadcastUpdatingAsync(state, progress, version, retry, ct).ConfigureAwait(false);
+                    }
+                },
+                onFinalizeUpdate: async ct =>
+                {
+                    HostAgent? agent = _agent;
+                    if (agent is not null)
+                    {
+                        await agent.FinalizeForUpdateAsync(TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+                    }
+                });
             try
             {
                 _controlPipe.Start();
@@ -170,6 +228,7 @@ internal sealed class ServiceHostRuntime : IAsyncDisposable
                 ConfigStore = _store,
                 Config = _config,
                 DesktopMedia = _supervisor,
+                AppVersion = _version,
                 ApprovalCallback = async (request, token) =>
                 {
                     ServiceControlPipe? pipe = _controlPipe;
@@ -180,7 +239,16 @@ internal sealed class ServiceHostRuntime : IAsyncDisposable
                     }
                     return await pipe.RequestApprovalAsync(request, token).ConfigureAwait(false);
                 },
-                ClipboardApprovalCallback = _ => Task.FromResult(false),
+                ClipboardApprovalCallback = offer =>
+                {
+                    ServiceControlPipe? pipe = _controlPipe;
+                    if (pipe is null || pipe.ConnectedClients == 0)
+                    {
+                        _log.Write("[service] 剪贴板 Ask 确认无 owner GUI，已拒绝");
+                        return Task.FromResult(false);
+                    }
+                    return pipe.RequestClipboardApprovalAsync(offer, CancellationToken.None);
+                },
                 Log = msg => _log.Write(msg),
                 StatusChanged = OnHostStatusChanged,
             });

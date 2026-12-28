@@ -50,6 +50,9 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
     private long _nextLaunchAllowedMs;
     private int _consecutiveFailures;
     private volatile bool _stopping;
+    private bool _sessionActive;
+    private bool _sessionInputEnabled;
+    private bool _sessionClipboardEnabled;
     private string? _lastError;
     private int _disposed;
 
@@ -402,6 +405,19 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
             connection.Closed += error => _ = Task.Run(() => HandleConnectionLostAsync(connRef, error is null ? "pipe_eof" : "pipe_error", CancellationToken.None));
             connection.StartReadLoop();
             _log?.Invoke($"[service][helper] 助手管道已连接 pid={launched.Pid} session={sessionId} generation={generation}，等待桌面就绪");
+            try
+            {
+                await connection.SendJsonAsync(HelperMessageType.SessionConfig, new SessionConfigPayload
+                {
+                    SessionActive = _sessionActive,
+                    InputEnabled = _sessionInputEnabled,
+                    ClipboardEnabled = _sessionClipboardEnabled,
+                }, 0, HelperPipeFlags.None, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[service][helper] 初始 session_config 发送失败: {ex.Message}");
+            }
             return true;
         }
         catch (OperationCanceledException)
@@ -463,7 +479,7 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
             }
             if (helper is not null && sendShutdown)
             {
-                await helper.WaitForExitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                await helper.WaitForExitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
             }
         }
         if (helper is not null && !helper.HasExited)
@@ -517,7 +533,8 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
                         HostDesktopStateKind.NoDesktop => 1000,
                         HostDesktopStateKind.HelperUnavailable => 1000,
                         _ => 0,
-                    });
+                    },
+                    payload.DesktopGeneration);
                 if (kind == HostDesktopStateKind.NoDesktop)
                 {
                     _lastError = payload.Reason;
@@ -586,8 +603,8 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
     private void UpdateState(HostDesktopState state)
     {
         HostDesktopState previous = _state;
-        string previousKey = $"{previous.Kind}|{previous.Reason}|{previous.DesktopKind}|{previous.DesktopName}|{previous.SecureDesktop}|{previous.CaptureSource}|{previous.HelperGeneration}|{previous.InputAvailable}|{previous.ClipboardAvailable}";
-        string newKey = $"{state.Kind}|{state.Reason}|{state.DesktopKind}|{state.DesktopName}|{state.SecureDesktop}|{state.CaptureSource}|{state.HelperGeneration}|{state.InputAvailable}|{state.ClipboardAvailable}";
+        string previousKey = $"{previous.Kind}|{previous.Reason}|{previous.DesktopKind}|{previous.DesktopName}|{previous.SecureDesktop}|{previous.CaptureSource}|{previous.HelperGeneration}|{previous.InputAvailable}|{previous.ClipboardAvailable}|{previous.Revision}";
+        string newKey = $"{state.Kind}|{state.Reason}|{state.DesktopKind}|{state.DesktopName}|{state.SecureDesktop}|{state.CaptureSource}|{state.HelperGeneration}|{state.InputAvailable}|{state.ClipboardAvailable}|{state.Revision}";
         if (string.Equals(previousKey, newKey, StringComparison.Ordinal))
         {
             return;
@@ -597,7 +614,7 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
         {
             Interlocked.Exchange(ref _lastActiveMs, Environment.TickCount64);
         }
-        _log?.Invoke($"[service][helper] desktop_state={state.WireState} reason={state.Reason ?? "无"} desktopKind={state.DesktopKind} secure={state.SecureDesktop} source={state.CaptureSource} gen={state.HelperGeneration} input={state.InputAvailable} clipboard={state.ClipboardAvailable}");
+        _log?.Invoke($"[service][helper] desktop_state={state.WireState} reason={state.Reason ?? "无"} desktopKind={state.DesktopKind} secure={state.SecureDesktop} source={state.CaptureSource} gen={state.HelperGeneration} rev={state.Revision} input={state.InputAvailable} clipboard={state.ClipboardAvailable}");
         if (!state.IsActive)
         {
             _input.Clear();
@@ -806,6 +823,22 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
     public Task<SasResult> SendSasAsync(CancellationToken ct = default)
         => Task.FromResult(SendSasNative.TrySend(false));
 
+    public void SetSessionActive(bool active, bool inputEnabled, bool clipboardEnabled)
+    {
+        _sessionActive = active;
+        _sessionInputEnabled = inputEnabled;
+        _sessionClipboardEnabled = clipboardEnabled;
+        if (HasConnection)
+        {
+            _ = SendFireAndForgetAsync(HelperMessageType.SessionConfig, HelperPipeProtocol.EncodeJson(new SessionConfigPayload
+            {
+                SessionActive = active,
+                InputEnabled = inputEnabled,
+                ClipboardEnabled = clipboardEnabled,
+            }), 0, CancellationToken.None);
+        }
+    }
+
     public Task RequestInputReleaseAsync(CancellationToken ct = default)
     {
         _input.Clear();
@@ -846,12 +879,18 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
             {
             }
         }
+        bool acquired = false;
         try
         {
-            await _lifecycleGate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            acquired = await _lifecycleGate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
         }
         catch
         {
+            acquired = false;
+        }
+        if (!acquired)
+        {
+            _log?.Invoke("[service][helper] 停止时等待生命周期锁超时，依赖 Job/管道断开兜底终止助手");
         }
         try
         {
@@ -864,7 +903,10 @@ internal sealed class HelperSupervisor : IHostDesktopMediaProvider, IAsyncDispos
         }
         finally
         {
-            _lifecycleGate.Release();
+            if (acquired)
+            {
+                _lifecycleGate.Release();
+            }
         }
         _input.Dispose();
         CompleteAllPending(new ObjectDisposedException(nameof(HelperSupervisor)));

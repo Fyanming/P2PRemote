@@ -20,9 +20,11 @@ internal static class AutostartBroker
             case AutostartMode.BrokerInstall:
                 return Task.FromResult(RunInstall(args));
             case AutostartMode.BrokerUninstall:
-                return Task.FromResult(RunUninstall());
+                return Task.FromResult(RunUninstall(args));
             case AutostartMode.BrokerStatus:
                 return RunStatusAsync(args);
+            case AutostartMode.BrokerUpdate:
+                return Task.FromResult(RunUpdate(args));
             default:
                 return Task.FromResult(2);
         }
@@ -55,6 +57,10 @@ internal static class AutostartBroker
         }
         try
         {
+            if (AutostartServiceInstaller.HasLegacyHostMutex(args.ConfigPath!))
+            {
+                return Fail("检测到旧版 P2PRemote 本机监听进程仍在运行（占用旧 Host 互斥锁）；请先退出旧版程序后重试，避免新旧双 Host 监听", log, 0, args.OwnerSid);
+            }
             AutostartInstallResult result = AutostartServiceInstaller.Install(
                 args.ConfigPath!,
                 args.OwnerSid!,
@@ -63,9 +69,9 @@ internal static class AutostartBroker
                 msg => log.Write(msg));
             if (!result.Ok)
             {
-                return Fail(result.Error ?? "服务安装/启动失败", log, result.Win32Error);
+                return Fail(result.Error ?? "服务安装/启动失败", log, result.Win32Error, args.OwnerSid);
             }
-            AutostartServiceInstaller.WriteLastBrokerError(null);
+            AutostartServiceInstaller.WriteLastBrokerError(null, args.OwnerSid);
             log.Write($"[broker] 开机自启服务安装并启动成功 state={result.ServiceState}");
             Console.WriteLine($"OK state={result.ServiceState}");
             return 0;
@@ -76,7 +82,7 @@ internal static class AutostartBroker
         }
     }
 
-    private static int RunUninstall()
+    private static int RunUninstall(AutostartArguments args)
     {
         ServiceLog log = ServiceLog.Create("service.log");
         if (!IsElevated())
@@ -88,9 +94,9 @@ internal static class AutostartBroker
             AutostartInstallResult result = AutostartServiceInstaller.Uninstall(msg => log.Write(msg));
             if (!result.Ok)
             {
-                return Fail(result.Error ?? "服务停止/删除失败", log, result.Win32Error);
+                return Fail(result.Error ?? "服务停止/删除失败", log, result.Win32Error, args.OwnerSid);
             }
-            AutostartServiceInstaller.WriteLastBrokerError(null);
+            AutostartServiceInstaller.WriteLastBrokerError(null, args.OwnerSid);
             log.Write($"[broker] 开机自启服务已停止并删除 state={result.ServiceState}");
             Console.WriteLine($"OK state={result.ServiceState}");
             return 0;
@@ -98,6 +104,39 @@ internal static class AutostartBroker
         catch (Exception ex)
         {
             return Fail($"卸载异常: {ex.GetType().Name}: {ex.Message}", log);
+        }
+    }
+
+    private static int RunUpdate(AutostartArguments args)
+    {
+        ServiceLog log = ServiceLog.Create("service.log");
+        if (!IsElevated())
+        {
+            return Fail("更新服务需要管理员权限（UAC 提权）", log, 0, args.OwnerSid);
+        }
+        if (string.IsNullOrWhiteSpace(args.PackagePath) || string.IsNullOrWhiteSpace(args.UpdateVersion)
+            || string.IsNullOrWhiteSpace(args.PackageSha256) || string.IsNullOrWhiteSpace(args.ConfigPath)
+            || string.IsNullOrWhiteSpace(args.OwnerSid) || string.IsNullOrWhiteSpace(args.InstanceHash))
+        {
+            return Fail("服务更新参数不完整", log, 0, args.OwnerSid);
+        }
+        try
+        {
+            AutostartInstallResult result = AutostartServiceInstaller.UpdateServiceBinary(
+                args.PackagePath!, args.UpdateVersion!, args.PackageSha256!, args.ConfigPath!, args.OwnerSid!, args.InstanceHash!,
+                msg => log.Write(msg));
+            if (!result.Ok)
+            {
+                return Fail(result.Error ?? "服务版本更新失败", log, result.Win32Error, args.OwnerSid);
+            }
+            AutostartServiceInstaller.WriteLastBrokerError(null, args.OwnerSid);
+            log.Write($"[broker][update] 服务更新完成 state={result.ServiceState}");
+            Console.WriteLine($"OK state={result.ServiceState}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            return Fail($"服务更新异常: {ex.GetType().Name}: {ex.Message}", log, 0, args.OwnerSid);
         }
     }
 
@@ -110,11 +149,11 @@ internal static class AutostartBroker
         return 0;
     }
 
-    private static int Fail(string message, ServiceLog log, int win32 = 0)
+    private static int Fail(string message, ServiceLog log, int win32 = 0, string? ownerSid = null)
     {
         string text = win32 != 0 ? $"{message} (Win32={win32})" : message;
         log.Write("[broker][error] " + text);
-        AutostartServiceInstaller.WriteLastBrokerError(text);
+        AutostartServiceInstaller.WriteLastBrokerError(text, ownerSid);
         try
         {
             Console.Error.WriteLine(text);

@@ -70,12 +70,16 @@ internal static class Program
         await Run("首帧等待状态机桌面等待态（不超时/切换/恢复）", AutostartTests.TestFirstFrameWaitDesktopState);
         await Run("助手 IPC 帧/视频/剪贴板载荷编解码与校验", AutostartTests.TestHelperPipeCodec);
         await Run("服务-助手桌面状态流转（等待→active→切换→恢复+SAS）", AutostartTests.TestHostDesktopStateFlow);
+        await Run("AUTO-01 同世代桌面切换合并/active→active 恢复（新 desktop_state/hello/视频）", AutostartTests.TestCoalescedDesktopSwitchRecovery);
         await Run("旧控制端无桌面收到明确 error 后断开（不黑屏）", AutostartTests.TestLegacyClientRejectedWithoutDesktop);
+        await Run("AUTO-10 DisplayControlEnabled=false 服务/策略拒绝显示控制", AutostartTests.TestDisplayControlDisabledPolicy);
+        await Run("AUTO-24 旧控制端连新 Host active 兼容（hello v1、无 desktop_state 扩展）", AutostartTests.TestLegacyClientActiveCompat);
         await Run("TLS 固定：自签名 HTTPS SPKI 指纹匹配/不匹配（base64/hex）", UpdateTrustTests.TestTlsPinningSelfSignedHttps);
         await Run("清单 Ed25519 签名校验/篡改/未知 key/多 key 轮换/expires_at 过期", UpdateTrustTests.TestManifestSignatureAndExpiry);
         await Run("更新清单解析/HTTPS 强制/SemVer 比较", UpdateTests.TestManifestParsingAndHttpsOnly);
         await Run("更新包下载 SHA-256 校验失败拒绝与重试", UpdateTests.TestClientDownloadVerifyAndFailure);
         await Run("更新协调器下载重试/安装前钩子/失败恢复", UpdateTests.TestCoordinatorDownloadRetryAndInstallHook);
+        await Run("AUTO-02 更新协调器服务更新联动（先服务后 GUI/失败中止恢复）", UpdateTests.TestCoordinatorServiceUpdaterIntegration);
         await Run("更新协调器强制自动安装/匿名 install_id 持久化", UpdateTests.TestCoordinatorForcedAutoInstallAndInstallId);
         await Run("强制更新下载校验失败恢复会话（先暂停再下载，失败 session.resume）", UpdateTests.TestForcedDownloadFailureRestoresSession);
         await Run("单文件自替换换位/健康确认/失败回滚", UpdateTests.TestSelfReplaceEngineHealthyAndRollback);

@@ -13,6 +13,7 @@ public enum AutostartMode
     BrokerInstall = 3,
     BrokerUninstall = 4,
     BrokerStatus = 5,
+    BrokerUpdate = 6,
 }
 
 /// <summary>
@@ -31,6 +32,9 @@ public sealed class AutostartArguments
     public string? Nonce { get; private set; }
     public string? JournalPath { get; private set; }
     public bool NoStage { get; private set; }
+    public string? PackagePath { get; private set; }
+    public string? PackageSha256 { get; private set; }
+    public string? UpdateVersion { get; private set; }
     public string[] RawArgs { get; private set; } = Array.Empty<string>();
 
     public static bool IsAutostartInvocation(string[] args)
@@ -40,7 +44,7 @@ public sealed class AutostartArguments
             return false;
         }
         string first = args[0];
-        return first is "--service" or "--desktop-helper" or "--autostart-install" or "--autostart-uninstall" or "--autostart-status";
+        return first is "--service" or "--desktop-helper" or "--autostart-install" or "--autostart-uninstall" or "--autostart-status" or "--autostart-update";
     }
 
     public static AutostartArguments Parse(string[] args)
@@ -72,6 +76,10 @@ public sealed class AutostartArguments
                 break;
             case "--autostart-status":
                 result.Mode = AutostartMode.BrokerStatus;
+                index = 1;
+                break;
+            case "--autostart-update":
+                result.Mode = AutostartMode.BrokerUpdate;
                 index = 1;
                 break;
             default:
@@ -165,6 +173,29 @@ public sealed class AutostartArguments
                 case "--journal":
                     result.JournalPath = RequirePath(NextValue(arg), arg);
                     break;
+                case "--package":
+                    result.PackagePath = RequirePath(NextValue(arg), arg);
+                    break;
+                case "--sha256":
+                {
+                    string sha = NextValue(arg);
+                    if (sha.Length != 64 || sha.Any(c => !Uri.IsHexDigit(c)))
+                    {
+                        throw new ArgumentException("--sha256 必须为 64 位十六进制");
+                    }
+                    result.PackageSha256 = sha.ToLowerInvariant();
+                    break;
+                }
+                case "--version":
+                {
+                    string version = NextValue(arg);
+                    if (version.Length is < 1 or > 40 || version.Any(c => !(char.IsLetterOrDigit(c) || c is '.' or '-' or '_')))
+                    {
+                        throw new ArgumentException("--version 格式非法");
+                    }
+                    result.UpdateVersion = version;
+                    break;
+                }
                 case "--no-stage":
                     result.NoStage = true;
                     break;
@@ -208,6 +239,25 @@ public sealed class AutostartArguments
                 if (string.IsNullOrWhiteSpace(result.OwnerSid))
                 {
                     throw new ArgumentException("install 模式缺少 --owner-sid");
+                }
+                break;
+            case AutostartMode.BrokerUpdate:
+                if (string.IsNullOrWhiteSpace(result.ConfigPath))
+                {
+                    result.ConfigPath = HostConfigStore.DefaultPath();
+                }
+                if (string.IsNullOrWhiteSpace(result.InstanceHash))
+                {
+                    result.InstanceHash = ComputeInstanceHash(result.ConfigPath!);
+                }
+                if (string.IsNullOrWhiteSpace(result.PackagePath) || string.IsNullOrWhiteSpace(result.UpdateVersion)
+                    || string.IsNullOrWhiteSpace(result.PackageSha256))
+                {
+                    throw new ArgumentException("update 模式缺少 --package/--version/--sha256");
+                }
+                if (string.IsNullOrWhiteSpace(result.OwnerSid))
+                {
+                    result.OwnerSid = LegacyTaskMigration.CurrentUserSid();
                 }
                 break;
         }

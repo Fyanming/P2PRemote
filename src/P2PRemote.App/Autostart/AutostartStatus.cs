@@ -48,6 +48,8 @@ public sealed class AutostartOperationResult
     public static AutostartOperationResult Fail(string error, int exitCode = -1) => new() { Ok = false, Error = error, ExitCode = exitCode };
 }
 
+public sealed record ServiceUpdateResult(bool Handled, bool Ok, bool Cancelled = false, string? Error = null);
+
 public interface IAutostartService
 {
     Task<AutostartStatus> ReadAsync(CancellationToken ct = default);
@@ -124,6 +126,16 @@ public static class AutostartStatusReader
             {
                 outdated = true;
                 outdatedReason = "服务二进制路径不存在";
+            }
+            else if (!string.IsNullOrEmpty(exe))
+            {
+                string? serviceVersion = ExtractVersionFromPath(exe);
+                if (!string.IsNullOrEmpty(serviceVersion) && !string.IsNullOrEmpty(currentVersion)
+                    && !string.Equals(serviceVersion.TrimStart('v', 'V'), currentVersion.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase))
+                {
+                    outdated = true;
+                    outdatedReason = $"服务版本 v{serviceVersion} 与当前客户端 v{currentVersion} 不一致（需更新服务）";
+                }
             }
         }
         string serviceDetail = $"SCM 状态：{query.StateName} · 启动类型：{(startTypeAuto ? "自动" : $"0x{query.StartType:X}")} · 账户：{(localSystem ? "LocalSystem" : query.AccountName ?? "未知")}";
@@ -212,8 +224,15 @@ public static class AutostartStatusReader
             };
         }
 
-        bool helperFailed = string.Equals(serviceStatus.HelperState, "helper_unavailable", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(serviceStatus.HelperState, "no_desktop", StringComparison.OrdinalIgnoreCase);
+        bool serviceStandby = string.Equals(serviceStatus.ServiceState, "STANDBY", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(serviceStatus.ServiceState, "STOPPING", StringComparison.OrdinalIgnoreCase);
+        bool helperUnknown = string.Equals(serviceStatus.HelperState, "standby", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(serviceStatus.HelperState, "unknown", StringComparison.OrdinalIgnoreCase);
+        bool helperFailed = serviceStandby
+            || helperUnknown
+            || string.Equals(serviceStatus.HelperState, "helper_unavailable", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(serviceStatus.HelperState, "no_desktop", StringComparison.OrdinalIgnoreCase)
+            || (!serviceStatus.HelperConnected && !string.Equals(serviceStatus.HelperState, "waiting_for_login", StringComparison.OrdinalIgnoreCase));
         string helperDetail = serviceStatus.HelperState switch
         {
             "active" => $"助手已就绪（{serviceStatus.DesktopKind} · {serviceStatus.CaptureSource} · 世代 {serviceStatus.HelperGeneration} · 会话 {serviceStatus.HelperSession}）",
@@ -221,8 +240,18 @@ public static class AutostartStatusReader
             "switching" => $"正在切换桌面/会话（{serviceStatus.HelperReason ?? "切换中"}）",
             "no_desktop" => $"无可用桌面（{serviceStatus.HelperReason ?? "抓屏不可用"}）",
             "helper_unavailable" => $"助手不可用（{serviceStatus.HelperReason ?? "启动/运行失败"}）",
+            "standby" => $"服务待命中（{serviceStatus.LastError ?? "本地监听占用 Host 锁"}）",
+            "unknown" => "服务状态未知/未就绪",
             _ => serviceStatus.HelperState,
         };
+        if (serviceStandby)
+        {
+            helperDetail = $"服务待命中（{serviceStatus.LastError ?? "本地监听占用 Host 锁"}）";
+        }
+        else if (helperUnknown)
+        {
+            helperDetail = "服务状态未知/未就绪";
+        }
 
         if (helperFailed || outdated)
         {
@@ -239,7 +268,7 @@ public static class AutostartStatusReader
                 Outdated = outdated,
                 Error = outdatedReason,
                 ServiceStatus = serviceStatus,
-                StatusText = "服务需要关注",
+                StatusText = serviceStandby ? "服务待命中（本地监听占用）" : "服务需要关注",
                 DetailText = serviceDetail + " · " + helperDetail,
             };
         }
@@ -258,6 +287,19 @@ public static class AutostartStatusReader
             StatusText = "已启用",
             DetailText = serviceDetail + " · " + helperDetail + legacyNote,
         };
+    }
+
+    private static string? ExtractVersionFromPath(string exePath)
+    {
+        string[] parts = exePath.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            if (string.Equals(parts[i], "versions", StringComparison.OrdinalIgnoreCase))
+            {
+                return parts[i + 1];
+            }
+        }
+        return null;
     }
 
     private static string? ExtractExecutablePath(string binaryPath)
@@ -306,6 +348,22 @@ public sealed class AutostartUacBrokerClient : IAutostartService
         }
         string args = $"--autostart-install --config \"{_configPath}\" --owner-sid \"{_ownerSid}\" --instance \"{_instanceHash}\"";
         return RunBrokerAsync(args, ct);
+    }
+
+    public Task<ServiceUpdateResult> UpdateServiceBinaryAsync(string packagePath, string version, string sha256, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows() || !AutostartServiceInstaller.IsServiceInstalled())
+        {
+            return Task.FromResult(new ServiceUpdateResult(false, true));
+        }
+        string args = $"--autostart-update --package \"{Path.GetFullPath(packagePath)}\" --version \"{version}\" --sha256 \"{sha256}\" --config \"{_configPath}\" --owner-sid \"{_ownerSid}\" --instance \"{_instanceHash}\"";
+        return UpdateViaBrokerAsync(args, ct);
+    }
+
+    private async Task<ServiceUpdateResult> UpdateViaBrokerAsync(string arguments, CancellationToken ct)
+    {
+        AutostartOperationResult op = await RunBrokerAsync(arguments, ct).ConfigureAwait(false);
+        return new ServiceUpdateResult(true, op.Ok, op.Cancelled, op.Error);
     }
 
     public Task<AutostartOperationResult> UninstallAsync(CancellationToken ct = default)

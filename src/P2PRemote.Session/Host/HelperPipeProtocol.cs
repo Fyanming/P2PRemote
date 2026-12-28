@@ -277,6 +277,9 @@ public sealed class SessionConfigPayload
 {
     public HelperOptionsPayload? Options { get; set; }
     public bool DisplayRefresh { get; set; }
+    public bool? SessionActive { get; set; }
+    public bool? InputEnabled { get; set; }
+    public bool? ClipboardEnabled { get; set; }
 }
 
 public sealed class HeartbeatPayload
@@ -298,6 +301,8 @@ public sealed class DesktopStatePayload
     public int Width { get; set; }
     public int Height { get; set; }
     public int Fps { get; set; }
+    /// <summary>同一助手世代内的桌面世代号：输入桌面切换/编码器重建/分辨率变化递增，用于服务检测 active→active 变化与丢失中间态。</summary>
+    public long DesktopGeneration { get; set; }
     public string? Codec { get; set; }
     public bool Hardware { get; set; }
     public string? Encoder { get; set; }

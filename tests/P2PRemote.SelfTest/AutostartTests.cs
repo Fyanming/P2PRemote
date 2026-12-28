@@ -286,6 +286,126 @@ internal static class AutostartTests
         await desktopSession.DisposeAsync();
     }
 
+    public static async Task TestCoalescedDesktopSwitchRecovery()
+    {
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var hostConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var controllerConn = await acceptTask;
+
+        var initial = new HostDesktopState(HostDesktopStateKind.Active, null, "default", "Default", false, "dxgi", 2, true, true, 0, 1);
+        var provider = new FakeDesktopMediaProvider(initial);
+        IHostDesktopSession desktopSession = await provider.OpenSessionAsync(default);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var host = new RemoteSessionHost(hostConn, provider, desktopSession, null, new RemoteSessionHostOptions(),
+            inputInjector: new RecordingInputInjector(), inputOptions: new InputHostOptions());
+        var renderer = new CountingRenderer();
+        var controller = new RemoteSessionController(controllerConn, new SyntheticVideoDecoder(), renderer, null,
+            helloTimeout: Timeout.InfiniteTimeSpan);
+        var states = new ConcurrentQueue<DesktopStateWire>();
+        controller.DesktopStateReceived += states.Enqueue;
+        int hellos = 0;
+        controller.HostHelloReceived += _ => Interlocked.Increment(ref hellos);
+        Task<HostSessionStats> hostTask = Task.Run(() => host.RunAsync(cts.Token));
+        Task<ControllerSessionStats> controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+
+        await WaitUntilAsync(() => Volatile.Read(ref hellos) >= 1 && renderer.Frames > 0, TimeSpan.FromSeconds(6), "初始流媒体未建立");
+        int framesBefore = renderer.Frames;
+
+        // AUTO-01 最小复现：同一助手世代内 switching 与 active 连续到达（服务采样只看到最终 active）
+        provider.SetState(new HostDesktopState(HostDesktopStateKind.Switching, "desktop_changed", "none", null, false, "none", 2, false, false, 500, 2));
+        provider.SetState(new HostDesktopState(HostDesktopStateKind.Active, null, "winlogon", "Winlogon", true, "dxgi", 2, true, true, 0, 3));
+        await WaitUntilAsync(() => Volatile.Read(ref hellos) >= 2, TimeSpan.FromSeconds(6), "合并 switching→active 后未收到新 hello");
+        await WaitUntilAsync(() => renderer.Frames >= framesBefore + 3, TimeSpan.FromSeconds(6), "合并 switching→active 后视频未恢复");
+        Check(states.Any(s => s.State == "active" && s.DesktopKind == "winlogon" && s.SecureDesktop == true),
+            "合并切换后应下发 winlogon/secureDesktop desktop_state");
+
+        // active→active 状态变化（仅 desktop 世代/类型变化，无 switching 中间态）也必须下发新 desktop_state + hello 并重启视频
+        int framesBeforeActiveOnly = renderer.Frames;
+        provider.SetState(new HostDesktopState(HostDesktopStateKind.Active, null, "default", "Default", false, "gdi", 2, true, true, 0, 4));
+        await WaitUntilAsync(() => Volatile.Read(ref hellos) >= 3, TimeSpan.FromSeconds(6), "active→active 变化后未收到新 hello");
+        await WaitUntilAsync(() => renderer.Frames >= framesBeforeActiveOnly + 3, TimeSpan.FromSeconds(6), "active→active 变化后视频未恢复");
+        Check(states.Any(s => s.State == "active" && s.DesktopKind == "default" && s.CaptureSource == "gdi"),
+            "active→active 变化应下发新的 desktop_state");
+
+        cts.Cancel();
+        try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await hostTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        await host.DisposeAsync();
+        await desktopSession.DisposeAsync();
+    }
+
+    public static async Task TestDisplayControlDisabledPolicy()
+    {
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var hostConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var controllerConn = await acceptTask;
+
+        var fakeDisplay = new FakeDisplayController();
+        var provider = new FakeDesktopMediaProvider(new HostDesktopState(HostDesktopStateKind.Active, null, "default", "Default", false, "dxgi", 2, true, true, 0, 1))
+        {
+            SessionDisplay = fakeDisplay,
+        };
+        IHostDesktopSession desktopSession = await provider.OpenSessionAsync(default);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var host = new RemoteSessionHost(hostConn, provider, desktopSession, null,
+            new RemoteSessionHostOptions { DisplayControl = null }, inputInjector: null, inputOptions: null);
+        var controller = new RemoteSessionController(controllerConn, new SyntheticVideoDecoder(), new NewCountingRenderer(), null,
+            helloTimeout: TimeSpan.FromSeconds(5));
+        Task hostTask = Task.Run(() => host.RunAsync(cts.Token));
+        Task controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        await WaitUntilAsync(() => controller.HostHello is not null, TimeSpan.FromSeconds(5), "未收到 hello");
+        ControlMessage result = await controller.SendDisplayRequestAsync(DisplayActions.GetState, ct: cts.Token);
+        Check(result.Ok == false && (result.ErrorText ?? string.Empty).Contains("未启用显示控制"),
+            $"DisplayControlEnabled=false 时服务/策略应拒绝显示控制: ok={result.Ok} err={result.ErrorText}");
+        Check(!fakeDisplay.WasCalled, "策略禁用时不应调用桌面会话显示控制器");
+        cts.Cancel();
+        try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await hostTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        await host.DisposeAsync();
+        await desktopSession.DisposeAsync();
+    }
+
+    private sealed class NewCountingRenderer : IVideoRenderer
+    {
+        public string Name => "NewCountingRenderer";
+        public void Render(DecodedVideoFrame frame) { }
+        public void Dispose() { }
+    }
+
+    public static async Task TestLegacyClientActiveCompat()
+    {
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var hostConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var controllerConn = await acceptTask;
+
+        var provider = new FakeDesktopMediaProvider(new HostDesktopState(HostDesktopStateKind.Active, null, "default", "Default", false, "dxgi", 2, true, true, 0, 1));
+        IHostDesktopSession desktopSession = await provider.OpenSessionAsync(default);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var host = new RemoteSessionHost(hostConn, provider, desktopSession, null, new RemoteSessionHostOptions(),
+            inputInjector: null, inputOptions: null);
+        var renderer = new CountingRenderer();
+        var controller = new RemoteSessionController(controllerConn, new SyntheticVideoDecoder(), renderer, null,
+            helloTimeout: TimeSpan.FromSeconds(5)) { LegacyMode = true };
+        var states = new ConcurrentQueue<DesktopStateWire>();
+        controller.DesktopStateReceived += states.Enqueue;
+        Task hostTask = Task.Run(() => host.RunAsync(cts.Token));
+        Task controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        await WaitUntilAsync(() => controller.HostHello is not null && renderer.Frames > 0, TimeSpan.FromSeconds(6), "旧控制端连接新 Host active 未收到 hello/帧");
+        Check(controller.HostHello?.ProtocolVersion == 1, $"旧控制端 hello.protocolVersion 应为 1，实际 {controller.HostHello?.ProtocolVersion}");
+        Check(states.IsEmpty, "旧控制端不应收到 desktop_state 扩展消息（AUTO-24）");
+        cts.Cancel();
+        try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await hostTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        await host.DisposeAsync();
+        await desktopSession.DisposeAsync();
+    }
+
     public static async Task TestLegacyClientRejectedWithoutDesktop()
     {
         await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
@@ -361,6 +481,7 @@ internal static class AutostartTests
         public event Action<HostDesktopState>? DesktopStateChanged;
         public int SasCalls => Volatile.Read(ref _sasCalls);
         public int ReleaseCalls { get; private set; }
+        public IHostDisplayController? SessionDisplay { get; set; }
 
         public void SetState(HostDesktopState state)
         {
@@ -393,7 +514,7 @@ internal static class AutostartTests
         public HostDesktopState State => _provider.CurrentState;
         public IInputInjector? InputInjector => null;
         public IHostClipboardBridge? ClipboardBridge => null;
-        public IHostDisplayController? DisplayControl => null;
+        public IHostDisplayController? DisplayControl => _provider.SessionDisplay;
         public Task<IHostVideoSession> StartVideoAsync(VideoPipelineOptions pipeline, CancellationToken ct) =>
             Task.FromResult<IHostVideoSession>(new FakeVideoSession(pipeline));
         public Task StopVideoAsync(CancellationToken ct = default) => Task.CompletedTask;
@@ -457,5 +578,26 @@ internal static class AutostartTests
             await _encoder.DisposeAsync().ConfigureAwait(false);
             await _source.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    private sealed class FakeDisplayController : IHostDisplayController
+    {
+        public bool WasCalled { get; private set; }
+        public Task<DisplayState> GetStateAsync(CancellationToken ct = default)
+        {
+            WasCalled = true;
+            return Task.FromResult(new DisplayState { Width = 1920, Height = 1080, RefreshHz = 60, ScalePercent = 100 });
+        }
+        public Task<DisplayOperationResult> SetModeAsync(int width, int height, int? refreshHz, CancellationToken ct = default)
+            => Task.FromResult(new DisplayOperationResult(true, null, new DisplayState { Width = width, Height = height, RefreshHz = refreshHz ?? 60, ScalePercent = 100 }));
+        public Task<DisplayOperationResult> RestoreAsync(CancellationToken ct = default)
+            => Task.FromResult(new DisplayOperationResult(true, null, new DisplayState { Width = 1920, Height = 1080, RefreshHz = 60, ScalePercent = 100 }));
+        public Task<DisplayOperationResult> SetMonitorOffAsync(bool off, CancellationToken ct = default)
+            => Task.FromResult(new DisplayOperationResult(true, null, new DisplayState { Width = 1920, Height = 1080, RefreshHz = 60, ScalePercent = 100 }));
+        public Task<DisplayOperationResult> SetScaleAsync(int scalePercent, CancellationToken ct = default)
+            => Task.FromResult(new DisplayOperationResult(true, null, new DisplayState { Width = 1920, Height = 1080, RefreshHz = 60, ScalePercent = scalePercent }));
+        public Task<DisplayOperationResult> SetVirtualDisplayAsync(bool enabled, CancellationToken ct = default)
+            => Task.FromResult(new DisplayOperationResult(false, "不支持虚拟屏", new DisplayState { Width = 1920, Height = 1080, RefreshHz = 60, ScalePercent = 100 }));
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

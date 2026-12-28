@@ -37,7 +37,8 @@ public sealed record HostDesktopState(
     uint HelperGeneration = 0,
     bool InputAvailable = false,
     bool ClipboardAvailable = false,
-    int RetryAfterMs = 0)
+    int RetryAfterMs = 0,
+    long Revision = 0)
 {
     public bool IsActive => Kind is HostDesktopStateKind.Active or HostDesktopStateKind.Degraded;
 
@@ -82,8 +83,8 @@ public sealed record HostDesktopState(
     public static HostDesktopState HelperUnavailable(string reason, uint generation = 0, int retryAfterMs = 1000) =>
         new(HostDesktopStateKind.HelperUnavailable, reason, "none", null, false, "none", generation, false, false, retryAfterMs);
 
-    public static HostDesktopState NoDesktop(string reason, uint generation = 0, int retryAfterMs = 1000) =>
-        new(HostDesktopStateKind.NoDesktop, reason, "none", null, false, "none", generation, false, false, retryAfterMs);
+    public static HostDesktopState NoDesktop(string reason, uint generation = 0, int retryAfterMs = 1000, long revision = 0) =>
+        new(HostDesktopStateKind.NoDesktop, reason, "none", null, false, "none", generation, false, false, retryAfterMs, revision);
 
     public static HostDesktopState Switching(string reason, uint generation = 0) =>
         new(HostDesktopStateKind.Switching, reason, "none", null, false, "none", generation, false, false, 500);
@@ -145,6 +146,11 @@ public interface IHostDesktopMediaProvider : IAsyncDisposable
 
     /// <summary>释放当前按下的键鼠（切桌面/暂停/切换会话）。</summary>
     Task RequestInputReleaseAsync(CancellationToken ct = default);
+
+    /// <summary>通知桌面媒体提供者当前是否存在已授权远控会话及输入/剪贴板策略（服务模式经 IPC 下发；本地模式无操作）。</summary>
+    void SetSessionActive(bool active, bool inputEnabled, bool clipboardEnabled)
+    {
+    }
 }
 
 /// <summary>本地兼容模式适配器：把现有 IVideoCapture/IVideoEncoder 包装为统一桌面媒体接口。</summary>

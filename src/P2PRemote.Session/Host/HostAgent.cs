@@ -111,11 +111,18 @@ public sealed class HostAgent : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(config);
         HostConfig old;
         bool identityChanged;
+        bool lanChanged;
         bool turnedOff;
         lock (_gate)
         {
             old = _config;
             identityChanged = old.DeviceId != config.DeviceId || old.DeviceSecret != config.DeviceSecret;
+            lanChanged = !string.Equals(old.LanMode, config.LanMode, StringComparison.Ordinal)
+                || !string.Equals(old.LanAdmissionPolicy, config.LanAdmissionPolicy, StringComparison.Ordinal)
+                || !string.Equals(old.LanBindAddress, config.LanBindAddress, StringComparison.Ordinal)
+                || old.LanPort != config.LanPort
+                || old.LanIncludeLoopbackInterfaces != config.LanIncludeLoopbackInterfaces
+                || !(old.LanExtraDiscovery ?? new List<string>()).SequenceEqual(config.LanExtraDiscovery ?? new List<string>());
             turnedOff = config.AccessPolicyValue == HostAccessPolicy.Off;
             _config = config.Clone();
             if (identityChanged)
@@ -128,6 +135,12 @@ public sealed class HostAgent : IAsyncDisposable
         {
             CancelListener();
             DisconnectCurrentSession();
+        }
+        else if (lanChanged)
+        {
+            // 服务模式热更新：LAN 开关/准入/端口/地址变化时重启监听并重建端点。
+            _log?.Invoke("[host] LAN 配置变化，重启监听/重建端点");
+            CancelListener();
         }
         PublishStatus();
     }
@@ -341,6 +354,11 @@ public sealed class HostAgent : IAsyncDisposable
                         _inputAvailable = injector.IsAvailable;
                     }
 
+                    if (desktopMedia is not null)
+                    {
+                        bool clipboardActive = clipboardBridge is not null && sessionCfg.ClipboardModeValue != HostClipboardMode.Off;
+                        desktopMedia.SetSessionActive(true, sessionCfg.InputInjectionEnabled && injector.IsAvailable, clipboardActive);
+                    }
                     HostSessionOptions sessionOptions = BuildSessionOptions(sessionCfg, info, capture, encoder, display, clipboardBridge, injector, media, desktopMedia, desktopSession);
                     using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                     lock (_gate)
@@ -481,6 +499,10 @@ public sealed class HostAgent : IAsyncDisposable
                         {
                         }
                         ownedInjector = null;
+                    }
+                    if (desktopMedia is not null)
+                    {
+                        desktopMedia.SetSessionActive(false, false, false);
                     }
                     if (desktopSession is not null)
                     {

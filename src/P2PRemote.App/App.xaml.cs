@@ -114,6 +114,16 @@ public partial class App : Application
             StartupDelay = UpdateConfiguration.ResolveStartupDelay(),
             CheckInterval = UpdateConfiguration.ResolveCheckInterval(),
             RestartArguments = _options.RawArgs,
+            ServiceUpdater = async (staged, version, sha, ct) =>
+            {
+                HostViewModel? host = _host;
+                if (host is null)
+                {
+                    return new P2PRemote.App.Services.UpdateServiceResult(false, true);
+                }
+                P2PRemote.App.Autostart.ServiceUpdateResult result = await host.UpdateServiceForAppAsync(staged, version, sha, ct).ConfigureAwait(false);
+                return new P2PRemote.App.Services.UpdateServiceResult(result.Handled, result.Ok, result.Cancelled, result.Error);
+            },
             Log = WriteUpdateLog,
         });
         _updateCoordinator.ExitForInstall = () =>

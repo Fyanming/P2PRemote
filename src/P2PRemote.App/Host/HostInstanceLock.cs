@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using P2PRemote.App.Autostart;
 
 namespace P2PRemote.App.Host;
 
@@ -135,9 +136,16 @@ public sealed class CrossSessionHostLock : IDisposable
                 root = Path.GetTempPath();
             }
             string dir = Path.Combine(root, "P2PRemote", "instances");
-            Directory.CreateDirectory(dir);
+            ProgramDataSecurity.EnsureRoot(ownerSid);
+            ProgramDataSecurity.EnsureDirectory(dir, ownerSid, allowOwnerWriteToDirectory: true);
             string path = Path.Combine(dir, HostLockNames.Hash(Path.GetFullPath(hostConfigPath)) + ".lock");
+            if (File.Exists(path) && ProgramDataSecurity.IsPathReparsePoint(path))
+            {
+                Acquired = false;
+                return;
+            }
             _fileLock = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            ProgramDataSecurity.SecureFile(path, ownerSid, allowOwnerWrite: true);
             Acquired = true;
         }
         catch

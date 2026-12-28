@@ -9,6 +9,7 @@ internal sealed class ServiceLog
     private const long MaxBytes = 5 * 1024 * 1024;
     private readonly object _gate = new();
     private readonly string? _filePath;
+    private bool _secured;
 
     public ServiceLog(string? filePath = null)
     {
@@ -21,6 +22,12 @@ internal sealed class ServiceLog
                 if (!string.IsNullOrEmpty(dir))
                 {
                     Directory.CreateDirectory(dir);
+                    if (string.Equals(Path.GetFileName(Path.GetDirectoryName(_filePath) ?? string.Empty), "logs", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ProgramDataSecurity.EnsureRoot();
+                        ProgramDataSecurity.EnsureSubdirectory("logs");
+                    }
+                    ProgramDataSecurity.SecureFile(_filePath);
                 }
             }
             catch
@@ -76,6 +83,11 @@ internal sealed class ServiceLog
                     File.Move(_filePath, rotated);
                 }
                 File.AppendAllText(_filePath, line + Environment.NewLine, Encoding.UTF8);
+                if (!_secured)
+                {
+                    _secured = true;
+                    ProgramDataSecurity.SecureFile(_filePath);
+                }
             }
             catch
             {

@@ -375,6 +375,108 @@ internal static class UpdateTests
         }
     }
 
+    public static async Task TestCoordinatorServiceUpdaterIntegration()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "p2p-update-svc-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string targetExe = Path.Combine(dir, "P2PRemote.App.exe");
+        await File.WriteAllBytesAsync(targetExe, "current-exe"u8.ToArray());
+        byte[] payload = new byte[120_000];
+        new Random(17).NextBytes(payload);
+        string goodSha = Sha256Hex(payload);
+        string manifestJson = $$"""
+            {"ok":true,"update_available":true,"version":"0.3.0","notes":"服务联动","expires_at":"{{FutureExpires}}",
+             "url":"https://updates.test/P2PRemote.App.exe","sha256":"{{goodSha}}","size_bytes":{{payload.Length}},"force":false}
+            """;
+        var handler = new FakeUpdateHandler();
+        handler.Responder = request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/api/update/manifest", StringComparison.Ordinal)
+                ? SignedJson(manifestJson)
+                : FakeUpdateHandler.Bytes(payload);
+        try
+        {
+            // 1) 服务更新失败：不得启动 GUI 自替换，调用 resume 钩子并保留当前 exe
+            var events = new List<string>();
+            int resume = 0;
+            bool launched = false;
+            string? updaterPackage = null;
+            string? updaterVersion = null;
+            string? updaterSha = null;
+            var failing = new UpdateCoordinator(new UpdateCoordinatorOptions
+            {
+                DataDirectory = dir,
+                CurrentVersion = "0.2.4",
+                TrustConfig = TestTrust(),
+                AutoCheck = false,
+                AutoDownload = true,
+                AutoInstallForced = false,
+                ExecutablePath = targetExe,
+                HttpMessageHandler = handler,
+                ServiceUpdater = (staged, version, sha, _) =>
+                {
+                    updaterPackage = staged;
+                    updaterVersion = version;
+                    updaterSha = sha;
+                    events.Add("service");
+                    return Task.FromResult(new UpdateServiceResult(true, false, false, "service start failed"));
+                },
+                HelperLauncher = (_, _) => { launched = true; events.Add("launch"); return Task.FromResult(true); },
+            });
+            using IDisposable hook1 = failing.RegisterInstallHook(
+                _ => { events.Add("prepare"); return Task.CompletedTask; },
+                _ => { resume++; events.Add("resume"); return Task.CompletedTask; });
+            await failing.CheckNowAsync(UpdateCheckTrigger.Manual);
+            Assert(failing.Phase == UpdatePhase.Ready, $"准备阶段应 Ready，实际 {failing.Phase}");
+            bool failOk = await failing.InstallAsync();
+            Assert(!failOk && failing.Phase == UpdatePhase.Failed, "服务更新失败应返回失败");
+            Assert(failing.ErrorText.Contains("服务版本更新失败", StringComparison.Ordinal) && failing.ErrorText.Contains("service start failed", StringComparison.Ordinal),
+                $"错误文案未包含服务失败原因: {failing.ErrorText}");
+            Assert(!launched, "服务更新失败后不得启动 GUI 自替换");
+            Assert(resume == 1 && events.Contains("resume"), "服务更新失败后应调用恢复钩子");
+            Assert(updaterVersion == "0.3.0" && updaterSha == goodSha && updaterPackage is not null && updaterPackage.EndsWith(Path.Combine("0.3.0", "P2PRemote.App.exe"), StringComparison.OrdinalIgnoreCase),
+                $"服务更新入参错误: {updaterPackage} {updaterVersion} {updaterSha}");
+            Assert(File.ReadAllText(targetExe) == "current-exe", "服务更新失败不应替换 GUI exe");
+            await failing.DisposeAsync();
+
+            // 2) 服务更新成功：先更新服务，再启动 GUI 自替换（最终同版本）
+            events.Clear();
+            resume = 0;
+            launched = false;
+            var okCoordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
+            {
+                DataDirectory = dir,
+                CurrentVersion = "0.2.4",
+                TrustConfig = TestTrust(),
+                AutoCheck = false,
+                AutoDownload = true,
+                AutoInstallForced = false,
+                ExecutablePath = targetExe,
+                HttpMessageHandler = handler,
+                ServiceUpdater = (staged, version, sha, _) =>
+                {
+                    Assert(File.Exists(staged), "服务更新时暂存 exe 应存在");
+                    events.Add("service");
+                    return Task.FromResult(new UpdateServiceResult(true, true));
+                },
+                HelperLauncher = (job, _) => { launched = true; events.Add("launch"); return Task.FromResult(true); },
+            });
+            using IDisposable hook2 = okCoordinator.RegisterInstallHook(
+                _ => { events.Add("prepare"); return Task.CompletedTask; },
+                _ => { resume++; events.Add("resume"); return Task.CompletedTask; });
+            await okCoordinator.CheckNowAsync(UpdateCheckTrigger.Manual);
+            bool ok = await okCoordinator.InstallAsync();
+            Assert(ok && okCoordinator.Phase == UpdatePhase.Installing, $"服务+GUI 联动更新应成功: {okCoordinator.ErrorText}");
+            Assert(launched && events.IndexOf("service") >= 0 && events.IndexOf("service") < events.IndexOf("launch"),
+                $"服务更新应先于 GUI 自替换: {string.Join(",", events)}");
+            Assert(resume == 0, "成功安装不应调用 resume 钩子");
+            await okCoordinator.DisposeAsync();
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
     public static async Task TestCoordinatorForcedAutoInstallAndInstallId()
     {
         string dir = Path.Combine(Path.GetTempPath(), "p2p-update-forced-" + Guid.NewGuid().ToString("N"));

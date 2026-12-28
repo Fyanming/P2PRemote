@@ -90,6 +90,9 @@ internal static class GdiScreenSnapshot
             {
                 return null;
             }
+            // MSDN：调用 GetDIBits 时 bitmap 不得处于选入 DC 状态，先恢复原对象再读取像素。
+            GdiNative.SelectObject(memDc, oldObj);
+            oldObj = IntPtr.Zero;
             var bmi = new GdiNative.BitmapInfo
             {
                 BmiHeader = new GdiNative.BitmapInfoHeader
@@ -135,11 +138,11 @@ internal static class GdiScreenSnapshot
 /// </summary>
 public sealed class GdiDesktopCapture : IVideoCapture
 {
-    private readonly D3D11VideoResources _resources;
-    private readonly ID3D11Texture2D _bgraTexture;
-    private readonly ID3D11Texture2D _staging;
-    private readonly int _rawWidth;
-    private readonly int _rawHeight;
+    private D3D11VideoResources _resources;
+    private ID3D11Texture2D _bgraTexture;
+    private ID3D11Texture2D _staging;
+    private int _rawWidth;
+    private int _rawHeight;
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     private byte[]? _lastBgra;
     private uint _sequence;
@@ -160,15 +163,14 @@ public sealed class GdiDesktopCapture : IVideoCapture
         }
         _rawWidth = width;
         _rawHeight = height;
-        Format = new VideoFormat(width & ~1, height & ~1, 60);
         _resources = new D3D11VideoResources();
         _bgraTexture = _resources.CreateBgraTexture(width, height);
         _staging = _resources.CreateStagingTexture(width, height, Vortice.DXGI.Format.B8G8R8A8_UNorm, CpuAccessFlags.Write);
         Name = $"GDI Desktop Capture (BitBlt {width}x{height}, DXGI 不可用回退)";
     }
 
-    public string Name { get; }
-    public VideoFormat Format { get; }
+    public string Name { get; private set; }
+    public VideoFormat Format => new(_rawWidth & ~1, _rawHeight & ~1, 60);
     public D3D11VideoResources VideoResources => _resources;
 
     public ValueTask<RawVideoFrame?> CaptureAsync(CancellationToken ct)
@@ -177,6 +179,12 @@ public sealed class GdiDesktopCapture : IVideoCapture
         if (_disposed != 0)
         {
             throw new ObjectDisposedException(nameof(GdiDesktopCapture));
+        }
+        int screenWidth = NativeDisplay.GetSystemMetrics(NativeDisplay.SmCxScreen);
+        int screenHeight = NativeDisplay.GetSystemMetrics(NativeDisplay.SmCyScreen);
+        if (screenWidth > 0 && screenHeight > 0 && (screenWidth != _rawWidth || screenHeight != _rawHeight))
+        {
+            Resize(screenWidth, screenHeight);
         }
         byte[] pixels = CaptureBgra();
         _lastBgra = pixels;
@@ -215,6 +223,19 @@ public sealed class GdiDesktopCapture : IVideoCapture
     {
         byte[]? buffer = GdiScreenSnapshot.TryCaptureBgra(_rawWidth, _rawHeight);
         return buffer ?? throw new InvalidOperationException("GDI 桌面抓屏失败（BitBlt/GetDIBits 返回空）");
+    }
+
+    private void Resize(int width, int height)
+    {
+        _rawWidth = width;
+        _rawHeight = height;
+        try { _staging.Dispose(); } catch { }
+        try { _bgraTexture.Dispose(); } catch { }
+        try { _resources.Dispose(); } catch { }
+        _resources = new D3D11VideoResources();
+        _bgraTexture = _resources.CreateBgraTexture(width, height);
+        _staging = _resources.CreateStagingTexture(width, height, Vortice.DXGI.Format.B8G8R8A8_UNorm, CpuAccessFlags.Write);
+        Name = $"GDI Desktop Capture (BitBlt {width}x{height}, DXGI 不可用回退)";
     }
 
     public ValueTask DisposeAsync()

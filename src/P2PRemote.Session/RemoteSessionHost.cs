@@ -74,6 +74,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private bool _startVideoRequested;
     private bool _helloSent;
     private bool _oldClientErrorSent;
+    private string _streamingStateKey = string.Empty;
     private bool _temporaryDisplayApplied;
     private bool _monitorOffApplied;
     private bool _scaleApplied;
@@ -122,7 +123,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         RemoteSessionHostOptions? options = null,
         IInputInjector? inputInjector = null,
         InputHostOptions? inputOptions = null)
-        : this(connection, provider, desktopSession, null, log, options, inputInjector, inputOptions)
+        : this(connection, provider, desktopSession, options?.DisplayControl, log, options, inputInjector, inputOptions)
     {
     }
 
@@ -144,7 +145,8 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         _options = options ?? new RemoteSessionHostOptions();
         _localMode = provider is LocalDesktopMediaAdapter;
         _desktopSession = desktopSessionOverride ?? (IHostDesktopSession)provider;
-        _displayControl = displayControlOverride ?? _desktopSession.DisplayControl;
+        // 显式使用调用方传入的显示控制（null 表示策略禁用），不回退到 desktopSession.DisplayControl。
+        _displayControl = displayControlOverride;
         _inputInjector = inputInjector ?? _desktopSession.InputInjector;
         _pauseState = _options.PauseState ?? new SessionPauseState();
         _inputOptions = inputOptions;
@@ -385,6 +387,11 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         }
     }
 
+    private static string BuildActiveStateKey(HostDesktopState state)
+    {
+        return $"{state.Kind}|{state.DesktopKind}|{state.DesktopName}|{state.SecureDesktop}|{state.CaptureSource}|{state.HelperGeneration}|{state.Revision}";
+    }
+
     private async Task ReconcileDesktopStateAsync(CancellationToken ct)
     {
         if (!_supportsDesktopState)
@@ -414,8 +421,28 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
             if (active)
             {
-                if (_videoSession is null)
+                string activeKey = BuildActiveStateKey(state);
+                bool sameStream = _helloSent
+                    && _videoSession is not null
+                    && string.Equals(_streamingStateKey, activeKey, StringComparison.Ordinal);
+                if (!sameStream)
                 {
+                    // 桌面世代/类型/安全桌面/采集源/分辨率发生任何变化，或中间 switching 被合并丢失：
+                    // 停止旧视频会话并重新 video_start + hello，保证控制端收到新状态、新关键帧且视频不冻结。
+                    if (_helloSent || _videoSession is not null || _streamTask is not null)
+                    {
+                        bool hadStream = _helloSent;
+                        _helloSent = false;
+                        _streamingStateKey = string.Empty;
+                        await StopStreamLoopAsync().ConfigureAwait(false);
+                        await StopVideoSessionAsync().ConfigureAwait(false);
+                        UpdateInputPaused();
+                        SafeRequestInputRelease();
+                        if (hadStream)
+                        {
+                            _log?.Invoke($"[host] 桌面状态变化（{activeKey}），已停止旧视频会话并准备重启");
+                        }
+                    }
                     try
                     {
                         await StartVideoSessionLockedAsync(ct).ConfigureAwait(false);
@@ -423,7 +450,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     catch (Exception ex)
                     {
                         _log?.Invoke($"[host] 启动助手视频会话失败: {ex.Message}");
-                        HostDesktopState failed = HostDesktopState.NoDesktop("video_start_failed", state.HelperGeneration);
+                        HostDesktopState failed = HostDesktopState.NoDesktop("video_start_failed", state.HelperGeneration, 1000, state.Revision);
                         _desktopState = failed;
                         if (newClient)
                         {
@@ -436,30 +463,33 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                         }
                         return;
                     }
-                }
-                if (!_helloSent)
-                {
-                    await SendDesktopStateIfChangedLockedAsync(state, ct, force: true).ConfigureAwait(false);
+                    if (newClient)
+                    {
+                        await SendDesktopStateIfChangedLockedAsync(state, ct, force: true).ConfigureAwait(false);
+                    }
                     await SendHelloLockedAsync(ct).ConfigureAwait(false);
                     _helloSent = true;
-                    if (_inputHost is not null)
-                    {
-                        UpdateInputPaused();
-                    }
+                    _streamingStateKey = activeKey;
+                    UpdateInputPaused();
                     StartStreamLoop(ct);
+                }
+                else
+                {
+                    if (_streamTask is null || _streamTask.IsCompleted)
+                    {
+                        StartStreamLoop(ct);
+                    }
                 }
             }
             else
             {
-                if (_helloSent)
+                if (_helloSent || _videoSession is not null || _streamTask is not null)
                 {
                     _helloSent = false;
+                    _streamingStateKey = string.Empty;
                     await StopStreamLoopAsync().ConfigureAwait(false);
                     await StopVideoSessionAsync().ConfigureAwait(false);
-                    if (_inputHost is not null)
-                    {
-                        UpdateInputPaused();
-                    }
+                    UpdateInputPaused();
                     SafeRequestInputRelease();
                     if (!newClient)
                     {
@@ -470,10 +500,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 if (newClient)
                 {
                     await SendDesktopStateIfChangedLockedAsync(state, ct, force: false).ConfigureAwait(false);
-                    if (_inputHost is not null)
-                    {
-                        UpdateInputPaused();
-                    }
+                    UpdateInputPaused();
                 }
                 else if (!_oldClientErrorSent)
                 {
@@ -908,6 +935,14 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         {
             error = "被控端输入注入已禁用";
         }
+        else if (_pauseState.IsPaused)
+        {
+            error = "会话已暂停，暂不支持 Ctrl+Alt+Del";
+        }
+        else if (_localMode == false && !_desktopState.IsActive)
+        {
+            error = "被控端桌面未就绪，暂不支持 Ctrl+Alt+Del";
+        }
         else if (!AllowSasRequest())
         {
             error = "Ctrl+Alt+Del 请求过于频繁（限频 1 次/秒、10 次/分钟）";
@@ -983,7 +1018,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private async Task SendDesktopStateIfChangedLockedAsync(HostDesktopState state, CancellationToken ct, bool force)
     {
         DesktopStateWire wire = state.ToWire();
-        string key = $"{wire.State}|{wire.Reason}|{wire.DesktopKind}|{wire.DesktopName}|{wire.SecureDesktop}|{wire.CaptureSource}|{wire.HelperGeneration}|{wire.InputAvailable}|{wire.ClipboardAvailable}";
+        string key = $"{wire.State}|{wire.Reason}|{wire.DesktopKind}|{wire.DesktopName}|{wire.SecureDesktop}|{wire.CaptureSource}|{wire.HelperGeneration}|{wire.InputAvailable}|{wire.ClipboardAvailable}|{state.Revision}";
         if (!force && string.Equals(key, _lastSentDesktopKey, StringComparison.Ordinal))
         {
             return;
@@ -1021,7 +1056,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         var hello = new ControlMessage
         {
             Type = ControlMessageTypes.Hello,
-            ProtocolVersion = _supportsDesktopState ? ControlChannel.ExtendedProtocolVersion : ControlChannel.ProtocolVersion,
+            ProtocolVersion = (_supportsDesktopState && _clientHelloReceived) ? ControlChannel.ExtendedProtocolVersion : ControlChannel.ProtocolVersion,
             Role = "host",
             Width = format.Width,
             Height = format.Height,

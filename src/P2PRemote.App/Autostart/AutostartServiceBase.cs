@@ -67,6 +67,7 @@ internal static class AutostartServiceBase
     private static ServiceTableEntry[]? _table;
     private static uint _currentState = StateStopped;
     private static uint _controlsAccepted;
+    private static int _stopInitiated;
 
     public static int Run(AutostartArguments args)
     {
@@ -127,6 +128,11 @@ internal static class AutostartServiceBase
             case ControlStop:
             case ControlShutdown:
             case ControlPreShutdown:
+                if (Interlocked.Exchange(ref _stopInitiated, 1) != 0)
+                {
+                    // 重复 Stop/Shutdown/PreShutdown：等待同一清理任务，绝不提前上报 STOPPED。
+                    return 0;
+                }
                 _controlsAccepted = 0;
                 SetState(StateStopPending, 0, 5000);
                 _ = Task.Run(async () =>

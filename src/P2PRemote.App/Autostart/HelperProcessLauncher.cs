@@ -413,6 +413,8 @@ internal static class HelperProcessLauncher
         }
     }
 
+    internal static void EnableServicePrivileges(Action<string>? log) => EnablePrivileges(log);
+
     private static void EnablePrivileges(Action<string>? log)
     {
         string[] privileges = { "SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege" };

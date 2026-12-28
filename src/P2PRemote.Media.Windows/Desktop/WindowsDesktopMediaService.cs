@@ -36,6 +36,7 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
     private volatile bool _videoActive;
     private bool _inputEnabled;
     private bool _clipboardEnabled;
+    private volatile bool _sessionActive;
     private bool _forceGdi;
     private int _desktopFailures;
     private long _nextDesktopRetryMs;
@@ -48,6 +49,7 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
     private volatile bool _clipboardAvailable;
     private int _releaseInputFlag;
     private bool _disposed;
+    private bool _displayRestoredForShutdown;
     private long _inputInjected;
     private long _inputErrors;
     private long _lastInputErrorLogMs;
@@ -234,8 +236,16 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
             LastError = null;
             _log?.Invoke($"[helper] 跟随输入桌面: {opened.Name} kind={DesktopKind} secure={SecureDesktop} gen={_desktopGeneration}");
 
-            StartInputThreadLocked();
-            StartClipboardThreadLocked();
+            if (_sessionActive && _inputEnabled)
+            {
+                StartInputThreadLocked();
+            }
+            if (_sessionActive && _clipboardEnabled)
+            {
+                StartClipboardThreadLocked();
+            }
+            _inputAvailable = _sessionActive && _inputEnabled && _inputThread is not null;
+            _clipboardAvailable = _sessionActive && _clipboardEnabled && _clipboardThread is not null;
             if (_videoActive)
             {
                 StartWorkerLocked();
@@ -243,8 +253,6 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
             else
             {
                 CaptureSource = "none";
-                _inputAvailable = _inputEnabled && _inputThread is not null;
-                _clipboardAvailable = _clipboardEnabled && _clipboardThread is not null;
                 SetState(HostDesktopStateKind.Active, null);
                 NotifyStatus();
             }
@@ -313,7 +321,11 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
                 IsHardware = w.IsHardware;
                 FallbackReason = w.EncoderFallbackReason ?? w.FallbackReason;
                 CaptureSource = w.CaptureSource;
-                _log?.Invoke($"[helper] 编码器/分辨率更新: {Format} 编码器={EncoderName} 硬件={IsHardware}");
+                Interlocked.Increment(ref _desktopGeneration);
+                _log?.Invoke($"[helper] 编码器/分辨率更新: {Format} 编码器={EncoderName} 硬件={IsHardware} desktopGen={Interlocked.Read(ref _desktopGeneration)}");
+                StateKind = HostDesktopStateKind.Active;
+                StateReason = null;
+                NotifyStatus();
                 MetadataChanged?.Invoke(this);
             }
             catch
@@ -356,6 +368,54 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
             catch
             {
             }
+        }
+    }
+
+    /// <summary>服务下发会话策略：无远控会话/策略关闭时不启动输入/剪贴板线程，不读取本机剪贴板。</summary>
+    public async Task ApplySessionPolicyAsync(bool active, bool inputEnabled, bool clipboardEnabled, CancellationToken ct = default)
+    {
+        await _lifecycleGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            bool inputChanged = _inputEnabled != inputEnabled || _sessionActive != active;
+            bool clipboardChanged = _clipboardEnabled != clipboardEnabled || _sessionActive != active;
+            _sessionActive = active;
+            _inputEnabled = inputEnabled;
+            _clipboardEnabled = clipboardEnabled;
+            if (active && inputEnabled)
+            {
+                if (_inputThread is null && _hasDesktop)
+                {
+                    StartInputThreadLocked();
+                }
+            }
+            else if (_inputThread is not null || _inputInjector is not null)
+            {
+                StopInputThread();
+            }
+            if (active && clipboardEnabled)
+            {
+                if (_clipboardThread is null && _hasDesktop)
+                {
+                    StartClipboardThreadLocked();
+                }
+            }
+            else if (_clipboardThread is not null)
+            {
+                StopClipboardThread();
+            }
+            if (inputChanged || clipboardChanged)
+            {
+                NotifyStatus();
+            }
+        }
+        finally
+        {
+            _lifecycleGate.Release();
         }
     }
 
@@ -651,6 +711,18 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
             string suppressedHash = string.Empty;
             while (!ct.IsCancellationRequested)
             {
+                if (!_sessionActive || !_clipboardEnabled)
+                {
+                    try
+                    {
+                        Task.Delay(200, ct).GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 while (_clipboardApplyQueue.TryDequeue(out ClipboardPayload? payload))
                 {
                     if (payload is null)
@@ -875,11 +947,42 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
             Width = Format.Width,
             Height = Format.Height,
             Fps = Format.FrameRate,
+            DesktopGeneration = Interlocked.Read(ref _desktopGeneration),
             Codec = Codec,
             Hardware = IsHardware,
             Encoder = EncoderName,
             FallbackReason = FallbackReason,
         };
+    }
+
+    /// <summary>服务 Shutdown 时优先释放输入（抬起按键）、停止剪贴板并恢复显示，再退出进程，避免遗留卡键/关闭的显示器。</summary>
+    public async Task PrepareShutdownAsync()
+    {
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed || _displayRestoredForShutdown)
+            {
+                return;
+            }
+            _videoActive = false;
+            StopInputThread();
+            StopClipboardThread();
+            await StopWorkerLockedAsync().ConfigureAwait(false);
+            try
+            {
+                await _display.RestoreAsync().ConfigureAwait(false);
+                await _display.SetMonitorOffAsync(false).ConfigureAwait(false);
+                _displayRestoredForShutdown = true;
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -914,16 +1017,30 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
             StopInputThread();
             StopClipboardThread();
             CloseCurrentDesktopLocked();
+            bool restored = _displayRestoredForShutdown;
+            bool monitorOn = _displayRestoredForShutdown;
             try
             {
-                await _display.RestoreAsync().ConfigureAwait(false);
-                await _display.SetMonitorOffAsync(false).ConfigureAwait(false);
+                if (!_displayRestoredForShutdown)
+                {
+                    DisplayOperationResult restore = await _display.RestoreAsync().ConfigureAwait(false);
+                    restored = restore.Ok;
+                    DisplayOperationResult monitor = await _display.SetMonitorOffAsync(false).ConfigureAwait(false);
+                    monitorOn = monitor.Ok;
+                }
                 await _display.DisposeAsync().ConfigureAwait(false);
             }
             catch
             {
             }
-            DisplayRestoreJournal.Delete(_journalPath);
+            if (restored && monitorOn)
+            {
+                DisplayRestoreJournal.Delete(_journalPath);
+            }
+            else
+            {
+                _log?.Invoke($"[helper] 显示恢复未完全成功（restore={restored} monitorOn={monitorOn}），保留恢复日志 {_journalPath} 供下次重试");
+            }
         }
         finally
         {

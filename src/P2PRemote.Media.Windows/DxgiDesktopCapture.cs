@@ -346,13 +346,20 @@ public sealed class DxgiDesktopCapture : IVideoCapture
         }
     }
 
+    /// <summary>桌面切换/重建时强制清空上一帧，防止跨锁屏/UAC/桌面世代重放旧画面。</summary>
+    public void ResetForDesktopSwitch()
+    {
+        ResetDuplication();
+    }
+
     private void ResetDuplication()
     {
         _duplication?.Dispose();
         _duplication = null;
         _output1?.Dispose();
         _output1 = null;
-        // 保留 _bgraTexture/_hasLastFrame：ACCESS_LOST 重建后无需等待新桌面帧即可继续输出上一帧。
+        // ACCESS_LOST/重建后不得重复旧帧：必须等待当前世代抓到新帧（或由当前输入桌面 GDI 初始帧兜底）。
+        _hasLastFrame = false;
     }
 
     public ValueTask DisposeAsync()
