@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>开机自启 · P2PRemote</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%233A7BFC'/%3E%3Cpath d='M16 6l9 5-7 4-2-9zm1 10l8-4-4 8-8 6 4-10z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/css/tokens.css">
+  <link rel="stylesheet" href="assets/css/app.css">
+  <link rel="stylesheet" href="assets/css/autostart.css">
+</head>
+<body class="page-app" data-page="autostart">
+  <div class="stage">
+    <div class="app-window">
+
+      <!-- 品牌区 -->
+      <div class="brand-cell">
+        <a class="brand" href="index.html" title="P2PRemote · 设计稿首页">
+          <svg class="brand__mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="bmA" x1="6" y1="2" x2="28" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8FD9FF"/><stop offset="1" stop-color="#3A7BFC"/></linearGradient>
+              <linearGradient id="bmB" x1="10" y1="16" x2="26" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#3A7BFC"/><stop offset="1" stop-color="#1451D8"/></linearGradient>
+            </defs>
+            <path d="M16.8 2.4 29.2 9.1 18.4 14.3 16.8 2.4Z" fill="url(#bmA)"/>
+            <path d="M16.8 2.4 18.4 14.3 7.2 20.6 16.8 2.4Z" fill="#6AA5FF"/>
+            <path d="M18.4 14.3 29.2 9.1 22.3 20.4 10.2 29.6 18.4 14.3Z" fill="url(#bmB)"/>
+          </svg>
+          <span class="brand__name">P2PRemote</span>
+          <span class="brand__tag">远程</span>
+        </a>
+      </div>
+
+      <!-- 窗口顶栏 -->
+      <header class="titlebar">
+        <div class="titlebar__left">
+          <span>偏好</span>
+          <span style="color:var(--line-3)">/</span>
+          <span style="color:var(--ink-800);font-weight:600">设置 · 远控与安全</span>
+        </div>
+        <button class="icon-btn" type="button" aria-label="帮助" data-toast="帮助中心：显示与画质、远控与安全、快捷键（原型）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 2M12 17h.01"/></svg>
+        </button>
+        <button class="icon-btn" type="button" aria-label="通知" data-toast="没有新的通知">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8.5a6 6 0 0 0-12 0c0 6-2.5 7-2.5 7h17s-2.5-1-2.5-7ZM10 19.5a2.2 2.2 0 0 0 4 0"/></svg>
+        </button>
+        <button class="avatar-btn" type="button" aria-label="账号菜单" data-popover="account-menu" aria-expanded="false">林</button>
+        <button class="icon-btn" type="button" aria-label="返回设备" data-toast="主菜单：设备管理 / 远程协助 / 设置 / 关于（原型）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <span class="titlebar__divider" aria-hidden="true"></span>
+        <button class="win-btn" type="button" aria-label="最小化" data-toast="原型预览：窗口控制由桌面端宿主接管"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 12h14"/></svg></button>
+        <button class="win-btn" type="button" aria-label="最大化" data-toast="原型预览：窗口控制由桌面端宿主接管"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg></button>
+        <button class="win-btn" type="button" aria-label="关闭" data-toast="原型预览：窗口控制由桌面端宿主接管"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+
+        <div class="popover" id="account-menu" hidden>
+          <div class="popover__head">
+            <span class="popover__avatar">林</span>
+            <div>
+              <div class="popover__name">林知远</div>
+              <div class="popover__sub">138****6621 · 4 台设备</div>
+            </div>
+          </div>
+          <div class="menu-sep"></div>
+          <a class="menu-item" href="devices.html">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>
+            返回我的设备
+          </a>
+          <button class="menu-item" type="button" data-toast="账号与安全：修改密码 / 登录设备管理（原型）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
+            账号与安全
+          </button>
+          <div class="menu-sep"></div>
+          <a class="menu-item menu-item--danger" href="login.html">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M14 8l4 4-4 4M18 12H9"/></svg>
+            退出登录
+          </a>
+        </div>
+      </header>
+
+      <!-- 侧栏 -->
+      <aside class="sidebar" aria-label="设备与功能导航">
+        <div class="side-group">
+          <button class="side-heading" type="button" data-collapse aria-expanded="true">
+            <svg class="side-heading__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>
+            <span>我的设备</span>
+            <svg class="side-heading__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="side-list">
+            <a class="side-item" href="devices.html#company">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">公司电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">家里电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">工作室主机</span>
+            </a>
+            <a class="side-item is-offline" href="devices.html">
+              <span class="side-item__dot side-item__dot--off" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#AEB9C4"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">书房电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot side-item__dot--off" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3" fill="#3A7BFC"/><circle cx="17" cy="7" r="3" fill="#3A7BFC" opacity=".86"/><circle cx="7" cy="17" r="3" fill="#3A7BFC" opacity=".86"/><circle cx="17" cy="17" r="3" fill="#3A7BFC"/></svg>
+              <span class="side-item__label">全部设备</span>
+              <span class="side-item__count">4</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="side-group">
+          <button class="side-heading" type="button" data-collapse aria-expanded="true">
+            <svg class="side-heading__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4M16 20h2a2 2 0 0 0 2-2v-4"/><path d="M9 12h6m-2.5-2.5L15 12l-2.5 2.5"/></svg>
+            <span>远程协助</span>
+            <svg class="side-heading__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="side-list">
+            <a class="side-item" href="devices.html?assist=1">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5.5" height="5.5" rx="1.3" fill="#fff"/><rect x="13" y="13" width="5.5" height="5.5" rx="1.3" fill="#fff"/><path d="M13 7.5h4M15 5.5l2 2-2 2M11 16.5H7M9 14.5l-2 2 2 2" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+              <span class="side-item__label">开始协助</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><path d="m12 6 1.9 3.9 4.3.6-3.1 3 .7 4.3L12 15.8 8.2 17.8l.7-4.3-3.1-3 4.3-.6L12 6Z" fill="#fff"/></svg>
+              <span class="side-item__label">收藏设备</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><circle cx="12" cy="12" r="6" fill="none" stroke="#fff" stroke-width="1.7"/><path d="M12 8.5V12l2.6 1.7" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="side-item__label">连接记录</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="sidebar__footer">
+          <div class="sidebar__sync">设置已同步到账号 · 刚刚</div>
+          <a class="side-item is-active" href="settings.html" aria-current="page">
+            <svg class="side-assist-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:#3A7BFC"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+            <span class="side-item__label">设置</span>
+          </a>
+        </div>
+      </aside>
+
+      <!-- 内容面板 -->
+      <main class="content-panel">
+        <div class="content">
+
+          <div class="settings-head">
+            <div>
+              <h1>设置</h1>
+              <p>偏好会自动保存并同步到当前账号，下次远控自动生效。</p>
+            </div>
+            <div class="settings-head__actions">
+              <button class="btn btn--ghost btn--sm" type="button" id="help-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 2M12 17h.01"/></svg>
+                设置说明
+              </button>
+            </div>
+          </div>
+
+          <div class="tabs" role="tablist" aria-label="设置分类">
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="显示与画质">显示与画质</button>
+            <button class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-security">远控与安全</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="快捷键">快捷键</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="关于">关于</button>
+          </div>
+
+          <div class="settings-body--narrow" style="display:flex;flex-direction:column;gap:14px;max-width:900px">
+
+            <!-- 开机自启（SCM LocalSystem 服务，真实回读） -->
+            <section class="settings-card auto-card" aria-label="启动与后台">
+              <div class="settings-card__head">
+                <div class="settings-card__title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v9M6.5 6.5a8 8 0 1 0 11 0"/></svg>
+                  启动与后台
+                </div>
+                <div class="auto-head-right">
+                  <span class="auto-badge" id="auto-badge" aria-live="polite">
+                    <span class="auto-spin" id="auto-badge-spin" hidden></span>
+                    <span class="dot" id="auto-badge-dot"></span>
+                    <span id="auto-badge-text">未启用</span>
+                  </span>
+                  <button type="button" class="auto-link" id="auto-refresh">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg>
+                    刷新
+                  </button>
+                </div>
+              </div>
+
+              <div class="auto-row">
+                <div class="auto-row__copy">
+                  <div class="auto-row__title">开机自动启动</div>
+                  <div class="auto-row__desc">开启后经 UAC 提权注册 LocalSystem 自动启动服务（Session 0），无需用户登录即可上线；锁屏/登录界面由控制台会话 SYSTEM 助手抓屏。关闭将停止并删除服务及旧版登录自启任务。</div>
+                  <div class="auto-row__meta">
+                    <span>状态来源：Windows 服务管理器（SCM）+ 服务控制管道</span>
+                    <span class="sep">·</span>
+                    <span id="auto-checked">最近校验 --:--:--</span>
+                  </div>
+                </div>
+                <div class="auto-row__control">
+                  <button class="switch auto-switch" id="auto-switch" type="button" role="switch" aria-checked="false" aria-label="开机自动启动"></button>
+                </div>
+              </div>
+
+              <div class="auto-status" id="auto-status">
+                <span class="auto-status__bar" id="auto-status-bar"></span>
+                <div class="auto-status__body">
+                  <div class="auto-status__head">
+                    <span class="auto-status__title" id="auto-status-title">未启用</span>
+                    <button type="button" class="auto-action" id="auto-action" hidden>关闭开机自启</button>
+                  </div>
+                  <p class="auto-status__detail" id="auto-status-detail"></p>
+                  <div class="auto-status__note" id="auto-status-note"></div>
+                </div>
+              </div>
+
+              <div class="auto-result" id="auto-result" hidden role="status">
+                <span id="auto-result-icon"></span>
+                <span id="auto-result-text"></span>
+              </div>
+
+              <div class="auto-ask">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 4.2 2.7 17.4A1.8 1.8 0 0 0 4.3 20h15.4a1.8 1.8 0 0 0 1.6-2.6L13.7 4.2a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 16.5h.01"/></svg>
+                <span>若被控端准入策略为 Ask，无人登录/锁屏时无法弹出本机确认，将无法无人值守远控；如需无人值守请使用 Allow 策略。</span>
+              </div>
+            </section>
+
+            <!-- 上下文：连接与协助（静态演示，保持设置页结构） -->
+            <section class="settings-card auto-context-card" aria-label="连接与协助">
+              <div class="settings-card__head">
+                <div class="settings-card__title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+                  连接与协助
+                </div>
+                <span class="settings-card__hint">账号：138****6621</span>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-row__name">同账号设备免密远控</div>
+                  <div class="pref-row__desc">同一账号下的在线设备无需输入密码，点击「进入桌面」直接发起远控。</div>
+                </div>
+                <div class="pref-row__control">
+                  <button class="switch" type="button" role="switch" aria-checked="true" aria-label="同账号设备免密远控" data-demo-switch></button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-row__name">远控前需本机确认</div>
+                  <div class="pref-row__desc">开启后，任何远控请求都需要被控端点击「允许」才能建立连接（无登录/锁屏时无法确认，见上方提示）。</div>
+                </div>
+                <div class="pref-row__control">
+                  <button class="switch" type="button" role="switch" aria-checked="false" aria-label="远控前需本机确认" data-demo-switch></button>
+                </div>
+              </div>
+            </section>
+
+            <!-- 说明卡：状态回读与安全边界 -->
+            <section class="settings-card" aria-label="状态回读说明">
+              <div class="settings-card__head">
+                <div class="settings-card__title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4.5 6v5.6c0 4.4 3.1 7.9 7.5 9.4 4.4-1.5 7.5-5 7.5-9.4V6L12 3Z"/><path d="m9 12 2.2 2.2L15.2 10"/></svg>
+                  状态必须真实回读
+                </div>
+                <span class="settings-card__hint">UI 规范 §2.3</span>
+              </div>
+              <div class="auto-status__detail" style="margin-top:0">
+                开关不作为本地偏好保存，只反映 Windows 服务管理器（QueryServiceStatusEx / QueryServiceConfigW）与服务控制管道 status.get 的回读结果：
+                安装中保持关闭、卸载中保持开启，直到回读确认；UAC 取消或安装失败会回到真实状态并提示，不显示假成功。
+                服务已安装但未运行、配置异常、控制管道无响应或助手异常时显示“服务需要关注”，不会显示为已启用。
+              </div>
+            </section>
+
+          </div>
+
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 原型状态条（仅设计评审用，不属于产品 UI） -->
+  <div class="proto-bar" id="proto-bar" role="group" aria-label="原型状态切换"></div>
+
+  <script src="assets/js/autostart.js"></script>
+</body>
+</html>
