@@ -161,3 +161,32 @@ echo | openssl s_client -connect 127.0.0.1:10443 2>/dev/null | openssl x509 -pub
 - 回滚服务代码/配置：从 `C:\p2p-update\backup\deploy-20261228-203301\`（或 `203129`/`202841`）恢复文件并按 README 4.3 重启 `P2P-UpdateServer`；完整移除见 README 8.2。
 - 若后续按方案 A 添加了 frp 隧道：恢复 `C:\p2p-relay\backup\conf1.toml.<ts>.bak` 并在维护窗口重启 frpmgr；再由用户确认是否保留/回退。
 - 本地构建机临时私钥副本（`/tmp/p2p-update-keys/server-key.pem`、`manifest-ed25519.key.pem`）在验收后删除；服务器 `C:\p2p-update\keys` ACL 仅 SYSTEM + Administrators。
+
+## 8. 补丁：expires_at（防重放 fail closed 修复，2026-12-28）
+
+### 8.1 变更内容
+
+- 所有 200 清单响应（`update_available` / `not_in_rollout` / `up_to_date` / `mandatory` / `below_min_compatible`）与 `/api/update/health` 的响应体在签名覆盖范围内新增 `expires_at`（ISO-8601 UTC，`expires_at = issued_at + service.manifest_ttl_seconds`，默认 300 秒，可配置 1..86400，环境变量 `P2P_UPDATE_TTL_SECONDS` 可临时覆盖）。
+- 签名仍对原样发送的响应体字节计算（先定稿含 `expires_at` 的 `Buffer`，Ed25519 签名后直接写出）。
+- **ETag/304 与 expires_at 的取舍**：ETag 改为对完整响应体（含 `issued_at`/`expires_at`）计算。304 仅在同一毫秒内容字节完全一致时命中，此时缓存的 body 本身含新鲜 `expires_at` 且签名有效，不会出现 304 复用旧 body 导致客户端用过期 `expires_at` fail closed；代价是跨时间请求通常返回 200（清单约 1KB，可接受）。
+- `download_url` 配置校验新增同源约束：必须与 `service.public_base_url` 协议+主机+端口一致（生产 `https://8.163.29.60:10443`），避免客户端 pin 覆盖不到下载主机；不同源配置加载会被拒绝并保留旧配置。
+- 工具 `tools/verify-response.js` 增加 `expires_at` 校验与 health 模式校验（`HEALTH_CONTRACT_OK`）；`update-config.example.json` 增加 `manifest_ttl_seconds: 300`。
+
+### 8.2 部署与热加载记录
+
+- 备份：`C:\p2p-update\backup\deploy-20261228-205310\`（第一次补丁代码部署前快照）；`C:\p2p-update\backup\update-config.json.20261228-205332.bak`（写入 `manifest_ttl_seconds=300` 前配置备份）；`C:\p2p-update\backup\deploy-20261228-205352\`（health 响应补 `expires_at` 部署前快照）。
+- 配置热加载：向 `update-config.json` 写入 `manifest_ttl_seconds=300` 后 2 秒内日志出现 `CONFIG loaded: ...`，进程 PID 前后均为 `15272`（未重启）。
+- 代码更新（`update-server.js`）需重启 Node 进程，按部署脚本备份+`node --check`+切换+重启；最终 `P2P-UpdateServer` Running（PID `2240`），`P2P-UpdateWatchdog` Ready；密钥/配置未替换。
+- 公网 10443 阻塞状况未变（仍待用户新增 frp 隧道或放行端口映射）；以下验证经 SSH 本地转发对已部署服务完成。
+
+### 8.3 验证输出摘要（已部署服务，经 SSH 转发）
+
+| 响应 | expires_at 检查 | 签名校验（verify-response.js / 客户端 Ed25519.cs） |
+|---|---|---|
+| `GET /api/update/health` | `200`；`issued_at=2026-12-28T12:54:19.486Z`，`expires_at=2026-12-28T12:59:19.486Z`（ttl=300s，未来 299s） | `SIGNATURE_OK`、`KEY_ID_OK=p2p-update-20261228`、`SPKI_PIN_OK`、`HEALTH_CONTRACT_OK`；`CLIENT_ED25519_VERIFY_OK=True`、篡改拒绝 `True` |
+| 灰度未命中（install `33333333-...`, stable, cur 0.2.4） | `reason=not_in_rollout`、`release=null`；`issued_at=12:54:20.416Z`，`expires_at=12:59:20.416Z`（ttl=300s，future=true） | `SIGNATURE_OK`、`KEY_ID_OK`、`SPKI_PIN_OK`、`CONTRACT_OK`；`CLIENT_ED25519_VERIFY_OK=True` |
+| 强制条目（install `33333333-...`, beta, cur 0.2.4） | `reason=update_available`、`mandatory=true`、`forced_reason=release_mandatory`、`release=win-x64-beta-0.2.5`；`issued_at=12:54:20.925Z`，`expires_at=12:59:20.925Z`（ttl=300s，future=true） | `SIGNATURE_OK`、`KEY_ID_OK`、`SPKI_PIN_OK`、`CONTRACT_OK`；`CLIENT_ED25519_VERIFY_OK=True` |
+| 灰度命中（install `11111111-...`, stable, cur 0.2.4） | `release=win-x64-stable-0.2.6`，`download_url=https://8.163.29.60:10443/download/...`，`expires_at` ttl=300s，future=true | `SIGNATURE_OK`、`KEY_ID_OK`、`SPKI_PIN_OK`、`CONTRACT_OK` |
+
+- `validate-config.js`：`CONFIG_VALID`；部署配置 `public_base_url=https://8.163.29.60:10443`、`manifest_ttl_seconds=300`；三条发布 `download_origin=https://8.163.29.60:10443 same_origin=True`。
+- 本地临时实例（端口 18448，TTL=120）：hit/miss/mandatory 三者 `expires_at` 均存在、ttl=120s、签名与契约校验通过；`download_url` 改为 `https://github.com/...` 的配置被拒绝（`FATAL ... 必须与 service.public_base_url 同源`，exit 1）；跨时间条件请求返回 200 与新 ETag（避免 304 旧体）。

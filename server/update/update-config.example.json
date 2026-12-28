@@ -10,6 +10,7 @@
     "key_id": "p2p-update-20261228",
     "packages_dir": "packages",
     "rate_limit_per_min": 60,
+    "manifest_ttl_seconds": 300,
     "trust_proxy": false,
     "allowed_platforms": [
       "win-x64"

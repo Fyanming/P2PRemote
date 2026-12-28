@@ -10,7 +10,7 @@
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /api/update/manifest?install_id=<uuid>&channel=<channel>&platform=win-x64&current_version=<ver>` | 更新清单决议；公开只读、无账号鉴权、不接收 token/设备密钥 |
-| `GET /api/update/health` | 健康检查：`200 {"ok":true,"service":"update","schema_version":1,...}`，`Cache-Control: no-store` |
+| `GET /api/update/health` | 健康检查：`200 {"ok":true,"service":"update","schema_version":1,"key_id":...,"issued_at":...,"expires_at":...}`，同样带 `X-P2P-Signature`/`X-P2P-Key-Id`，`Cache-Control: no-store` |
 | `GET /download/<release_id>/<filename>` | 安装包下载：`Content-Length`、支持单段 `Range`（206/416）、`Accept-Ranges: bytes` |
 
 ### 1.1 清单响应
@@ -18,7 +18,9 @@
 响应头（200 成功）：
 - `X-P2P-Signature: ed25519:<base64>`：对**原样发送的响应体字节**做 Ed25519 签名（服务端先定稿 `Buffer`，签名后直接写出，不做二次序列化）。
 - `X-P2P-Key-Id: <key_id>`：签名密钥标识，当前为 `p2p-update-20261228`。
-- `Content-Type: application/json; charset=utf-8`、`Cache-Control: private, max-age=60, must-revalidate`、`ETag: "u1-<sha256 前 32 hex>"`（`If-None-Match` 命中返回 `304`，无响应体）。
+- `Content-Type: application/json; charset=utf-8`、`Cache-Control: private, max-age=60, must-revalidate`、`ETag: "u1-<完整响应体 sha256 前 32 hex>"`（`If-None-Match` 命中返回 `304`，无响应体）。
+- 响应体含 `issued_at` 与 `expires_at`（ISO-8601 UTC，`expires_at = issued_at + service.manifest_ttl_seconds`，默认 300 秒，配置范围 1..86400，可用环境变量 `P2P_UPDATE_TTL_SECONDS` 临时覆盖）；两者均在签名覆盖范围内，所有 200 清单响应（有更新/灰度未命中/强制/已最新等）以及 `/api/update/health` 都返回未来 `expires_at` 并签名，供客户端防重放校验。
+- **ETag/304 与 expires_at 的取舍**：ETag 按完整响应体（含 `issued_at`/`expires_at`）计算，因此跨时间请求通常返回 200 与新 `expires_at`，仅同一毫秒内容完全一致时才会 304。这样 304 命中时客户端缓存体本身就是新鲜且签名有效的，不会出现“304 复用旧 body 但 `expires_at` 已过期”导致客户端 fail closed；代价是放弃跨时间 304 的条件缓存收益（清单约 1KB，可接受）。
 
 响应体字段：
 ```json
@@ -26,6 +28,7 @@
   "ok": true,
   "schema_version": 1,
   "issued_at": "2026-12-28T12:37:12.000Z",
+  "expires_at": "2026-12-28T12:42:12.000Z",
   "channel": "stable",
   "platform": "win-x64",
   "current_version": "0.2.4",
@@ -49,9 +52,10 @@
 }
 ```
 - `reason` 仅 `update_available` / `up_to_date` / `not_in_rollout` / `no_release`。
+- `issued_at`/`expires_at` 为 ISO-8601 UTC；`expires_at` 必须晚于 `issued_at`，客户端校验过期即 fail closed（服务端默认 +300 秒）。
 - `forced_reason` 仅 `release_mandatory` / `below_min_compatible` / `null`。
 - 无更新或灰度未命中时 `release=null`；`update_available=false`。
-- `release.sha256` 64 位小写 hex；`size_bytes` 1..536870912（512MiB）；`notes` ≤ 16KiB（UTF-8 字节）；`download_url` 必须 `https://`、无 userinfo、≤2048 字符且发布前验证可下载。
+- `release.sha256` 64 位小写 hex；`size_bytes` 1..536870912（512MiB）；`notes` ≤ 16KiB（UTF-8 字节）；`download_url` 必须 `https://`、无 userinfo、≤2048 字符且发布前验证可下载；**加载配置时强制 `download_url` 与 `service.public_base_url` 同源（协议+主机+端口，生产 `https://8.163.29.60:10443`）**，避免客户端证书/公钥 pin 覆盖不到下载主机。
 - `rollout` 仅诊断：`bucket = readUInt32BE(0, SHA-256("p2pupdate:" + salt + ":" + install_id)) % 100`；`deny_install_ids` 优先于 `allow_install_ids` 和百分比；`allow_install_ids` 名单命中直接放行。
 - 失败体统一 `{"ok":false,"error":"<可读>","error_code":"<稳定码>","retry_after"?:秒}`，`Cache-Control: no-store`：
   - 400：`invalid_query`（缺参/install_id 非法）、`invalid_version`、`unsupported_platform`、`unknown_channel`
@@ -70,7 +74,7 @@
    - 否则灰度命中 → 选中，`mandatory=false`；
    - 否则继续看更低候选（实现“高版本灰度未命中时回退到较低可下发版本”）。
 5. 所有新版本候选均未命中：`not_in_rollout`、`release=null`、`update_available=false`；没有比当前更新的有效发布则为 `up_to_date`。
-6. 配置加载时完整校验（SemVer、sha256、URL、size、notes、文件存在且大小一致、release_id/版本唯一、`min_compatible_version <= 最高有效发布版本`）；**热加载校验失败保留旧配置并记日志**。
+6. 配置加载时完整校验（SemVer、sha256、URL、`download_url` 与 `public_base_url` 同源、`manifest_ttl_seconds`、size、notes、文件存在且大小一致、release_id/版本唯一、`min_compatible_version <= 最高有效发布版本`）；**热加载校验失败保留旧配置并记日志**。
 
 ## 2. 信任锚（客户端写死值）
 

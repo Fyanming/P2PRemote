@@ -173,9 +173,14 @@ function loadState() {
     key_id: svcRaw.key_id,
     packages_dir: svcRaw.packages_dir === undefined ? 'packages' : String(svcRaw.packages_dir),
     rate_limit_per_min: svcRaw.rate_limit_per_min === undefined ? 60 : svcRaw.rate_limit_per_min,
+    manifest_ttl_seconds: svcRaw.manifest_ttl_seconds === undefined ? 300 : svcRaw.manifest_ttl_seconds,
     trust_proxy: svcRaw.trust_proxy === true,
     allowed_platforms: svcRaw.allowed_platforms === undefined ? ['win-x64'] : svcRaw.allowed_platforms,
   };
+  if (process.env.P2P_UPDATE_TTL_SECONDS) {
+    const ttl = Number(process.env.P2P_UPDATE_TTL_SECONDS);
+    if (Number.isInteger(ttl) && ttl > 0 && ttl <= 86400) service.manifest_ttl_seconds = ttl;
+  }
   if (process.env.P2P_UPDATE_HOST) service.listen_host = process.env.P2P_UPDATE_HOST;
   if (process.env.P2P_UPDATE_PORT) {
     const p = Number(process.env.P2P_UPDATE_PORT);
@@ -207,6 +212,10 @@ function loadState() {
   const rateMax = rateMaxOverride !== null ? rateMaxOverride : service.rate_limit_per_min;
   if (!Number.isInteger(rateMax) || rateMax < 1 || rateMax > 100000) fail('service.rate_limit_per_min 必须是 1..100000 整数');
   service.rate_limit_per_min = rateMax;
+  if (!Number.isInteger(service.manifest_ttl_seconds) || service.manifest_ttl_seconds < 1 || service.manifest_ttl_seconds > 86400) {
+    fail('service.manifest_ttl_seconds 必须是 1..86400 整数');
+  }
+  const publicOrigin = new URL(service.public_base_url).origin;
 
   const tlsCertPath = resolveFromConfigDir(service.tls_cert);
   const tlsKeyPath = resolveFromConfigDir(service.tls_key);
@@ -316,6 +325,9 @@ function loadState() {
       }
       if (durl.protocol !== 'https:') fail(`${ctx}.download_url 必须是 https://`);
       if (durl.username || durl.password) fail(`${ctx}.download_url 不允许携带 userinfo`);
+      if (durl.origin !== publicOrigin) {
+        fail(`${ctx}.download_url 必须与 service.public_base_url 同源（${publicOrigin}），避免客户端证书/公钥 pin 覆盖不到下载主机`);
+      }
 
       const rollout = normalizeRollout(rRaw.rollout, ctx);
       const release = {
@@ -590,10 +602,10 @@ function sendSignedJson(res, raw, extraHeaders) {
 }
 
 function buildEtag(bodyObj) {
-  // 排除每次变化的时间戳，仅用于条件请求
-  const basis = { ...bodyObj };
-  delete basis.issued_at;
-  const hash = crypto.createHash('sha256').update(JSON.stringify(basis), 'utf8').digest('hex');
+  // ETag 包含 issued_at/expires_at（即完整响应体）：304 命中意味着客户端缓存的响应体与本次
+  // 字节完全一致（含未过期的 expires_at），避免客户端在 304 后继续用旧 expires_at 触发防重放 fail closed；
+  // 代价是跨时间请求通常返回 200（清单仅约 1KB，客户端检查频率低）。
+  const hash = crypto.createHash('sha256').update(JSON.stringify(bodyObj), 'utf8').digest('hex');
   return `"u1-${hash.slice(0, 32)}"`;
 }
 
@@ -708,10 +720,13 @@ function handleManifest(req, res, url) {
     mandatory: decision.release.mandatory,
   } : null;
 
+  const issuedAt = new Date();
+  const expiresAt = new Date(issuedAt.getTime() + state.config.service.manifest_ttl_seconds * 1000);
   const bodyObj = {
     ok: true,
     schema_version: SCHEMA_VERSION,
-    issued_at: new Date().toISOString(),
+    issued_at: issuedAt.toISOString(),
+    expires_at: expiresAt.toISOString(),
     channel: channelName,
     platform,
     current_version: currentVersionRaw,
@@ -746,12 +761,15 @@ function handleHealth(req, res) {
     res.setHeader('Allow', 'GET, HEAD');
     return sendJsonError(res, 405, 'method_not_allowed', 'only GET is allowed');
   }
+  const issuedAt = new Date();
+  const expiresAt = new Date(issuedAt.getTime() + state.config.service.manifest_ttl_seconds * 1000);
   const bodyObj = {
     ok: true,
     service: 'update',
     schema_version: SCHEMA_VERSION,
     key_id: state.keyId,
-    issued_at: new Date().toISOString(),
+    issued_at: issuedAt.toISOString(),
+    expires_at: expiresAt.toISOString(),
   };
   const raw = Buffer.from(JSON.stringify(bodyObj), 'utf8');
   const signature = 'ed25519:' + crypto.sign(null, raw, state.signKey).toString('base64');

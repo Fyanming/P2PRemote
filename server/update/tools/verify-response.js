@@ -95,9 +95,27 @@ function main() {
   try { obj = JSON.parse(text); } catch (e) { throw new Error('VERIFY_FAIL: 响应体不是合法 JSON'); }
   assert(obj.ok === true, 'ok 必须为 true');
   assert(obj.schema_version === 1, 'schema_version 必须为 1');
-  for (const f of ['latest_version', 'min_compatible_version', 'update_available', 'mandatory', 'forced_reason', 'reason', 'release']) {
+  if (obj.service === 'update') {
+    for (const f of ['key_id', 'issued_at', 'expires_at']) {
+      assert(Object.prototype.hasOwnProperty.call(obj, f), `health 缺少字段 ${f}`);
+    }
+    const hIssued = Date.parse(obj.issued_at);
+    const hExpires = Date.parse(obj.expires_at);
+    assert(!Number.isNaN(hIssued), 'health issued_at 必须是 ISO-8601 时间');
+    assert(!Number.isNaN(hExpires), 'health expires_at 必须是 ISO-8601 时间');
+    assert(hExpires > hIssued, 'health expires_at 必须晚于 issued_at');
+    console.log('HEALTH_CONTRACT_OK');
+    console.log('RESPONSE_SUMMARY=' + JSON.stringify({ service: 'update', issued_at: obj.issued_at, expires_at: obj.expires_at }));
+    return;
+  }
+  for (const f of ['issued_at', 'expires_at', 'latest_version', 'min_compatible_version', 'update_available', 'mandatory', 'forced_reason', 'reason', 'release']) {
     assert(Object.prototype.hasOwnProperty.call(obj, f), `缺少字段 ${f}`);
   }
+  const issuedMs = Date.parse(obj.issued_at);
+  const expiresMs = Date.parse(obj.expires_at);
+  assert(!Number.isNaN(issuedMs), 'issued_at 必须是 ISO-8601 时间');
+  assert(!Number.isNaN(expiresMs), 'expires_at 必须是 ISO-8601 时间');
+  assert(expiresMs > issuedMs, 'expires_at 必须晚于 issued_at');
   assert(['not_in_rollout', 'up_to_date', 'no_release', 'update_available'].includes(obj.reason), `reason 非法: ${obj.reason}`);
   assert(typeof obj.update_available === 'boolean', 'update_available 必须为布尔值');
   assert(typeof obj.mandatory === 'boolean', 'mandatory 必须为布尔值');
@@ -121,6 +139,8 @@ function main() {
   console.log('CONTRACT_OK');
   console.log('RESPONSE_SUMMARY=' + JSON.stringify({
     reason: obj.reason,
+    issued_at: obj.issued_at,
+    expires_at: obj.expires_at,
     latest_version: obj.latest_version,
     min_compatible_version: obj.min_compatible_version,
     update_available: obj.update_available,
