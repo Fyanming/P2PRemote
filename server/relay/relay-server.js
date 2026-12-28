@@ -10,6 +10,9 @@ const dgram = require('dgram');
 
 const PORT = 3479;
 const SESSION_IDLE_MS = 120 * 1000; // session 空闲超时
+// UDP 收发缓冲：默认 64KB 在关键帧/ARQ 突发时易丢包；与客户端 4MB/1MB 对齐（可用环境变量覆盖）
+const RECV_BUFFER_BYTES = Number(process.env.P2P_RELAY_RECV_BUFFER_BYTES || 4 * 1024 * 1024);
+const SEND_BUFFER_BYTES = Number(process.env.P2P_RELAY_SEND_BUFFER_BYTES || 1024 * 1024);
 
 const sock = dgram.createSocket('udp4');
 // sessions: session -> { a:{addr,port,lastSeen}, b:{addr,port,lastSeen}, created }
@@ -76,7 +79,15 @@ sock.on('message', (buf, rinfo) => {
 
 sock.on('error', e => console.error('[Relay] socket error:', e.message));
 
-sock.bind(PORT, '0.0.0.0', () => console.log(`[RelayServer] listening on 0.0.0.0:${PORT}/udp`));
+sock.bind(PORT, '0.0.0.0', () => {
+  try {
+    sock.setRecvBufferSize(RECV_BUFFER_BYTES);
+    sock.setSendBufferSize(SEND_BUFFER_BYTES);
+  } catch (e) {
+    console.error('[Relay] set socket buffer error:', e.message);
+  }
+  console.log(`[RelayServer] listening on 0.0.0.0:${PORT}/udp recvBuf=${sock.getRecvBufferSize()} sendBuf=${sock.getSendBufferSize()}`);
+});
 
 // 清理空闲 session
 setInterval(() => {

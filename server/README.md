@@ -53,6 +53,7 @@ server/
 - 云安全组已放行上述端口，**变更前不要改动云安全组**。
 - frp 服务名：`frpmgr_6e73acdbedc1054aaf63e94897ec04ac`（FRP Manager 服务，进程 `frpmgr.exe`）。
 - frp 客户端配置位于中继服务器 `C:\p2p-relay\conf1.toml`（仓库仅提供脱敏示例 `relay/frp/conf1.example.toml`）。映射关系：SSH 22266→22、Auth 10163→8080、Relay 63187→3479；frps 为 `8.163.29.60:1210`。
+- **拓扑实测（2026-12-28）**：`8.163.29.60` 是第三方 frp 面板节点，并非 Auth/Relay 宿主机；实际服务运行在一台 MacBook（内网 `192.168.1.195`、公网出口 `39.186.46.183`，Wi-Fi）上，由 frpc 出站到 `8.163.29.60:1210` 后映射 22266/10163/63187。服务实际加载的 frpc 配置为 `C:\Program Files\FRP\profiles\95f60e9f30f6d2f5221dbbb1181cb2a9.conf`（`C:\p2p-relay\conf1.toml` 不是生效配置）。2026-12-28 实测经 frp 的 UDP/TCP 隧道吞吐上限约 0.5–0.6 Mbps，对照数据、根因与迁移/回滚方案见 [RELAY_THROUGHPUT_DIAGNOSIS.md](RELAY_THROUGHPUT_DIAGNOSIS.md)。
 - 注意：经 frp 到达 AuthServer 的连接源地址均为 `127.0.0.1`，因此 AuthServer 的来源限速默认按该地址全局计数（详见 PROTOCOL.md 2.2）。
 
 ## 3. 服务端配置（环境变量）
@@ -85,7 +86,7 @@ server/
 | `P2P_CONNECT_RATE_MAX_IP` | `60` | 每来源 IP 每分钟 `connect` 上限 |
 | `P2P_CONNECT_RATE_MAX_DEVICE` | `30` | 每发起设备每分钟 `connect` 上限 |
 
-RelayServer 端口/空闲超时为源码常量：监听 UDP 3479，session 空闲 120 秒清理。
+RelayServer 监听 UDP 3479，session 空闲 120 秒清理；UDP 收发缓冲默认 4MB/1MB（可用 `P2P_RELAY_RECV_BUFFER_BYTES` / `P2P_RELAY_SEND_BUFFER_BYTES` 覆盖），启动日志输出 `recvBuf/sendBuf` 实际值。
 
 ## 4. 部署流程（可重复）
 
