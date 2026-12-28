@@ -372,6 +372,22 @@
                         Panel.ZIndex="56" HorizontalAlignment="Center" VerticalAlignment="Top"
                         Margin="230,60,230,0" IsHitTestVisible="False" Focusable="False"/>
 
+        <!-- ===== Winlogon/安全桌面登录指示条（顶部居中，不遮挡中央登录框；更新横幅存在时让位） ===== -->
+        <ContentControl Content="{Binding}" ContentTemplate="{StaticResource Remote.LoginChromeTemplate}"
+                        HorizontalAlignment="Center" VerticalAlignment="Top" Panel.ZIndex="56" Focusable="False"/>
+
+        <!-- ===== 恢复成功胶囊（recovery 首帧淡出后显示 1.8s，不弹 Toast） ===== -->
+        <Border Style="{StaticResource Remote.RecoverySuccessChip}"
+                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,56,0,0" Panel.ZIndex="56"
+                Visibility="{Binding ShowRecoverySuccessChip, Converter={StaticResource BoolToVis}}">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Path Data="{StaticResource Icon.Check}" Width="13" Height="13" Stretch="Uniform" Stroke="#7BE38C"
+                      StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                      VerticalAlignment="Center" Margin="0,0,6,0"/>
+                <TextBlock Text="远控已恢复" FontSize="12" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center"/>
+            </StackPanel>
+        </Border>
+
         <!-- 顶部 28px 唤出热区（仅工具栏隐藏时可命中，工具栏可见时不得遮挡顶栏按钮） -->
         <Border x:Name="TopHotspot" VerticalAlignment="Top" Height="28" Background="Transparent"
                 Panel.ZIndex="55" MouseEnter="Hotspot_MouseEnter">
@@ -582,17 +598,12 @@
                                 <TextBlock Text="Ctrl+Alt+F" FontSize="11" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                             </Grid>
                         </Button>
-                        <Button Style="{StaticResource CcItemButton}" Command="{Binding SendSasCommand}"
-                                Visibility="{Binding HasSasCapability, Converter={StaticResource BoolToVis}}"
-                                ToolTip="{Binding SasButtonTooltip}" IsEnabled="{Binding CanSendSas}">
-                            <Grid>
-                                <StackPanel Orientation="Horizontal">
-                                    <Path Data="{StaticResource Icon.Keyboard}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center"/>
-                                    <TextBlock Text="Ctrl+Alt+Del" Margin="10,0,0,0" VerticalAlignment="Center"/>
-                                </StackPanel>
-                                <TextBlock Text="SendSAS" FontSize="11" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                            </Grid>
-                        </Button>
+                        <Button Style="{StaticResource Remote.SasMenuItemStyle}"
+                                Command="{Binding SendSasCommand}"
+                                Content="{Binding}"
+                                ContentTemplate="{StaticResource Remote.SasMenuContentTemplate}"
+                                ToolTip="{Binding SasButtonTooltip}"
+                                IsEnabled="{Binding CanSendSas}"/>
                         <Button Style="{StaticResource CcItemButton}" Command="{Binding DisconnectCommand}" Foreground="{StaticResource Brush.Danger}">
                             <StackPanel Orientation="Horizontal">
                                 <Path Data="{StaticResource Icon.Power}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Danger}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center"/>
@@ -782,8 +793,14 @@
                                     </StackPanel>
                                     <TextBlock Text="双向同步文本与 PNG（≤1MiB / ≤8MiB）；敏感内容默认不自动发送，不落盘不记日志" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
-                                <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding ClipboardSync, Mode=TwoWay}"/>
+                                <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                              IsChecked="{Binding ClipboardSync, Mode=TwoWay}" IsEnabled="{Binding CanToggleClipboard}"
+                                              ToolTip="登录/安全桌面下剪贴板与用户桌面隔离，暂不可用"/>
                             </Grid>
+                            <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="8" Padding="8,6" Margin="0,0,0,8"
+                                    Visibility="{Binding ShowClipboardIsolated, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="登录/安全桌面下剪贴板隔离，暂不可用" FontSize="11" Foreground="#9A6B00" TextWrapping="Wrap"/>
+                            </Border>
                             <TextBlock Style="{StaticResource SubNote}" Text="隐私屏 / 锁定被控端键鼠仍待控制信道接入（TODO）；剪贴板同步经信道 3 真实传输，受设置页主机策略 Off/Ask/Allow 约束。"/>
                         </StackPanel>
 
@@ -952,9 +969,11 @@
                                 <TextBlock Text="焦点丢失 / 仅观看 / 暂停" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
                                 <TextBlock Text="自动释放所有按下的键鼠" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
                             </Grid>
-                            <Grid>
-                                <TextBlock Text="Ctrl + Alt + Del" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Danger}"/>
-                                <TextBlock Text="Windows 安全桌面快捷键，无法注入" FontSize="12" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"/>
+                            <Grid Margin="0,8,0,0">
+                                <TextBlock Text="Ctrl + Alt + Del" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <TextBlock Text="不通过键盘注入；请用控制中心「Ctrl+Alt+Del」按钮（由被控端服务发送，需开机自启服务）"
+                                           FontSize="11.5" Foreground="{StaticResource Brush.Text2}" HorizontalAlignment="Right"
+                                           MaxWidth="320" TextWrapping="Wrap" TextAlignment="Right"/>
                             </Grid>
                         </StackPanel>
                     </Border>

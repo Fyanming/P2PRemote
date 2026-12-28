@@ -246,7 +246,7 @@ public static class AutostartStatusReader
         };
         if (serviceStandby)
         {
-            helperDetail = $"服务待命中（{serviceStatus.LastError ?? "本地监听占用 Host 锁"}）";
+            helperDetail = "运行状态：STANDBY（被本机用户会话占用跨会话锁）；请退出本地监听或重启应用后自动接管";
         }
         else if (helperUnknown)
         {
@@ -268,7 +268,7 @@ public static class AutostartStatusReader
                 Outdated = outdated,
                 Error = outdatedReason,
                 ServiceStatus = serviceStatus,
-                StatusText = serviceStandby ? "服务待命中（本地监听占用）" : "服务需要关注",
+                StatusText = "服务需要关注",
                 DetailText = serviceDetail + " · " + helperDetail,
             };
         }

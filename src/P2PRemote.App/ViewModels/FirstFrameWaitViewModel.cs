@@ -23,6 +23,9 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
     private bool _hasWallpaper;
     private bool _fadeKeepsTimeoutPanel;
     private bool _fadeKeepsSlowHint;
+    private bool _hasStreamedOnce;
+    private bool _recoveryActive;
+    private bool _recoveryCompletedPending;
 
     public FirstFrameWaitViewModel(
         string deviceNameText,
@@ -41,7 +44,7 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         WallpaperUri = wallpaperUri;
         ReducedMotion = reducedMotion ?? !SystemParameters.ClientAreaAnimation;
         ContinueWaitingCommand = new RelayCommand(continueWaiting, () => IsTimedOut && !IsRetrying);
-        RetryCommand = new AsyncRelayCommand(retry, () => (IsTimedOut || IsWaitingForDesktop) && !IsRetrying && (canRetry?.Invoke() ?? true));
+        RetryCommand = new AsyncRelayCommand(retry, () => (IsTimedOut || IsWaitingForDesktop || IsRecoveryOverlay) && !IsRetrying && (canRetry?.Invoke() ?? true));
         CancelCommand = new RelayCommand(cancel, () => State is FirstFrameWaitState.Connecting
             or FirstFrameWaitState.WaitingFirstFrame
             or FirstFrameWaitState.WaitingForDesktop
@@ -84,11 +87,65 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
     /// <summary>桌面等待面板：被控端明确上报等待用户登录/无可用桌面/切换中（不触发超时/慢网面板）。</summary>
     public bool ShowDesktopWaitPanel => IsWaitingForDesktop;
 
-    public bool ShowWaitingPanel => IsVisible && !ShowTimeoutPanel && !ShowDesktopWaitPanel;
+    public bool ShowWaitingPanel => IsVisible && !ShowTimeoutPanel && !ShowDesktopWaitPanel && !IsRecoveryOverlay;
 
-    public string DesktopWaitTitle => string.Equals(_snapshot.DesktopState, "switching", StringComparison.OrdinalIgnoreCase)
-        ? "正在切换桌面…"
-        : "等待用户登录 / 无可用桌面";
+    /// <summary>desktop_state.state（waiting_for_login / no_desktop / switching / helper_unavailable）。</summary>
+    public string DesktopWaitKind => string.IsNullOrWhiteSpace(_snapshot.DesktopState)
+        ? "no_desktop"
+        : _snapshot.DesktopState.ToLowerInvariant();
+
+    /// <summary>本次连接是否曾到达 Streaming（真实画面已显示过）；用于区分全量等待卡与轻量恢复层。</summary>
+    public bool HasStreamedOnce => _hasStreamedOnce;
+
+    /// <summary>已出画面后的 switching / helper_unavailable / 恢复过渡走轻量恢复胶囊，不弹 456 白卡。</summary>
+    public bool IsRecoveryOverlay => _recoveryActive;
+
+    public bool IsRecoveryDelayed => IsRecoveryOverlay
+        && ((_snapshot.DesktopRetryAfterMs ?? 0) >= 5000 || _snapshot.Elapsed >= TimeSpan.FromSeconds(8));
+
+    public string DesktopWaitTitle => DesktopWaitKind switch
+    {
+        "switching" => "正在切换桌面…",
+        "no_desktop" => "无可用桌面",
+        "helper_unavailable" => "正在恢复被控端桌面…",
+        _ => "等待用户登录 / 无可用桌面",
+    };
+
+    public string RecoveryTitleText
+    {
+        get
+        {
+            if (State == FirstFrameWaitState.WaitingFirstFrame)
+            {
+                return "桌面已就绪，正在恢复画面…";
+            }
+            return DesktopWaitKind switch
+            {
+                "switching" => "正在切换桌面…",
+                "waiting_for_login" => "等待用户登录 / 无可用桌面",
+                "no_desktop" => "无可用桌面",
+                _ => "正在恢复被控端桌面…",
+            };
+        }
+    }
+
+    public string RecoverySubtitleText
+    {
+        get
+        {
+            if (State == FirstFrameWaitState.WaitingFirstFrame)
+            {
+                return "桌面已就绪，正在重建视频画面…";
+            }
+            return DesktopWaitKind switch
+            {
+                "switching" => "被控端正在切换桌面/会话，网络连接保持，恢复后画面自动继续。",
+                "waiting_for_login" => "被控端当前等待用户登录，网络连接保持，登录后自动继续。",
+                "no_desktop" => "被控端桌面暂不可用，网络连接保持，恢复后画面自动继续。",
+                _ => "桌面助手自动重启中，网络连接保持，恢复后画面自动继续。",
+            };
+        }
+    }
 
     public string DesktopWaitSubtitle
     {
@@ -97,13 +154,29 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
             string? reason = _snapshot.DesktopReason;
             if (!string.IsNullOrEmpty(reason))
             {
+                if (reason.StartsWith("open_input_desktop_failed", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "被控端当前无法打开输入桌面（可能处于无桌面会话）；将自动重试";
+                }
+                if (reason.StartsWith("capture_failed", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(reason, "video_start_failed", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "被控端桌面抓屏暂不可用；将自动重试，恢复后自动显示真实画面";
+                }
+                if (reason.StartsWith("helper_handshake_failed", StringComparison.OrdinalIgnoreCase)
+                    || reason.StartsWith("helper_launch_exception", StringComparison.OrdinalIgnoreCase)
+                    || reason.Contains("CreateProcessAsUserW", StringComparison.OrdinalIgnoreCase)
+                    || reason is "helper_exited" or "heartbeat_timeout" or "pipe_eof" or "pipe_error"
+                        or "helper_fatal_error" or "manual_restart")
+                {
+                    return "桌面助手正在自动重启，网络连接保持，画面恢复后自动继续";
+                }
                 return reason switch
                 {
                     "no_active_console_session" => "被控端当前没有活动的控制台会话；用户登录后会自动显示真实桌面",
                     "desktop_changed" => "被控端正在切换输入桌面（Default ↔ 登录界面），画面恢复后自动继续",
-                    "session_changed" => "被控端正在切换控制台会话，网络连接保持，稍后自动恢复画面",
+                    "session_changed" or "session_switch_failed" => "被控端正在切换控制台会话，网络连接保持，稍后自动恢复画面",
                     "helper_starting" => "被控端助手正在启动，就绪后自动显示画面",
-                    "open_input_desktop_failed" => "被控端当前无法打开输入桌面（可能处于无桌面会话）；将自动重试",
                     _ => "被控端尚未提供可捕获的桌面；将自动重试，登录或桌面就绪后自动显示",
                 };
             }
@@ -115,9 +188,16 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         }
     }
 
-    public string DesktopWaitDetail => _snapshot.DesktopKind is { Length: > 0 } kind && kind != "none"
-        ? $"桌面类型：{kind}（{(string.Equals(kind, "winlogon", StringComparison.OrdinalIgnoreCase) ? "登录/锁屏界面" : kind)})"
-        : "连接保持中，等待被控端桌面可用";
+    public string DesktopWaitDetail
+    {
+        get
+        {
+            string kindText = _snapshot.DesktopKind is { Length: > 0 } kind && kind != "none"
+                ? $"桌面类型：{kind}（{(string.Equals(kind, "winlogon", StringComparison.OrdinalIgnoreCase) ? "登录/锁屏界面" : kind)}）"
+                : "连接保持中，等待被控端桌面可用";
+            return $"{kindText} · 线路 {PathDisplayText(_snapshot)} · 已等待 {FormatElapsed(_snapshot.Elapsed)}";
+        }
+    }
 
     /// <summary>慢网提示：Fading 期间保持淡出前最后一帧内容（不立即折叠，FFW-05）。</summary>
     public bool ShowSlowHint => State == FirstFrameWaitState.Fading
@@ -193,7 +273,8 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         bool detailChanged = previous.Detail != snapshot.Detail;
         bool desktopChanged = previous.DesktopState != snapshot.DesktopState
             || previous.DesktopReason != snapshot.DesktopReason
-            || previous.DesktopKind != snapshot.DesktopKind;
+            || previous.DesktopKind != snapshot.DesktopKind
+            || previous.DesktopRetryAfterMs != snapshot.DesktopRetryAfterMs;
         // 耗时按秒格式化后再比较：200ms tick 不触发无意义的每 200ms 绑定通知（S6）。
         bool elapsedTextChanged = FormatElapsed(previous.Elapsed) != FormatElapsed(snapshot.Elapsed);
         if (stateChanged)
@@ -210,10 +291,45 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
                 _fadeKeepsSlowHint = false;
             }
         }
+        bool wasHasStreamedOnce = _hasStreamedOnce;
+        bool wasRecovery = _recoveryActive;
+        if (attemptChanged)
+        {
+            _hasStreamedOnce = false;
+            _recoveryActive = false;
+            _recoveryCompletedPending = false;
+        }
+        if (snapshot.State == FirstFrameWaitState.Streaming)
+        {
+            _hasStreamedOnce = true;
+            if (previous.State != FirstFrameWaitState.Streaming)
+            {
+                _recoveryCompletedPending = wasRecovery;
+                _recoveryActive = false;
+            }
+        }
+        else if (snapshot.State == FirstFrameWaitState.WaitingForDesktop)
+        {
+            if (_hasStreamedOnce)
+            {
+                _recoveryActive = true;
+            }
+        }
+        else if (snapshot.State is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.Fading)
+        {
+            // 恢复过渡：保持轻量恢复层直到首帧 Present 并完成 240ms 淡出。
+        }
+        else if (snapshot.State is FirstFrameWaitState.Connecting or FirstFrameWaitState.Idle
+            or FirstFrameWaitState.TimedOut or FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled)
+        {
+            _recoveryActive = false;
+            _recoveryCompletedPending = false;
+        }
+        bool recoveryChanged = wasRecovery != _recoveryActive || wasHasStreamedOnce != _hasStreamedOnce;
         _attemptId = attemptId;
         _snapshot = snapshot;
         if (!attemptChanged && !stateChanged && !stageChanged && !pathChanged
-            && !slowChanged && !ackChanged && !detailChanged && !elapsedTextChanged && !desktopChanged)
+            && !slowChanged && !ackChanged && !detailChanged && !elapsedTextChanged && !desktopChanged && !recoveryChanged)
         {
             return;
         }
@@ -232,6 +348,12 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
             OnPropertyChanged(nameof(ShowTimeoutPanel));
             OnPropertyChanged(nameof(ShowDesktopWaitPanel));
             OnPropertyChanged(nameof(ShowWaitingPanel));
+            OnPropertyChanged(nameof(DesktopWaitKind));
+            OnPropertyChanged(nameof(IsRecoveryOverlay));
+            OnPropertyChanged(nameof(IsRecoveryDelayed));
+            OnPropertyChanged(nameof(RecoveryTitleText));
+            OnPropertyChanged(nameof(RecoverySubtitleText));
+            OnPropertyChanged(nameof(HasStreamedOnce));
             OnPropertyChanged(nameof(WindowTitle));
             OnPropertyChanged(nameof(DesktopWaitTitle));
             OnPropertyChanged(nameof(DesktopWaitSubtitle));
@@ -252,10 +374,25 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         {
             OnPropertyChanged(nameof(SlowHintTitle));
             OnPropertyChanged(nameof(SlowHintSubtitle));
+            OnPropertyChanged(nameof(DesktopWaitKind));
             OnPropertyChanged(nameof(DesktopWaitTitle));
             OnPropertyChanged(nameof(DesktopWaitSubtitle));
             OnPropertyChanged(nameof(DesktopWaitDetail));
+            OnPropertyChanged(nameof(RecoveryTitleText));
+            OnPropertyChanged(nameof(RecoverySubtitleText));
+            OnPropertyChanged(nameof(IsRecoveryOverlay));
+            OnPropertyChanged(nameof(IsRecoveryDelayed));
+            OnPropertyChanged(nameof(ShowWaitingPanel));
             OnPropertyChanged(nameof(WindowTitle));
+        }
+        if (recoveryChanged)
+        {
+            OnPropertyChanged(nameof(HasStreamedOnce));
+            OnPropertyChanged(nameof(IsRecoveryOverlay));
+            OnPropertyChanged(nameof(IsRecoveryDelayed));
+            OnPropertyChanged(nameof(RecoveryTitleText));
+            OnPropertyChanged(nameof(RecoverySubtitleText));
+            OnPropertyChanged(nameof(ShowWaitingPanel));
         }
         if (detailChanged)
         {
@@ -268,11 +405,24 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         if (elapsedTextChanged)
         {
             OnPropertyChanged(nameof(ElapsedText));
+            OnPropertyChanged(nameof(DesktopWaitDetail));
+            if (IsRecoveryOverlay)
+            {
+                OnPropertyChanged(nameof(IsRecoveryDelayed));
+            }
         }
         if (stateChanged || stageChanged || pathChanged || elapsedTextChanged)
         {
             OnPropertyChanged(nameof(TimeoutSummaryText));
         }
+    }
+
+    /// <summary>RemoteViewModel 在进入 Streaming 时消费“刚完成恢复”信号，用于显示 1.8s「远控已恢复」胶囊。</summary>
+    public bool ConsumeRecoveryCompleted()
+    {
+        bool value = _recoveryCompletedPending;
+        _recoveryCompletedPending = false;
+        return value;
     }
 
     public void SetRetrying(bool value)

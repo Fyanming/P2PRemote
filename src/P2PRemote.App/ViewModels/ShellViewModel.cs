@@ -169,6 +169,10 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
         {
             DevicesPage.NotifyWindowActivated();
         }
+        else if (ReferenceEquals(CurrentPage, SettingsPage))
+        {
+            SettingsPage.NotifyActivated();
+        }
     }
 
     /// <summary>主窗口可见性变化（最小化到托盘时暂停轮询，恢复时立即刷新）。</summary>

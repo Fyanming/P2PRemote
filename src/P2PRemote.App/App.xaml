@@ -11,6 +11,8 @@
                 <ResourceDictionary Source="Resources/Controls.xaml"/>
                 <ResourceDictionary Source="Resources/UpdatePage.xaml"/>
                 <ResourceDictionary Source="Resources/RemoteUpdateBanner.xaml"/>
+                <ResourceDictionary Source="Resources/AutostartSettingsCard.xaml"/>
+                <ResourceDictionary Source="Resources/RemoteDesktopStates.xaml"/>
             </ResourceDictionary.MergedDictionaries>
 
             <local:BoolToVisibilityConverter x:Key="BoolToVis"/>

@@ -64,9 +64,42 @@ internal static class AutostartUiTests
         Check(vm.DesktopWaitTitle == "正在切换桌面…", $"切换桌面标题错误: {vm.DesktopWaitTitle}");
         Check(vm.DesktopWaitSubtitle.Contains("切换输入桌面"), $"切换桌面副标题错误: {vm.DesktopWaitSubtitle}");
 
-        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingFirstFrame, desktopState: "active", seconds: 42));
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingForDesktop,
+            desktopState: "no_desktop", desktopReason: "open_input_desktop_failed: Win32=5", desktopKind: "none", seconds: 42));
+        Check(vm.DesktopWaitKind == "no_desktop" && vm.DesktopWaitTitle == "无可用桌面", $"no_desktop 标题错误: {vm.DesktopWaitTitle}");
+        Check(vm.DesktopWaitSubtitle.Contains("无法打开输入桌面"), $"no_desktop 副标题错误: {vm.DesktopWaitSubtitle}");
+        Check(vm.DesktopWaitDetail.Contains("已等待"), $"桌面明细应含等待时长: {vm.DesktopWaitDetail}");
+
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingForDesktop,
+            desktopState: "helper_unavailable", desktopReason: "helper_exited", desktopKind: "none", seconds: 43));
+        Check(vm.DesktopWaitKind == "helper_unavailable" && vm.DesktopWaitTitle == "正在恢复被控端桌面…",
+            $"helper_unavailable 标题错误: {vm.DesktopWaitTitle}");
+        Check(vm.DesktopWaitSubtitle.Contains("桌面助手正在自动重启"), $"helper_unavailable 副标题错误: {vm.DesktopWaitSubtitle}");
+        Check(!vm.IsRecoveryOverlay, "首次连接尚无画面时不应走轻量恢复层");
+
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingFirstFrame, desktopState: "active", seconds: 44));
         Check(!vm.IsWaitingForDesktop && !vm.ShowDesktopWaitPanel && vm.ShowWaitingPanel, "桌面恢复后应回到等待首帧面板");
         Check(vm.WindowTitle == "等待首帧 · 设备 4321", $"恢复后标题错误: {vm.WindowTitle}");
+
+        // 已出画面后的 switching/helper_unavailable 走轻量恢复层；首帧淡出完成进入 Streaming 才结束恢复。
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.Streaming, desktopState: "active", seconds: 50));
+        Check(vm.HasStreamedOnce && !vm.IsRecoveryOverlay, "Streaming 后应记录已出画面且不在恢复态");
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingForDesktop,
+            desktopState: "switching", desktopReason: "desktop_changed", desktopKind: "none", seconds: 51));
+        Check(vm.IsRecoveryOverlay && vm.RecoveryTitleText == "正在切换桌面…" && vm.RecoverySubtitleText.Contains("切换桌面/会话"),
+            $"恢复层 switching 文案错误: {vm.RecoveryTitleText} / {vm.RecoverySubtitleText}");
+        Check(vm.ShowDesktopWaitPanel && !vm.ShowWaitingPanel, "轻量恢复层不应显示全量等待卡内容");
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingForDesktop,
+            desktopState: "helper_unavailable", desktopReason: "heartbeat_timeout", desktopKind: "none", retryAfterMs: 5000, seconds: 52));
+        Check(vm.IsRecoveryOverlay && vm.RecoveryTitleText == "正在恢复被控端桌面…", $"恢复层 helper 标题错误: {vm.RecoveryTitleText}");
+        Check(vm.IsRecoveryDelayed, "retryAfterMs>=5000 应显示延迟提示");
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.WaitingFirstFrame, desktopState: "active", seconds: 55));
+        Check(vm.IsRecoveryOverlay && vm.RecoveryTitleText == "桌面已就绪，正在恢复画面…", "恢复过渡不应切回全量白卡");
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.Fading, desktopState: "active", seconds: 56));
+        Check(vm.IsRecoveryOverlay, "240ms 淡出期间应保持恢复层");
+        vm.Apply(1, WaitSnap(FirstFrameWaitState.Streaming, desktopState: "active", seconds: 57));
+        Check(!vm.IsRecoveryOverlay && vm.ConsumeRecoveryCompleted(), "首帧淡出完成应结束恢复并给出恢复完成信号");
+        Check(!vm.ConsumeRecoveryCompleted(), "恢复完成信号只应消费一次");
     }
 
     public static async Task TestSettingsAutoStartReadback()
@@ -92,14 +125,22 @@ internal static class AutostartUiTests
             await WaitUntilAsync(() => !vm.AutoStartBusy).ConfigureAwait(true);
             Check(vm.AutoStartState == AutostartState.Off && !vm.AutoStartEnabled, "UAC 取消后开关应保持 Off");
             Check(fake.InstallCalls == 1, $"应调用一次安装: {fake.InstallCalls}");
+            Check(vm.AutoStartHasError && vm.AutoStartResultKind == "Warning" && vm.AutoStartErrorText.Contains("已取消 UAC"),
+                $"UAC 取消应显示警告结果条: {vm.AutoStartErrorText}");
+            Check(vm.AutoStartLastCheckedText.Contains("最近校验") && vm.AutoStartLastCheckedText.Contains("SCM"),
+                $"应显示状态来源与最近校验时间: {vm.AutoStartLastCheckedText}");
 
             // 安装失败/启动失败：回读 NeedsAttention，不显示 On
             fake.PendingResult = AutostartOperationResult.Fail("StartService 失败 Win32=5", 1);
             fake.ReadStatus = Status(AutostartState.NeedsAttention, "服务需要关注", "SCM 状态：STOPPED");
             vm.ToggleAutoStartCommand.Execute(null);
+            Check(vm.AutoStartBusy && vm.IsAutoStartInstalling && !vm.IsAutoStartUninstalling && !vm.AutoStartCanToggle
+                && vm.AutoStartBusyText == "等待管理员授权…", "安装中开关应保持关/禁用并显示等待管理员授权");
             await WaitUntilAsync(() => !vm.AutoStartBusy).ConfigureAwait(true);
             Check(vm.AutoStartState == AutostartState.NeedsAttention && !vm.AutoStartEnabled, "失败后不应假成功");
-            Check(vm.AutoStartDetailText.Contains("StartService 失败"), "应显示失败原因");
+            Check(vm.AutoStartDetailText.Contains("SCM 状态"), $"明细应展示回读状态: {vm.AutoStartDetailText}");
+            Check(vm.AutoStartHasError && vm.AutoStartResultKind == "Error" && vm.AutoStartErrorText.Contains("StartService 失败"),
+                $"失败原因应进入独立结果条: {vm.AutoStartErrorText}");
 
             // 安装成功：回读 SCM RUNNING + 管道健康 -> On
             fake.PendingResult = AutostartOperationResult.Success();
@@ -117,6 +158,8 @@ internal static class AutostartUiTests
             await WaitUntilAsync(() => !vm.AutoStartBusy).ConfigureAwait(true);
             Check(fake.UninstallCalls == uninstallBefore + 1, "应走卸载路径");
             Check(vm.AutoStartState == AutostartState.On && vm.AutoStartEnabled, "关闭取消后应保持真实 On 状态");
+            Check(vm.AutoStartHasError && vm.AutoStartResultKind == "Warning" && vm.AutoStartErrorText.Contains("服务仍处于启用状态"),
+                $"关闭取消应显示警告结果条: {vm.AutoStartErrorText}");
 
             // 关闭成功：回读 Off
             fake.PendingResult = AutostartOperationResult.Success();
@@ -126,9 +169,23 @@ internal static class AutostartUiTests
             Check(vm.AutoStartState == AutostartState.Off && !vm.AutoStartEnabled, "关闭成功后应回读 Off");
 
             // Unknown：禁用开关并提示原因
+            fake.ReadStatus = Status(AutostartState.Starting, "服务启动中…", "SCM 状态：START_PENDING · 启动类型：自动 · 账户：LocalSystem");
+            await vm.RefreshAutoStartAsync().ConfigureAwait(true);
+            Check(vm.AutoStartState == AutostartState.Starting && !vm.AutoStartCanToggle && !vm.AutoStartEnabled, "Starting 开关应关且禁用");
+            Check(vm.AutoStartCommandCanExecute && vm.AutoStartActionText == "关闭开机自启", "Starting 应提供显式关闭按钮");
+            Check(vm.AutoStartStatusTitle == "服务已安装，正在启动" && !vm.AutoStartHasError, $"Starting 标题/结果条错误: {vm.AutoStartStatusTitle}");
+
+            fake.ReadStatus = Status(AutostartState.NeedsAttention, "服务需要关注",
+                "SCM 状态：RUNNING · 启动类型：自动 · 账户：LocalSystem · 运行状态：STANDBY（被本机用户会话占用跨会话锁）；请退出本地监听或重启应用后自动接管");
+            await vm.RefreshAutoStartAsync().ConfigureAwait(true);
+            Check(vm.AutoStartStatusTitle == "服务待命 · 需要关注", $"STANDBY 标题错误: {vm.AutoStartStatusTitle}");
+            Check(!vm.AutoStartCanToggle && vm.AutoStartCommandCanExecute && vm.AutoStartActionText == "关闭开机自启",
+                "STANDBY 开关应禁用且提供显式关闭按钮");
+
             fake.ReadStatus = Status(AutostartState.Unknown, "状态未知（查询服务失败）", "Win32=5");
             await vm.RefreshAutoStartAsync().ConfigureAwait(true);
             Check(vm.AutoStartState == AutostartState.Unknown && !vm.AutoStartCanToggle, "Unknown 应禁用开关");
+            Check(!vm.AutoStartCommandCanExecute, "Unknown 不应允许执行开启/关闭");
         }
         finally
         {
@@ -168,7 +225,10 @@ internal static class AutostartUiTests
             };
             Check(!vm.HasSasCapability, "未握手前不应声明 sas 能力");
             Check(!vm.SendSasCommand.CanExecute(null) && !vm.CanSendSas, "无 sas 能力时 Ctrl+Alt+Del 应禁用");
-            Check(vm.SasButtonTooltip.Contains("不支持"), $"无能力提示错误: {vm.SasButtonTooltip}");
+            Check(vm.SasDisabledReason == "未连接", $"未连接禁用原因错误: {vm.SasDisabledReason}");
+            Check(vm.SasButtonTooltip.Contains("连接建立后"), $"未连接提示错误: {vm.SasButtonTooltip}");
+            Check(!vm.IsDesktopActive && !vm.IsSecureDesktop && vm.InputAvailable && vm.LoginInputText == "可输入",
+                "未收到桌面状态时应采用安全默认派生值");
         }
         finally
         {

@@ -139,6 +139,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private bool _isInputPaused;
     private string[] _hostCapabilities = Array.Empty<string>();
     private bool _sasBusy;
+    private bool _showRecoverySuccessChip;
+    private CancellationTokenSource? _recoveryChipCts;
     private DesktopStateWire? _hostDesktopState;
     private bool _sendShortcuts = true;
     private bool _isShortcutsOpen;
@@ -336,10 +338,94 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     public bool IsInputPaused => _isInputPaused;
     public bool HasSasCapability => _hostCapabilities.Contains("sas", StringComparer.Ordinal);
-    public bool CanSendSas => HasSasCapability && IsConnected && !IsFailed && !IsViewOnly && !_sasBusy;
-    public string SasButtonTooltip => HasSasCapability
-        ? "发送 Ctrl+Alt+Del（由被控端 Session 0 服务调用 SendSAS，受系统安全策略限制）"
-        : "当前被控端不支持 Ctrl+Alt+Del（需启用开机自启服务）";
+    public bool IsDesktopActive => IsConnected && !IsFailed && _hostDesktopState?.IsActive == true;
+    public bool IsSecureDesktop => IsDesktopActive && _hostDesktopState?.SecureDesktop == true;
+    public bool IsLoginDesktop => IsDesktopActive
+        && string.Equals(_hostDesktopState?.DesktopKind, "winlogon", StringComparison.OrdinalIgnoreCase);
+    public string SecureDesktopTitle => IsLoginDesktop ? "登录界面 · Winlogon" : "安全桌面";
+    public bool InputAvailable => _hostDesktopState?.InputAvailable != false;
+    public bool ClipboardAvailable => _hostDesktopState?.ClipboardAvailable != false;
+    public bool ShowClipboardIsolated => IsSecureDesktop && !ClipboardAvailable;
+    public bool CanToggleClipboard => !ShowClipboardIsolated;
+    public string LoginInputText => IsViewOnly
+        ? "仅观看 · 输入受限"
+        : IsInputPaused
+            ? "已暂停输入"
+            : !InputAvailable ? "输入受限" : "可输入";
+    public string LoginInputTooltip => IsViewOnly
+        ? "仅观看模式不可操作登录界面；切换为「控制」后可输入。"
+        : IsInputPaused
+            ? "输入已暂停，可在控制中心恢复控制。"
+            : !InputAvailable
+                ? "被控端当前桌面未开放键鼠输入（安全桌面策略或助手未就绪）；仍可通过 Ctrl+Alt+Del 唤起安全桌面"
+                : "登录界面可操作";
+    public bool IsSasSending => _sasBusy;
+    private bool IsLocalHostMode => !HasSasCapability
+        && (_hostCapabilities.Contains("dxgi", StringComparer.Ordinal) || _hostCapabilities.Contains("gdi", StringComparer.Ordinal))
+        && !_hostCapabilities.Contains("waiting_desktop", StringComparer.Ordinal);
+    public bool CanSendSas => HasSasCapability && IsConnected && !IsFailed && !IsViewOnly && !_sasBusy
+        && IsDesktopActive && IsStreaming;
+    public string SasDisabledReason
+    {
+        get
+        {
+            if (!IsConnected || IsFailed)
+            {
+                return "未连接";
+            }
+            if (_sasBusy)
+            {
+                return "发送中…";
+            }
+            if (IsViewOnly)
+            {
+                return "仅观看不可用";
+            }
+            if (!HasSasCapability)
+            {
+                return IsLocalHostMode ? "本地模式不支持" : "需开机自启服务";
+            }
+            if (!IsDesktopActive || !IsStreaming)
+            {
+                return "桌面未就绪";
+            }
+            return string.Empty;
+        }
+    }
+    public string SasButtonTooltip
+    {
+        get
+        {
+            if (CanSendSas)
+            {
+                return "发送 Ctrl+Alt+Del（由被控端 Session 0 服务调用 SendSAS）";
+            }
+            if (!IsConnected || IsFailed)
+            {
+                return "连接建立后可发送 Ctrl+Alt+Del";
+            }
+            if (_sasBusy)
+            {
+                return "正在请求被控端发送 Ctrl+Alt+Del…";
+            }
+            if (IsViewOnly)
+            {
+                return "仅观看模式不可发送 Ctrl+Alt+Del；切换为「控制」后可用";
+            }
+            if (!HasSasCapability)
+            {
+                return IsLocalHostMode
+                    ? "本地兼容模式不支持 Ctrl+Alt+Del（开启开机自启服务后可用）"
+                    : "当前被控端不支持 Ctrl+Alt+Del（需在被控端设置中开启开机自启服务）";
+            }
+            if (!IsDesktopActive || !IsStreaming)
+            {
+                return "当前桌面未就绪，恢复后可发送 Ctrl+Alt+Del";
+            }
+            return "发送 Ctrl+Alt+Del（由被控端 Session 0 服务调用 SendSAS）";
+        }
+    }
+    public bool ShowRecoverySuccessChip => _showRecoverySuccessChip && !IsUpdating;
     public string? HostDesktopStateText => _hostDesktopState?.State;
     public bool IsStreaming => _waitMachine?.State == FirstFrameWaitState.Streaming;
     public bool IsWaitActive => _waitMachine is { IsOverlayVisible: true };
@@ -1513,6 +1599,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 _waitMachine.DesktopActive(Now());
             }
             OnPropertyChanged(nameof(HostDesktopStateText));
+            NotifyDesktopDerived();
         }
         if (_waitMachine.State is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut
             or FirstFrameWaitState.WaitingForDesktop)
@@ -1540,8 +1627,25 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _hostCapabilities = caps;
+        NotifyDesktopDerived();
+    }
+
+    private void NotifyDesktopDerived()
+    {
         OnPropertyChanged(nameof(HasSasCapability));
+        OnPropertyChanged(nameof(IsDesktopActive));
+        OnPropertyChanged(nameof(IsSecureDesktop));
+        OnPropertyChanged(nameof(IsLoginDesktop));
+        OnPropertyChanged(nameof(SecureDesktopTitle));
+        OnPropertyChanged(nameof(InputAvailable));
+        OnPropertyChanged(nameof(ClipboardAvailable));
+        OnPropertyChanged(nameof(ShowClipboardIsolated));
+        OnPropertyChanged(nameof(CanToggleClipboard));
+        OnPropertyChanged(nameof(LoginInputText));
+        OnPropertyChanged(nameof(LoginInputTooltip));
+        OnPropertyChanged(nameof(IsSasSending));
         OnPropertyChanged(nameof(CanSendSas));
+        OnPropertyChanged(nameof(SasDisabledReason));
         OnPropertyChanged(nameof(SasButtonTooltip));
         SendSasCommand.RaiseCanExecuteChanged();
     }
@@ -1555,6 +1659,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         UpdateHostCapabilities();
         _hostDesktopState = state;
         OnPropertyChanged(nameof(HostDesktopStateText));
+        NotifyDesktopDerived();
         if (state.IsActive)
         {
             AdvanceWaitState(attemptId, m => m.DesktopActive(Now()));
@@ -1597,15 +1702,14 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _sasBusy = true;
-        OnPropertyChanged(nameof(CanSendSas));
-        SendSasCommand.RaiseCanExecuteChanged();
+        NotifyDesktopDerived();
         try
         {
             ControlMessage result = await controller.SendSasAsync().ConfigureAwait(true);
             if (result.Ok == true)
             {
                 HandleLog("[ui] 已发送 Ctrl+Alt+Del（SendSAS）");
-                _toast.Show("已调用 SendSAS（若系统策略允许将显示安全桌面）", ToastKind.Success, 2600);
+                _toast.Show("已发送 Ctrl+Alt+Del", ToastKind.Success, 2200);
             }
             else
             {
@@ -1622,8 +1726,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         finally
         {
             _sasBusy = false;
-            OnPropertyChanged(nameof(CanSendSas));
-            SendSasCommand.RaiseCanExecuteChanged();
+            NotifyDesktopDerived();
         }
     }
 
@@ -1646,6 +1749,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         FirstFrameWaitSnapshot snapshot = _waitMachine.Snapshot;
         Wait.Apply(attemptId, snapshot);
         FirstFrameWaitState state = snapshot.State;
+        if (state == FirstFrameWaitState.Streaming && Wait.ConsumeRecoveryCompleted())
+        {
+            TriggerRecoverySuccessChip(attemptId);
+        }
         bool stateChanged = _lastPublishedWaitState != state;
         _lastPublishedWaitState = state;
         if (stateChanged)
@@ -1683,6 +1790,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             else if (state is FirstFrameWaitState.Fading or FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled)
             {
                 UpdateInputGate();
+            }
+            if (state == FirstFrameWaitState.WaitingForDesktop)
+            {
+                NotifyDesktopDerived();
             }
         }
     }
@@ -1723,7 +1834,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         // Fading（首帧已 Present、240ms 淡出中）不可取消/关窗（M2）：命令 CanExecute 与编排双重门控。
         if (_waitMachine is not { State: FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
-            or FirstFrameWaitState.TimedOut })
+            or FirstFrameWaitState.WaitingForDesktop or FirstFrameWaitState.TimedOut })
         {
             return;
         }
@@ -1735,6 +1846,64 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         PublishWaitState(attemptId);
         HandleLog("[ui] 用户取消等待首帧，关闭远控窗口");
         RequestClose?.Invoke();
+    }
+
+    private void TriggerRecoverySuccessChip(int attemptId)
+    {
+        try
+        {
+            _recoveryChipCts?.Cancel();
+            _recoveryChipCts?.Dispose();
+        }
+        catch
+        {
+        }
+        var cts = new CancellationTokenSource();
+        _recoveryChipCts = cts;
+        _showRecoverySuccessChip = true;
+        OnPropertyChanged(nameof(ShowRecoverySuccessChip));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1800, cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            if (cts.IsCancellationRequested)
+            {
+                return;
+            }
+            OnUi(() =>
+            {
+                if (cts.IsCancellationRequested || attemptId != _attemptId)
+                {
+                    return;
+                }
+                _showRecoverySuccessChip = false;
+                OnPropertyChanged(nameof(ShowRecoverySuccessChip));
+            });
+        });
+    }
+
+    private void ResetRecoverySuccessChip()
+    {
+        try
+        {
+            _recoveryChipCts?.Cancel();
+            _recoveryChipCts?.Dispose();
+        }
+        catch
+        {
+        }
+        _recoveryChipCts = null;
+        if (_showRecoverySuccessChip)
+        {
+            _showRecoverySuccessChip = false;
+            OnPropertyChanged(nameof(ShowRecoverySuccessChip));
+        }
     }
 
     private void FailWaitAttempt(int attemptId, string title, string message, string hint)
@@ -1832,6 +2001,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private void ResetTransientState(bool preserveUpdating = false)
     {
         _waitTimer.Stop();
+        ResetRecoverySuccessChip();
         _waitMachine = null;
         _lastPublishedWaitState = null;
         Wait.SetHostInfo(string.Empty);
@@ -1896,6 +2066,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(IsUpdating));
         OnPropertyChanged(nameof(IsPeerUpdating));
         OnPropertyChanged(nameof(ShowUpdateBanner));
+        OnPropertyChanged(nameof(ShowRecoverySuccessChip));
         OnPropertyChanged(nameof(UpdateBannerText));
         OnPropertyChanged(nameof(ModeShortLabel));
         OnPropertyChanged(nameof(SessionCapsuleText));
@@ -2379,8 +2550,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private void NotifyInputState()
     {
         OnPropertyChanged(nameof(IsInputPaused));
-        OnPropertyChanged(nameof(CanSendSas));
-        SendSasCommand.RaiseCanExecuteChanged();
+        NotifyDesktopDerived();
         OnPropertyChanged(nameof(CanPauseControl));
         OnPropertyChanged(nameof(CanSendInput));
         OnPropertyChanged(nameof(IsInputActive));
@@ -2499,10 +2669,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     private void NotifyConnectionFlags()
     {
-        OnPropertyChanged(nameof(HasSasCapability));
-        OnPropertyChanged(nameof(CanSendSas));
-        OnPropertyChanged(nameof(SasButtonTooltip));
-        SendSasCommand.RaiseCanExecuteChanged();
+        NotifyDesktopDerived();
         OnPropertyChanged(nameof(ShowFailedOverlay));
         OnPropertyChanged(nameof(ShowRenderError));
         OnPropertyChanged(nameof(ShowBackdrop));
@@ -3891,6 +4058,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _disposed = true;
+        ResetRecoverySuccessChip();
         CancelPeerReconnect();
         try
         {
