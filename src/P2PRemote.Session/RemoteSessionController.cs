@@ -438,6 +438,84 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
     }
 
+    /// <summary>控制端广播更新状态（session.updating：downloading/applying 等），供被控端展示。</summary>
+    public async Task SendSessionUpdatingAsync(
+        string updateRole,
+        string updateState,
+        string? version,
+        int? progress = null,
+        int? retryAfterMs = null,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null || HostHello is not null && !HostSupportsUpdateProtocol)
+        {
+            return;
+        }
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionUpdating,
+                Updating = true,
+                UpdateRole = updateRole,
+                UpdateState = updateState,
+                UpdateVersion = version,
+                Version = version,
+                AgentVersion = _agentVersion,
+                UpdateProgress = progress,
+                RetryAfterMs = retryAfterMs,
+                ResumeId = _resumeId,
+                Message = string.Equals(updateState, "downloading", StringComparison.OrdinalIgnoreCase)
+                    ? "控制端正在下载更新包"
+                    : "控制端正在切换版本",
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 发送 session.updating 失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>控制端退出切换前发送 bye(byeReason=updating, updateRole=controller)。</summary>
+    public async Task SendByeUpdatingAsync(
+        string updateRole,
+        string? version,
+        int retryAfterMs,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null || HostHello is not null && !HostSupportsUpdateProtocol)
+        {
+            return;
+        }
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.Bye,
+                Updating = true,
+                ByeReason = "updating",
+                Reason = "updating",
+                UpdateRole = updateRole,
+                UpdateVersion = version,
+                Version = version,
+                RetryAfterMs = retryAfterMs,
+                ResumeId = _resumeId,
+                Message = "正在更新，稍后自动重连",
+            }, ct).ConfigureAwait(false);
+            _log?.Invoke($"[controller] 已发送 bye(updating) role={updateRole} retryAfterMs={retryAfterMs}");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 发送 bye(updating) 失败: {ex.Message}");
+        }
+    }
+
     private async Task ControlLoopAsync(CancellationToken ct)
     {
         try

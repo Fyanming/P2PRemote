@@ -44,6 +44,9 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private readonly RemoteSessionHostOptions _options;
     private readonly SessionPauseState _pauseState;
     private bool? _controllerSupportsUpdateProtocol;
+    private TaskCompletionSource<ControlMessage> _hostPauseAck =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private string? _hostUpdateResumeId;
     private bool _temporaryDisplayApplied;
     private bool _monitorOffApplied;
     private bool _scaleApplied;
@@ -424,6 +427,18 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                             Accepted = true,
                         }, runCts.Token).ConfigureAwait(false);
                         break;
+                    case ControlMessageTypes.SessionPaused:
+                        if (msg.Accepted != false)
+                        {
+                            _pauseState.SetPaused(true);
+                            if (_inputHost is not null)
+                            {
+                                _inputHost.Paused = true;
+                            }
+                        }
+                        _hostPauseAck.TrySetResult(msg);
+                        _log?.Invoke($"[host] 控制端已确认暂停会话 reason={msg.Reason ?? "无"} resumeId={msg.ResumeId ?? "无"}");
+                        break;
                     case ControlMessageTypes.SessionResume:
                         _pauseState.SetPaused(false);
                         if (_inputHost is not null)
@@ -578,7 +593,102 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             return;
         }
         int retryMs = (int)Math.Clamp(retryAfter.TotalMilliseconds, 500, 600000);
+        _hostUpdateResumeId ??= Guid.NewGuid().ToString("N");
+        await SendSessionUpdatingAsync("applying", null, _options.Version, retryMs, ct).ConfigureAwait(false);
+        await SendByeUpdatingAsync(retryAfter, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>被控端更新前暂停：经信道 0 发 session.pause 并等待控制端 session.paused 回执，然后暂停本地视频/输入/功能。</summary>
+    public async Task<bool> SendSessionPauseAsync(
+        string reason,
+        TimeSpan grace,
+        string? version,
+        CancellationToken ct = default)
+    {
+        if (_controllerSupportsUpdateProtocol != true)
+        {
+            _log?.Invoke("[host] 控制端未声明 session.update.v1，跳过 session.pause 握手（best-effort）");
+            return false;
+        }
+        _hostPauseAck = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         string resumeId = Guid.NewGuid().ToString("N");
+        _hostUpdateResumeId = resumeId;
+        int graceMs = (int)Math.Clamp(grace.TotalMilliseconds, 100, 30000);
+        try
+        {
+            await TrySendControlAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionPause,
+                Reason = reason,
+                ResumeId = resumeId,
+                GraceMs = graceMs,
+                Version = version ?? _options.Version,
+                AgentVersion = _options.Version,
+            }, ct).ConfigureAwait(false);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(grace);
+            ControlMessage ack = await _hostPauseAck.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            bool accepted = ack.Accepted != false;
+            if (accepted)
+            {
+                _pauseState.SetPaused(true);
+                if (_inputHost is not null)
+                {
+                    _inputHost.Paused = true;
+                }
+            }
+            _log?.Invoke($"[host] 更新前暂停会话 handshake={(accepted ? "ok" : "rejected")} resumeId={resumeId}");
+            return accepted;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _log?.Invoke("[host] 等待控制端 session.paused 回执超时（继续 best-effort 更新流程）");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 更新前暂停会话握手异常: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>被控端更新失败/取消：恢复本地视频/输入并通知控制端 session.resume。</summary>
+    public async Task SendSessionResumeAsync(string reason, CancellationToken ct = default)
+    {
+        _pauseState.SetPaused(false);
+        if (_inputHost is not null)
+        {
+            _inputHost.Paused = false;
+        }
+        RequestKeyFrameSafe();
+        if (_controllerSupportsUpdateProtocol != true)
+        {
+            return;
+        }
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(2));
+        await TrySendControlAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.SessionResume,
+            Reason = reason,
+            ResumeId = _hostUpdateResumeId,
+        }, cts.Token).ConfigureAwait(false);
+        _log?.Invoke($"[host] 已发送 session.resume reason={reason}");
+    }
+
+    /// <summary>被控端广播更新状态（downloading/applying）给控制端。</summary>
+    public async Task SendSessionUpdatingAsync(
+        string updateState,
+        int? progress,
+        string? version,
+        int? retryAfterMs,
+        CancellationToken ct = default)
+    {
+        if (_controllerSupportsUpdateProtocol != true)
+        {
+            return;
+        }
+        _hostUpdateResumeId ??= Guid.NewGuid().ToString("N");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeSpan.FromSeconds(2));
         await TrySendControlAsync(new ControlMessage
@@ -586,28 +696,46 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             Type = ControlMessageTypes.SessionUpdating,
             Updating = true,
             UpdateRole = "host",
-            UpdateState = "applying",
-            UpdateVersion = _options.Version,
+            UpdateState = updateState,
+            UpdateVersion = version ?? _options.Version,
+            Version = version ?? _options.Version,
             AgentVersion = _options.Version,
+            UpdateProgress = progress,
+            RetryAfterMs = retryAfterMs,
             Reason = "updating",
-            ResumeId = resumeId,
-            Message = "被控端正在更新，稍后自动恢复",
-            RetryAfterMs = retryMs,
-            Version = _options.Version,
+            ResumeId = _hostUpdateResumeId,
+            Message = string.Equals(updateState, "downloading", StringComparison.OrdinalIgnoreCase)
+                ? "被控端正在下载更新包"
+                : "被控端正在切换版本",
         }, cts.Token).ConfigureAwait(false);
+        _log?.Invoke($"[host] 已广播 session.updating state={updateState} progress={progress?.ToString() ?? "无"}");
+    }
+
+    /// <summary>被控端退出切换前发送 bye(byeReason=updating, updateRole=host, retryAfterMs)。</summary>
+    public async Task SendByeUpdatingAsync(TimeSpan retryAfter, CancellationToken ct = default)
+    {
+        if (_controllerSupportsUpdateProtocol != true)
+        {
+            return;
+        }
+        int retryMs = (int)Math.Clamp(retryAfter.TotalMilliseconds, 500, 600000);
+        _hostUpdateResumeId ??= Guid.NewGuid().ToString("N");
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(2));
         await TrySendControlAsync(new ControlMessage
         {
             Type = ControlMessageTypes.Bye,
             Updating = true,
             UpdateRole = "host",
             UpdateVersion = _options.Version,
+            Version = _options.Version,
             ByeReason = "updating",
             Reason = "updating",
-            ResumeId = resumeId,
+            ResumeId = _hostUpdateResumeId,
             Message = "被控端正在更新，稍后自动重连",
             RetryAfterMs = retryMs,
-            Version = _options.Version,
         }, cts.Token).ConfigureAwait(false);
+        _log?.Invoke($"[host] 已发送 bye(updating) retryAfterMs={retryMs}");
     }
 
     public ValueTask DisposeAsync()

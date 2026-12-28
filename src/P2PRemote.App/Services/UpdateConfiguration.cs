@@ -1,9 +1,11 @@
+using P2PRemote.Update;
+
 namespace P2PRemote.App.Services;
 
 /// <summary>更新配置解析：环境变量 &gt; 命令行 &gt; 持久化配置 &gt; 默认值；清单基址必须为 HTTPS。</summary>
 public static class UpdateConfiguration
 {
-    public const string DefaultManifestBaseUrl = "https://8.163.29.60:10443/";
+    public const string DefaultManifestBaseUrl = UpdateTrustConfig.DefaultManifestBaseUrl;
     public const string DefaultChannel = "stable";
 
     public static Uri ResolveManifestBaseUri(string? cliValue, string? persistedValue)

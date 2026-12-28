@@ -59,6 +59,14 @@ public sealed class UpdateVerificationException : Exception
     }
 }
 
+/// <summary>信任校验失败（TLS 固定不匹配、清单签名缺失/未知 key/验签失败、expires_at 过期等），一律 fail closed。</summary>
+public sealed class UpdateSecurityException : Exception
+{
+    public UpdateSecurityException(string message) : base(message)
+    {
+    }
+}
+
 /// <summary>安装前钩子判定不应继续（如非强制更新但对端不支持更新暂停协议）；协调器放弃安装并恢复会话。</summary>
 public sealed class UpdateInstallAbortedException : Exception
 {

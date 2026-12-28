@@ -17,7 +17,8 @@ public sealed class UpdateCoordinatorOptions
 {
     public required string DataDirectory { get; init; }
     public required string CurrentVersion { get; init; }
-    public Uri ManifestBaseUri { get; init; } = new("https://8.163.29.60:10443/");
+    /// <summary>更新信任配置（清单基址、SPKI 指纹、Ed25519 公钥），默认使用 P2PRemote.Update 内置值；测试可注入。</summary>
+    public UpdateTrustConfig TrustConfig { get; init; } = UpdateTrustConfig.Default;
     public string Channel { get; init; } = "stable";
     public string Platform { get; init; } = UpdatePlatform.Current();
     public bool AutoCheck { get; init; } = true;
@@ -47,6 +48,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     {
         public required Func<CancellationToken, Task> Prepare { get; init; }
         public Func<CancellationToken, Task>? Resume { get; init; }
+        public Func<bool>? IsActive { get; init; }
+        public Func<string, int, CancellationToken, Task>? ReportProgress { get; init; }
+        public Func<CancellationToken, Task>? Applying { get; init; }
+        public Func<CancellationToken, Task>? Finalize { get; init; }
     }
 
     private sealed class HookHandle : IDisposable
@@ -73,7 +78,6 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private readonly UpdateCoordinatorOptions _options;
     private readonly UpdatePaths _paths;
     private readonly UpdateClient _client;
-    private readonly HttpClient? _ownedHttp;
     private readonly string _installId;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _hookGate = new();
@@ -88,6 +92,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private double _downloadProgress;
     private DateTimeOffset? _lastCheckedAt;
     private string _installBanner = string.Empty;
+    private List<HookRegistration>? _preparedHooks;
+    private string? _preparedManifestVersion;
+    private bool _autoInstallPending;
 
     public UpdateCoordinator(UpdateCoordinatorOptions options)
     {
@@ -95,11 +102,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         _options = options;
         _paths = new UpdatePaths(options.DataDirectory);
         _installId = _paths.LoadOrCreateInstallId(out _);
-        if (options.HttpMessageHandler is not null)
-        {
-            _ownedHttp = new HttpClient(options.HttpMessageHandler) { Timeout = TimeSpan.FromSeconds(30) };
-        }
-        _client = new UpdateClient(options.ManifestBaseUri, _ownedHttp);
+        _client = new UpdateClient(options.TrustConfig, options.HttpMessageHandler);
         UpdateInstallResult? lastResult = _paths.TryReadInstallResult();
         if (lastResult is not null)
         {
@@ -133,7 +136,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     public bool HasAvailableUpdate => _manifest is { UpdateAvailable: true };
     public UpdateInstallResult? LastInstallResult { get; }
     public string InstallBannerText => _installBanner;
-    public Uri ManifestBaseUri => _options.ManifestBaseUri;
+    public Uri ManifestBaseUri => _options.TrustConfig.ManifestBaseUri;
+    public UpdateTrustConfig TrustConfig => _options.TrustConfig;
     private IReadOnlyList<HookRegistration> HooksSnapshot()
     {
         lock (_hookGate)
@@ -147,15 +151,139 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     /// <summary>辅助进程提交成功后的退出回调（GUI 走统一 RequestExit；headless 取消运行循环）。</summary>
     public Action? ExitForInstall { get; set; }
 
-    /// <summary>注册安装前钩子：Prepare 在替换 exe 前调用（暂停远控会话/通知对端），Resume 在安装未能启动时恢复会话。</summary>
-    public IDisposable RegisterInstallHook(Func<CancellationToken, Task> prepare, Func<CancellationToken, Task>? resume = null)
+    /// <summary>
+    /// 注册安装钩子：
+    /// Prepare 在下载前（强制/手动安装）暂停远控会话，Resume 在下载/安装失败时恢复；
+    /// ReportProgress 在下载阶段每秒广播 session.updating(downloading, progress)；
+    /// Applying 在切换 exe 前发送 applying；Finalize 在辅助进程已启动、退出前发送 bye(updating)。
+    /// IsActive 用于判断当前是否存在需要先暂停的活跃远控会话。
+    /// </summary>
+    public IDisposable RegisterInstallHook(
+        Func<CancellationToken, Task> prepare,
+        Func<CancellationToken, Task>? resume = null,
+        Func<bool>? isActive = null,
+        Func<string, int, CancellationToken, Task>? reportProgress = null,
+        Func<CancellationToken, Task>? applying = null,
+        Func<CancellationToken, Task>? finalize = null)
     {
-        var hook = new HookRegistration { Prepare = prepare, Resume = resume };
+        var hook = new HookRegistration
+        {
+            Prepare = prepare,
+            Resume = resume,
+            IsActive = isActive,
+            ReportProgress = reportProgress,
+            Applying = applying,
+            Finalize = finalize,
+        };
         lock (_hookGate)
         {
             _hooks.Add(hook);
         }
         return new HookHandle(this, hook);
+    }
+
+    private bool HasActiveHooks()
+    {
+        foreach (HookRegistration hook in HooksSnapshot())
+        {
+            try
+            {
+                if (hook.IsActive?.Invoke() == true)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+        }
+        return false;
+    }
+
+    private async Task<List<HookRegistration>> PrepareHooksAsync(CancellationToken ct)
+    {
+        var prepared = new List<HookRegistration>();
+        foreach (HookRegistration hook in HooksSnapshot())
+        {
+            try
+            {
+                await hook.Prepare(ct).ConfigureAwait(false);
+                prepared.Add(hook);
+            }
+            catch (UpdateInstallAbortedException)
+            {
+                await ResumeHooksAsync(prepared).ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Log($"[update] 安装前钩子异常已忽略: {ex.Message}");
+            }
+        }
+        return prepared;
+    }
+
+    private async Task ReportProgressHooksAsync(string version, double percent, CancellationToken ct)
+    {
+        int progress = (int)Math.Clamp(Math.Round(percent), 0, 100);
+        foreach (HookRegistration hook in HooksSnapshot())
+        {
+            if (hook.ReportProgress is null)
+            {
+                continue;
+            }
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+                await hook.ReportProgress(version, progress, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"[update] 下载进度广播钩子异常已忽略: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task InvokeApplyingHooksAsync(CancellationToken ct)
+    {
+        foreach (HookRegistration hook in HooksSnapshot())
+        {
+            if (hook.Applying is null)
+            {
+                continue;
+            }
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+                await hook.Applying(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"[update] applying 广播钩子异常已忽略: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task InvokeFinalizeHooksAsync()
+    {
+        foreach (HookRegistration hook in HooksSnapshot())
+        {
+            if (hook.Finalize is null)
+            {
+                continue;
+            }
+            try
+            {
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await hook.Finalize(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"[update] finalize 告别钩子异常已忽略: {ex.Message}");
+            }
+        }
     }
 
     private void RemoveHook(HookRegistration hook)
@@ -222,7 +350,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_disposed != 0 || _phase is UpdatePhase.Installing or UpdatePhase.Downloading or UpdatePhase.Verifying)
+            if (_disposed != 0 || _autoInstallPending
+                || _phase is UpdatePhase.Installing or UpdatePhase.Downloading or UpdatePhase.Verifying)
             {
                 return;
             }
@@ -262,13 +391,61 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             Log($"[update] 发现新版本 v{manifest.Version} force={manifest.Force} size={manifest.SizeBytes?.ToString() ?? "未知"}");
             _downloadProgress = 0;
             SetState(UpdatePhase.Available, error: string.Empty);
-            if (_options.AutoDownload)
+            if (!_options.AutoDownload)
             {
-                bool downloaded = await DownloadCoreAsync(manifest, ct).ConfigureAwait(false);
-                if (downloaded && ShouldAutoInstall(manifest))
+                return;
+            }
+
+            bool forcedAuto = manifest.Force && _options.AutoInstallForced;
+            if (!forcedAuto && HasActiveHooks())
+            {
+                // 非强制更新且存在活跃远控会话：不后台抢占带宽、不自动暂停，仅在更新页提示可用；
+                // 用户点击「立即更新」后走「先暂停 → 再下载校验 → 切换」。
+                Log("[update] 存在活跃远控会话，非强制更新跳过自动下载（等待用户手动立即更新）");
+                return;
+            }
+
+            List<HookRegistration>? prepared = null;
+            if (forcedAuto)
+            {
+                // 强制更新：先暂停远控会话，再下载校验；失败时恢复会话。
+                try
                 {
-                    shouldAutoInstall = true;
+                    prepared = await PrepareHooksAsync(ct).ConfigureAwait(false);
                 }
+                catch (UpdateInstallAbortedException abort)
+                {
+                    Log($"[update] 强制更新暂停钩子放弃: {abort.Message}");
+                    SetState(UpdatePhase.Available, error: string.Empty);
+                    return;
+                }
+                _preparedHooks = prepared;
+                _preparedManifestVersion = manifest.Version;
+            }
+
+            bool downloaded = await DownloadCoreAsync(manifest, ct).ConfigureAwait(false);
+            if (!downloaded)
+            {
+                List<HookRegistration> hooksToResume = _preparedHooks ?? prepared ?? new List<HookRegistration>();
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
+                if (hooksToResume.Count > 0)
+                {
+                    await ResumeHooksAsync(hooksToResume).ConfigureAwait(false);
+                    if (_phase == UpdatePhase.Failed)
+                    {
+                        _errorText = string.IsNullOrEmpty(_errorText)
+                            ? "更新失败（已恢复远控会话）"
+                            : _errorText + "；已恢复远控会话";
+                        NotifyStateChanged();
+                    }
+                }
+                return;
+            }
+            if (ShouldAutoInstall(manifest))
+            {
+                shouldAutoInstall = true;
+                _autoInstallPending = true;
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -281,7 +458,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
         if (shouldAutoInstall && _disposed == 0)
         {
-            Log("[update] 强制更新已下载并通过校验，自动进入安装流程");
+            Log("[update] 更新包已下载并通过校验，自动进入安装流程");
             _ = Task.Run(async () =>
             {
                 try
@@ -292,6 +469,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 {
                     Log($"[update] 自动安装异常: {ex.Message}");
                 }
+                finally
+                {
+                    _autoInstallPending = false;
+                }
             });
         }
     }
@@ -300,6 +481,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     public async Task<bool> DownloadAsync(CancellationToken ct = default)
     {
         bool shouldAutoInstall = false;
+        List<HookRegistration>? preparedForResume = null;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -311,20 +493,57 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             {
                 return false;
             }
+            if (_preparedHooks is null || !string.Equals(_preparedManifestVersion, manifest.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                bool pauseFirst = manifest.Force && _options.AutoInstallForced;
+                if (pauseFirst)
+                {
+                    try
+                    {
+                        _preparedHooks = await PrepareHooksAsync(ct).ConfigureAwait(false);
+                        _preparedManifestVersion = manifest.Version;
+                    }
+                    catch (UpdateInstallAbortedException abort)
+                    {
+                        Log($"[update] 下载前暂停钩子放弃: {abort.Message}");
+                        return false;
+                    }
+                }
+            }
             bool ok = await DownloadCoreAsync(manifest, ct).ConfigureAwait(false);
-            shouldAutoInstall = ok && ShouldAutoInstall(manifest);
             if (!ok)
             {
-                return false;
+                preparedForResume = _preparedHooks;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
+            }
+            else if (ShouldAutoInstall(manifest))
+            {
+                shouldAutoInstall = true;
+                _autoInstallPending = true;
             }
         }
         finally
         {
             _gate.Release();
         }
+        if (preparedForResume is not null && preparedForResume.Count > 0)
+        {
+            await ResumeHooksAsync(preparedForResume).ConfigureAwait(false);
+        }
         if (shouldAutoInstall)
         {
-            _ = Task.Run(() => InstallAsync());
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await InstallAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _autoInstallPending = false;
+                }
+            });
         }
         return true;
     }
@@ -337,14 +556,25 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         string destination = _paths.StagedExePath(manifest.Version);
         _downloadProgress = 0;
         SetState(UpdatePhase.Downloading, error: string.Empty);
-        var progress = new Progress<double>(percent =>
+        long lastBroadcastTicks = 0;
+        async Task OnProgressAsync(double percent, CancellationToken token)
         {
             _downloadProgress = Math.Clamp(percent, 0, 100);
             NotifyStateChanged();
-        });
+            long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref lastBroadcastTicks);
+            // 下载阶段每秒广播一次 session.updating(downloading, progress)；首帧 0% 与结束 100% 立即广播。
+            if (last == 0 || now - last >= 1000 || percent >= 99.9)
+            {
+                if (Interlocked.CompareExchange(ref lastBroadcastTicks, now, last) == last)
+                {
+                    await ReportProgressHooksAsync(manifest.Version, _downloadProgress, token).ConfigureAwait(false);
+                }
+            }
+        }
         try
         {
-            await _client.DownloadAsync(manifest, destination, progress, ct).ConfigureAwait(false);
+            await _client.DownloadAsync(manifest, destination, OnProgressAsync, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -397,7 +627,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     }
 
     /// <summary>
-    /// 执行安装：必要时先下载校验 → 调用安装前钩子暂停远控/通知对端 → 写入任务文件并启动辅助替换进程。
+    /// 执行安装：先暂停远控会话（强制/手动）→ 必要时下载校验（每秒广播 downloading 进度）→
+    /// 切换前广播 applying → 写入任务文件并启动辅助替换进程 → 启动成功后发送 bye(updating) 并退出。
     /// 应用随后通过 ExitForInstall 回调退出；新版本启动后写健康标记，辅助进程确认或回滚。
     /// </summary>
     public async Task<bool> InstallAsync(CancellationToken ct = default)
@@ -407,6 +638,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             return false;
         }
         List<HookRegistration>? prepared = null;
+        List<HookRegistration>? preparedForResume = null;
         bool launched = false;
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -420,10 +652,43 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 SetState(UpdatePhase.Failed, error: "没有可安装的更新，请先检查更新");
                 return false;
             }
-            if (_phase != UpdatePhase.Ready)
+            _autoInstallPending = false;
+            string staged = _paths.StagedExePath(manifest.Version);
+            if (_preparedHooks is not null
+                && !string.Equals(_preparedManifestVersion, manifest.Version, StringComparison.OrdinalIgnoreCase))
             {
-                if (!await DownloadCoreAsync(manifest, ct).ConfigureAwait(false))
+                List<HookRegistration> stale = _preparedHooks;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
+                await ResumeHooksAsync(stale).ConfigureAwait(false);
+            }
+            prepared = _preparedHooks;
+            bool needDownload = _phase != UpdatePhase.Ready || !File.Exists(staged);
+            if (prepared is null)
+            {
+                try
                 {
+                    prepared = await PrepareHooksAsync(ct).ConfigureAwait(false);
+                    _preparedHooks = prepared;
+                    _preparedManifestVersion = manifest.Version;
+                }
+                catch (UpdateInstallAbortedException abort)
+                {
+                    Log($"[update] 安装被钩子放弃（保持远控会话）: {abort.Message}");
+                    _preparedHooks = null;
+                    _preparedManifestVersion = null;
+                    SetState(File.Exists(staged) ? UpdatePhase.Ready : UpdatePhase.Available, error: string.Empty);
+                    return false;
+                }
+            }
+            if (needDownload)
+            {
+                bool downloaded = await DownloadCoreAsync(manifest, ct).ConfigureAwait(false);
+                if (!downloaded)
+                {
+                    preparedForResume = prepared;
+                    _preparedHooks = null;
+                    _preparedManifestVersion = null;
                     return false;
                 }
             }
@@ -431,41 +696,25 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
             {
                 SetState(UpdatePhase.Failed, error: "当前不是单文件 exe 部署（找不到可替换的可执行文件），无法自替换");
+                preparedForResume = prepared;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
                 return false;
             }
-            string staged = _paths.StagedExePath(manifest.Version);
             if (!File.Exists(staged))
             {
                 SetState(UpdatePhase.Failed, error: "更新包不存在，请重试下载");
+                preparedForResume = prepared;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
                 return false;
             }
 
             SetState(UpdatePhase.Installing, error: string.Empty);
             _installBanner = $"正在更新到 v{manifest.Version}…";
             NotifyStateChanged();
-
-            prepared = new List<HookRegistration>();
-            foreach (HookRegistration hook in HooksSnapshot())
-            {
-                try
-                {
-                    await hook.Prepare(ct).ConfigureAwait(false);
-                    prepared.Add(hook);
-                }
-                catch (UpdateInstallAbortedException abort)
-                {
-                    Log($"[update] 安装被钩子放弃（保持远控会话）: {abort.Message}");
-                    await ResumeHooksAsync(prepared).ConfigureAwait(false);
-                    prepared = null;
-                    string stagedExistsPath = _paths.StagedExePath(manifest.Version);
-                    SetState(File.Exists(stagedExistsPath) ? UpdatePhase.Ready : UpdatePhase.Available, error: string.Empty);
-                    return false;
-                }
-                catch (Exception ex)
-                {
-                    Log($"[update] 安装前钩子异常已忽略: {ex.Message}");
-                }
-            }
+            // 切换 exe 前广播 session.updating(applying)
+            await InvokeApplyingHooksAsync(ct).ConfigureAwait(false);
 
             string jobId = Guid.NewGuid().ToString("N");
             string healthFile = Path.Combine(_paths.UpdatesDirectory, $"health-{jobId}.txt");
@@ -508,17 +757,31 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             }
             launched = true;
             Log($"[update] 辅助替换进程已启动：{_options.CurrentVersion} -> {manifest.Version} job={jobFile}");
+            // 辅助进程已提交：退出前发送 bye(updating) 告别并允许对端按计划内更新处理
+            await InvokeFinalizeHooksAsync().ConfigureAwait(false);
+            _preparedHooks = null;
+            _preparedManifestVersion = null;
+            preparedForResume = null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             if (!launched)
             {
                 SetState(UpdatePhase.Failed, error: "安装已取消");
+                preparedForResume ??= prepared;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
             }
         }
         catch (Exception ex)
         {
-            SetState(UpdatePhase.Failed, error: $"启动更新失败：{ex.Message}");
+            if (!launched)
+            {
+                SetState(UpdatePhase.Failed, error: $"启动更新失败：{ex.Message}");
+                preparedForResume ??= prepared;
+                _preparedHooks = null;
+                _preparedManifestVersion = null;
+            }
             Log($"[update] 安装失败: {ex.GetType().Name}: {ex.Message}");
         }
         finally
@@ -528,9 +791,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
 
         if (!launched)
         {
-            if (prepared is not null)
+            if (preparedForResume is not null && preparedForResume.Count > 0)
             {
-                await ResumeHooksAsync(prepared).ConfigureAwait(false);
+                await ResumeHooksAsync(preparedForResume).ConfigureAwait(false);
             }
             return false;
         }
@@ -632,6 +895,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             UpdateServiceException service when service.StatusCode == System.Net.HttpStatusCode.TooManyRequests =>
                 service.RetryAfter is { } retry ? $"{service.Message}（{Math.Max(1, (int)Math.Ceiling(retry.TotalSeconds))} 秒后重试）" : service.Message,
             UpdateServiceException service => service.Message,
+            UpdateSecurityException security => security.Message,
             OperationCanceledException => "更新检查超时",
             _ => $"检查更新失败：{ex.Message}",
         };
@@ -687,7 +951,6 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             }
         }
         _client.Dispose();
-        _ownedHttp?.Dispose();
         _lifetimeCts.Dispose();
     }
 }

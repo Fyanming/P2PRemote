@@ -163,7 +163,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         if (updateCoordinator is not null)
         {
             _updateResumeStore = new UpdateResumeStore(settings.DataDirectory);
-            _updateHook = updateCoordinator.RegisterInstallHook(PrepareForUpdateAsync, ResumeAfterUpdateCanceledAsync);
+            _updateHook = updateCoordinator.RegisterInstallHook(
+                PrepareForUpdateAsync,
+                ResumeAfterUpdateCanceledAsync,
+                isActive: () => IsConnected && !IsFailed && _controller is not null,
+                reportProgress: ReportLocalUpdateProgressAsync,
+                applying: SendLocalApplyingAsync,
+                finalize: SendLocalByeUpdatingAsync);
             updateCoordinator.StateChanged += OnUpdateCoordinatorStateChanged;
         }
 
@@ -1367,16 +1373,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 }
             };
             controller.SessionPauseReceived += msg => OnUi(() => OnHostPausedByPeer(capturedAttempt, msg));
-            controller.SessionResumed += msg => OnUi(() =>
-            {
-                if (!IsAttemptCurrent(capturedAttempt))
-                {
-                    return;
-                }
-                _sessionPause?.SetPaused(false);
-                NotifyUpdatingChanged();
-                HandleLog("[ui] 被控端已恢复会话");
-            });
+            controller.SessionResumed += msg => OnUi(() => OnHostResumed(capturedAttempt));
             controller.ErrorReceived += msg =>
             {
                 if (msg.Updating == true)
@@ -2497,8 +2494,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             _sessionPausedByUpdate = true;
             _isUpdatingLocal = true;
             _updateBannerText = string.IsNullOrEmpty(version)
-                ? "正在更新，已暂停远控会话…"
-                : $"正在更新到 v{version}，已暂停远控会话…";
+                ? "正在更新 · 已暂停远控会话，准备下载…"
+                : $"正在更新到 v{version} · 已暂停远控会话，准备下载…";
             _sessionPause?.SetPaused(true);
             _inputController?.SetEnabled(false);
             _inputController?.SetPaused(true);
@@ -2533,10 +2530,80 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         await RunOnUiAsync(() =>
         {
             _updateBannerText = string.IsNullOrEmpty(version)
-                ? "正在更新 · 正在重启客户端…"
-                : $"正在更新到 v{version} · 正在重启客户端…";
+                ? "正在更新 · 等待下载校验…"
+                : $"正在更新到 v{version} · 等待下载校验…";
             NotifyUpdatingChanged();
         }).ConfigureAwait(false);
+    }
+
+    /// <summary>下载阶段钩子：更新本机横幅并通过会话信道 0 广播 session.updating(downloading, progress)。</summary>
+    private async Task ReportLocalUpdateProgressAsync(string version, int percent, CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        await RunOnUiAsync(() =>
+        {
+            if (_disposed || !(_sessionPausedByUpdate || _isUpdatingLocal))
+            {
+                return;
+            }
+            _updateBannerText = string.IsNullOrEmpty(version)
+                ? $"正在更新 · 下载 {percent}%"
+                : $"正在更新到 v{version} · 下载 {percent}%";
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+        RemoteSessionController? controller = _controller;
+        if (controller is not null && controller.HostSupportsUpdateProtocol)
+        {
+            await controller.SendSessionUpdatingAsync("controller", "downloading", version, percent, null, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>切换 exe 前钩子：广播 session.updating(applying)。</summary>
+    private async Task SendLocalApplyingAsync(CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        string? version = _updateCoordinator?.Manifest?.Version;
+        await RunOnUiAsync(() =>
+        {
+            if (_disposed || !(_sessionPausedByUpdate || _isUpdatingLocal))
+            {
+                return;
+            }
+            _updateBannerText = string.IsNullOrEmpty(version)
+                ? "正在更新 · 正在切换版本…"
+                : $"正在更新到 v{version} · 正在切换版本…";
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+        RemoteSessionController? controller = _controller;
+        if (controller is not null && controller.HostSupportsUpdateProtocol)
+        {
+            await controller.SendSessionUpdatingAsync("controller", "applying", version, null, 4000, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>辅助进程已启动、退出前钩子：发送 bye(byeReason=updating, updateRole=controller) 并短暂等待发送完成。</summary>
+    private async Task SendLocalByeUpdatingAsync(CancellationToken ct)
+    {
+        RemoteSessionController? controller = _controller;
+        string? version = _updateCoordinator?.Manifest?.Version;
+        if (controller is null || !controller.HostSupportsUpdateProtocol)
+        {
+            return;
+        }
+        await controller.SendByeUpdatingAsync("controller", version, 4000, ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Delay(200, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     /// <summary>安装未能启动时恢复本地会话与远控（session.resume）。</summary>
@@ -2628,6 +2695,25 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsChromeVisible = true;
         HandleLog($"[ui] 被控端请求暂停会话 reason={msg.Reason ?? "无"} resumeId={msg.ResumeId ?? "无"}");
         NotifyUpdatingChanged();
+    }
+
+    private void OnHostResumed(int attemptId)
+    {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
+        _sessionPause?.SetPaused(false);
+        _isPeerUpdating = false;
+        _updateBannerText = string.Empty;
+        if (_clipboardSession is not null && _settings.Current.ClipboardSyncEnabled
+            && ResolveClipboardPolicy() != ClipboardHostPolicy.Off)
+        {
+            SetClipboardSyncState(true);
+        }
+        UpdateInputGate();
+        NotifyUpdatingChanged();
+        HandleLog("[ui] 被控端已恢复会话（session.resume）");
     }
 
     private void RefreshPeerUpdatingStatus(int attemptId)

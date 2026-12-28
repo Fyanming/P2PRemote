@@ -155,6 +155,99 @@ internal static class SessionPauseTests
         try { await hostTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
     }
 
+    public static async Task TestHostInitiatedPauseAndUpdatingStates()
+    {
+        await using ArqPair pair = await ArqPair.CreateAsync();
+        var options = new VideoPipelineOptions
+        {
+            Width = 320,
+            Height = 180,
+            FrameRate = 60,
+            KeyFrameInterval = 30,
+            BitRate = 4_000_000,
+        };
+        await using var source = new SyntheticVideoSource(options);
+        await using var encoder = new SyntheticVideoEncoder(options);
+        await using var decoder = new SyntheticVideoDecoder();
+        var renderer = new NullVideoRenderer();
+        var injector = new RecordingInputInjector();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new RemoteSessionHost(
+            pair.Host,
+            source,
+            encoder,
+            null,
+            new RemoteSessionHostOptions { Version = "9.9.9" },
+            inputInjector: injector,
+            inputOptions: new InputHostOptions { Enabled = true });
+        var controller = new RemoteSessionController(pair.Controller, decoder, renderer, agentVersion: "9.9.9");
+        var pauseEvent = new SemaphoreSlim(0, 4);
+        var resumeEvent = new SemaphoreSlim(0, 4);
+        var updatingQueue = new System.Collections.Concurrent.ConcurrentQueue<ControlMessage>();
+        var updatingEvent = new SemaphoreSlim(0, 8);
+        var byeTcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.SessionPauseReceived += _ => pauseEvent.Release();
+        controller.SessionResumed += _ => resumeEvent.Release();
+        controller.SessionUpdatingReceived += msg => { updatingQueue.Enqueue(msg); updatingEvent.Release(); };
+        controller.ByeReceived += msg => byeTcs.TrySetResult(msg);
+
+        Task controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        await Task.Delay(50);
+        Task hostTask = Task.Run(() => host.RunAsync(cts.Token));
+        var sw = Stopwatch.StartNew();
+        while (controller.HostHello is null && sw.ElapsedMilliseconds < 5000)
+        {
+            await Task.Delay(20);
+        }
+        Assert(controller.HostHello is not null, "未收到 hello");
+        sw.Restart();
+        while (renderer.FramesRendered < 3 && sw.ElapsedMilliseconds < 5000)
+        {
+            await Task.Delay(20);
+        }
+        Assert(renderer.FramesRendered >= 3, "暂停前未收到视频帧");
+
+        // 被控端发起 session.pause → 控制端回 session.paused → 双方暂停视频/输入
+        bool paused = await host.SendSessionPauseAsync("update", TimeSpan.FromSeconds(2), "9.9.9", cts.Token);
+        Assert(paused && controller.IsPaused, "被控端发起 session.pause 未完成握手");
+        Assert(await pauseEvent.WaitAsync(TimeSpan.FromSeconds(2)), "控制端未触发 SessionPauseReceived");
+        await Task.Delay(150);
+        long baseline = renderer.FramesRendered;
+        await Task.Delay(350);
+        Assert(renderer.FramesRendered - baseline <= 1, "被控端暂停后控制端仍收到视频帧");
+        Assert(host.InputHost!.Paused, "被控端本机输入未暂停");
+
+        // 被控端广播 downloading（带进度）→ applying → session.resume 恢复
+        await host.SendSessionUpdatingAsync("downloading", 42, "9.9.9", null, cts.Token);
+        Assert(await updatingEvent.WaitAsync(TimeSpan.FromSeconds(2)), "控制端未收到 downloading 状态");
+        Assert(updatingQueue.TryDequeue(out ControlMessage? downloading) && downloading is not null, "downloading 消息缺失");
+        Assert(downloading!.UpdateRole == "host" && downloading.UpdateState == "downloading" && downloading.UpdateProgress == 42
+            && downloading.UpdateVersion == "9.9.9", "被控端 downloading 状态字段错误");
+
+        await host.SendSessionUpdatingAsync("applying", null, "9.9.9", 1800, cts.Token);
+        Assert(await updatingEvent.WaitAsync(TimeSpan.FromSeconds(2)), "控制端未收到 applying 状态");
+        Assert(updatingQueue.TryDequeue(out ControlMessage? applying) && applying is not null, "applying 消息缺失");
+        Assert(applying!.UpdateState == "applying" && applying.RetryAfterMs == 1800 && applying.UpdateRole == "host", "被控端 applying 状态字段错误");
+        Assert(controller.HostUpdating, "控制端未切换为被控端更新中");
+
+        await host.SendSessionResumeAsync("update_failed", cts.Token);
+        Assert(await resumeEvent.WaitAsync(TimeSpan.FromSeconds(2)), "控制端未收到 session.resume");
+        Assert(!controller.IsPaused, "恢复后控制端仍暂停");
+        await Task.Delay(100);
+        Assert(!host.InputHost.Paused, "恢复后被控端输入仍暂停");
+
+        // bye(updating) 计划内告别
+        await host.SendByeUpdatingAsync(TimeSpan.FromMilliseconds(1800), cts.Token);
+        Task byeWinner = await Task.WhenAny(byeTcs.Task, Task.Delay(TimeSpan.FromSeconds(3)));
+        Assert(ReferenceEquals(byeWinner, byeTcs.Task), "控制端未收到 bye(updating)");
+        ControlMessage bye = await byeTcs.Task;
+        Assert(bye.ByeReason == "updating" && bye.UpdateRole == "host" && bye.RetryAfterMs == 1800, "bye(updating) 字段错误");
+
+        cts.Cancel();
+        try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+        try { await hostTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+    }
+
     public static async Task TestClipboardPauseGate()
     {
         await using ArqPair pair = await ArqPair.CreateAsync();

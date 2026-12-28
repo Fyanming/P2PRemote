@@ -471,6 +471,111 @@ public sealed class HostAgent : IAsyncDisposable
         DisconnectCurrentSession();
     }
 
+    /// <summary>被控端更新前暂停当前会话（session.pause → session.paused），保持 ARQ/信道 0 存活。</summary>
+    public async Task<bool> PauseForUpdateAsync(TimeSpan grace, CancellationToken ct = default)
+    {
+        HostSessionRunner? runner;
+        lock (_gate)
+        {
+            runner = _currentRunner;
+        }
+        if (runner is null)
+        {
+            return false;
+        }
+        try
+        {
+            _log?.Invoke("[host] 更新前暂停当前入站会话（session.pause）");
+            return await runner.PauseForUpdateAsync(grace, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 更新前暂停会话失败: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>被控端更新下载阶段广播 session.updating（downloading + progress / applying）。</summary>
+    public async Task BroadcastUpdatingAsync(
+        string state,
+        int? progress,
+        string? version,
+        TimeSpan? retryAfter = null,
+        CancellationToken ct = default)
+    {
+        HostSessionRunner? runner;
+        lock (_gate)
+        {
+            runner = _currentRunner;
+        }
+        if (runner is null)
+        {
+            return;
+        }
+        try
+        {
+            int? retryMs = retryAfter is { } r ? (int)Math.Clamp(r.TotalMilliseconds, 500, 600000) : null;
+            await runner.SendUpdatingAsync(state, progress, version ?? _options.AppVersion, retryMs, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 广播更新状态失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>被控端更新失败/取消：发送 session.resume 恢复当前会话。</summary>
+    public async Task ResumeAfterUpdateCanceledAsync(CancellationToken ct = default)
+    {
+        HostSessionRunner? runner;
+        lock (_gate)
+        {
+            runner = _currentRunner;
+        }
+        if (runner is null)
+        {
+            return;
+        }
+        try
+        {
+            _log?.Invoke("[host] 更新取消/失败，恢复当前会话（session.resume）");
+            await runner.ResumeForUpdateAsync("update_failed", ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 恢复会话失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>辅助替换进程已启动：发送 bye(updating) 告别并断开当前会话，随后由 App 退出以替换 exe。</summary>
+    public async Task FinalizeForUpdateAsync(TimeSpan retryAfter, CancellationToken ct = default)
+    {
+        HostSessionRunner? runner;
+        lock (_gate)
+        {
+            runner = _currentRunner;
+        }
+        if (runner is not null)
+        {
+            try
+            {
+                _log?.Invoke("[host] 更新即将切换版本：发送 bye(updating) 并结束当前会话");
+                await runner.SendByeUpdatingAsync(retryAfter, ct).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(150, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 发送 bye(updating) 失败: {ex.Message}");
+            }
+        }
+        DisconnectCurrentSession();
+    }
+
     private async Task<LocalDeviceEndpoint> EnsureEndpointAsync(HostConfig cfg, LanDirectOptions? lanOptions)
     {
         string key = BuildEndpointKey(cfg, lanOptions);

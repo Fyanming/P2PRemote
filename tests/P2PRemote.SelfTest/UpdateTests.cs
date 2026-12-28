@@ -49,6 +49,34 @@ internal static class UpdateTests
 
     private static string Sha256Hex(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
 
+    private static readonly byte[] TestSeed = Convert.FromHexString("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    private static string TestPublicKeyBase64 => Convert.ToBase64String(Ed25519.GetPublicKey(TestSeed));
+    private static string FutureExpires => DateTimeOffset.UtcNow.AddMinutes(10).ToString("O");
+
+    private static UpdateTrustConfig TestTrust(string baseUrl = "https://updates.test/", string keyId = "test-key") => new()
+    {
+        ManifestBaseUri = new Uri(baseUrl),
+        SpkiSha256Pins = new[] { Convert.ToBase64String(new byte[32]) },
+        Ed25519PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [keyId] = TestPublicKeyBase64,
+        },
+    };
+
+    private static HttpResponseMessage SignedJson(string json, string keyId = "test-key")
+    {
+        byte[] body = Encoding.UTF8.GetBytes(json);
+        string signature = Convert.ToBase64String(Ed25519.Sign(TestSeed, body));
+        var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(body),
+        };
+        response.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        response.Headers.TryAddWithoutValidation("X-P2P-Signature", "ed25519:" + signature);
+        response.Headers.TryAddWithoutValidation("X-P2P-Key-Id", keyId);
+        return response;
+    }
+
     public static async Task TestManifestParsingAndHttpsOnly()
     {
         UpdateManifest latest = UpdateClient.ParseManifest(
@@ -109,13 +137,13 @@ internal static class UpdateTests
             "低于最低兼容版本应强制更新");
 
         // 明文 HTTP 清单基址必须被拒绝
-        var httpClient = new UpdateClient(new Uri("http://updates.example.test/"));
         bool rejectedBase = false;
         try
         {
+            using var httpClient = new UpdateClient(TestTrust("http://updates.example.test/"));
             await httpClient.FetchManifestAsync("iid", "stable", "win-x64", "0.2.4");
         }
-        catch (UpdateServiceException ex)
+        catch (Exception ex) when (ex is UpdateServiceException or UpdateSecurityException)
         {
             rejectedBase = ex.Message.Contains("HTTPS", StringComparison.OrdinalIgnoreCase);
         }
@@ -156,7 +184,7 @@ internal static class UpdateTests
         Assert(UpdateVersionUtil.IsNewer("0.10.0", "0.2.4"), "SemVer 数值比较错误");
         Assert(!UpdateVersionUtil.IsNewer("0.2.4-beta.1", "0.2.4"), "预发布版本应低于正式版");
         Assert(UpdateVersionUtil.IsNewer("0.2.4", "0.2.4-beta.1"), "正式版应高于预发布版本");
-        var client = new UpdateClient(new Uri("https://updates.example.test/"));
+        using var client = new UpdateClient(TestTrust("https://updates.example.test/"));
         Uri manifestUri = client.BuildManifestUri("install123", "beta", "win-x64", "0.2.4");
         Assert(manifestUri.Scheme == "https" && manifestUri.AbsolutePath == "/api/update/manifest", "清单地址拼接错误");
         Assert(manifestUri.Query.Contains("install_id=install123", StringComparison.Ordinal)
@@ -172,7 +200,7 @@ internal static class UpdateTests
         new Random(7).NextBytes(payload);
         string correctSha = Sha256Hex(payload);
         string manifestJson = $$"""
-            {"ok":true,"update_available":true,"version":"0.3.0","notes":"测试更新",
+            {"ok":true,"update_available":true,"version":"0.3.0","notes":"测试更新","expires_at":"{{FutureExpires}}",
              "url":"https://updates.test/P2PRemote.App.exe","sha256":"{{correctSha}}","size_bytes":{{payload.Length}}}
             """;
         byte[] tampered = (byte[])payload.Clone();
@@ -180,10 +208,9 @@ internal static class UpdateTests
         var handler = new FakeUpdateHandler();
         handler.Responder = request =>
             request.RequestUri!.AbsolutePath.EndsWith("/api/update/manifest", StringComparison.Ordinal)
-                ? FakeUpdateHandler.Json(manifestJson)
+                ? SignedJson(manifestJson)
                 : FakeUpdateHandler.Bytes(tampered);
-        using var http = new HttpClient(handler);
-        using var client = new UpdateClient(new Uri("https://updates.test/"), http);
+        using var client = new UpdateClient(TestTrust(), handler);
 
         UpdateManifest manifest = await client.FetchManifestAsync("iid-abc", "stable", "win-x64", "0.2.4");
         Assert(manifest.UpdateAvailable && manifest.Version == "0.3.0", "清单获取失败");
@@ -208,7 +235,7 @@ internal static class UpdateTests
             // 修复下载内容后可重试成功
             handler.Responder = request =>
                 request.RequestUri!.AbsolutePath.EndsWith("/api/update/manifest", StringComparison.Ordinal)
-                    ? FakeUpdateHandler.Json(manifestJson)
+                    ? SignedJson(manifestJson)
                     : FakeUpdateHandler.Bytes(payload);
             double lastProgress = 0;
             await client.DownloadAsync(manifest, dest, new SyncProgress(p => lastProgress = p));
@@ -239,7 +266,7 @@ internal static class UpdateTests
         new Random(11).NextBytes(payload);
         string goodSha = Sha256Hex(payload);
         string manifestJson = $$"""
-            {"ok":true,"update_available":true,"version":"0.3.0","notes":"测试说明",
+            {"ok":true,"update_available":true,"version":"0.3.0","notes":"测试说明","expires_at":"{{FutureExpires}}",
              "url":"https://updates.test/P2PRemote.App.exe","sha256":"{{goodSha}}","size_bytes":{{payload.Length}},"force":false}
             """;
         byte[] badPayload = (byte[])payload.Clone();
@@ -248,7 +275,7 @@ internal static class UpdateTests
         bool deliverBad = true;
         handler.Responder = request =>
             request.RequestUri!.AbsolutePath.EndsWith("/api/update/manifest", StringComparison.Ordinal)
-                ? FakeUpdateHandler.Json(manifestJson)
+                ? SignedJson(manifestJson)
                 : FakeUpdateHandler.Bytes(deliverBad ? badPayload : payload);
         UpdateJob? capturedJob = null;
         bool exitCalled = false;
@@ -260,7 +287,7 @@ internal static class UpdateTests
             {
                 DataDirectory = dir,
                 CurrentVersion = "0.2.4",
-                ManifestBaseUri = new Uri("https://updates.test/"),
+                TrustConfig = TestTrust(),
                 AutoCheck = false,
                 AutoDownload = true,
                 AutoInstallForced = false,
@@ -322,7 +349,7 @@ internal static class UpdateTests
             {
                 DataDirectory = dir,
                 CurrentVersion = "0.2.4",
-                ManifestBaseUri = new Uri("https://updates.test/"),
+                TrustConfig = TestTrust(),
                 AutoCheck = false,
                 AutoDownload = true,
                 AutoInstallForced = false,
@@ -357,38 +384,75 @@ internal static class UpdateTests
         byte[] payload = "new-exe-payload"u8.ToArray();
         string sha = Sha256Hex(payload);
         string manifestJson = $$"""
-            {"ok":true,"update_available":true,"version":"0.4.0","notes":"强制",
+            {"ok":true,"update_available":true,"version":"0.4.0","notes":"强制","expires_at":"{{FutureExpires}}",
              "url":"https://updates.test/P2PRemote.App.exe","sha256":"{{sha}}","force":true}
             """;
         var handler = new FakeUpdateHandler
         {
             Responder = request => request.RequestUri!.AbsolutePath.EndsWith("/api/update/manifest", StringComparison.Ordinal)
-                ? FakeUpdateHandler.Json(manifestJson)
+                ? SignedJson(manifestJson)
                 : FakeUpdateHandler.Bytes(payload),
         };
         try
         {
             var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             int prepareCalls = 0;
+            var events = new List<string>();
+            void Record(string evt)
+            {
+                lock (events)
+                {
+                    events.Add(evt);
+                }
+            }
             var coordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
             {
                 DataDirectory = dir,
                 CurrentVersion = "0.2.4",
-                ManifestBaseUri = new Uri("https://updates.test/"),
+                TrustConfig = TestTrust(),
                 AutoCheck = false,
                 AutoDownload = true,
                 AutoInstallForced = true,
                 ExecutablePath = targetExe,
                 HttpMessageHandler = handler,
-                HelperLauncher = (_, _) => Task.FromResult(true),
+                HelperLauncher = (_, _) =>
+                {
+                    Record("launch");
+                    return Task.FromResult(true);
+                },
             });
-            coordinator.ExitForInstall = () => exited.TrySetResult(true);
-            coordinator.RegisterInstallHook(_ => { Interlocked.Increment(ref prepareCalls); return Task.CompletedTask; });
+            coordinator.ExitForInstall = () =>
+            {
+                Record("exit");
+                exited.TrySetResult(true);
+            };
+            coordinator.RegisterInstallHook(
+                prepare: _ => { Interlocked.Increment(ref prepareCalls); Record("prepare"); return Task.CompletedTask; },
+                resume: _ => { Record("resume"); return Task.CompletedTask; },
+                isActive: () => true,
+                reportProgress: (_, pct, _) => { Record($"progress:{pct}"); return Task.CompletedTask; },
+                applying: _ => { Record("applying"); return Task.CompletedTask; },
+                finalize: _ => { Record("finalize"); return Task.CompletedTask; });
             await coordinator.CheckNowAsync(UpdateCheckTrigger.Manual);
             Assert(coordinator.IsForced, "强制标记丢失");
             Task winner = await Task.WhenAny(exited.Task, Task.Delay(TimeSpan.FromSeconds(5)));
             Assert(ReferenceEquals(winner, exited.Task), "强制更新未自动进入安装流程");
             Assert(coordinator.Phase == UpdatePhase.Installing && Volatile.Read(ref prepareCalls) == 1, "强制更新自动安装状态错误");
+            string[] order;
+            lock (events)
+            {
+                order = events.ToArray();
+            }
+            int iPrepare = Array.IndexOf(order, "prepare");
+            int iProgress = Array.FindIndex(order, e => e.StartsWith("progress:", StringComparison.Ordinal));
+            int iApplying = Array.IndexOf(order, "applying");
+            int iLaunch = Array.IndexOf(order, "launch");
+            int iFinalize = Array.IndexOf(order, "finalize");
+            int iExit = Array.IndexOf(order, "exit");
+            Assert(iPrepare >= 0 && iProgress > iPrepare, $"强制更新应先暂停再下载并广播 downloading 进度: {string.Join(",", order)}");
+            Assert(order.Any(e => e == "progress:0") || order.Any(e => e.StartsWith("progress:", StringComparison.Ordinal)), "下载阶段未广播 session.updating(downloading, progress)");
+            Assert(iApplying > iProgress && iLaunch > iApplying && iFinalize > iLaunch && iExit > iFinalize,
+                $"更新状态顺序应为 暂停→下载进度→applying→启动辅助进程→bye(updating)→exit: {string.Join(",", order)}");
             string installId1 = coordinator.InstallId;
             Assert(installId1.Length == 36 && installId1 == installId1.ToLowerInvariant() && Guid.TryParse(installId1, out _),
                 "匿名 install_id 应为小写 UUIDv4 格式");
@@ -399,7 +463,7 @@ internal static class UpdateTests
             {
                 DataDirectory = dir,
                 CurrentVersion = "0.2.4",
-                ManifestBaseUri = new Uri("https://updates.test/"),
+                TrustConfig = TestTrust(),
                 AutoCheck = false,
                 ExecutablePath = targetExe,
                 HttpMessageHandler = handler,
@@ -417,6 +481,68 @@ internal static class UpdateTests
             prefStore.Save(prefs);
             UpdatePreferences reloaded = prefStore.LoadOrCreate();
             Assert(reloaded.Channel == "beta" && !reloaded.AutoCheck, "更新偏好持久化失败");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    public static async Task TestForcedDownloadFailureRestoresSession()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "p2p-update-forced-fail-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string targetExe = Path.Combine(dir, "P2PRemote.App.exe");
+        await File.WriteAllBytesAsync(targetExe, "current-exe"u8.ToArray());
+        byte[] payload = new byte[200_000];
+        new Random(5).NextBytes(payload);
+        string sha = Sha256Hex(payload);
+        byte[] tampered = (byte[])payload.Clone();
+        tampered[20] ^= 0x44;
+        string manifestJson = $$"""
+            {"ok":true,"update_available":true,"version":"0.4.0","notes":"强制失败场景","expires_at":"{{FutureExpires}}",
+             "url":"https://updates.test/P2PRemote.App.exe","sha256":"{{sha}}","size_bytes":{{payload.Length}},"force":true}
+            """;
+        var handler = new FakeUpdateHandler
+        {
+            Responder = request => request.RequestUri!.AbsolutePath.EndsWith("/api/update/manifest", StringComparison.Ordinal)
+                ? SignedJson(manifestJson)
+                : FakeUpdateHandler.Bytes(tampered),
+        };
+        try
+        {
+            var events = new List<string>();
+            var coordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
+            {
+                DataDirectory = dir,
+                CurrentVersion = "0.2.4",
+                TrustConfig = TestTrust(),
+                AutoCheck = false,
+                AutoDownload = true,
+                AutoInstallForced = true,
+                ExecutablePath = targetExe,
+                HttpMessageHandler = handler,
+                HelperLauncher = (_, _) => { lock (events) events.Add("launch"); return Task.FromResult(true); },
+            });
+            coordinator.ExitForInstall = () => { lock (events) events.Add("exit"); };
+            coordinator.RegisterInstallHook(
+                prepare: _ => { lock (events) events.Add("prepare"); return Task.CompletedTask; },
+                resume: _ => { lock (events) events.Add("resume"); return Task.CompletedTask; },
+                isActive: () => true,
+                reportProgress: (_, pct, _) => { lock (events) events.Add($"progress:{pct}"); return Task.CompletedTask; });
+            await coordinator.CheckNowAsync(UpdateCheckTrigger.Manual);
+            Assert(coordinator.Phase == UpdatePhase.Failed, "强制下载校验失败应进入 Failed");
+            Assert(coordinator.ErrorText.Contains("SHA-256", StringComparison.OrdinalIgnoreCase), "强制下载校验失败文案缺少 SHA-256");
+            Assert(coordinator.ErrorText.Contains("已恢复远控会话", StringComparison.Ordinal), "强制下载失败后未提示恢复远控会话");
+            string[] order;
+            lock (events)
+            {
+                order = events.ToArray();
+            }
+            Assert(Array.IndexOf(order, "prepare") >= 0 && Array.IndexOf(order, "resume") > Array.IndexOf(order, "prepare"),
+                $"强制下载失败前应先暂停、失败后恢复: {string.Join(",", order)}");
+            Assert(!order.Contains("launch") && !order.Contains("exit"), "强制下载校验失败不应启动替换或退出");
+            await coordinator.DisposeAsync();
         }
         finally
         {

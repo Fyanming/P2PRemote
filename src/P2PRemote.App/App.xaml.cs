@@ -96,13 +96,15 @@ public partial class App : Application
         var toast = new ToastService();
         _updateResumeStore = new UpdateResumeStore(settingsService.DataDirectory);
         UpdatePreferences updatePreferences = new UpdatePreferencesStore(settingsService.DataDirectory).LoadOrCreate();
+        UpdateTrustConfig updateTrust = UpdateTrustConfig.Default.WithManifestBaseUri(
+            UpdateConfiguration.ResolveManifestBaseUri(
+                _options.HostArgs.UpdateBaseUrl,
+                updatePreferences.ManifestBaseUrl));
         _updateCoordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
         {
             DataDirectory = settingsService.DataDirectory,
             CurrentVersion = BuildInfo.Version,
-            ManifestBaseUri = UpdateConfiguration.ResolveManifestBaseUri(
-                _options.HostArgs.UpdateBaseUrl,
-                updatePreferences.ManifestBaseUrl),
+            TrustConfig = updateTrust,
             Channel = UpdateConfiguration.ResolveChannel(
                 _options.HostArgs.UpdateChannel,
                 updatePreferences.Channel),
@@ -126,7 +128,12 @@ public partial class App : Application
             }
         };
         _hostUpdateHook = _updateCoordinator.RegisterInstallHook(
-            ct => _host?.PrepareForUpdateAsync(ct) ?? Task.CompletedTask);
+            prepare: ct => _host?.PauseForUpdateAsync(ct) ?? Task.CompletedTask,
+            resume: ct => _host?.ResumeAfterUpdateCanceledAsync(ct) ?? Task.CompletedTask,
+            isActive: () => _host?.IsSessionActive == true,
+            reportProgress: (ver, pct, ct) => _host?.BroadcastUpdateStateAsync("downloading", pct, ver, ct) ?? Task.CompletedTask,
+            applying: ct => _host?.BroadcastUpdateStateAsync("applying", null, null, ct) ?? Task.CompletedTask,
+            finalize: ct => _host?.FinalizeForUpdateAsync(ct) ?? Task.CompletedTask);
         _mainViewModel = new MainViewModel(_auth, settingsService, toast, _host, RequestExit, _updateCoordinator, _updateResumeStore);
         _mainWindow = new MainWindow(settingsService) { DataContext = _mainViewModel };
         MainWindow = _mainWindow;

@@ -243,6 +243,60 @@ public sealed class HostSessionRunner : IAsyncDisposable
         }
     }
 
+    /// <summary>被控端更新前暂停会话（session.pause → session.paused），不结束当前会话。</summary>
+    public async Task<bool> PauseForUpdateAsync(TimeSpan grace, CancellationToken ct = default)
+    {
+        RemoteSessionHost? host = _remoteHost;
+        if (host is null)
+        {
+            return false;
+        }
+        return await host.SendSessionPauseAsync("update", grace, _options.AppVersion, ct).ConfigureAwait(false);
+    }
+
+    public async Task ResumeForUpdateAsync(string reason, CancellationToken ct = default)
+    {
+        RemoteSessionHost? host = _remoteHost;
+        if (host is not null)
+        {
+            await host.SendSessionResumeAsync(reason, ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task SendUpdatingAsync(string state, int? progress, string? version, int? retryAfterMs, CancellationToken ct = default)
+    {
+        RemoteSessionHost? host = _remoteHost;
+        if (host is not null)
+        {
+            await host.SendSessionUpdatingAsync(state, progress, version, retryAfterMs, ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task SendByeUpdatingAsync(TimeSpan retryAfter, CancellationToken ct = default)
+    {
+        RemoteSessionHost? host = _remoteHost;
+        if (host is not null)
+        {
+            await host.SendByeUpdatingAsync(retryAfter, ct).ConfigureAwait(false);
+            return;
+        }
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(1.5));
+        int retryMs = (int)Math.Clamp(retryAfter.TotalMilliseconds, 500, 600000);
+        var control = new ControlChannel(_connection);
+        await control.SendAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.Bye,
+            Updating = true,
+            ByeReason = "updating",
+            Reason = "updating",
+            UpdateRole = "host",
+            UpdateVersion = _options.AppVersion,
+            RetryAfterMs = retryMs,
+            Message = "被控端正在更新，稍后自动重连",
+        }, cts.Token).ConfigureAwait(false);
+    }
+
     private static async Task AwaitFeaturesAsync(List<Task> tasks, Action<string>? log)
     {
         foreach (Task task in tasks)

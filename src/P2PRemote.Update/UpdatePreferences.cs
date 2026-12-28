@@ -7,7 +7,7 @@ namespace P2PRemote.Update;
 public sealed class UpdatePreferences
 {
     [JsonPropertyName("manifest_base_url")]
-    public string ManifestBaseUrl { get; set; } = "https://8.163.29.60:10443/";
+    public string ManifestBaseUrl { get; set; } = UpdateTrustConfig.DefaultManifestBaseUrl;
 
     [JsonPropertyName("channel")]
     public string Channel { get; set; } = "stable";
@@ -89,7 +89,7 @@ public sealed class UpdatePreferencesStore
             || !Uri.TryCreate(preferences.ManifestBaseUrl.Trim(), UriKind.Absolute, out Uri? uri)
             || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
-            preferences.ManifestBaseUrl = "https://8.163.29.60:10443/";
+            preferences.ManifestBaseUrl = UpdateTrustConfig.DefaultManifestBaseUrl;
         }
         preferences.Channel = string.IsNullOrWhiteSpace(preferences.Channel)
             ? "stable"

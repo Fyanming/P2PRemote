@@ -89,11 +89,13 @@ public static class HostHeadlessRunner
         }
 
         UpdatePreferences updatePreferences = new UpdatePreferencesStore(store.DirectoryPath).LoadOrCreate();
+        UpdateTrustConfig updateTrust = UpdateTrustConfig.Default.WithManifestBaseUri(
+            UpdateConfiguration.ResolveManifestBaseUri(args.UpdateBaseUrl, updatePreferences.ManifestBaseUrl));
         await using var coordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
         {
             DataDirectory = store.DirectoryPath,
             CurrentVersion = BuildInfo.Version,
-            ManifestBaseUri = UpdateConfiguration.ResolveManifestBaseUri(args.UpdateBaseUrl, updatePreferences.ManifestBaseUrl),
+            TrustConfig = updateTrust,
             Channel = UpdateConfiguration.ResolveChannel(args.UpdateChannel, updatePreferences.Channel),
             AutoCheck = UpdateConfiguration.ResolveAutoCheck(args.NoUpdateCheck, updatePreferences.AutoCheck),
             AutoInstallOptional = true,
@@ -125,11 +127,17 @@ public static class HostHeadlessRunner
             StatusChanged = OnStatus,
             AppVersion = BuildInfo.Version,
         });
-        using IDisposable updateHook = coordinator.RegisterInstallHook(async ct =>
-        {
-            log.Write("[host] 收到更新协调器安装前通知：通知控制端并结束当前会话");
-            await agent.PrepareForUpdateAsync(TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
-        });
+        using IDisposable updateHook = coordinator.RegisterInstallHook(
+            prepare: async ct =>
+            {
+                log.Write("[host] 收到更新协调器下载前通知：暂停当前入站会话（session.pause）");
+                await agent.PauseForUpdateAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            },
+            resume: ct => agent.ResumeAfterUpdateCanceledAsync(ct),
+            isActive: () => agent.Status.CurrentSession is not null,
+            reportProgress: (ver, pct, ct) => agent.BroadcastUpdatingAsync("downloading", pct, ver, null, ct),
+            applying: ct => agent.BroadcastUpdatingAsync("applying", null, null, TimeSpan.FromSeconds(4), ct),
+            finalize: ct => agent.FinalizeForUpdateAsync(TimeSpan.FromSeconds(4), ct));
 
         Task agentTask = agent.RunAsync(cts.Token);
         coordinator.Start();
