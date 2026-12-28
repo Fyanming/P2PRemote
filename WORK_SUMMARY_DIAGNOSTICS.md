@@ -11,8 +11,8 @@
 | 交付项 | 路径 / 标识 | 说明 |
 |---|---|---|
 | 独立采集脚本 | `scripts/windows/Export-P2PDiagnostics.cmd`、`scripts/windows/Export-P2PDiagnostics.ps1` | Win10/11 Windows PowerShell 5.1，普通权限可运行；`requires_admin=true` 项单独标注；UTF-8 with BOM（PS5.1 中文必需） |
-| 诊断版 exe（工作区交付） | `artifacts/v0.2.4-diag/win-x64/P2PRemote.App.exe` | 单文件自包含 win-x64，版本标识 `0.2.4-diag`（ProductVersion=0.2.4-diag，FileVersion=0.2.4.0，仓库正式版本号仍 0.2.4）；已 rebase 到最新 main（61ab5cc） |
-| 上述 exe SHA-256 | `dd400a4dc8b833f875d553a34e8565115b9f4dcb5519726450ded9e9e0f73362`（77,691,476 bytes） | Linux SDK 10.0.100 交叉发布（与源码同源；源码在 Windows 22266 SDK 10.0.403 实测构建 0 警告） |
+| 诊断版 exe（工作区交付） | `artifacts/v0.2.4-diag/win-x64/P2PRemote.App.exe` | 单文件自包含 win-x64，版本标识 `0.2.4-diag`（ProductVersion=0.2.4-diag，FileVersion=0.2.4.0，仓库正式版本号仍 0.2.4）；已 rebase 到最新 main（1756569） |
+| 上述 exe SHA-256 | `acedc5aeac5ac4eb2182cce5b40e3d95dd37b63679901984580175bd05bfc107`（77,697,875 bytes） | Linux SDK 10.0.100 交叉发布（与源码同源；源码在 Windows 22266 SDK 10.0.403 实测构建 0 警告） |
 | Windows 22266 实测 exe（merged main） | 临时 `C:\tmp\p2p-diag2\win-diag\P2PRemote.App.exe`（已随临时目录清理） | Windows SDK 10.0.403 构建并完成 Session 1 隐藏窗口冒烟 + CLI 导出；SHA-256 `89CA52AD011599CC092B3D4C360051FA9700FAEC29E434C2C617F979973E909A`（77,545,248 bytes） |
 | Windows 22266 实测 exe（诊断专项，7be215e+诊断） | 临时 `C:\tmp\p2p-diag\win-diag\P2PRemote.App.exe`（已清理） | 完成 Session 1 全量冒烟（WPF + CLI 导出 + 宿主无头日志 + 独立脚本导出）；SHA-256 `A25EDE3C9A45F8CE20F3BEADE05182B7681BC353385BF13887BFFDE1C28F1785`（77,825,430 bytes） |
 | 设置页入口 | 设置 → 关于 →「导出诊断日志」按钮 | 与 CLI 共用 `DiagnosticsExporter`，后台导出到桌面 zip，Toast 显示绝对路径 |
@@ -23,7 +23,7 @@
 
 > 传输说明：191 代理到 22266 的单流带宽约 28–37 KB/s，78 MB exe 回传/上传超时；因此工作区交付 exe 由 Linux 同源发布，Windows 冒烟使用 22266 本地同源构建（同为 0.2.4-diag，构建 0 警告）。两者源码一致，仅 SDK 小版本（10.0.100 vs 10.0.403）与跨平台链接差异。
 >
-> 合并说明：提交时已 fetch 并 rebase 到 `origin/main`（先后经过 2756bc3、3af03a6，最终 61ab5cc：合并了自动更新签名/发布脚本与 Session 0 自启动/桌面助手提交）。冲突解决：`RemoteViewModel.OnSessionEnded`、`SettingsViewModel`（同时保留 IAutostartService / UpdateCoordinator / HostViewModel 参数与字段）、`ShellViewModel`（传 autostart/updateCoordinator/host）、`HostAgent.ApproveAsync`（保留新版 ApprovalDecision 错误码并叠加 host_approval 诊断事件）、`RemoteSessionHost`（适配新版 StartVideoSessionLockedAsync/SendHelloLockedAsync/StreamLoopAsync，保留 host_hello_sent/first_frame_sent/video_session_end 事件）、SelfTest 注册列表；已合并保留全部能力。在 2756bc3+诊断上完成 Windows 全量构建（0 警告）、SelfTest/ProtocolIT、Session 1 冒烟与导出；最终 61ab5cc+诊断上完成 Linux 构建、SelfTest/ProtocolIT 全过与工作区 exe 发布（注意：61ab5cc 上游新增的 `Autostart/*` 文件在完整构建时有 24 个既有 nullable 警告，本次改动文件 0 警告，未修改上游代码）。
+> 合并说明：提交时已 fetch 并 rebase 到 `origin/main`（先后经过 2756bc3、3af03a6、61ab5cc，最终 1756569：合并了自动更新签名/发布脚本、更新页视觉规范与 Session 0 自启动/桌面助手提交）。冲突解决：`RemoteViewModel.OnSessionEnded`、`SettingsViewModel`（同时保留 IAutostartService / UpdateCoordinator / HostViewModel 参数与字段）、`ShellViewModel`（传 autostart/updateCoordinator/host）、`HostAgent.ApproveAsync`（保留新版 ApprovalDecision 错误码并叠加 host_approval 诊断事件）、`RemoteSessionHost`（适配新版 StartVideoSessionLockedAsync/SendHelloLockedAsync/StreamLoopAsync，保留 host_hello_sent/first_frame_sent/video_session_end 事件）、SelfTest 注册列表；已合并保留全部能力。在 2756bc3+诊断上完成 Windows 全量构建（0 警告）、SelfTest/ProtocolIT、Session 1 冒烟与导出；最终 1756569+诊断上完成 Linux 构建、SelfTest/ProtocolIT 全过与工作区 exe 发布（注意：上游 61ab5cc 新增的 `Autostart/*` 文件在完整构建时有 24 个既有 nullable 警告，本次改动文件 0 警告，未修改上游代码）。
 
 ---
 
