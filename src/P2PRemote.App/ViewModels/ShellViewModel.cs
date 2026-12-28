@@ -28,7 +28,8 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
         Action<RemoteRequest> onOpenRemote,
         Action<int>? onOpenSettingsTab,
         HostViewModel? host = null,
-        Action? onExit = null)
+        Action? onExit = null,
+        UpdateCoordinator? updateCoordinator = null)
     {
         _auth = auth;
         _onLogout = onLogout;
@@ -38,7 +39,7 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
         HostPage = host;
 
         DevicesPage = new DevicesViewModel(auth, settings, toast, session, initialDevices, onOpenRemote, host);
-        SettingsPage = new SettingsViewModel(auth, settings, toast);
+        SettingsPage = new SettingsViewModel(auth, settings, toast, updateCoordinator);
         _currentPage = DevicesPage;
         DevicesPage.SetPageActive(true);
         _syncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";
@@ -183,6 +184,7 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
             HostPage.PropertyChanged -= OnHostPropertyChanged;
         }
         DevicesPage.Dispose();
+        SettingsPage.Dispose();
     }
 
     public bool IsSettingsPage => CurrentPage is SettingsViewModel;

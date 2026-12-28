@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Authors>P2PRemote Team</Authors>
     <Product>P2PRemote</Product>
-    <Version>0.2.4</Version>
+    <!-- 版本号唯一来源：src/P2PRemote.App/P2PRemote.App.csproj 的 <Version> -->
     <!-- 仓库使用 sha256 object format，SDK 自带 Git 任务不支持该扩展；关闭源码版本查询 -->
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>

@@ -4,8 +4,11 @@ using System.IO;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
+using System.Windows;
+using System.Windows.Threading;
 using P2PRemote.Session;
 using P2PRemote.Session.Lan;
+using P2PRemote.Update;
 
 namespace P2PRemote.App.ViewModels;
 
@@ -15,11 +18,13 @@ public sealed class ShortcutItem
     public required IReadOnlyList<string> Keys { get; init; }
 }
 
-public sealed class SettingsViewModel : ObservableObject
+public sealed class SettingsViewModel : ObservableObject, IDisposable
 {
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
+    private readonly UpdateCoordinator? _update;
+    private string _skippedUpdateVersion = string.Empty;
     private int _selectedTabIndex;
     private int _resolutionIndex;
     private int _scaleIndex;
@@ -40,11 +45,16 @@ public sealed class SettingsViewModel : ObservableObject
     private static readonly double[] ScaleFactors = { 1.0, 1.0, 1.22, 1.44, 1.66 };
     private static readonly string[] QualityNames = { "自动", "流畅", "高清", "真彩" };
 
-    public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast)
+    public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast, UpdateCoordinator? updateCoordinator = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
+        _update = updateCoordinator;
+        if (_update is not null)
+        {
+            _update.StateChanged += OnUpdateStateChanged;
+        }
 
         var s = settings.Current;
         _resolutionIndex = Math.Clamp(s.ResolutionIndex, 0, 3);
@@ -71,7 +81,10 @@ public sealed class SettingsViewModel : ObservableObject
             }
         });
         EditShortcutCommand = new RelayCommand(p => _toast.Show($"快捷键录制功能尚未接入（TODO）：{p}", ToastKind.Info));
-        CheckUpdateCommand = new AsyncRelayCommand(CheckUpdateAsync);
+        CheckUpdateCommand = new AsyncRelayCommand(CheckUpdateAsync, () => !IsUpdateBusy);
+        InstallUpdateCommand = new AsyncRelayCommand(InstallUpdateAsync, () => _update is not null && HasAvailableUpdate && !IsUpdateBusy && !IsUpdateSkipped);
+        RetryUpdateCommand = new AsyncRelayCommand(RetryUpdateAsync, () => _update is not null && !IsUpdateBusy);
+        SkipUpdateCommand = new RelayCommand(SkipUpdate, () => CanSkipUpdate);
         OpenLogsCommand = new RelayCommand(OpenLogs);
         FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
@@ -95,6 +108,9 @@ public sealed class SettingsViewModel : ObservableObject
     public RelayCommand SelectTabCommand { get; }
     public RelayCommand EditShortcutCommand { get; }
     public AsyncRelayCommand CheckUpdateCommand { get; }
+    public AsyncRelayCommand InstallUpdateCommand { get; }
+    public AsyncRelayCommand RetryUpdateCommand { get; }
+    public RelayCommand SkipUpdateCommand { get; }
     public RelayCommand OpenLogsCommand { get; }
     public RelayCommand FeedbackCommand { get; }
     public RelayCommand HelpCommand { get; }
@@ -460,8 +476,85 @@ public sealed class SettingsViewModel : ObservableObject
     public bool LocalPasswordIsSet => _auth.Session?.LocalPasswordSet ?? false;
     public string LocalPasswordStateText => LocalPasswordIsSet ? "已设置连接密码" : "未设置连接密码";
     public string LocalDeviceSummaryText => $"本机设备码 {LocalDeviceCodeText} · 连接密码状态：{LocalPasswordStateText}";
-    public string VersionText => $"v{typeof(App).Assembly.GetName().Version?.ToString(3) ?? "0.2.4"}";
-    public string VersionLineText => $"{VersionText} · M2c · Windows x64";
+    public string VersionText => $"v{BuildInfo.Version}";
+    public string VersionLineText => $"{VersionText} · Windows x64";
+
+    // ===== 软件更新页（真实状态来自 UpdateCoordinator，不伪造） =====
+    public string UpdateChannelText => _update?.Channel ?? UpdateConfiguration.DefaultChannel;
+    public string UpdateManifestBaseText => _update?.ManifestBaseUri.ToString() ?? UpdateConfiguration.DefaultManifestBaseUrl;
+    public string LastUpdateCheckText => _update?.LastCheckedAt is { } t
+        ? $"上次检查：{t.LocalDateTime:yyyy-MM-dd HH:mm}"
+        : "尚未检查更新";
+    public bool UpdateServiceAvailable => _update is not null;
+    public bool IsCheckingUpdate => _update?.Phase == UpdatePhase.Checking;
+    public bool IsUpdateDownloading => _update?.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying;
+    public bool IsInstallingUpdate => _update?.Phase == UpdatePhase.Installing;
+    public bool IsUpdateBusy => _update?.IsBusy == true;
+    public bool HasAvailableUpdate => _update is { HasAvailableUpdate: true };
+    public bool IsUpdateSkipped => !IsForcedUpdate && HasAvailableUpdate
+        && string.Equals(_skippedUpdateVersion, _update?.Manifest?.Version, StringComparison.OrdinalIgnoreCase);
+    public bool ShowUpdateAvailableCard => HasAvailableUpdate && !IsUpdateSkipped;
+    public bool ShowUpdateSkippedCard => IsUpdateSkipped;
+    public bool ShowUpdateUpToDate => _update is { Phase: UpdatePhase.UpToDate } && !IsUpdateSkipped;
+    public bool IsGrayMiss => _update?.Manifest?.GrayMiss == true && _update.Phase == UpdatePhase.UpToDate;
+    public bool IsForcedUpdate => _update?.IsForced == true;
+    public bool CanSkipUpdate => HasAvailableUpdate && !IsForcedUpdate && !IsInstallingUpdate;
+    public bool IsUpdateDownloadedReady => _update?.Phase == UpdatePhase.Ready;
+    public bool HasUpdateError => _update?.Phase == UpdatePhase.Failed && !string.IsNullOrEmpty(_update.ErrorText);
+    public string UpdateErrorText => _update?.ErrorText ?? string.Empty;
+    public string AvailableVersionText => HasAvailableUpdate ? $"v{_update!.Manifest!.Version}" : VersionText;
+    public string ReleaseNotesText => string.IsNullOrWhiteSpace(_update?.Manifest?.Notes)
+        ? "服务端未提供更新说明。"
+        : _update!.Manifest!.Notes;
+    public double UpdateProgress => _update?.DownloadProgress ?? 0;
+    public string UpdateProgressText => _update?.Phase switch
+    {
+        UpdatePhase.Downloading => $"正在下载更新包 {UpdateProgress:F0}%",
+        UpdatePhase.Verifying => "正在校验安装包 SHA-256…",
+        UpdatePhase.Ready => "已下载并校验通过，等待安装",
+        UpdatePhase.Installing => "正在暂停会话并准备重启安装…",
+        _ => string.Empty,
+    };
+    public string UpdateStatusTitle => _update?.Phase switch
+    {
+        null or UpdatePhase.Idle => "尚未检查更新",
+        UpdatePhase.Checking => "正在检查更新…",
+        UpdatePhase.UpToDate => "已是最新版本",
+        UpdatePhase.Available => $"发现新版本 v{_update?.Manifest?.Version}",
+        UpdatePhase.Downloading or UpdatePhase.Verifying => $"正在下载 v{_update?.Manifest?.Version}",
+        UpdatePhase.Ready => IsForcedUpdate ? "强制更新已就绪" : "更新已就绪",
+        UpdatePhase.Installing => "正在更新…",
+        UpdatePhase.Failed => "更新失败",
+        _ => "更新",
+    };
+    public string UpdateStatusDescription => _update?.Phase switch
+    {
+        null or UpdatePhase.Idle when _update is null => "更新服务未启用（当前为预览/测试环境）。",
+        null or UpdatePhase.Idle => "点击「检查更新」从更新服务获取版本信息。",
+        UpdatePhase.Checking => "正在向更新服务查询当前渠道的版本清单…",
+        UpdatePhase.UpToDate => IsGrayMiss
+            ? $"当前版本 {VersionText} 已是最新版本（未命中灰度，本次没有可用更新）。"
+            : $"当前版本 {VersionText} 已是最新版本，无需更新。",
+        UpdatePhase.Available => $"新版本 v{_update?.Manifest?.Version} 可用，大小 {FormatUpdateSize(_update?.Manifest?.SizeBytes)}。",
+        UpdatePhase.Downloading => "更新包下载完成后会自动进行 SHA-256 校验。",
+        UpdatePhase.Verifying => "正在校验更新包完整性，校验通过后才会安装；失败不会替换当前版本。",
+        UpdatePhase.Ready => IsForcedUpdate
+            ? "这是强制更新，不能跳过；安装时会自动暂停远控会话并在完成后重连。"
+            : "更新包已校验通过；点击「立即更新」安装，安装时会暂停远控会话并在完成后自动重连。",
+        UpdatePhase.Installing => "正在暂停远控会话并启动辅助替换进程，应用将自动重启…",
+        UpdatePhase.Failed => UpdateErrorText,
+        _ => string.Empty,
+    };
+
+    private static string FormatUpdateSize(long? bytes)
+    {
+        if (bytes is null or <= 0)
+        {
+            return "未知";
+        }
+        double mb = bytes.Value / 1024.0 / 1024.0;
+        return mb >= 1 ? $"{mb:F1} MB" : $"{bytes.Value / 1024.0:F0} KB";
+    }
     public string KernelText => "ARQ 可靠 UDP · 混流信道";
     public string PipelineText => "DXGI Desktop Duplication → NV12 → H.264（硬编优先 / 软编回退）";
     public string QualityCapabilityText => "最高 4K 60fps（能力位）· 真彩 4:4:4";
@@ -469,7 +562,7 @@ public sealed class SettingsViewModel : ObservableObject
 
     public void SelectTab(int index)
     {
-        SelectedTabIndex = Math.Clamp(index, 0, 3);
+        SelectedTabIndex = Math.Clamp(index, 0, 4);
         OnPropertyChanged(nameof(AccountText));
         OnPropertyChanged(nameof(LocalDeviceCodeText));
         OnPropertyChanged(nameof(LocalPasswordIsSet));
@@ -537,8 +630,123 @@ public sealed class SettingsViewModel : ObservableObject
 
     private async Task CheckUpdateAsync()
     {
-        await Task.Delay(450).ConfigureAwait(true);
-        _toast.Show("更新服务尚未接入（TODO）；当前版本 " + VersionText, ToastKind.Info);
+        if (_update is null)
+        {
+            _toast.Show("更新服务未启用；当前版本 " + VersionText, ToastKind.Info);
+            return;
+        }
+        SelectedTabIndex = 4;
+        _skippedUpdateVersion = string.Empty;
+        await _update.CheckNowAsync(UpdateCheckTrigger.Manual).ConfigureAwait(true);
+        RefreshUpdateProperties();
+        if (_update.Phase == UpdatePhase.UpToDate)
+        {
+            _toast.Show(_update.Manifest?.GrayMiss == true ? "已是最新版本（未命中灰度）" : "已是最新版本", ToastKind.Success, 2200);
+        }
+        else if (_update.Phase == UpdatePhase.Available || _update.Phase is UpdatePhase.Downloading or UpdatePhase.Ready or UpdatePhase.Installing)
+        {
+            _toast.Show($"发现新版本 v{_update.Manifest?.Version}", ToastKind.Info, 2400);
+        }
+        else if (_update.Phase == UpdatePhase.Failed)
+        {
+            _toast.Show(_update.ErrorText, ToastKind.Warning, 3600);
+        }
+    }
+
+    private async Task InstallUpdateAsync()
+    {
+        if (_update is null)
+        {
+            return;
+        }
+        bool ok = await _update.InstallAsync().ConfigureAwait(true);
+        RefreshUpdateProperties();
+        if (!ok && _update.Phase == UpdatePhase.Failed)
+        {
+            _toast.Show(_update.ErrorText, ToastKind.Error, 4000);
+        }
+    }
+
+    private async Task RetryUpdateAsync()
+    {
+        if (_update is null)
+        {
+            return;
+        }
+        _skippedUpdateVersion = string.Empty;
+        await _update.CheckNowAsync(UpdateCheckTrigger.Manual).ConfigureAwait(true);
+        RefreshUpdateProperties();
+    }
+
+    private void SkipUpdate()
+    {
+        if (!CanSkipUpdate || _update?.Manifest is null)
+        {
+            return;
+        }
+        _skippedUpdateVersion = _update.Manifest.Version;
+        _toast.Show($"已跳过本次更新 v{_update.Manifest.Version}；可随时重新检查或下次启动再更新", ToastKind.Info, 2600);
+        RefreshUpdateProperties();
+    }
+
+    private void OnUpdateStateChanged(object? sender, EventArgs e)
+    {
+        Dispatcher? dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+        {
+            RefreshUpdateProperties();
+        }
+        else
+        {
+            dispatcher.BeginInvoke(new Action(RefreshUpdateProperties));
+        }
+    }
+
+    private void RefreshUpdateProperties()
+    {
+        if (_update is not null && !IsForcedUpdate
+            && !string.Equals(_skippedUpdateVersion, _update.Manifest?.Version, StringComparison.OrdinalIgnoreCase))
+        {
+            // 新版本出现时清除旧跳过记录
+            if (_skippedUpdateVersion.Length > 0 && !HasAvailableUpdate)
+            {
+                _skippedUpdateVersion = string.Empty;
+            }
+        }
+        OnPropertyChanged(nameof(LastUpdateCheckText));
+        OnPropertyChanged(nameof(IsCheckingUpdate));
+        OnPropertyChanged(nameof(IsUpdateDownloading));
+        OnPropertyChanged(nameof(IsInstallingUpdate));
+        OnPropertyChanged(nameof(IsUpdateBusy));
+        OnPropertyChanged(nameof(HasAvailableUpdate));
+        OnPropertyChanged(nameof(IsUpdateSkipped));
+        OnPropertyChanged(nameof(ShowUpdateAvailableCard));
+        OnPropertyChanged(nameof(ShowUpdateSkippedCard));
+        OnPropertyChanged(nameof(ShowUpdateUpToDate));
+        OnPropertyChanged(nameof(IsGrayMiss));
+        OnPropertyChanged(nameof(IsForcedUpdate));
+        OnPropertyChanged(nameof(CanSkipUpdate));
+        OnPropertyChanged(nameof(IsUpdateDownloadedReady));
+        OnPropertyChanged(nameof(HasUpdateError));
+        OnPropertyChanged(nameof(UpdateErrorText));
+        OnPropertyChanged(nameof(AvailableVersionText));
+        OnPropertyChanged(nameof(ReleaseNotesText));
+        OnPropertyChanged(nameof(UpdateProgress));
+        OnPropertyChanged(nameof(UpdateProgressText));
+        OnPropertyChanged(nameof(UpdateStatusTitle));
+        OnPropertyChanged(nameof(UpdateStatusDescription));
+        CheckUpdateCommand.RaiseCanExecuteChanged();
+        InstallUpdateCommand.RaiseCanExecuteChanged();
+        RetryUpdateCommand.RaiseCanExecuteChanged();
+        SkipUpdateCommand.RaiseCanExecuteChanged();
+    }
+
+    public void Dispose()
+    {
+        if (_update is not null)
+        {
+            _update.StateChanged -= OnUpdateStateChanged;
+        }
     }
 
     private void OpenLogs()

@@ -30,6 +30,7 @@ public sealed class HostSessionOptions
     public IInputInjector? InputInjector { get; init; }
     public InputHostOptions? Input { get; init; }
     public Action<string>? Log { get; init; }
+    public string? AppVersion { get; init; }
 }
 
 /// <summary>
@@ -42,6 +43,7 @@ public sealed class HostSessionRunner : IAsyncDisposable
     private readonly ArqConnection _connection;
     private readonly HostSessionOptions _options;
     private readonly CancellationTokenSource _disposeCts = new();
+    private RemoteSessionHost? _remoteHost;
     private int _disposed;
 
     public HostSessionRunner(ArqConnection connection, HostSessionOptions options)
@@ -59,6 +61,7 @@ public sealed class HostSessionRunner : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
         using var featureCts = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
         Action<string>? log = _options.Log;
+        var pauseState = new SessionPauseState();
         var tasks = new List<Task>();
         ClipboardSession? clipboard = null;
         IHostClipboardBridge? bridge = null;
@@ -71,7 +74,8 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 clipboard = new ClipboardSession(
                     _connection,
                     string.IsNullOrEmpty(_options.HostDeviceId) ? "host" : _options.HostDeviceId,
-                    _options.Clipboard);
+                    _options.Clipboard,
+                    pause: pauseState);
                 clipboard.ApprovalCallback = _options.ClipboardApproval;
                 Clipboard = clipboard;
                 bridge = _options.ClipboardBridge;
@@ -92,13 +96,13 @@ public sealed class HostSessionRunner : IAsyncDisposable
 
             if (_options.FileTransfer is not null)
             {
-                fileHost = new FileTransferHost(_connection, _options.FileTransfer, log);
+                fileHost = new FileTransferHost(_connection, _options.FileTransfer, log, pauseState);
                 tasks.Add(Task.Run(() => fileHost.RunAsync(featureCts.Token), CancellationToken.None));
             }
 
             if (_options.PortMapping is not null)
             {
-                portHost = new PortMappingHost(_connection, _options.PortMapping, log);
+                portHost = new PortMappingHost(_connection, _options.PortMapping, log, pauseState);
                 tasks.Add(Task.Run(() => portHost.RunAsync(featureCts.Token), CancellationToken.None));
             }
 
@@ -115,9 +119,12 @@ public sealed class HostSessionRunner : IAsyncDisposable
                     DisplayControl = _options.DisplayControl,
                     EncoderFactory = _options.EncoderFactory,
                     RestoreDisplayOnExit = true,
+                    PauseState = pauseState,
+                    Version = _options.AppVersion,
                 },
                 inputInjector: _options.InputInjector,
                 inputOptions: _options.Input ?? new InputHostOptions { Enabled = _options.InputInjector?.IsAvailable == true });
+            _remoteHost = remoteHost;
 
             HostSessionStats videoStats;
             try
@@ -193,6 +200,46 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 }
             }
             Clipboard = null;
+            _remoteHost = null;
+        }
+    }
+
+    /// <summary>被控端即将更新时通知控制端 session.updating + bye(reason=updating)。</summary>
+    public async Task NotifyUpdatingAsync(TimeSpan retryAfter, CancellationToken ct = default)
+    {
+        RemoteSessionHost? host = _remoteHost;
+        if (host is not null)
+        {
+            await host.NotifyUpdatingAsync(retryAfter, ct).ConfigureAwait(false);
+            return;
+        }
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(1.5));
+            var control = new ControlChannel(_connection);
+            int retryMs = (int)Math.Clamp(retryAfter.TotalMilliseconds, 500, 600000);
+            await control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionUpdating,
+                Updating = true,
+                Reason = "updating",
+                Message = "被控端正在更新，稍后自动恢复",
+                RetryAfterMs = retryMs,
+                Version = _options.AppVersion,
+            }, cts.Token).ConfigureAwait(false);
+            await control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.Bye,
+                Updating = true,
+                Reason = "updating",
+                Message = "被控端正在更新，稍后自动重连",
+                RetryAfterMs = retryMs,
+                Version = _options.AppVersion,
+            }, cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
         }
     }
 

@@ -18,6 +18,9 @@ public sealed class HostArguments
     public bool SmokeTest { get; private set; }
     public string? SmokeLogPath { get; private set; }
     public bool AutoStart { get; private set; } = true;
+    public string? UpdateBaseUrl { get; private set; }
+    public string? UpdateChannel { get; private set; }
+    public bool NoUpdateCheck { get; private set; }
 
     public static HostArguments Parse(string[] args)
     {
@@ -77,6 +80,15 @@ public sealed class HostArguments
                     break;
                 case "--no-autostart":
                     result.AutoStart = false;
+                    break;
+                case "--update-base-url":
+                    result.UpdateBaseUrl = Next();
+                    break;
+                case "--update-channel":
+                    result.UpdateChannel = Next();
+                    break;
+                case "--no-update-check":
+                    result.NoUpdateCheck = true;
                     break;
             }
         }

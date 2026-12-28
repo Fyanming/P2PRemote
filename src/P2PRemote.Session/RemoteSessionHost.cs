@@ -16,6 +16,15 @@ public sealed class RemoteSessionHostOptions
 
     /// <summary>会话结束时自动恢复临时显示模式并重新点亮显示器。</summary>
     public bool RestoreDisplayOnExit { get; init; } = true;
+
+    /// <summary>与其它会话功能模块共享的暂停闸门（远控中更新暂停用）；为空时内部创建。</summary>
+    public SessionPauseState? PauseState { get; init; }
+
+    /// <summary>被控端程序版本（写入 hello 可选字段）。</summary>
+    public string? Version { get; init; }
+
+    /// <summary>最低兼容版本（写入 hello 可选字段）。</summary>
+    public string? MinVersion { get; init; }
 }
 
 /// <summary>
@@ -33,6 +42,8 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private readonly ControlChannel _control;
     private readonly Action<string>? _log;
     private readonly RemoteSessionHostOptions _options;
+    private readonly SessionPauseState _pauseState;
+    private bool? _controllerSupportsUpdateProtocol;
     private bool _temporaryDisplayApplied;
     private bool _monitorOffApplied;
     private bool _scaleApplied;
@@ -56,12 +67,16 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         _control = new ControlChannel(connection);
         _log = log;
         _options = options ?? new RemoteSessionHostOptions();
+        _pauseState = _options.PauseState ?? new SessionPauseState();
         _inputInjector = inputInjector;
         _inputOptions = inputOptions;
     }
 
     /// <summary>信道 2 输入注入会话（仅在构造时提供注入器后可用）。</summary>
     public InputHostSession? InputHost => _inputHost;
+
+    /// <summary>控制端是否在 start_video 中声明 session.update.v1 能力。</summary>
+    public bool ControllerSupportsUpdateProtocol => _controllerSupportsUpdateProtocol == true;
 
     public async Task<HostSessionStats> RunAsync(CancellationToken ct)
     {
@@ -90,6 +105,11 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 Hardware = _encoder.IsHardware,
                 Encoder = _encoder.Name,
                 Reason = _encoder.FallbackReason,
+                Version = _options.Version,
+                AgentVersion = _options.Version,
+                MinVersion = _options.MinVersion,
+                Paused = _pauseState.IsPaused,
+                Capabilities = new[] { ControlChannel.UpdateCapability },
             };
             if (_options.DisplayControl is not null)
             {
@@ -127,6 +147,15 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
             while (!runCts.IsCancellationRequested)
             {
+                // 远控中更新暂停：停止采集/编码/发送视频，但信道 0 与 ARQ 保活继续由 controlTask/ArqConnection 维持。
+                try
+                {
+                    await _pauseState.WaitWhilePausedAsync(runCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
                 // 以帧起始时间为基准节流：抓屏阻塞时间计入帧预算，避免“抓屏超时 + 额外 sleep”叠加掉帧。
                 long frameStartTicks = Stopwatch.GetTimestamp();
                 RawVideoFrame? raw;
@@ -194,6 +223,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 {
                     try
                     {
+                        await _pauseState.WaitWhilePausedAsync(runCts.Token).ConfigureAwait(false);
                         await _video.SendAsync(frame, runCts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
@@ -367,6 +397,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 switch (msg.Type)
                 {
                     case ControlMessageTypes.StartVideo:
+                        _controllerSupportsUpdateProtocol = msg.Capabilities?.Contains(ControlChannel.UpdateCapability) == true;
                         startedTcs.TrySetResult();
                         break;
                     case ControlMessageTypes.RequestKeyFrame:
@@ -376,8 +407,37 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     case ControlMessageTypes.DisplayRequest:
                         await HandleDisplayRequestAsync(msg, runCts.Token).ConfigureAwait(false);
                         break;
+                    case ControlMessageTypes.SessionPause:
+                        _pauseState.SetPaused(true);
+                        if (_inputHost is not null)
+                        {
+                            _inputHost.Paused = true;
+                        }
+                        _log?.Invoke($"[host] 控制端请求暂停会话 reason={msg.Reason ?? "无"}（视频/输入/剪贴板/文件/端口映射暂停，信道 0 保活继续）");
+                        await TrySendControlAsync(new ControlMessage
+                        {
+                            Type = ControlMessageTypes.SessionPaused,
+                            RequestId = msg.RequestId,
+                            Reason = msg.Reason,
+                            ResumeId = msg.ResumeId,
+                            Paused = true,
+                            Accepted = true,
+                        }, runCts.Token).ConfigureAwait(false);
+                        break;
+                    case ControlMessageTypes.SessionResume:
+                        _pauseState.SetPaused(false);
+                        if (_inputHost is not null)
+                        {
+                            _inputHost.Paused = false;
+                        }
+                        RequestKeyFrameSafe();
+                        _log?.Invoke($"[host] 控制端恢复会话 reason={msg.Reason ?? "无"}");
+                        break;
+                    case ControlMessageTypes.SessionUpdating:
+                        _log?.Invoke($"[host] 控制端通知正在更新 version={msg.Version ?? "未知"}");
+                        break;
                     case ControlMessageTypes.Bye:
-                        _log?.Invoke("[host] 控制端结束会话");
+                        _log?.Invoke($"[host] 控制端结束会话 reason={msg.Reason ?? "无"}");
                         runCts.Cancel();
                         return;
                 }
@@ -486,6 +546,11 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
     private async Task TrySendDisplayResultAsync(ControlMessage result, CancellationToken ct)
     {
+        await TrySendControlAsync(result, ct).ConfigureAwait(false);
+    }
+
+    private async Task TrySendControlAsync(ControlMessage result, CancellationToken ct)
+    {
         try
         {
             await _control.SendAsync(result, ct).ConfigureAwait(false);
@@ -496,6 +561,53 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         catch (ConnectionClosedException)
         {
         }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 被控端即将更新：经信道 0 通知控制端 session.updating + bye(reason=updating, retryAfterMs)，
+    /// 控制端据此显示「被控端正在更新」并自动重连，不呈现为断线报错。
+    /// </summary>
+    public async Task NotifyUpdatingAsync(TimeSpan retryAfter, CancellationToken ct = default)
+    {
+        if (_controllerSupportsUpdateProtocol != true)
+        {
+            _log?.Invoke("[host] 控制端未声明 session.update.v1 能力，不发送更新协议消息（按普通会话结束处理）");
+            return;
+        }
+        int retryMs = (int)Math.Clamp(retryAfter.TotalMilliseconds, 500, 600000);
+        string resumeId = Guid.NewGuid().ToString("N");
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(2));
+        await TrySendControlAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.SessionUpdating,
+            Updating = true,
+            UpdateRole = "host",
+            UpdateState = "applying",
+            UpdateVersion = _options.Version,
+            AgentVersion = _options.Version,
+            Reason = "updating",
+            ResumeId = resumeId,
+            Message = "被控端正在更新，稍后自动恢复",
+            RetryAfterMs = retryMs,
+            Version = _options.Version,
+        }, cts.Token).ConfigureAwait(false);
+        await TrySendControlAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.Bye,
+            Updating = true,
+            UpdateRole = "host",
+            UpdateVersion = _options.Version,
+            ByeReason = "updating",
+            Reason = "updating",
+            ResumeId = resumeId,
+            Message = "被控端正在更新，稍后自动重连",
+            RetryAfterMs = retryMs,
+            Version = _options.Version,
+        }, cts.Token).ConfigureAwait(false);
     }
 
     public ValueTask DisposeAsync()

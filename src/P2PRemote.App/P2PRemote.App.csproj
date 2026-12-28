@@ -8,9 +8,8 @@
     <AssemblyName>P2PRemote.App</AssemblyName>
     <StartupObject>P2PRemote.App.Program</StartupObject>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <!-- 版本号唯一来源：修改此处即可，更新器与关于页通过 BuildInfo 读取同一值 -->
     <Version>0.2.4</Version>
-    <AssemblyVersion>0.2.4.0</AssemblyVersion>
-    <FileVersion>0.2.4.0</FileVersion>
     <Product>P2PRemote</Product>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Platforms>AnyCPU;x64</Platforms>
@@ -25,9 +24,12 @@
     <!-- 仅托盘使用 WinForms NotifyIcon；移除其隐式 using 以免与 WPF 类型歧义 -->
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
+    <!-- 将 csproj 版本号作为程序集元数据注入，BuildInfo 在运行时读取 -->
+    <AssemblyMetadata Include="P2PRemote.App.Version" Value="$(Version)" />
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\P2PRemote.Update\P2PRemote.Update.csproj" />
     <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />
     <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
     <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />

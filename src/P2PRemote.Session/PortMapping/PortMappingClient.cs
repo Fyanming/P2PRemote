@@ -32,6 +32,7 @@ public sealed class PortMappingClient : IAsyncDisposable
     private readonly MuxChannel _channel;
     private readonly PortMappingClientOptions _options;
     private readonly Action<string>? _log;
+    private readonly SessionPauseState? _pause;
     private readonly Dictionary<string, ClientMapping> _mappings = new(StringComparer.Ordinal);
     private readonly Dictionary<int, TunnelStream> _streams = new();
     private readonly Dictionary<string, TaskCompletionSource<PortMappingControl>> _pendingMapRequests = new(StringComparer.Ordinal);
@@ -42,13 +43,17 @@ public sealed class PortMappingClient : IAsyncDisposable
     private int _nextStreamId;
     private int _disposed;
 
-    public PortMappingClient(ArqConnection connection, PortMappingClientOptions? options = null, Action<string>? log = null)
+    public PortMappingClient(ArqConnection connection, PortMappingClientOptions? options = null, Action<string>? log = null, SessionPauseState? pause = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         _channel = connection.GetChannel(MuxChannelIds.PortMapping);
         _options = options ?? new PortMappingClientOptions();
         _log = log;
+        _pause = pause;
     }
+
+    private ValueTask WaitPausedAsync(CancellationToken ct) =>
+        _pause?.WaitWhilePausedAsync(ct) ?? ValueTask.CompletedTask;
 
     public event Action? Changed;
 
@@ -63,6 +68,7 @@ public sealed class PortMappingClient : IAsyncDisposable
                 byte[]? message;
                 try
                 {
+                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -538,6 +544,7 @@ public sealed class PortMappingClient : IAsyncDisposable
 
     private async Task HandleControlAsync(PortMappingControl control, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case PortMappingControlTypes.MapResult:
@@ -713,12 +720,14 @@ public sealed class PortMappingClient : IAsyncDisposable
 
     private async ValueTask SendDataFrameAsync(int streamId, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         byte[] frame = PortMappingWire.BuildData(streamId, data.Span);
         await _channel.SendAsync(frame, ct).ConfigureAwait(false);
     }
 
     private async ValueTask SendControlAsync(PortMappingControl control, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         await _channel.SendAsync(PortMappingWire.BuildControl(control), ct).ConfigureAwait(false);
     }
 

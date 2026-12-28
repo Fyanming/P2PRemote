@@ -13,16 +13,27 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly ToastService _toast;
     private readonly HostViewModel _host;
     private readonly Action? _onExit;
+    private readonly UpdateCoordinator? _updateCoordinator;
+    private readonly UpdateResumeStore? _updateResumeStore;
     private object? _currentView;
     private bool _openAssistAfterLogin;
 
-    public MainViewModel(AuthService auth, SettingsService settings, ToastService toast, HostViewModel host, Action? onExit = null)
+    public MainViewModel(
+        AuthService auth,
+        SettingsService settings,
+        ToastService toast,
+        HostViewModel host,
+        Action? onExit = null,
+        UpdateCoordinator? updateCoordinator = null,
+        UpdateResumeStore? updateResumeStore = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
         _host = host;
         _onExit = onExit;
+        _updateCoordinator = updateCoordinator;
+        _updateResumeStore = updateResumeStore;
     }
 
     public object? CurrentView
@@ -148,19 +159,59 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             onOpenRemote: OpenRemoteWindow,
             onOpenSettingsTab: null,
             host: _host,
-            onExit: _onExit);
+            onExit: _onExit,
+            updateCoordinator: _updateCoordinator);
         shell.NotifyWindowVisibility(_windowVisible);
         CurrentView = shell;
-        if (_openAssistAfterLogin)
+        if (TryResumeAfterUpdate())
+        {
+            _openAssistAfterLogin = false;
+        }
+        else if (_openAssistAfterLogin)
         {
             _openAssistAfterLogin = false;
             shell.OpenConnectDialog();
         }
     }
 
+    /// <summary>本地更新重启后，按交接文件自动重连原远控目标（不伪造状态：文件不存在则无操作）。</summary>
+    private bool TryResumeAfterUpdate()
+    {
+        if (_updateResumeStore is null || _auth.Session is null)
+        {
+            return false;
+        }
+        UpdateResumeInfo? info = _updateResumeStore.TryTake();
+        if (info is null || string.IsNullOrEmpty(info.DeviceId) || info.DeviceId == _auth.Session.DeviceId)
+        {
+            return false;
+        }
+        var target = new DeviceModel
+        {
+            DeviceId = info.DeviceId,
+            IsLocal = false,
+            DisplayName = string.IsNullOrWhiteSpace(info.DeviceName)
+                ? $"设备 {info.DeviceId[^Math.Min(4, info.DeviceId.Length)..]}"
+                : info.DeviceName,
+            SpecText = $"设备码 {DeviceModel.FormatDeviceCode(info.DeviceId)}",
+            SecondaryText = "更新后自动重连",
+            Presence = DevicePresence.Unknown,
+            WallpaperKey = string.IsNullOrWhiteSpace(info.WallpaperKey) ? "home" : info.WallpaperKey,
+        };
+        target.ApplyWallpaper(true);
+        OpenRemoteWindow(new RemoteRequest
+        {
+            Device = target,
+            ConnectionPassword = info.ConnectionPassword,
+            IsViewOnly = info.IsViewOnly,
+            IsAssist = info.IsAssist,
+        });
+        return true;
+    }
+
     private void OpenRemoteWindow(RemoteRequest request)
     {
-        var vm = new RemoteViewModel(request, _auth, _settings, _toast);
+        var vm = new RemoteViewModel(request, _auth, _settings, _toast, _updateCoordinator);
         var window = new RemoteWindow { DataContext = vm };
         vm.RequestClose = () =>
         {

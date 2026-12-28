@@ -38,6 +38,7 @@ public sealed class FileTransferClient : IAsyncDisposable
 
     private readonly MuxChannel _channel;
     private readonly Action<string>? _log;
+    private readonly SessionPauseState? _pause;
     private readonly object _gate = new();
     private readonly Dictionary<string, TaskCompletionSource<FileTransferControl>> _pendingRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<int, ClientDownload> _downloads = new();
@@ -46,12 +47,16 @@ public sealed class FileTransferClient : IAsyncDisposable
     private readonly CancellationTokenSource _disposeCts = new();
     private int _disposed;
 
-    public FileTransferClient(ArqConnection connection, Action<string>? log = null)
+    public FileTransferClient(ArqConnection connection, Action<string>? log = null, SessionPauseState? pause = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         _channel = connection.GetChannel(MuxChannelIds.FileTransfer);
         _log = log;
+        _pause = pause;
     }
+
+    private ValueTask WaitPausedAsync(CancellationToken ct) =>
+        _pause?.WaitWhilePausedAsync(ct) ?? ValueTask.CompletedTask;
 
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -64,6 +69,7 @@ public sealed class FileTransferClient : IAsyncDisposable
                 byte[]? message;
                 try
                 {
+                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -379,6 +385,7 @@ public sealed class FileTransferClient : IAsyncDisposable
                 while (pos < size)
                 {
                     ct.ThrowIfCancellationRequested();
+                    await WaitPausedAsync(ct).ConfigureAwait(false);
                     await WaitUploadWindowAsync(state, ct).ConfigureAwait(false);
                     int want = (int)Math.Min(buffer.Length, size - pos);
                     int n = await stream.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
@@ -551,6 +558,7 @@ public sealed class FileTransferClient : IAsyncDisposable
 
     private async Task HandleControlAsync(FileTransferControl control, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case FileTransferControlTypes.Ack:

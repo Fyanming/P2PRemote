@@ -1,0 +1,227 @@
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text.Json.Serialization;
+
+namespace P2PRemote.Update;
+
+public enum UpdatePhase
+{
+    Idle = 0,
+    Checking = 1,
+    UpToDate = 2,
+    Available = 3,
+    Downloading = 4,
+    Verifying = 5,
+    Ready = 6,
+    Installing = 7,
+    Failed = 8,
+}
+
+/// <summary>服务端 GET /api/update/manifest 返回的更新清单（服务端判定灰度/强制/最低兼容版本）。</summary>
+public sealed class UpdateManifest
+{
+    public bool Ok { get; set; } = true;
+    public bool UpdateAvailable { get; set; }
+    public bool GrayMiss { get; set; }
+    public string Version { get; set; } = string.Empty;
+    public string Notes { get; set; } = string.Empty;
+    public string Url { get; set; } = string.Empty;
+    public string Sha256 { get; set; } = string.Empty;
+    public long? SizeBytes { get; set; }
+    public bool Force { get; set; }
+    public string? MinCompatibleVersion { get; set; }
+    public string? Channel { get; set; }
+    public string? Platform { get; set; }
+    public string? PublishedAt { get; set; }
+    public string? Message { get; set; }
+    public string? Reason { get; set; }
+    public string? ForcedReason { get; set; }
+    public string? ReleaseId { get; set; }
+}
+
+public sealed class UpdateServiceException : Exception
+{
+    public UpdateServiceException(string message, HttpStatusCode? statusCode = null, TimeSpan? retryAfter = null, Exception? inner = null)
+        : base(message, inner)
+    {
+        StatusCode = statusCode;
+        RetryAfter = retryAfter;
+    }
+
+    public HttpStatusCode? StatusCode { get; }
+    public TimeSpan? RetryAfter { get; }
+}
+
+public sealed class UpdateVerificationException : Exception
+{
+    public UpdateVerificationException(string message) : base(message)
+    {
+    }
+}
+
+/// <summary>安装前钩子判定不应继续（如非强制更新但对端不支持更新暂停协议）；协调器放弃安装并恢复会话。</summary>
+public sealed class UpdateInstallAbortedException : Exception
+{
+    public UpdateInstallAbortedException(string message) : base(message)
+    {
+    }
+}
+
+public sealed class UpdateInstallResult
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("from_version")]
+    public string FromVersion { get; set; } = string.Empty;
+
+    [JsonPropertyName("to_version")]
+    public string ToVersion { get; set; } = string.Empty;
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    [JsonPropertyName("updated_unix_ms")]
+    public long UpdatedUnixMs { get; set; }
+
+    [JsonPropertyName("rolled_back")]
+    public bool RolledBack { get; set; }
+}
+
+/// <summary>辅助替换进程任务文件（从已退出父进程交给复制出来的辅助 exe）。</summary>
+public sealed class UpdateJob
+{
+    [JsonPropertyName("target_exe")]
+    public string TargetExe { get; set; } = string.Empty;
+
+    [JsonPropertyName("staged_exe")]
+    public string StagedExe { get; set; } = string.Empty;
+
+    [JsonPropertyName("expected_sha256")]
+    public string ExpectedSha256 { get; set; } = string.Empty;
+
+    [JsonPropertyName("from_version")]
+    public string FromVersion { get; set; } = string.Empty;
+
+    [JsonPropertyName("to_version")]
+    public string ToVersion { get; set; } = string.Empty;
+
+    [JsonPropertyName("parent_pid")]
+    public int ParentPid { get; set; }
+
+    [JsonPropertyName("wait_parent_exit_ms")]
+    public int WaitParentExitMs { get; set; } = 30000;
+
+    [JsonPropertyName("restart_args")]
+    public List<string> RestartArgs { get; set; } = new();
+
+    [JsonPropertyName("restart_working_dir")]
+    public string RestartWorkingDir { get; set; } = string.Empty;
+
+    [JsonPropertyName("health_token")]
+    public string HealthToken { get; set; } = string.Empty;
+
+    [JsonPropertyName("health_file")]
+    public string HealthFile { get; set; } = string.Empty;
+
+    [JsonPropertyName("health_timeout_ms")]
+    public int HealthTimeoutMs { get; set; } = 45000;
+
+    [JsonPropertyName("result_file")]
+    public string ResultFile { get; set; } = string.Empty;
+
+    [JsonPropertyName("log_file")]
+    public string? LogFile { get; set; }
+}
+
+public static class UpdatePlatform
+{
+    public static string Current()
+    {
+        string rid = RuntimeInformation.RuntimeIdentifier;
+        if (!string.IsNullOrWhiteSpace(rid))
+        {
+            return rid.ToLowerInvariant();
+        }
+        string os = OperatingSystem.IsWindows() ? "win"
+            : OperatingSystem.IsMacOS() ? "osx"
+            : OperatingSystem.IsLinux() ? "linux"
+            : "unknown";
+        string arch = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 => "x64",
+            Architecture.Arm64 => "arm64",
+            Architecture.X86 => "x86",
+            Architecture.Arm => "arm",
+            _ => RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(),
+        };
+        return $"{os}-{arch}";
+    }
+}
+
+public static class UpdateVersionUtil
+{
+    /// <summary>比较版本号（支持 1.2.3 与 1.2.3-beta.1；数值段按整数比较）。无法解析时按字符串比较。</summary>
+    public static int Compare(string? left, string? right)
+    {
+        if (TryParse(left, out Version lv, out string? lpre) && TryParse(right, out Version rv, out string? rpre))
+        {
+            int cmp = lv.CompareTo(rv);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+            // 正式版高于同版本预发布版本
+            bool lPre = !string.IsNullOrEmpty(lpre);
+            bool rPre = !string.IsNullOrEmpty(rpre);
+            if (lPre != rPre)
+            {
+                return lPre ? -1 : 1;
+            }
+            return string.Compare(lpre, rpre, StringComparison.OrdinalIgnoreCase);
+        }
+        return string.Compare(left ?? string.Empty, right ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsNewer(string? candidate, string? current) => Compare(candidate, current) > 0;
+
+    public static bool IsValid(string? text) => TryParse(text, out _, out _);
+
+    private static bool TryParse(string? text, out Version version, out string? prerelease)
+    {
+        version = new Version(0, 0);
+        prerelease = null;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+        string value = text.Trim().TrimStart('v', 'V');
+        int plus = value.IndexOf('+');
+        if (plus >= 0)
+        {
+            value = value[..plus];
+        }
+        int dash = value.IndexOf('-');
+        if (dash >= 0)
+        {
+            prerelease = value[(dash + 1)..];
+            value = value[..dash];
+        }
+        string[] parts = value.Split('.');
+        if (parts.Length is < 2 or > 4)
+        {
+            return false;
+        }
+        int[] nums = new int[4];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], out int n) || n < 0)
+            {
+                return false;
+            }
+            nums[i] = n;
+        }
+        version = new Version(nums[0], nums[1], nums[2], nums[3]);
+        return true;
+    }
+}

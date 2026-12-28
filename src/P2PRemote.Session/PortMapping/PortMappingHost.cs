@@ -22,19 +22,24 @@ public sealed class PortMappingHost : IAsyncDisposable
     private readonly MuxChannel _channel;
     private readonly PortMappingHostOptions _options;
     private readonly Action<string>? _log;
+    private readonly SessionPauseState? _pause;
     private readonly Dictionary<string, HostMapping> _mappings = new(StringComparer.Ordinal);
     private readonly Dictionary<int, TunnelStream> _streams = new();
     private readonly object _gate = new();
     private readonly CancellationTokenSource _disposeCts = new();
     private int _disposed;
 
-    public PortMappingHost(ArqConnection connection, PortMappingHostOptions? options = null, Action<string>? log = null)
+    public PortMappingHost(ArqConnection connection, PortMappingHostOptions? options = null, Action<string>? log = null, SessionPauseState? pause = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         _channel = connection.GetChannel(MuxChannelIds.PortMapping);
         _options = options ?? new PortMappingHostOptions();
         _log = log;
+        _pause = pause;
     }
+
+    private ValueTask WaitPausedAsync(CancellationToken ct) =>
+        _pause?.WaitWhilePausedAsync(ct) ?? ValueTask.CompletedTask;
 
     public int ActiveStreamCount
     {
@@ -58,6 +63,7 @@ public sealed class PortMappingHost : IAsyncDisposable
                 byte[]? message;
                 try
                 {
+                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -117,6 +123,7 @@ public sealed class PortMappingHost : IAsyncDisposable
 
     private async Task HandleControlAsync(PortMappingControl control, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case PortMappingControlTypes.MapRegister:
@@ -480,12 +487,14 @@ public sealed class PortMappingHost : IAsyncDisposable
 
     private async ValueTask SendDataFrameAsync(int streamId, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         byte[] frame = PortMappingWire.BuildData(streamId, data.Span);
         await _channel.SendAsync(frame, ct).ConfigureAwait(false);
     }
 
     private async ValueTask SendControlAsync(PortMappingControl control, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         await _channel.SendAsync(PortMappingWire.BuildControl(control), ct).ConfigureAwait(false);
     }
 

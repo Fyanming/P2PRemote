@@ -31,6 +31,8 @@ public sealed class HostAgentOptions
     public LanPeerCache? LanPeerCache { get; init; }
     public string? LanIdentityPath { get; init; }
     public Action<HostRuntimeInfo>? StatusChanged { get; init; }
+    /// <summary>被控端程序版本（写入 hello/bye 可选字段）。</summary>
+    public string? AppVersion { get; init; }
 }
 
 /// <summary>
@@ -53,6 +55,7 @@ public sealed class HostAgent : IAsyncDisposable
     private HostSessionInfo? _currentSession;
     private CancellationTokenSource? _listenerCts;
     private CancellationTokenSource? _currentSessionCts;
+    private HostSessionRunner? _currentRunner;
     private HostSessionRunResult? _lastSession;
     private string? _lastError;
     private string? _lastPath;
@@ -302,6 +305,10 @@ public sealed class HostAgent : IAsyncDisposable
                     }
                     PublishStatus();
                     await using var runner = new HostSessionRunner(conn, sessionOptions);
+                    lock (_gate)
+                    {
+                        _currentRunner = runner;
+                    }
                     HostSessionRunResult result = await runner.RunAsync(sessionCts.Token).ConfigureAwait(false);
                     lock (_gate)
                     {
@@ -352,6 +359,7 @@ public sealed class HostAgent : IAsyncDisposable
                         _listening = false;
                         _currentSession = null;
                         _currentSessionCts = null;
+                        _currentRunner = null;
                         _listenerCts = null;
                     }
                     if (conn is not null)
@@ -424,9 +432,43 @@ public sealed class HostAgent : IAsyncDisposable
                 _currentSession = null;
                 _listenerCts = null;
                 _currentSessionCts = null;
+                _currentRunner = null;
             }
             PublishStatus();
         }
+    }
+
+    /// <summary>
+    /// 被控端即将更新：若存在活动会话，经信道 0 发送 session.updating + bye(reason=updating) 通知控制端，
+    /// 随后断开当前会话以便替换单文件 exe 并重启监听。
+    /// </summary>
+    public async Task PrepareForUpdateAsync(TimeSpan? retryAfter = null, CancellationToken ct = default)
+    {
+        HostSessionRunner? runner;
+        lock (_gate)
+        {
+            runner = _currentRunner;
+        }
+        if (runner is not null)
+        {
+            try
+            {
+                _log?.Invoke($"[host] 即将更新，通知控制端并结束当前会话 retryAfterMs={(int)(retryAfter ?? TimeSpan.FromSeconds(3)).TotalMilliseconds}");
+                await runner.NotifyUpdatingAsync(retryAfter ?? TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(300, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 通知控制端更新状态失败: {ex.Message}");
+            }
+        }
+        DisconnectCurrentSession();
     }
 
     private async Task<LocalDeviceEndpoint> EnsureEndpointAsync(HostConfig cfg, LanDirectOptions? lanOptions)
@@ -553,6 +595,7 @@ public sealed class HostAgent : IAsyncDisposable
                 MaxEventsPerSecond = 4000,
             },
             Log = _log,
+            AppVersion = _options.AppVersion,
         };
     }
 
