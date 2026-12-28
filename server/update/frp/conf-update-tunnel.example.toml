@@ -1,0 +1,15 @@
+# 追加到 C:\p2p-relay\conf1.toml 的 [[proxies]] 示例（占位符，不含真实令牌/隧道名）。
+# 前提：先在 frp 服务商控制台新建一条 TCP 隧道：
+#   本地 IP 127.0.0.1、本地端口 10443、远程端口 10443，复制控制台生成的隧道 name。
+# 注意：修改 conf1.toml 后需让 frpmgr 重新加载/重启服务，会短暂中断 10163/63187/22266 隧道，请在维护窗口操作。
+# 可参考 frp/apply-frp-update-tunnel.ps1（默认只备份并追加配置，不自动重启 frpmgr）。
+
+[[proxies]]
+type = "tcp"
+# 每个连接一个名称，使用 frp 控制台生成的隧道名称，不能随意修改
+name = "<frp控制台生成的隧道名称>"
+localIP = "127.0.0.1"
+localPort = 10443
+remotePort = 10443
+transport.useEncryption = true
+transport.useCompression = true

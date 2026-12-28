@@ -10,5 +10,12 @@ server/**/data.json
 server/**/logs/
 server/**/*.bak
 server/**/*.new
+server/update/keys/
+server/update/packages/
+server/update/stage/
+server/update/backup/
+server/update/update-config.json
+server/update/*.pem
+server/update/*.key
 
 dist/

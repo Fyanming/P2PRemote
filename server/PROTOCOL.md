@@ -2,6 +2,7 @@
 
 本文档描述三套服务端的实际协议：认证服务（HTTP JSON API）、打洞协调服务（UDP JSON）、中继服务（UDP 二进制帧）。
 源码与部署方式见 [README.md](README.md)。
+独立 HTTPS 更新清单/下载服务（UpdateServer，`/api/update/manifest`、`/api/update/health`、`/download/...`）的契约、Ed25519 签名与信任锚见 [update/README.md](update/README.md)。
 
 > 客户端 ARQ mux 信道分配（3 剪贴板 / 4 终端 / 5 文件传输 / 6 音频保留 / 7 端口映射）与三个功能信道的应用层协议见仓库根 [PROTOCOL.md](../PROTOCOL.md)。
 
