@@ -83,6 +83,8 @@ internal static class Program
         await Run("会话暂停/恢复（session.pause/paused/resume + 视频/输入暂停）", SessionPauseTests.TestSessionPauseResumeAndHostUpdating);
         await Run("被控端发起暂停与 downloading/applying/resume/bye 更新状态", SessionPauseTests.TestHostInitiatedPauseAndUpdatingStates);
         await Run("被控端更新通知（session.updating + bye updating）与剪贴板暂停闸门", SessionPauseTests.TestClipboardPauseGate);
+        await Run("诊断脱敏/错误码映射", DiagnosticsTests.TestMasking);
+        await Run("诊断导出（zip/manifest/脱敏/排除私钥）", DiagnosticsTests.TestExporter);
 
         Console.WriteLine();
         if (_failed == 0)

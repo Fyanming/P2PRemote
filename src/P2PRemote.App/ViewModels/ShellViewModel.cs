@@ -39,7 +39,7 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
         HostPage = host;
 
         DevicesPage = new DevicesViewModel(auth, settings, toast, session, initialDevices, onOpenRemote, host);
-        SettingsPage = new SettingsViewModel(auth, settings, toast, autostart: host?.AutostartService, updateCoordinator: updateCoordinator);
+        SettingsPage = new SettingsViewModel(auth, settings, toast, autostart: host?.AutostartService, updateCoordinator: updateCoordinator, host: host);
         _currentPage = DevicesPage;
         DevicesPage.SetPageActive(true);
         _syncText = $"设备列表已同步 · {DateTime.Now:HH:mm}";

@@ -141,6 +141,49 @@ public sealed class UnifiedUdpTransport : IAsyncDisposable
         return list;
     }
 
+    /// <summary>诊断用：列出参与 LAN 发现的接口 IPv4 子网（格式 iface:ip/mask→broadcast）。</summary>
+    public IReadOnlyList<string> DescribeSubnets()
+    {
+        var list = new List<string>();
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+                if (!_options.IncludeLoopbackInterfaces && nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+                foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork || unicast.IPv4Mask is null)
+                    {
+                        continue;
+                    }
+                    byte[] ip = unicast.Address.GetAddressBytes();
+                    byte[] mask = unicast.IPv4Mask.GetAddressBytes();
+                    if (ip.Length != 4 || mask.Length != 4)
+                    {
+                        continue;
+                    }
+                    var broadcast = new byte[4];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        broadcast[i] = (byte)(ip[i] | (byte)~mask[i]);
+                    }
+                    list.Add($"{nic.Name}:{unicast.Address}/{unicast.IPv4Mask}->{new IPAddress(broadcast)}");
+                }
+            }
+        }
+        catch
+        {
+        }
+        return list;
+    }
+
     public async ValueTask<int> SendLanDiscoveryAsync(ReadOnlyMemory<byte> payload, CancellationToken ct = default)
     {
         int sent = 0;

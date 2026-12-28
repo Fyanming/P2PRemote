@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
@@ -80,6 +81,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private long _framesEncoded;
     private long _keyFrames;
     private long _encodedBytes;
+    private readonly Stopwatch _sessionStopwatch = new();
 
     /// <summary>本地兼容构造：保留既有调用方式（采集+编码器）。</summary>
     public RemoteSessionHost(
@@ -176,6 +178,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         Task controlTask = Task.Run(() => ControlLoopAsync(startedTcs, runCts), CancellationToken.None);
         _orchestratorTask = Task.Run(() => OrchestratorLoopAsync(runCts.Token), CancellationToken.None);
         var sw = Stopwatch.StartNew();
+        _sessionStopwatch.Restart();
 
         try
         {
@@ -250,6 +253,15 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 throw new TransportException("控制信道异常结束", controlTask.Exception!);
             }
             IVideoSessionMetadata metadata = CaptureMetadata();
+            DiagnosticLog.Write("host", "video_session_end", $"0x{_connection.SessionId:X8}", null,
+                ("frames_captured", Interlocked.Read(ref _framesCaptured)),
+                ("frames_encoded", Interlocked.Read(ref _framesEncoded)),
+                ("key_frames", Interlocked.Read(ref _keyFrames)),
+                ("elapsed_s", elapsed),
+                ("fps", Interlocked.Read(ref _framesEncoded) / elapsed),
+                ("bitrate_mbps", Interlocked.Read(ref _encodedBytes) * 8.0 / elapsed / 1_000_000.0),
+                ("encoder", metadata.EncoderName),
+                ("hardware", metadata.IsHardware));
             return new HostSessionStats
             {
                 FramesCaptured = (int)Interlocked.Read(ref _framesCaptured),
@@ -650,12 +662,20 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 _log?.Invoke($"[host] 发送视频帧失败: {ex.Message}");
                 continue;
             }
-            Interlocked.Increment(ref _framesEncoded);
+            long encodedCount = Interlocked.Increment(ref _framesEncoded);
             if (frame.IsKeyFrame)
             {
                 Interlocked.Increment(ref _keyFrames);
             }
             Interlocked.Add(ref _encodedBytes, frame.WireSize);
+            if (encodedCount == 1)
+            {
+                DiagnosticLog.Write("host", "first_frame_sent", $"0x{_connection.SessionId:X8}", null,
+                    ("seq", frame.Sequence),
+                    ("key_frame", frame.IsKeyFrame),
+                    ("wire_bytes", frame.WireSize),
+                    ("elapsed_ms", _sessionStopwatch.ElapsedMilliseconds));
+            }
 
             // 服务模式下帧率由助手/管道节流；本地模式保持按采集帧率节流。
             if (_localMode)
@@ -1031,6 +1051,13 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             }
         }
         await _control.SendAsync(hello, ct).ConfigureAwait(false);
+        DiagnosticLog.Write("host", "host_hello_sent", $"0x{_connection.SessionId:X8}", null,
+            ("encoder", session.EncoderName),
+            ("hardware", session.IsHardware),
+            ("width", format.Width),
+            ("height", format.Height),
+            ("fps", format.FrameRate),
+            ("elapsed_ms", _sessionStopwatch.ElapsedMilliseconds));
     }
 
     private async Task SendErrorAndCancelAsync(string code, string message, bool retryable, CancellationToken ct)

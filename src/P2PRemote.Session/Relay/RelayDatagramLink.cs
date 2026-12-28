@@ -1,8 +1,10 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Session.Relay;
@@ -34,9 +36,15 @@ public sealed class RelayDatagramLink : IDatagramLink
     private readonly Task _pumpTask;
     private readonly Task _registerTask;
     private readonly bool _ownsInner;
+    private readonly string _diagRole;
+    private readonly string _diagSession;
+    private readonly string _maskedDevice;
+    private readonly Stopwatch _sw = Stopwatch.StartNew();
+    private int _registerSends;
+    private int _firstDataLogged;
     private int _disposed;
 
-    public RelayDatagramLink(IDatagramLink inner, IPEndPoint relayEndPoint, string sessionId, string deviceId, bool ownsInner = true)
+    public RelayDatagramLink(IDatagramLink inner, IPEndPoint relayEndPoint, string sessionId, string deviceId, bool ownsInner = true, string diagRole = "controller", string? diagSession = null)
     {
         if (string.IsNullOrEmpty(sessionId))
         {
@@ -50,6 +58,9 @@ public sealed class RelayDatagramLink : IDatagramLink
             throw new ArgumentException("sessionId 过长", nameof(sessionId));
         }
         _ownsInner = ownsInner;
+        _diagRole = diagRole;
+        _diagSession = diagSession ?? sessionId;
+        _maskedDevice = DiagnosticMask.DeviceId(deviceId);
         _registerPacket = BuildRegisterPacket(sessionId, deviceId);
         _inner.RemoteEndPoint = relayEndPoint;
         _pumpTask = Task.Run(PumpIncomingAsync);
@@ -90,6 +101,14 @@ public sealed class RelayDatagramLink : IDatagramLink
     public async ValueTask SendAsync(ReadOnlyMemory<byte> datagram, CancellationToken ct = default)
     {
         byte[] wrapped = WrapData(datagram.Span);
+        if (Interlocked.Exchange(ref _firstDataLogged, 1) == 0)
+        {
+            DiagnosticLog.Write(_diagRole, "relay_data_send_first", _diagSession, null,
+                ("relay_endpoint", _relayEndPoint.ToString()),
+                ("frame", "0x02"),
+                ("payload_bytes", datagram.Length),
+                ("elapsed_ms", _sw.ElapsedMilliseconds));
+        }
         await _inner.SendAsync(wrapped, ct).ConfigureAwait(false);
     }
 
@@ -127,9 +146,22 @@ public sealed class RelayDatagramLink : IDatagramLink
                     TryParseStatus(dg.Data[1..], out bool ok, out int ready, out bool initiator))
                 {
                     IsInitiatorSide = initiator;
+                    DiagnosticLog.Write(_diagRole, "relay_status_recv", _diagSession, null,
+                        ("relay_endpoint", _relayEndPoint.ToString()),
+                        ("frame", "0x03"),
+                        ("ok", ok),
+                        ("ready", ready),
+                        ("initiator", initiator),
+                        ("device", _maskedDevice),
+                        ("elapsed_ms", _sw.ElapsedMilliseconds));
                     if (ok && ready >= 2)
                     {
                         _ready.TrySetResult(true);
+                        DiagnosticLog.Write(_diagRole, "relay_ready", _diagSession, null,
+                            ("relay_endpoint", _relayEndPoint.ToString()),
+                            ("initiator_side", initiator),
+                            ("register_sends", Volatile.Read(ref _registerSends)),
+                            ("elapsed_ms", _sw.ElapsedMilliseconds));
                     }
                     continue;
                 }
@@ -192,6 +224,16 @@ public sealed class RelayDatagramLink : IDatagramLink
             while (!_cts.IsCancellationRequested)
             {
                 await _inner.SendAsync(_registerPacket, _cts.Token).ConfigureAwait(false);
+                int sends = Interlocked.Increment(ref _registerSends);
+                if (sends == 1 || (sends % 10 == 0 && !_ready.Task.IsCompletedSuccessfully))
+                {
+                    DiagnosticLog.Write(_diagRole, "relay_register_send", _diagSession, null,
+                        ("relay_endpoint", _relayEndPoint.ToString()),
+                        ("frame", "0x01"),
+                        ("send_seq", sends),
+                        ("device", _maskedDevice),
+                        ("elapsed_ms", _sw.ElapsedMilliseconds));
+                }
                 // 未就绪时快速重试，避免两侧先后登记时等待过久；就绪后每 10 秒刷新一次保活（服务端空闲超时 120 秒）。
                 int delayMs = _ready.Task.IsCompletedSuccessfully ? 10_000 : 500;
                 await Task.Delay(delayMs, _cts.Token).ConfigureAwait(false);

@@ -1,6 +1,7 @@
 using P2PRemote.App.Autostart;
 using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
+using P2PRemote.App.Services;
 
 namespace P2PRemote.App;
 
@@ -46,6 +47,10 @@ public static class Program
         }
         DpiAwareness.EnsurePerMonitorV2();
         AppStartupOptions options = AppStartupOptions.Parse(args);
+        if (options.ExportDiagnosticsPath is not null)
+        {
+            return DiagnosticsCommand.Run(options.ExportDiagnosticsPath, options.HostArgs.ConfigPath);
+        }
         if (options.Headless)
         {
             return HostHeadlessRunner.RunAsync(options.HostArgs, options.RawArgs).GetAwaiter().GetResult();

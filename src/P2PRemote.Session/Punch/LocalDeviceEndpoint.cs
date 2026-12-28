@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Lan;
 
 namespace P2PRemote.Session.Punch;
@@ -43,7 +45,7 @@ public sealed class LocalDeviceEndpoint : IAsyncDisposable
         _log = log;
         _transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, lan));
         var punchLink = _transport.CreatePunchLink(endpoints.PunchEndPoint);
-        _punch = new PunchClient(punchLink, endpoints, deviceId, deviceSecret, log);
+        _punch = new PunchClient(punchLink, endpoints, deviceId, deviceSecret, log, diagRole: "endpoint");
         _registerTask = Task.Run(() => RegistrationLoopAsync(_cts.Token));
     }
 
@@ -179,10 +181,18 @@ public sealed class LocalDeviceEndpoint : IAsyncDisposable
                 }
                 continue;
             }
+            var sw = Stopwatch.StartNew();
             try
             {
                 PunchRegistration registration = await _punch.RegisterAsync(ct).ConfigureAwait(false);
                 _log?.Invoke($"[endpoint] 打洞注册成功 device={DeviceId} observed={registration.Observed} local={_transport.LocalEndPoint}");
+                DiagnosticLog.Write("endpoint", "endpoint_register_result", null, null,
+                    ("device", DiagnosticMask.DeviceId(DeviceId)),
+                    ("ok", true),
+                    ("observed", registration.Observed.ToString()),
+                    ("local_endpoint", _transport.LocalEndPoint.ToString()),
+                    ("lan_enabled", _transport.LanEnabled),
+                    ("elapsed_ms", sw.ElapsedMilliseconds));
                 failureDelayMs = 500;
             }
             catch (OperationCanceledException)
@@ -192,6 +202,14 @@ public sealed class LocalDeviceEndpoint : IAsyncDisposable
             catch (Exception ex)
             {
                 _log?.Invoke($"[endpoint] 打洞注册失败 device={DeviceId}（{failureDelayMs}ms 后重试）: {ex.Message}");
+                DiagnosticLog.Write("endpoint", "endpoint_register_result", null, DiagnosticCodes.FromException(ex),
+                    ("device", DiagnosticMask.DeviceId(DeviceId)),
+                    ("ok", false),
+                    ("local_endpoint", _transport.LocalEndPoint.ToString()),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("retry_in_ms", failureDelayMs),
+                    ("elapsed_ms", sw.ElapsedMilliseconds));
                 try
                 {
                     await Task.Delay(failureDelayMs, ct).ConfigureAwait(false);

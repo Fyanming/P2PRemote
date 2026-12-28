@@ -13,6 +13,9 @@ public sealed class AppStartupOptions
     public HostArguments HostArgs { get; private set; } = new();
     public string[] RawArgs { get; private set; } = Array.Empty<string>();
 
+    /// <summary>--export-diagnostics &lt;path&gt;：导出脱敏诊断包后退出（非 null 表示导出模式，空字符串表示输出到桌面）。</summary>
+    public string? ExportDiagnosticsPath { get; private set; }
+
     public bool SmokeTest => HostArgs.SmokeTest;
 
     public static AppStartupOptions Parse(string[] args)
@@ -22,7 +25,12 @@ public sealed class AppStartupOptions
         if (remaining.Length > 0)
         {
             string first = remaining[0].ToLowerInvariant();
-            if (first is "host")
+            if (first is "export-diagnostics")
+            {
+                result.ExportDiagnosticsPath = remaining.Length > 1 ? remaining[1] : string.Empty;
+                remaining = remaining.Length > 1 ? remaining[2..] : Array.Empty<string>();
+            }
+            else if (first is "host")
             {
                 result.HostMode = true;
                 remaining = remaining[1..];
@@ -33,6 +41,20 @@ public sealed class AppStartupOptions
                 result.AgentMode = true;
                 result.Headless = true;
                 remaining = remaining[1..];
+            }
+        }
+        for (int i = 0; i < remaining.Length; i++)
+        {
+            string arg = remaining[i];
+            if (arg.Equals("--export-diagnostics", StringComparison.OrdinalIgnoreCase))
+            {
+                result.ExportDiagnosticsPath = i + 1 < remaining.Length && !remaining[i + 1].StartsWith("--", StringComparison.Ordinal)
+                    ? remaining[i + 1]
+                    : string.Empty;
+            }
+            else if (arg.StartsWith("--export-diagnostics=", StringComparison.OrdinalIgnoreCase))
+            {
+                result.ExportDiagnosticsPath = arg["--export-diagnostics=".Length..];
             }
         }
         // 兼容旧 P2PRemote.Host 的直接参数形式（不写 host 子命令）。

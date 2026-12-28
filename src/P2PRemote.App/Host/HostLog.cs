@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text;
+using P2PRemote.Session.Diagnostics;
 
 namespace P2PRemote.App.Host;
 
@@ -33,6 +34,7 @@ public sealed class HostLog
     public void Write(string message)
     {
         string line = $"{DateTime.Now:HH:mm:ss.fff} {message}";
+        DiagnosticLog.Write("host", "host_log", null, null, ("message", DiagnosticMask.SanitizeLogLine(message)));
         lock (_gate)
         {
             try

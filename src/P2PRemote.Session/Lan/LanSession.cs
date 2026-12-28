@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Session.Lan;
@@ -21,6 +22,7 @@ public sealed class LanHostListener
     private readonly ILanAdmissionVerifier? _verifier;
     private readonly Func<bool> _isBusy;
     private readonly Action<string>? _log;
+    private readonly string? _diagSession;
     private readonly Dictionary<string, long> _seenNonces = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
@@ -29,7 +31,8 @@ public sealed class LanHostListener
         LanDirectOptions options,
         LanIdentity identity,
         Action<string>? log = null,
-        Func<bool>? isBusy = null)
+        Func<bool>? isBusy = null,
+        string? diagSession = null)
     {
         _transport = transport;
         _options = options;
@@ -38,6 +41,7 @@ public sealed class LanHostListener
         _verifier = options.Verifier;
         _isBusy = isBusy ?? (() => false);
         _log = log;
+        _diagSession = diagSession;
     }
 
     public async Task<LanAcceptResult?> WaitForConnectionAsync(CancellationToken ct)
@@ -122,6 +126,12 @@ public sealed class LanHostListener
         };
         await _transport.SendToAsync(LanProtocol.Serialize(reply), source, ct).ConfigureAwait(false);
         _log?.Invoke($"[lan] 回复 lan.query -> {source} requester={query.DeviceId} busy={busy}");
+        DiagnosticLog.Write("host", "lan_query_reply", _diagSession, null,
+            ("local_device", DiagnosticMask.DeviceId(_identity.DeviceId)),
+            ("requester_device", DiagnosticMask.DeviceId(query.DeviceId)),
+            ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+            ("busy", busy),
+            ("policy", policyWire));
     }
 
     private async Task<LanAcceptResult?> HandleConnectAsync(byte[] data, IPEndPoint source, CancellationToken ct)
@@ -138,14 +148,20 @@ public sealed class LanHostListener
             return null;
         }
         string controllerId = connect.DeviceId;
+        DiagnosticLog.Write("host", "lan_connect_request", _diagSession, null,
+            ("controller_device", DiagnosticMask.DeviceId(controllerId)),
+            ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+            ("auth_mode", connect.AuthMode));
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (Math.Abs(now - connect.TimestampMs) > LanConstants.ClockSkewWindowMs)
         {
+            LogReject(source, controllerId, "stale", "连接请求时间戳超出允许窗口");
             await SendRejectAsync(connect, source, "stale", "连接请求时间戳超出允许窗口", ct).ConfigureAwait(false);
             return null;
         }
         if (!LanProtocol.IsValidPublicKeyBase64(connect.PublicKey))
         {
+            LogReject(source, controllerId, "auth_failed", "控制端公钥无效");
             await SendRejectAsync(connect, source, "auth_failed", "控制端公钥无效", ct).ConfigureAwait(false);
             return null;
         }
@@ -157,6 +173,7 @@ public sealed class LanHostListener
         };
         if (string.IsNullOrEmpty(credential))
         {
+            LogReject(source, controllerId, "auth_failed", "缺少认证凭据");
             await SendRejectAsync(connect, source, "auth_failed", "缺少认证凭据", ct).ConfigureAwait(false);
             return null;
         }
@@ -172,6 +189,7 @@ public sealed class LanHostListener
             credential);
         if (!LanProtocol.VerifyBase64(connect.PublicKey, signPayload, connect.Signature))
         {
+            LogReject(source, controllerId, "signature_invalid", "控制端签名校验失败");
             await SendRejectAsync(connect, source, "signature_invalid", "控制端签名校验失败", ct).ConfigureAwait(false);
             return null;
         }
@@ -180,6 +198,7 @@ public sealed class LanHostListener
         if (trustResult == LanTrustResult.Mismatch)
         {
             _log?.Invoke($"[lan] 拒绝 {controllerId}@{source}: 控制端公钥与固定值不一致");
+            LogReject(source, controllerId, "trust_mismatch", "控制端公钥与已固定值不一致");
             await SendRejectAsync(connect, source, "trust_mismatch", "控制端公钥与已固定值不一致", ct).ConfigureAwait(false);
             return null;
         }
@@ -190,6 +209,7 @@ public sealed class LanHostListener
 
         if (IsReplay(controllerId, connect.Nonce, now))
         {
+            LogReject(source, controllerId, "replay", "重复的连接请求");
             await SendRejectAsync(connect, source, "replay", "重复的连接请求", ct).ConfigureAwait(false);
             return null;
         }
@@ -197,12 +217,14 @@ public sealed class LanHostListener
         if (_isBusy())
         {
             _log?.Invoke($"[lan] 拒绝 {controllerId}@{source}: 被控端正忙");
+            LogReject(source, controllerId, "busy", "被控端正忙（已有远程会话）");
             await SendRejectAsync(connect, source, "busy", "被控端正忙（已有远程会话）", ct).ConfigureAwait(false);
             return null;
         }
 
         if (_verifier is null)
         {
+            LogReject(source, controllerId, "auth_unavailable", "被控端未配置准入校验器");
             await SendRejectAsync(connect, source, "auth_unavailable", "被控端未配置准入校验器", ct).ConfigureAwait(false);
             return null;
         }
@@ -216,6 +238,7 @@ public sealed class LanHostListener
         {
             if (_options.AdmissionPolicy != LanAdmissionPolicy.SameAccountAndDeviceCode)
             {
+                LogReject(source, controllerId, "policy", "当前准入策略不允许设备码+密码连接");
                 await SendRejectAsync(connect, source, "policy", "当前准入策略不允许设备码+密码连接", ct).ConfigureAwait(false);
                 return null;
             }
@@ -223,6 +246,7 @@ public sealed class LanHostListener
         }
         else
         {
+            LogReject(source, controllerId, "auth_failed", "未知认证方式");
             await SendRejectAsync(connect, source, "auth_failed", "未知认证方式", ct).ConfigureAwait(false);
             return null;
         }
@@ -231,6 +255,7 @@ public sealed class LanHostListener
         {
             string reason = decision.Reason ?? "rejected";
             _log?.Invoke($"[lan] 准入拒绝 {controllerId}@{source} mode={connect.AuthMode} reason={reason}");
+            LogReject(source, controllerId, reason, decision.Message ?? "准入校验未通过");
             await SendRejectAsync(connect, source, reason, decision.Message ?? "准入校验未通过", ct).ConfigureAwait(false);
             return null;
         }
@@ -252,7 +277,23 @@ public sealed class LanHostListener
         };
         await _transport.SendToAsync(LanProtocol.Serialize(accept), source, ct).ConfigureAwait(false);
         _log?.Invoke($"[lan] 接受 LAN 连接来自 {controllerId}@{source}（{connect.AuthMode}）");
+        DiagnosticLog.Write("host", "lan_connect_accepted", _diagSession, null,
+            ("local_device", DiagnosticMask.DeviceId(_identity.DeviceId)),
+            ("controller_device", DiagnosticMask.DeviceId(controllerId)),
+            ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+            ("auth_mode", connect.AuthMode));
         return new LanAcceptResult(source, controllerId, connect.PublicKey, connect.AuthMode);
+    }
+
+    private void LogReject(IPEndPoint source, string controllerId, string reason, string message)
+    {
+        DiagnosticLog.Write("host", "lan_connect_rejected", _diagSession,
+            string.Equals(reason, "busy", StringComparison.OrdinalIgnoreCase) ? DiagnosticCodes.LanBusy : DiagnosticCodes.LanRejected,
+            ("local_device", DiagnosticMask.DeviceId(_identity.DeviceId)),
+            ("controller_device", DiagnosticMask.DeviceId(controllerId)),
+            ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+            ("reason", reason),
+            ("message", DiagnosticMask.SafeText(message)));
     }
 
     private bool IsReplay(string deviceId, string nonce, long nowMs)
@@ -301,8 +342,9 @@ public sealed class LanDiscoveryClient
     private readonly LanTrustStore _trust;
     private readonly LanPeerCache _cache;
     private readonly Action<string>? _log;
+    private readonly string? _diagSession;
 
-    public LanDiscoveryClient(UnifiedUdpTransport transport, LanDirectOptions options, LanIdentity identity, Action<string>? log = null)
+    public LanDiscoveryClient(UnifiedUdpTransport transport, LanDirectOptions options, LanIdentity identity, Action<string>? log = null, string? diagSession = null)
     {
         _transport = transport;
         _options = options;
@@ -310,6 +352,7 @@ public sealed class LanDiscoveryClient
         _trust = options.TrustStore ?? LanTrustStore.Shared;
         _cache = options.Cache ?? LanPeerCache.Shared;
         _log = log;
+        _diagSession = diagSession;
     }
 
     public async Task<LanPeerInfo?> DiscoverAsync(string targetDeviceId, bool allowCache, CancellationToken ct = default)
@@ -322,6 +365,10 @@ public sealed class LanDiscoveryClient
         {
             VerifyPinnedOrPin(cached.PublicKeyBase64, targetDeviceId);
             _log?.Invoke($"[lan] 缓存命中 {targetDeviceId} @ {cached.EndPoint}（TTL 10 分钟）");
+            DiagnosticLog.Write("controller", "lan_discovery_cache_hit", _diagSession, null,
+                ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                ("peer_endpoint", DiagnosticMask.Endpoint(cached.EndPoint)),
+                ("policy", LanAdmissionPolicyNames.ToWire(cached.Policy)));
             return cached;
         }
 
@@ -336,7 +383,19 @@ public sealed class LanDiscoveryClient
         byte[] payload = LanProtocol.Serialize(query);
         using var windowCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         windowCts.CancelAfter(Math.Max(50, _options.DiscoveryWindowMs));
-        Task senderTask = SendQueriesLoopAsync(payload, windowCts.Token);
+        var sw = Stopwatch.StartNew();
+        int sentQueries = 0;
+        int repliesReceived = 0;
+        IReadOnlyList<string> targets = _transport.BuildDiscoveryEndPoints().Select(ep => ep.ToString()).ToList();
+        DiagnosticLog.Write("controller", "lan_discovery_start", _diagSession, null,
+            ("local_device", DiagnosticMask.DeviceId(_identity.DeviceId)),
+            ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+            ("local_endpoint", _transport.LocalEndPoint.ToString()),
+            ("lan_port", _options.Port),
+            ("window_ms", _options.DiscoveryWindowMs),
+            ("targets", string.Join(";", targets)),
+            ("subnets", string.Join(";", _transport.DescribeSubnets())));
+        Task senderTask = SendQueriesLoopAsync(payload, windowCts.Token, () => Interlocked.Increment(ref sentQueries));
         try
         {
             await foreach (var datagram in _transport.LanClientIncoming.ReadAllAsync(windowCts.Token).ConfigureAwait(false))
@@ -350,6 +409,7 @@ public sealed class LanDiscoveryClient
                 {
                     continue;
                 }
+                Interlocked.Increment(ref repliesReceived);
                 var reply = LanProtocol.Deserialize<LanReplyMessage>(data);
                 if (reply is null || reply.Version != LanConstants.ProtocolVersion ||
                     reply.DeviceId != targetDeviceId || reply.RequesterDeviceId != _identity.DeviceId ||
@@ -368,6 +428,9 @@ public sealed class LanDiscoveryClient
                 if (!LanProtocol.VerifyBase64(reply.PublicKey, signPayload, reply.Signature))
                 {
                     _log?.Invoke($"[lan] 忽略签名无效的 lan.reply 来自 {source}");
+                    DiagnosticLog.Write("controller", "lan_reply_invalid_signature", _diagSession, DiagnosticCodes.LanSecurity,
+                        ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+                        ("target_device", DiagnosticMask.DeviceId(targetDeviceId)));
                     continue;
                 }
 
@@ -379,11 +442,26 @@ public sealed class LanDiscoveryClient
                 }
                 if (reply.Busy)
                 {
+                    DiagnosticLog.Write("controller", "lan_reply_received", _diagSession, DiagnosticCodes.LanBusy,
+                        ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+                        ("policy", reply.Policy),
+                        ("busy", true),
+                        ("replies", Volatile.Read(ref repliesReceived)),
+                        ("elapsed_ms", sw.ElapsedMilliseconds));
                     throw new LanRejectedException("busy", "目标设备正忙（已有远程会话），按策略不回退 WAN/中继");
                 }
                 var info = new LanPeerInfo(targetDeviceId, source, reply.PublicKey, policy, Busy: false, DateTimeOffset.UtcNow);
                 _cache.Put(info);
                 _log?.Invoke($"[lan] 发现目标 {targetDeviceId} @ {source} policy={reply.Policy}");
+                DiagnosticLog.Write("controller", "lan_discovery_result", _diagSession, null,
+                    ("found", true),
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+                    ("policy", reply.Policy),
+                    ("sent_queries", Volatile.Read(ref sentQueries)),
+                    ("replies_received", Volatile.Read(ref repliesReceived)),
+                    ("elapsed_ms", sw.ElapsedMilliseconds));
                 return info;
             }
         }
@@ -400,6 +478,12 @@ public sealed class LanDiscoveryClient
             {
             }
         }
+        DiagnosticLog.Write("controller", "lan_discovery_result", _diagSession, DiagnosticCodes.LanNotFound,
+            ("found", false),
+            ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+            ("sent_queries", Volatile.Read(ref sentQueries)),
+            ("replies_received", Volatile.Read(ref repliesReceived)),
+            ("elapsed_ms", sw.ElapsedMilliseconds));
         return null;
     }
 
@@ -459,6 +543,11 @@ public sealed class LanDiscoveryClient
         byte[] payload = LanProtocol.Serialize(connect);
 
         var sw = Stopwatch.StartNew();
+        DiagnosticLog.Write("controller", "lan_connect_start", _diagSession, null,
+            ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
+            ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+            ("auth_mode", authMode),
+            ("establish_timeout_ms", _options.EstablishTimeoutMs));
         using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         waitCts.CancelAfter(Math.Max(100, _options.EstablishTimeoutMs));
         // 重复发送几次（同一 nonce 由被控端去重），避免单个 UDP 包丢失。
@@ -484,8 +573,17 @@ public sealed class LanDiscoveryClient
                     {
                         continue;
                     }
+                    string reason = string.IsNullOrEmpty(reject.Reason) ? "rejected" : reject.Reason;
+                    DiagnosticLog.Write("controller", "lan_connect_rejected", _diagSession,
+                        string.Equals(reason, "busy", StringComparison.OrdinalIgnoreCase) ? DiagnosticCodes.LanBusy : DiagnosticCodes.LanRejected,
+                        ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+                        ("auth_mode", authMode),
+                        ("reason", reason),
+                        ("message", DiagnosticMask.SafeText(reject.ErrorMessage)),
+                        ("elapsed_ms", sw.ElapsedMilliseconds));
                     throw new LanRejectedException(
-                        string.IsNullOrEmpty(reject.Reason) ? "rejected" : reject.Reason,
+                        reason,
                         $"LAN 连接被拒绝（{reject.Reason}）：{reject.ErrorMessage ?? "被控端拒绝"}；按策略不回退 WAN/中继");
                 }
                 if (type != LanConstants.Accept)
@@ -508,8 +606,17 @@ public sealed class LanDiscoveryClient
                 if (accept.PublicKey != peer.PublicKeyBase64 ||
                     !LanProtocol.VerifyBase64(peer.PublicKeyBase64, acceptPayload, accept.Signature))
                 {
+                    DiagnosticLog.Write("controller", "lan_accept_invalid", _diagSession, DiagnosticCodes.LanSecurity,
+                        ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+                        ("elapsed_ms", sw.ElapsedMilliseconds));
                     throw new LanSecurityException("accept_signature", "lan.accept 被控端签名校验失败，已终止 LAN 建链");
                 }
+                DiagnosticLog.Write("controller", "lan_accept_received", _diagSession, null,
+                    ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
+                    ("peer_endpoint", DiagnosticMask.Endpoint(source)),
+                    ("auth_mode", authMode),
+                    ("elapsed_ms", sw.ElapsedMilliseconds));
                 waitCts.Cancel();
                 int remainingMs = (int)Math.Max(150, _options.EstablishTimeoutMs - sw.ElapsedMilliseconds);
                 return await ConnectArqAsync(peer, transportOptions, remainingMs, ct, takeTransportOwnership).ConfigureAwait(false);
@@ -518,6 +625,11 @@ public sealed class LanDiscoveryClient
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             _log?.Invoke($"[lan] 等待 lan.accept 超时（{_options.EstablishTimeoutMs}ms）");
+            DiagnosticLog.Write("controller", "lan_connect_result", _diagSession, DiagnosticCodes.LanTimeout,
+                ("target_device", DiagnosticMask.DeviceId(peer.DeviceId)),
+                ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+                ("ok", false),
+                ("elapsed_ms", sw.ElapsedMilliseconds));
             return null;
         }
         finally
@@ -538,6 +650,7 @@ public sealed class LanDiscoveryClient
         var link = _transport.CreateDirectLink(peer.EndPoint);
         link.RemoteEndPoint = peer.EndPoint;
         TransportOptions options = WithConnectTimeout(transportOptions, Math.Max(150, Math.Min(timeoutMs, _options.EstablishTimeoutMs)));
+        var sw = Stopwatch.StartNew();
         try
         {
             ArqConnection conn = await ArqConnection.ConnectAsync(link, options, ct).ConfigureAwait(false);
@@ -546,32 +659,47 @@ public sealed class LanDiscoveryClient
                 link.TakeTransportOwnership();
             }
             _log?.Invoke($"[negotiate] LAN 直连成功 {peer.DeviceId} @ {peer.EndPoint}");
+            DiagnosticLog.Write("controller", "arq_handshake", _diagSession, null,
+                ("path", "lan"),
+                ("ok", true),
+                ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+                ("arq_session", $"0x{conn.SessionId:X8}"),
+                ("elapsed_ms", sw.ElapsedMilliseconds));
             return conn;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             _log?.Invoke("[lan] LAN 直连 ARQ 握手超时，回退 WAN");
+            DiagnosticLog.Write("controller", "arq_handshake", _diagSession, DiagnosticCodes.LanArqTimeout,
+                ("path", "lan"), ("ok", false), ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)), ("elapsed_ms", sw.ElapsedMilliseconds));
             return null;
         }
         catch (TimeoutException ex)
         {
             _log?.Invoke($"[lan] LAN 直连 ARQ 握手失败（{ex.Message}），回退 WAN");
+            DiagnosticLog.Write("controller", "arq_handshake", _diagSession, DiagnosticCodes.LanArqTimeout,
+                ("path", "lan"), ("ok", false), ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+                ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", sw.ElapsedMilliseconds));
             return null;
         }
         catch (TransportException ex)
         {
             _log?.Invoke($"[lan] LAN 直连 ARQ 握手失败（{ex.Message}），回退 WAN");
+            DiagnosticLog.Write("controller", "arq_handshake", _diagSession, DiagnosticCodes.LanArqFailed,
+                ("path", "lan"), ("ok", false), ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+                ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", sw.ElapsedMilliseconds));
             return null;
         }
     }
 
-    private async Task SendQueriesLoopAsync(byte[] payload, CancellationToken ct)
+    private async Task SendQueriesLoopAsync(byte[] payload, CancellationToken ct, Action? onSent = null)
     {
         try
         {
             while (!ct.IsCancellationRequested)
             {
                 await _transport.SendLanDiscoveryAsync(payload, ct).ConfigureAwait(false);
+                onSent?.Invoke();
                 await Task.Delay(250, ct).ConfigureAwait(false);
             }
         }

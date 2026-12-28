@@ -2,12 +2,14 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using P2PRemote.App.Autostart;
+using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using System.Windows;
 using System.Windows.Threading;
 using P2PRemote.Session;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Lan;
 using P2PRemote.Update;
 
@@ -30,6 +32,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     private string _autoStartError = string.Empty;
     private readonly UpdateCoordinator? _update;
     private string _skippedUpdateVersion = string.Empty;
+    private readonly HostViewModel? _host;
     private int _selectedTabIndex;
     private int _resolutionIndex;
     private int _scaleIndex;
@@ -37,6 +40,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     private int _qualityIndex;
     private bool _hardwareAcceleration;
     private bool _isApplying;
+    private bool _isExportingDiagnostics;
 
     private static readonly (int Width, int Height, string Name, string Detail)[] Resolutions =
     {
@@ -51,12 +55,13 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     private static readonly string[] QualityNames = { "自动", "流畅", "高清", "真彩" };
 
     public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast,
-        IAutostartService? autostart = null, UpdateCoordinator? updateCoordinator = null)
+        IAutostartService? autostart = null, UpdateCoordinator? updateCoordinator = null, HostViewModel? host = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
         _autostart = autostart ?? new AutostartUacBrokerClient(P2PRemote.Session.Host.HostConfigStore.DefaultPath());
+        _host = host;
         _update = updateCoordinator;
         if (_update is not null)
         {
@@ -95,6 +100,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         ToggleAutoStartCommand = new AsyncRelayCommand(ToggleAutoStartAsync, () => AutoStartCanToggle);
         RefreshAutoStartCommand = new AsyncRelayCommand(RefreshAutoStartAsync, () => !AutoStartBusy);
         OpenLogsCommand = new RelayCommand(OpenLogs);
+        ExportDiagnosticsCommand = new AsyncRelayCommand(ExportDiagnosticsAsync, () => !IsExportingDiagnostics);
         FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
@@ -124,6 +130,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand RetryUpdateCommand { get; }
     public RelayCommand SkipUpdateCommand { get; }
     public RelayCommand OpenLogsCommand { get; }
+    public AsyncRelayCommand ExportDiagnosticsCommand { get; }
     public RelayCommand FeedbackCommand { get; }
     public RelayCommand HelpCommand { get; }
     public ObservableCollection<ShortcutItem> Shortcuts { get; }
@@ -420,6 +427,18 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _isApplying, value))
             {
                 ApplyCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsExportingDiagnostics
+    {
+        get => _isExportingDiagnostics;
+        private set
+        {
+            if (SetProperty(ref _isExportingDiagnostics, value))
+            {
+                ExportDiagnosticsCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -940,6 +959,39 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _toast.Show($"无法打开日志目录：{ex.Message}", ToastKind.Warning);
+        }
+    }
+
+    /// <summary>导出脱敏诊断包到桌面（与 CLI --export-diagnostics 共用 DiagnosticsExporter）。</summary>
+    private async Task ExportDiagnosticsAsync()
+    {
+        if (IsExportingDiagnostics)
+        {
+            return;
+        }
+        IsExportingDiagnostics = true;
+        try
+        {
+            _toast.Show("正在收集诊断信息并导出（脱敏，约需数秒）…", ToastKind.Info, 2600);
+            string? configPath = _host?.ConfigStore.FilePath;
+            string dataDirectory = _settings.DataDirectory;
+            string appVersion = AppVersionInfo.Display;
+            DiagnosticsExportResult result = await Task.Run(() => DiagnosticsExporter.ExportAsync(new DiagnosticsExportOptions
+            {
+                OutputPath = null,
+                DataDirectory = dataDirectory,
+                ConfigPath = configPath,
+                AppVersion = appVersion,
+            })).ConfigureAwait(true);
+            _toast.Show($"诊断日志已导出：{result.ZipPath}", ToastKind.Success, 7000);
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"导出诊断日志失败：{ex.Message}", ToastKind.Warning, 5000);
+        }
+        finally
+        {
+            IsExportingDiagnostics = false;
         }
     }
 }

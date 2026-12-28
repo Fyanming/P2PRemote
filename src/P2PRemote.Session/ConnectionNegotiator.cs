@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using P2PRemote.Session.Auth;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Lan;
 using P2PRemote.Session.Punch;
 using P2PRemote.Session.Relay;
@@ -74,6 +76,25 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private readonly Action<ConnectionProgress>? _onProgress;
     private long _progressSequence;
     private bool _hostBusy;
+    private string _diagRole = "controller";
+    private string _diagSession = string.Empty;
+    private readonly Stopwatch _diagSw = new();
+
+    private void BeginDiag(string role)
+    {
+        _diagRole = role;
+        _diagSession = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
+        _diagSw.Restart();
+    }
+
+    private void Diag(string eventName, string? code = null, params (string Key, object? Value)[] fields) =>
+        DiagnosticLog.Write(_diagRole, eventName, _diagSession, code, fields);
+
+    private void DiagStage(string stage, string code, Exception ex) =>
+        DiagnosticLog.Write(_diagRole, stage, _diagSession, code,
+            ("error_type", ex.GetType().Name),
+            ("message", DiagnosticMask.SafeText(ex.Message)),
+            ("elapsed_ms", _diagSw.ElapsedMilliseconds));
 
     /// <summary>最近一次连接/接受时服务端下发的同账号标记（同账号免密=true，跨账号授权=false），未知为 null。</summary>
     public bool? LastSameOwner { get; private set; }
@@ -149,7 +170,20 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
+        BeginDiag("controller");
         var transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, isHost: false, out bool lanActive));
+        Diag("connect_start",
+            null,
+            ("local_device", DiagnosticMask.DeviceId(deviceId)),
+            ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+            ("has_password", !string.IsNullOrEmpty(connectionPassword)),
+            ("local_endpoint", transport.LocalEndPoint.ToString()),
+            ("lan_enabled", lanActive),
+            ("lan_port", lanActive ? _lan?.Port : 0),
+            ("network_profile", LanNetworkProfile.Detect().ToString()),
+            ("auth", $"{_endpoints.AuthHost}:{_endpoints.AuthPort}"),
+            ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
+            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
         bool handedOff = false;
         try
         {
@@ -159,7 +193,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
 
             if (lanActive && _lan?.Identity is { } identity && identity.DeviceId == deviceId)
             {
-                var lanClient = new LanDiscoveryClient(transport, _lan, identity, _log);
+                var lanClient = new LanDiscoveryClient(transport, _lan, identity, _log, _diagSession);
                 try
                 {
                     ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在发现局域网设备…");
@@ -177,31 +211,55 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                             LastSameOwner = string.IsNullOrEmpty(connectionPassword);
                             LastPeerEndPoint = peer.EndPoint;
                             handedOff = true;
+                            Diag("route_selected", null,
+                                ("path", "lan"),
+                                ("auth_mode", LastAuthMode),
+                                ("same_owner", LastSameOwner),
+                                ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+                                ("arq_session", $"0x{lanConnection.SessionId:X8}"),
+                                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                             return lanConnection;
                         }
                         _log?.Invoke("[negotiate] LAN 直连建链超时/失败，回退 WAN 打洞");
+                        Diag("lan_fallback", DiagnosticCodes.LanTimeout, ("reason", "connect_failed"), ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                         ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网直连失败，切换 WAN 打洞…");
                     }
                     else
                     {
                         _log?.Invoke("[negotiate] LAN 未发现目标（800ms 窗口），回退 WAN 打洞");
+                        Diag("lan_fallback", DiagnosticCodes.LanNotFound, ("reason", "not_found"), ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                         ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网未发现目标，切换 WAN 打洞…");
                     }
                 }
-                catch (LanConnectException)
+                catch (LanConnectException ex)
                 {
                     // 被拒/忙/公钥不一致/签名失败：按策略不回退 WAN/中继。
+                    Diag("lan_fallback", DiagnosticCodes.FromException(ex),
+                        ("reason", "rejected"), ("error_type", ex.GetType().Name),
+                        ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                     throw;
                 }
             }
+            else if (!lanActive)
+            {
+                Diag("lan_skipped", DiagnosticCodes.LanNotFound,
+                    ("reason", _lan?.Enabled != true ? "disabled_or_policy" : "identity_or_endpoint_mismatch"));
+            }
 
             var punchLink = transport.CreatePunchLink(_endpoints.PunchEndPoint);
-            await using var punch = new PunchClient(punchLink, _endpoints, deviceId, deviceSecret);
+            await using var punch = new PunchClient(punchLink, _endpoints, deviceId, deviceSecret, log: null, diagRole: _diagRole, diagSession: _diagSession);
             try
             {
                 ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在向打洞服务器登记…");
+                var registerSw = Stopwatch.StartNew();
                 var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
                 _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
+                Diag("punch_register_result", null,
+                    ("ok", true),
+                    ("device", DiagnosticMask.DeviceId(deviceId)),
+                    ("observed", registration.Observed.ToString()),
+                    ("relay_endpoint", registration.Relay.ToString()),
+                    ("elapsed_ms", registerSw.ElapsedMilliseconds));
                 var offer = await RequestPunchWithAuthorizationAsync(deviceId, targetDeviceId, connectionPassword, punch, ct).ConfigureAwait(false);
                 return await EstablishAsync(transport, punch, offer, initiator: true, deviceId, ct, () => handedOff = true).ConfigureAwait(false);
             }
@@ -210,6 +268,16 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 await punch.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            Diag("connect_cancelled", null, ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+            throw;
+        }
+        catch (Exception ex)
+        {
+            DiagStage("connect_failed", DiagnosticCodes.FromException(ex), ex);
+            throw;
         }
         finally
         {
@@ -238,55 +306,104 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
-        // 控制端优先使用自己的 LAN 选项（含同账号 AccountToken/DeviceName），与 v0.2.2 行为一致；
-        // 未提供时回退到常驻端点上的选项，避免被被控端口令覆盖导致同账号 LAN 凭据缺失。
-        LanDirectOptions? lan = _lan ?? endpoint.LanOptions;
-        bool lanActive = lan is { Enabled: true } && lan.Identity is not null && lan.Identity.DeviceId == deviceId && endpoint.Transport.LanEnabled;
-        if (lanActive && lan!.Identity is { } identity)
+        BeginDiag("controller");
+        Diag("connect_start", null,
+            ("local_device", DiagnosticMask.DeviceId(deviceId)),
+            ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+            ("has_password", !string.IsNullOrEmpty(connectionPassword)),
+            ("local_endpoint", endpoint.LocalEndPoint.ToString()),
+            ("endpoint_registered", endpoint.IsRegistered),
+            ("lan_enabled", endpoint.Transport.LanEnabled),
+            ("network_profile", LanNetworkProfile.Detect().ToString()),
+            ("auth", $"{_endpoints.AuthHost}:{_endpoints.AuthPort}"),
+            ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
+            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
+        try
         {
-            try
+            // 控制端优先使用自己的 LAN 选项（含同账号 AccountToken/DeviceName），与 v0.2.2 行为一致；
+            // 未提供时回退到常驻端点上的选项，避免被被控端口令覆盖导致同账号 LAN 凭据缺失。
+            LanDirectOptions? lan = _lan ?? endpoint.LanOptions;
+            bool lanActive = lan is { Enabled: true } && lan.Identity is not null && lan.Identity.DeviceId == deviceId && endpoint.Transport.LanEnabled;
+            if (lanActive && lan!.Identity is { } identity)
             {
-                var lanClient = new LanDiscoveryClient(endpoint.Transport, lan, identity, _log);
-                ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在发现局域网设备…");
-                LanPeerInfo? peer = await lanClient.DiscoverAsync(targetDeviceId, allowCache: true, ct).ConfigureAwait(false);
-                if (peer is not null)
+                try
                 {
-                    _log?.Invoke($"[negotiate] LAN 发现目标 {targetDeviceId} @ {peer.EndPoint}，尝试 LAN 直连");
-                    ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在建立局域网直连…");
-                    ArqConnection? lanConnection = await lanClient.ConnectAsync(peer, connectionPassword, _transportOptions, ct, takeTransportOwnership: false).ConfigureAwait(false);
-                    if (lanConnection is not null)
+                    var lanClient = new LanDiscoveryClient(endpoint.Transport, lan, identity, _log, _diagSession);
+                    ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在发现局域网设备…");
+                    LanPeerInfo? peer = await lanClient.DiscoverAsync(targetDeviceId, allowCache: true, ct).ConfigureAwait(false);
+                    if (peer is not null)
                     {
-                        LastPath = "lan";
-                        LastPathKind = ConnectionPath.LanDirect;
-                        LastAuthMode = string.IsNullOrEmpty(connectionPassword) ? LanConstants.AuthToken : LanConstants.AuthPassword;
-                        LastSameOwner = string.IsNullOrEmpty(connectionPassword);
-                        LastPeerEndPoint = peer.EndPoint;
-                        return lanConnection;
+                        _log?.Invoke($"[negotiate] LAN 发现目标 {targetDeviceId} @ {peer.EndPoint}，尝试 LAN 直连");
+                        ReportProgress(ConnectionStage.Direct, ConnectionPath.LanDirect, "正在建立局域网直连…");
+                        ArqConnection? lanConnection = await lanClient.ConnectAsync(peer, connectionPassword, _transportOptions, ct, takeTransportOwnership: false).ConfigureAwait(false);
+                        if (lanConnection is not null)
+                        {
+                            LastPath = "lan";
+                            LastPathKind = ConnectionPath.LanDirect;
+                            LastAuthMode = string.IsNullOrEmpty(connectionPassword) ? LanConstants.AuthToken : LanConstants.AuthPassword;
+                            LastSameOwner = string.IsNullOrEmpty(connectionPassword);
+                            LastPeerEndPoint = peer.EndPoint;
+                            Diag("route_selected", null,
+                                ("path", "lan"),
+                                ("auth_mode", LastAuthMode),
+                                ("same_owner", LastSameOwner),
+                                ("peer_endpoint", DiagnosticMask.Endpoint(peer.EndPoint)),
+                                ("arq_session", $"0x{lanConnection.SessionId:X8}"),
+                                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                            return lanConnection;
+                        }
+                        _log?.Invoke("[negotiate] LAN 直连建链超时/失败，回退 WAN 打洞");
+                        Diag("lan_fallback", DiagnosticCodes.LanTimeout, ("reason", "connect_failed"), ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                        ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网直连失败，切换 WAN 打洞…");
                     }
-                    _log?.Invoke("[negotiate] LAN 直连建链超时/失败，回退 WAN 打洞");
-                    ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网直连失败，切换 WAN 打洞…");
+                    else
+                    {
+                        _log?.Invoke("[negotiate] LAN 未发现目标（800ms 窗口），回退 WAN 打洞");
+                        Diag("lan_fallback", DiagnosticCodes.LanNotFound, ("reason", "not_found"), ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                        ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网未发现目标，切换 WAN 打洞…");
+                    }
                 }
-                else
+                catch (LanConnectException ex)
                 {
-                    _log?.Invoke("[negotiate] LAN 未发现目标（800ms 窗口），回退 WAN 打洞");
-                    ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "局域网未发现目标，切换 WAN 打洞…");
+                    // 被拒/忙/公钥不一致/签名失败：按策略不回退 WAN/中继。
+                    Diag("lan_fallback", DiagnosticCodes.FromException(ex),
+                        ("reason", "rejected"), ("error_type", ex.GetType().Name),
+                        ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                    throw;
                 }
             }
-            catch (LanConnectException)
+            else if (!lanActive)
             {
-                // 被拒/忙/公钥不一致/签名失败：按策略不回退 WAN/中继。
-                throw;
+                Diag("lan_skipped", DiagnosticCodes.LanNotFound,
+                    ("reason", lan is not { Enabled: true } ? "disabled_or_policy" : "identity_or_endpoint_mismatch"));
             }
-        }
 
-        ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在向打洞服务器登记…");
-        if (!await endpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false))
-        {
-            throw new TimeoutException("等待打洞服务 registered 响应超时");
+            ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在向打洞服务器登记…");
+            var waitRegSw = Stopwatch.StartNew();
+            bool registered = await endpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            Diag("punch_register_result", registered ? null : DiagnosticCodes.PunchRegisterTimeout,
+                ("ok", registered),
+                ("device", DiagnosticMask.DeviceId(deviceId)),
+                ("local_endpoint", endpoint.LocalEndPoint.ToString()),
+                ("elapsed_ms", waitRegSw.ElapsedMilliseconds));
+            if (!registered)
+            {
+                throw new TimeoutException("等待打洞服务 registered 响应超时");
+            }
+            _log?.Invoke($"[negotiate] 复用常驻设备端点发起连接 device={deviceId} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
+            PunchOffer offer = await RequestPunchWithAuthorizationAsync(deviceId, targetDeviceId, connectionPassword, endpoint.Punch, ct).ConfigureAwait(false);
+            return await EstablishAsync(endpoint.Transport, endpoint.Punch, offer, initiator: true, deviceId, ct, () => { }, sharedMode: true).ConfigureAwait(false);
         }
-        _log?.Invoke($"[negotiate] 复用常驻设备端点发起连接 device={deviceId} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
-        PunchOffer offer = await RequestPunchWithAuthorizationAsync(deviceId, targetDeviceId, connectionPassword, endpoint.Punch, ct).ConfigureAwait(false);
-        return await EstablishAsync(endpoint.Transport, endpoint.Punch, offer, initiator: true, deviceId, ct, () => { }, sharedMode: true).ConfigureAwait(false);
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            Diag("connect_cancelled", null, ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+            throw;
+        }
+        catch (Exception ex)
+        {
+            DiagStage("connect_failed", DiagnosticCodes.FromException(ex), ex);
+            throw;
+        }
     }
 
     private async Task<PunchOffer> RequestPunchWithAuthorizationAsync(
@@ -301,21 +418,49 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             try
             {
                 ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在请求打洞信息…");
-                return await punch.RequestPunchAsync(targetDeviceId, PunchRequestTimeout, ct).ConfigureAwait(false);
+                var sw = Stopwatch.StartNew();
+                Diag("punch_request_start", null,
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("auth_mode", "same_owner"),
+                    ("has_ticket", false));
+                PunchOffer offer = await punch.RequestPunchAsync(targetDeviceId, PunchRequestTimeout, ct).ConfigureAwait(false);
+                LogOfferReceived(offer, sw.ElapsedMilliseconds, "same_owner");
+                return offer;
             }
             catch (PunchException ex) when (ex.ServerError.Contains(CrossAccountTicketRequiredError, StringComparison.Ordinal))
             {
+                Diag("punch_request_failed", DiagnosticCodes.AuthPasswordRequired,
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("server_error", DiagnosticMask.SafeText(ex.ServerError)),
+                    ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                 throw new ConnectionAuthorizationException(
                     ConnectionAuthorizationFailure.PasswordRequired,
                     "跨账号连接需要设备密码，请提供目标设备的连接密码",
                     serverError: ex.ServerError);
+            }
+            catch (Exception ex)
+            {
+                Diag("punch_request_failed", DiagnosticCodes.FromException(ex),
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                throw;
             }
         }
 
         for (int attempt = 0; attempt < 2; attempt++)
         {
             ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在获取连接授权…");
+            var authSw = Stopwatch.StartNew();
             AuthorizeResult auth = await AuthorizeAsync(deviceId, targetDeviceId, connectionPassword!, ct).ConfigureAwait(false);
+            Diag("auth_authorize_result", auth.Ok ? null : DiagnosticCodes.FromHttpStatus(auth.HttpStatus),
+                ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                ("ok", auth.Ok),
+                ("http_status", auth.HttpStatus),
+                ("expires_in_s", auth.ExpiresInSeconds),
+                ("retry_after_s", auth.RetryAfterSeconds),
+                ("elapsed_ms", authSw.ElapsedMilliseconds));
             if (!auth.Ok)
             {
                 throw CreateAuthorizeException(auth);
@@ -324,14 +469,29 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             try
             {
                 ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在请求打洞信息…");
-                return await punch.RequestPunchAsync(targetDeviceId, PunchRequestTimeout, auth.Ticket, ct).ConfigureAwait(false);
+                var sw = Stopwatch.StartNew();
+                Diag("punch_request_start", null,
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("auth_mode", "ticket"),
+                    ("has_ticket", true),
+                    ("attempt", attempt + 1));
+                PunchOffer offer = await punch.RequestPunchAsync(targetDeviceId, PunchRequestTimeout, auth.Ticket, ct).ConfigureAwait(false);
+                LogOfferReceived(offer, sw.ElapsedMilliseconds, "ticket");
+                return offer;
             }
             catch (PunchException ex) when (IsTicketRejected(ex) && attempt == 0)
             {
                 _log?.Invoke($"[negotiate] 连接授权票据被拒（{ex.ServerError}），重新取票重试");
+                Diag("punch_ticket_rejected", DiagnosticCodes.AuthRejected,
+                    ("attempt", attempt + 1),
+                    ("server_error", DiagnosticMask.SafeText(ex.ServerError)),
+                    ("action", "retry_authorize"));
             }
             catch (PunchException ex) when (IsTicketRejected(ex))
             {
+                Diag("punch_request_failed", DiagnosticCodes.AuthRejected,
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("server_error", DiagnosticMask.SafeText(ex.ServerError)));
                 throw new ConnectionAuthorizationException(
                     ConnectionAuthorizationFailure.Rejected,
                     $"连接授权票据被拒: {ex.ServerError}",
@@ -339,16 +499,41 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             }
             catch (PunchException ex) when (IsAuthServiceUnavailable(ex))
             {
+                Diag("punch_request_failed", DiagnosticCodes.AuthUnavailable,
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("server_error", DiagnosticMask.SafeText(ex.ServerError)));
                 throw new ConnectionAuthorizationException(
                     ConnectionAuthorizationFailure.AuthUnavailable,
                     $"连接授权校验暂不可用: {ex.ServerError}",
                     serverError: ex.ServerError);
+            }
+            catch (Exception ex)
+            {
+                Diag("punch_request_failed", DiagnosticCodes.FromException(ex),
+                    ("target_device", DiagnosticMask.DeviceId(targetDeviceId)),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                throw;
             }
         }
 
         throw new ConnectionAuthorizationException(
             ConnectionAuthorizationFailure.Rejected,
             "连接授权票据被拒: 重新取票后仍未通过校验");
+    }
+
+    private void LogOfferReceived(PunchOffer offer, long elapsedMs, string authMode)
+    {
+        Diag("punch_offer_received", null,
+            ("punch_session", offer.Session),
+            ("same_owner", offer.SameOwner),
+            ("direct_available", offer.Direct),
+            ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+            ("relay_endpoint", offer.RelayEndPoint.ToString()),
+            ("is_initiator", offer.IsInitiator),
+            ("auth_mode", authMode),
+            ("elapsed_ms", elapsedMs));
     }
 
     private async Task<AuthorizeResult> AuthorizeAsync(
@@ -436,7 +621,16 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
+        BeginDiag("host");
         var transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, isHost: true, out bool lanActive));
+        Diag("accept_start", null,
+            ("local_device", DiagnosticMask.DeviceId(deviceId)),
+            ("local_endpoint", transport.LocalEndPoint.ToString()),
+            ("lan_enabled", lanActive),
+            ("lan_port", lanActive ? _lan?.Port : 0),
+            ("network_profile", LanNetworkProfile.Detect().ToString()),
+            ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
+            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
         bool handedOff = false;
         try
         {
@@ -444,7 +638,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             _log?.Invoke($"[negotiate] 统一 UDP socket 已绑定 {transport.LocalEndPoint}（LAN={(lanActive ? "on" : "off")}）");
 
             var punchLink = transport.CreatePunchLink(_endpoints.PunchEndPoint);
-            await using var punch = new PunchClient(punchLink, _endpoints, deviceId, deviceSecret);
+            await using var punch = new PunchClient(punchLink, _endpoints, deviceId, deviceSecret, log: null, diagRole: _diagRole, diagSession: _diagSession);
             try
             {
                 using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -452,7 +646,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 Task<LanAcceptResult?>? lanTask = null;
                 if (lanActive && _lan?.Identity is { } identity && _lan.AdmissionPolicy != LanAdmissionPolicy.Off)
                 {
-                    listener = new LanHostListener(transport, _lan, identity, _log, () => _hostBusy);
+                    listener = new LanHostListener(transport, _lan, identity, _log, () => _hostBusy, _diagSession);
                     lanTask = Task.Run(() => listener.WaitForConnectionAsync(raceCts.Token), CancellationToken.None);
                 }
                 // LAN 监听不依赖 Punch 注册成功（离线局域网/服务端不可达时仍可直连）。
@@ -536,6 +730,16 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 throw;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            Diag("accept_cancelled", null, ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+            throw;
+        }
+        catch (Exception ex)
+        {
+            DiagStage("accept_failed", DiagnosticCodes.FromException(ex), ex);
+            throw;
+        }
         finally
         {
             if (!handedOff)
@@ -570,18 +774,30 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            BeginDiag("host");
+            Diag("accept_start", null,
+                ("local_device", DiagnosticMask.DeviceId(deviceId)),
+                ("local_endpoint", endpoint.LocalEndPoint.ToString()),
+                ("lan_enabled", lanActive),
+                ("lan_port", lanActive ? lan?.Port : 0),
+                ("endpoint_registered", endpoint.IsRegistered),
+                ("network_profile", LanNetworkProfile.Detect().ToString()),
+                ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
+                ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             Task<LanAcceptResult?>? lanTask = null;
             if (lanActive)
             {
                 try
                 {
-                    var listener = new LanHostListener(endpoint.Transport, lan!, lan!.Identity!, _log, () => endpoint.IsSessionBusy || _hostBusy);
+                    var listener = new LanHostListener(endpoint.Transport, lan!, lan!.Identity!, _log, () => endpoint.IsSessionBusy || _hostBusy, _diagSession);
                     lanTask = Task.Run(() => listener.WaitForConnectionAsync(attemptCts.Token), CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
                     _log?.Invoke($"[negotiate] 启动 LAN 监听失败，仅使用 WAN: {ex.Message}");
+                    Diag("lan_listener_start_failed", DiagnosticCodes.LanNotFound,
+                        ("error_type", ex.GetType().Name), ("message", DiagnosticMask.SafeText(ex.Message)));
                     lanActive = false;
                 }
             }
@@ -628,6 +844,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 catch (Exception ex)
                 {
                     _log?.Invoke($"[negotiate] LAN 入站建链失败，继续监听: {ex.Message}");
+                    Diag("lan_inbound_failed", DiagnosticCodes.FromException(ex),
+                        ("error_type", ex.GetType().Name), ("message", DiagnosticMask.SafeText(ex.Message)),
+                        ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                     if (!lanTransferred) lanLease.Dispose();
                     continue;
                 }
@@ -642,11 +861,20 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             {
                 continue;
             }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Diag("punch_wait_failed", DiagnosticCodes.FromException(ex),
+                    ("error_type", ex.GetType().Name), ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+                throw;
+            }
             attemptCts.Cancel();
             IDisposable? sessionLease = endpoint.TryAcquireSession();
             if (sessionLease is null)
             {
                 _log?.Invoke($"[negotiate] 本机会话占用中，丢弃入站连接 offer session={offer.Session}");
+                Diag("accept_offer_dropped", DiagnosticCodes.EndpointBusy,
+                    ("punch_session", offer.Session), ("reason", "session_busy"));
                 continue;
             }
             bool transferred = false;
@@ -676,6 +904,10 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             catch (Exception ex)
             {
                 _log?.Invoke($"[negotiate] 入站连接建立失败，继续监听: {ex.Message}");
+                Diag("accept_attempt_failed", DiagnosticCodes.FromException(ex),
+                    ("punch_session", offer.Session),
+                    ("error_type", ex.GetType().Name), ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                 if (!transferred) sessionLease.Dispose();
                 continue;
             }
@@ -697,6 +929,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         TransportOptions options = WithConnectTimeout(_transportOptions, Math.Min(timeoutMs, LanConstants.EstablishTimeoutMs));
         using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         acceptCts.CancelAfter(timeoutMs);
+        var arqSw = Stopwatch.StartNew();
         try
         {
             ArqConnection conn = await ArqConnection.AcceptAsync(link, options, acceptCts.Token).ConfigureAwait(false);
@@ -709,14 +942,30 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             LastPeerEndPoint = accepted.PeerEndPoint;
             LastSameOwner = accepted.AuthMode == LanConstants.AuthToken;
             _log?.Invoke($"[negotiate] LAN 直连成功（被控端） peer={accepted.ControllerDeviceId} @ {accepted.PeerEndPoint}");
+            Diag("arq_handshake", null,
+                ("path", "lan"), ("ok", true),
+                ("peer_endpoint", DiagnosticMask.Endpoint(accepted.PeerEndPoint)),
+                ("arq_session", $"0x{conn.SessionId:X8}"),
+                ("elapsed_ms", arqSw.ElapsedMilliseconds));
+            Diag("route_selected", null,
+                ("path", "lan"),
+                ("auth_mode", LastAuthMode),
+                ("same_owner", LastSameOwner),
+                ("controller_device", DiagnosticMask.DeviceId(accepted.ControllerDeviceId)),
+                ("peer_endpoint", DiagnosticMask.Endpoint(accepted.PeerEndPoint)),
+                ("arq_session", $"0x{conn.SessionId:X8}"),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
             return conn;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            Diag("arq_handshake", DiagnosticCodes.LanArqTimeout, ("path", "lan"), ("ok", false), ("elapsed_ms", arqSw.ElapsedMilliseconds));
             throw new TimeoutException($"LAN 直连 ARQ 握手超时（{timeoutMs} ms）");
         }
         catch (TimeoutException ex)
         {
+            Diag("arq_handshake", DiagnosticCodes.LanArqTimeout, ("path", "lan"), ("ok", false),
+                ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
             throw new TimeoutException($"LAN 直连 ARQ 握手失败: {ex.Message}");
         }
     }
@@ -753,6 +1002,14 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             LastPeerEndPoint = las.PeerEndPoint;
             LastSameOwner = las.AuthMode == LanConstants.AuthToken;
             markHandedOff();
+            Diag("route_selected", null,
+                ("path", "lan"),
+                ("auth_mode", LastAuthMode),
+                ("same_owner", LastSameOwner),
+                ("controller_device", DiagnosticMask.DeviceId(las.ControllerDeviceId)),
+                ("peer_endpoint", DiagnosticMask.Endpoint(las.PeerEndPoint)),
+                ("arq_session", $"0x{lanConn.SessionId:X8}"),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
             return lanConn;
         }
         catch
@@ -764,9 +1021,44 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
 
     private async Task<PunchOffer> RegisterAndWaitPunchAsync(PunchClient punch, string deviceId, TimeSpan waitTimeout, CancellationToken ct)
     {
-        var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
-        _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
-        return await punch.WaitPunchAsync(waitTimeout, ct).ConfigureAwait(false);
+        var registerSw = Stopwatch.StartNew();
+        try
+        {
+            var registration = await punch.RegisterAsync(ct).ConfigureAwait(false);
+            _log?.Invoke($"[negotiate] 打洞注册成功 observed={registration.Observed} device={deviceId}");
+            Diag("punch_register_result", null,
+                ("ok", true),
+                ("device", DiagnosticMask.DeviceId(deviceId)),
+                ("observed", registration.Observed.ToString()),
+                ("relay_endpoint", registration.Relay.ToString()),
+                ("elapsed_ms", registerSw.ElapsedMilliseconds));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Diag("punch_register_result", DiagnosticCodes.FromException(ex),
+                ("ok", false),
+                ("device", DiagnosticMask.DeviceId(deviceId)),
+                ("error_type", ex.GetType().Name),
+                ("message", DiagnosticMask.SafeText(ex.Message)),
+                ("elapsed_ms", registerSw.ElapsedMilliseconds));
+            throw;
+        }
+        var waitSw = Stopwatch.StartNew();
+        try
+        {
+            PunchOffer offer = await punch.WaitPunchAsync(waitTimeout, ct).ConfigureAwait(false);
+            LogOfferReceived(offer, waitSw.ElapsedMilliseconds, offer.SameOwner ? "same_owner" : "ticket");
+            return offer;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Diag("punch_wait_result", DiagnosticCodes.FromException(ex),
+                ("ok", false),
+                ("error_type", ex.GetType().Name),
+                ("message", DiagnosticMask.SafeText(ex.Message)),
+                ("elapsed_ms", waitSw.ElapsedMilliseconds));
+            throw;
+        }
     }
 
     private async Task<ArqConnection> AcceptLanArqAsync(UnifiedUdpTransport transport, LanAcceptResult accepted, CancellationToken ct)
@@ -777,19 +1069,28 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         TransportOptions options = WithConnectTimeout(_transportOptions, Math.Min(timeoutMs, LanConstants.EstablishTimeoutMs));
         using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         acceptCts.CancelAfter(timeoutMs);
+        var arqSw = Stopwatch.StartNew();
         try
         {
             ArqConnection conn = await ArqConnection.AcceptAsync(link, options, acceptCts.Token).ConfigureAwait(false);
             link.TakeTransportOwnership();
             _log?.Invoke($"[negotiate] LAN 直连成功（被控端） peer={accepted.ControllerDeviceId} @ {accepted.PeerEndPoint}");
+            Diag("arq_handshake", null,
+                ("path", "lan"), ("ok", true),
+                ("peer_endpoint", DiagnosticMask.Endpoint(accepted.PeerEndPoint)),
+                ("arq_session", $"0x{conn.SessionId:X8}"),
+                ("elapsed_ms", arqSw.ElapsedMilliseconds));
             return conn;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            Diag("arq_handshake", DiagnosticCodes.LanArqTimeout, ("path", "lan"), ("ok", false), ("elapsed_ms", arqSw.ElapsedMilliseconds));
             throw new TimeoutException($"LAN 直连 ARQ 握手超时（{timeoutMs} ms）");
         }
         catch (TimeoutException ex)
         {
+            Diag("arq_handshake", DiagnosticCodes.LanArqTimeout, ("path", "lan"), ("ok", false),
+                ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
             throw new TimeoutException($"LAN 直连 ARQ 握手失败: {ex.Message}");
         }
     }
@@ -809,11 +1110,25 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastAuthMode = offer.SameOwner ? "same_owner" : "ticket";
         LastControllerDeviceId = null;
         LastPeerEndPoint = offer.PeerEndPoint;
+        Diag("punch_offer_apply", null,
+            ("punch_session", offer.Session),
+            ("same_owner", offer.SameOwner),
+            ("direct_available", offer.Direct),
+            ("is_initiator", initiator),
+            ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+            ("relay_endpoint", offer.RelayEndPoint.ToString()));
         if (offer.Direct && offer.PeerEndPoint is not null)
         {
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");
             ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在打洞探测…");
+            var probeSw = Stopwatch.StartNew();
             bool punched = await punch.ProbeAsync(offer.PeerEndPoint, SessionTag(offer.Session), TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+            Diag("punch_probe_result", punched ? null : DiagnosticCodes.PunchProbeFailed,
+                ("punch_session", offer.Session),
+                ("punched", punched),
+                ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+                ("is_initiator", initiator),
+                ("elapsed_ms", probeSw.ElapsedMilliseconds));
             if (!sharedMode)
             {
                 await punch.DetachLinkAsync().ConfigureAwait(false);
@@ -824,6 +1139,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 ReportProgress(ConnectionStage.Direct, ConnectionPath.WanDirect, "正在建立直连…");
                 var directLink = transport.CreateDirectLink(offer.PeerEndPoint);
                 directLink.RemoteEndPoint = offer.PeerEndPoint;
+                var arqSw = Stopwatch.StartNew();
                 try
                 {
                     ArqConnection direct;
@@ -849,27 +1165,56 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                     LastPath = "direct";
                     LastPathKind = ConnectionPath.WanDirect;
                     _log?.Invoke("[negotiate] 打洞成功，建立直连 ARQ");
+                    Diag("arq_handshake", null,
+                        ("path", "direct"), ("ok", true),
+                        ("punch_session", offer.Session),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+                        ("arq_session", $"0x{direct.SessionId:X8}"),
+                        ("elapsed_ms", arqSw.ElapsedMilliseconds));
+                    Diag("route_selected", null,
+                        ("path", "direct"),
+                        ("auth_mode", LastAuthMode),
+                        ("same_owner", LastSameOwner),
+                        ("punch_session", offer.Session),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+                        ("arq_session", $"0x{direct.SessionId:X8}"),
+                        ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                     return direct;
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
                     _log?.Invoke("[negotiate] 直连 ARQ 握手超时，回退中继");
+                    Diag("arq_handshake", DiagnosticCodes.ArqHandshakeTimeout,
+                        ("path", "direct"), ("ok", false), ("punch_session", offer.Session),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
+                    Diag("fallback_to_relay", DiagnosticCodes.ArqHandshakeTimeout, ("from_path", "direct"), ("reason", "arq_timeout"));
                     ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
                 catch (TimeoutException ex)
                 {
                     _log?.Invoke($"[negotiate] 直连 ARQ 握手失败（{ex.Message}），回退中继");
+                    Diag("arq_handshake", DiagnosticCodes.ArqHandshakeTimeout,
+                        ("path", "direct"), ("ok", false), ("punch_session", offer.Session),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+                        ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
+                    Diag("fallback_to_relay", DiagnosticCodes.ArqHandshakeTimeout, ("from_path", "direct"), ("reason", "arq_timeout"));
                     ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
                 catch (TransportException ex)
                 {
                     _log?.Invoke($"[negotiate] 直连 ARQ 握手失败（{ex.Message}），回退中继");
+                    Diag("arq_handshake", DiagnosticCodes.ArqHandshakeFailed,
+                        ("path", "direct"), ("ok", false), ("punch_session", offer.Session),
+                        ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
+                        ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
+                    Diag("fallback_to_relay", DiagnosticCodes.ArqHandshakeFailed, ("from_path", "direct"), ("reason", "arq_failed"));
                     ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
             }
             else
             {
                 _log?.Invoke("[negotiate] 打洞失败，回退中继");
+                Diag("fallback_to_relay", DiagnosticCodes.PunchProbeFailed, ("from_path", "punch_probe"), ("reason", "probe_failed"));
                 ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
             }
         }
@@ -880,6 +1225,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 await punch.DetachLinkAsync().ConfigureAwait(false);
             }
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，使用中继 {offer.RelayEndPoint}");
+            Diag("relay_direct_unavailable", null, ("punch_session", offer.Session), ("reason", "offer_has_no_peer_endpoint"));
             ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
         }
 
@@ -887,15 +1233,50 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         // 与直连 ARQ 通道隔离，残留直连包不会混入中继载荷。
         var relayInner = transport.CreateRelayLink(offer.RelayEndPoint);
         relayInner.RemoteEndPoint = offer.RelayEndPoint;
-        var relay = new RelayDatagramLink(relayInner, offer.RelayEndPoint, offer.Session, deviceId, ownsInner: true);
+        var relay = new RelayDatagramLink(relayInner, offer.RelayEndPoint, offer.Session, deviceId, ownsInner: true, diagRole: _diagRole, diagSession: _diagSession);
         try
         {
             ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
-            await relay.WaitReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            var readySw = Stopwatch.StartNew();
+            Diag("relay_wait_ready_start", null, ("punch_session", offer.Session), ("relay_endpoint", offer.RelayEndPoint.ToString()));
+            try
+            {
+                await relay.WaitReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Diag("relay_wait_ready_failed", DiagnosticCodes.FromException(ex),
+                    ("punch_session", offer.Session),
+                    ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", readySw.ElapsedMilliseconds));
+                throw;
+            }
             _log?.Invoke($"[negotiate] 中继会话就绪 {offer.RelayEndPoint} session={offer.Session}");
-            ArqConnection relayConn = initiator
-                ? await ArqConnection.ConnectAsync(relay, _transportOptions, ct).ConfigureAwait(false)
-                : await ArqConnection.AcceptAsync(relay, _transportOptions, ct).ConfigureAwait(false);
+            Diag("relay_ready_confirmed", null,
+                ("punch_session", offer.Session),
+                ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                ("initiator_side", relay.IsInitiatorSide),
+                ("elapsed_ms", readySw.ElapsedMilliseconds));
+            var relayArqSw = Stopwatch.StartNew();
+            ArqConnection relayConn;
+            try
+            {
+                relayConn = initiator
+                    ? await ArqConnection.ConnectAsync(relay, _transportOptions, ct).ConfigureAwait(false)
+                    : await ArqConnection.AcceptAsync(relay, _transportOptions, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Diag("arq_handshake", DiagnosticCodes.FromException(ex),
+                    ("path", "relay"), ("ok", false), ("punch_session", offer.Session),
+                    ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", relayArqSw.ElapsedMilliseconds));
+                throw;
+            }
             if (sharedMode)
             {
                 attachLease?.Invoke(relayInner);
@@ -907,6 +1288,19 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             markHandedOff();
             LastPath = "relay";
             LastPathKind = ConnectionPath.Relay;
+            Diag("arq_handshake", null,
+                ("path", "relay"), ("ok", true), ("punch_session", offer.Session),
+                ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                ("arq_session", $"0x{relayConn.SessionId:X8}"),
+                ("elapsed_ms", relayArqSw.ElapsedMilliseconds));
+            Diag("route_selected", null,
+                ("path", "relay"),
+                ("auth_mode", LastAuthMode),
+                ("same_owner", LastSameOwner),
+                ("punch_session", offer.Session),
+                ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                ("arq_session", $"0x{relayConn.SessionId:X8}"),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
             return relayConn;
         }
         catch

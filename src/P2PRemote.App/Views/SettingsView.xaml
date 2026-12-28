@@ -737,6 +737,8 @@
                                         <TextBlock Text="检查更新" FontSize="13" FontWeight="SemiBold"/>
                                     </Button>
                                     <Button Style="{StaticResource BtnSecondary}" Height="38" Padding="16,0" Content="查看日志" Margin="10,0,0,0" Command="{Binding OpenLogsCommand}"/>
+                                    <Button Style="{StaticResource BtnSecondary}" Height="38" Padding="16,0" Content="导出诊断日志" Margin="8,0,0,0" Command="{Binding ExportDiagnosticsCommand}"
+                                            ToolTip="采集版本/进程/脱敏配置/脱敏日志/网络/端口/防火墙/连通性并打包 zip 到桌面（不采集屏幕、剪贴板、文件内容）"/>
                                     <Button Style="{StaticResource BtnGhost}" Height="38" Padding="16,0" Content="反馈问题" Margin="8,0,0,0" Command="{Binding FeedbackCommand}"/>
                                 </StackPanel>
                             </StackPanel>

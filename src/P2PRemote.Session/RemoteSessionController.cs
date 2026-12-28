@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Display;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -112,9 +113,11 @@ public sealed class RemoteSessionController : IAsyncDisposable
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _runCts = runCts;
         var sw = Stopwatch.StartNew();
+        string diagSession = $"0x{_connection.SessionId:X8}";
         int received = 0, decoded = 0, rendered = 0, decodeErrors = 0;
         long receivedBytes = 0;
         double decodeMsTotal = 0, renderMsTotal = 0;
+        bool firstFrameLogged = false;
         string? lastError = null;
 
         try
@@ -195,6 +198,14 @@ public sealed class RemoteSessionController : IAsyncDisposable
             HostHello = hello;
             HostDisplayState = hello.Display;
             _log?.Invoke($"[controller] 对端编码器={hello.Encoder} 硬件={hello.Hardware} 回退={hello.Reason ?? "无"} 输出={hello.Width}x{hello.Height}@{hello.Fps}");
+            DiagnosticLog.Write("controller", "host_hello", diagSession, null,
+                ("encoder", hello.Encoder),
+                ("hardware", hello.Hardware),
+                ("fallback", hello.Reason),
+                ("width", hello.Width),
+                ("height", hello.Height),
+                ("fps", hello.Fps),
+                ("elapsed_ms", sw.ElapsedMilliseconds));
             try
             {
                 HostHelloReceived?.Invoke(hello);
@@ -263,6 +274,18 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     renderMsTotal += Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds;
                     decodedFrame.Dispose();
                     rendered++;
+                    if (!firstFrameLogged)
+                    {
+                        firstFrameLogged = true;
+                        DiagnosticLog.Write("controller", "first_video_frame", diagSession, null,
+                            ("seq", decodedFrame.Sequence),
+                            ("key_frame", decodedFrame.IsKeyFrame),
+                            ("width", decodedFrame.Width),
+                            ("height", decodedFrame.Height),
+                            ("decode_ms", decodeMs),
+                            ("render_ms", Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds),
+                            ("elapsed_ms", sw.ElapsedMilliseconds));
+                    }
                 }
             }
         }
@@ -287,6 +310,17 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
 
         double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
+        DiagnosticLog.Write("controller", "session_end", diagSession, null,
+            ("frames_received", received),
+            ("frames_decoded", decoded),
+            ("frames_rendered", rendered),
+            ("decode_errors", decodeErrors),
+            ("elapsed_s", elapsed),
+            ("fps", rendered / elapsed),
+            ("bitrate_mbps", receivedBytes * 8.0 / elapsed / 1_000_000.0),
+            ("avg_decode_ms", decoded > 0 ? decodeMsTotal / decoded : 0),
+            ("avg_render_ms", rendered > 0 ? renderMsTotal / rendered : 0),
+            ("last_error", lastError is null ? null : DiagnosticMask.SafeText(lastError)));
         return new ControllerSessionStats
         {
             FramesReceived = received,

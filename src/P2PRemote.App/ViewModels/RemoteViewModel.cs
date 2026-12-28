@@ -12,6 +12,7 @@ using P2PRemote.App.Services;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
 using P2PRemote.Session.Clipboard;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.Input;
@@ -74,6 +75,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private FirstFrameWaitStateMachine? _waitMachine;
     private FirstFrameWaitState? _lastPublishedWaitState;
     private int _attemptId;
+    private double _transportConnectedAtMs = -1;
     private bool _retryInProgress;
     private bool _started;
     private bool _disposed;
@@ -1300,6 +1302,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsConnecting = true;
         StatusText = "正在准备连接";
         HandleLog("[ui] 正在向打洞服务登记本机设备…");
+        DiagEvent("connect_attempt_start", attemptId, null,
+            ("local_device", DiagnosticMask.DeviceId(session.DeviceId)),
+            ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+            ("view_only", _request.IsViewOnly),
+            ("assist", _request.IsAssist),
+            ("has_password", !string.IsNullOrEmpty(_request.ConnectionPassword)),
+            ("reuse_attempt", reuseAttempt));
 
         try
         {
@@ -1340,6 +1349,14 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 : ConnectionPathExtensions.FromLastPath(negotiator.LastPath);
             _request.ReportDevicePresence?.Invoke(_request.Device.DeviceId, DevicePresence.Online);
             ConnectionTypeText = path.ToConnectionTypeText();
+            _transportConnectedAtMs = Now().TotalMilliseconds;
+            DiagEvent("connect_attempt_connected", attemptId, null,
+                ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+                ("path", path.ToString()),
+                ("auth_mode", negotiator.LastAuthMode),
+                ("same_account", _sameAccount),
+                ("arq_session", $"0x{conn.SessionId:X8}"),
+                ("elapsed_ms", _waitMachine?.Elapsed.TotalMilliseconds ?? 0));
             AdvanceWaitState(capturedAttempt, machine =>
                 machine.TransportConnected(path, _sameAccount, negotiator.LastAuthMode, Now()));
             IsConnecting = false;
@@ -1651,6 +1668,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         if (stateChanged)
         {
+            if (state == FirstFrameWaitState.TimedOut)
+            {
+                DiagEvent("first_frame_timeout", attemptId, DiagnosticCodes.FirstFrameTimeout,
+                    ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+                    ("path", ConnectionTypeText),
+                    ("elapsed_ms", snapshot.Elapsed.TotalMilliseconds));
+            }
             if (state == FirstFrameWaitState.Streaming)
             {
                 UpdateInputGate();
@@ -1814,6 +1838,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsFailed = false;
         IsConnecting = false;
         IsConnected = false;
+        _transportConnectedAtMs = -1;
         HasVideoFrame = false;
         ShowVideoSurface = false;
         ErrorTitle = string.Empty;
@@ -1975,6 +2000,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
 
         HandleLog($"[错误] {ex.GetType().Name}: {ex.Message}");
+        DiagEvent("connect_attempt_failed", attemptId, DiagnosticCodes.FromException(ex),
+            ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+            ("error_type", ex.GetType().Name),
+            ("title", title),
+            ("message", DiagnosticMask.SafeText(ex.Message)),
+            ("elapsed_ms", _waitMachine?.Elapsed.TotalMilliseconds ?? 0));
         // 先隐藏预显示的视频子窗口，再关闭覆盖层/显示错误卡片（FFW-07）。
         HasVideoFrame = false;
         ShowVideoSurface = false;
@@ -1993,6 +2024,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             OnPeerUpdateDisconnected(attemptId);
             return;
         }
+        DiagEvent("session_ended", attemptId, null,
+            ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+            ("title", title),
+            ("message", DiagnosticMask.SafeText(message)),
+            ("elapsed_ms", _waitMachine?.Elapsed.TotalMilliseconds ?? 0));
         // 先隐藏预显示的原生视频子窗口，再切换覆盖层/显示错误卡片，避免黑窗暴露一帧（FFW-07）。
         HasVideoFrame = false;
         ShowVideoSurface = false;
@@ -2077,6 +2113,16 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             NotifyDisplayChanged();
             OnPropertyChanged(nameof(ResolutionHeaderText));
             OnPropertyChanged(nameof(DisplaySummary));
+            double firstFrameElapsedMs = _waitMachine.Elapsed.TotalMilliseconds;
+            double sinceConnectedMs = _transportConnectedAtMs >= 0 ? Math.Max(0, Now().TotalMilliseconds - _transportConnectedAtMs) : -1;
+            DiagEvent("first_frame_presented", attemptId, null,
+                ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+                ("path", ConnectionTypeText),
+                ("width", width),
+                ("height", height),
+                ("elapsed_ms", firstFrameElapsedMs),
+                ("since_transport_connected_ms", sinceConnectedMs),
+                ("host_encoder", HostEncoderText));
             _waitMachine.FirstFramePresented(Now());
             PublishWaitState(attemptId);
         });
@@ -2124,6 +2170,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             RenderErrorText = message;
             StatusText = "视频渲染不可用";
             HandleLog($"[渲染] D3D11 视频表面初始化/渲染失败: {message}");
+            DiagEvent("render_error", attemptId, DiagnosticCodes.RenderError,
+                ("target_device", DiagnosticMask.DeviceId(_request.Device.DeviceId)),
+                ("pre_first_frame", preFirstFrame),
+                ("message", DiagnosticMask.SafeText(message)),
+                ("elapsed_ms", _waitMachine?.Elapsed.TotalMilliseconds ?? 0));
             _toast.Show($"视频渲染不可用：{message}", ToastKind.Error, 3600);
             if (preFirstFrame && _waitMachine is not null)
             {
@@ -2215,6 +2266,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     internal void HandleLog(string message)
     {
         string timestamp = DateTime.Now.ToString("HH:mm:ss");
+        DiagnosticLog.Write("controller", "ui_log", null, null, ("message", DiagnosticMask.SanitizeLogLine(message)));
         OnUi(() =>
         {
             if (_disposed)
@@ -2228,6 +2280,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
         });
     }
+
+    private void DiagEvent(string eventName, int attemptId, string? code = null, params (string Key, object? Value)[] fields) =>
+        DiagnosticLog.Write("controller", eventName, $"att{attemptId}", code, fields);
 
     // ===== 工具栏交互 =====
     private void ToggleControlCenter()

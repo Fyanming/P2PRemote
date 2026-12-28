@@ -1,8 +1,10 @@
 using System.Diagnostics;
 using System.Net;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
 using P2PRemote.Session.Lan;
@@ -21,6 +23,45 @@ internal static class Program
         {
             PrintUsage();
             return 0;
+        }
+
+        // --export-diagnostics <path>：与 App 设置页共用同一 DiagnosticsExporter。
+        for (int i = 0; i < args.Length; i++)
+        {
+            string? exportPath = null;
+            if (args[i].Equals("--export-diagnostics", StringComparison.OrdinalIgnoreCase))
+            {
+                exportPath = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal) ? args[i + 1] : string.Empty;
+            }
+            else if (args[i].StartsWith("--export-diagnostics=", StringComparison.OrdinalIgnoreCase))
+            {
+                exportPath = args[i]["--export-diagnostics=".Length..];
+            }
+            if (exportPath is not null)
+            {
+                try
+                {
+                    string version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.2.4";
+                    int plus = version.IndexOf('+');
+                    if (plus > 0)
+                    {
+                        version = version[..plus];
+                    }
+                    DiagnosticsExportResult result = DiagnosticsExporter.ExportAsync(new DiagnosticsExportOptions
+                    {
+                        OutputPath = string.IsNullOrWhiteSpace(exportPath) ? null : exportPath,
+                        AppVersion = version,
+                        OnProgress = msg => Console.WriteLine(msg),
+                    }).GetAwaiter().GetResult();
+                    Console.WriteLine(result.ToDisplayText());
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[export-diagnostics] 失败: {ex.GetType().Name}: {ex.Message}");
+                    return 1;
+                }
+            }
         }
 
         // 兼容 --agent / --service 形式（等价于 agent 子命令）。
@@ -165,6 +206,11 @@ internal static class Program
                                          [--auth host:port] [--punch host:port] [--relay host:port]
                   控制端端到端校验：建立 ARQ 会话 → 视频解码/渲染计数 → 剪贴板 → 文件上传下载 →
                   端口映射回显（需被控端 --test-echo-port）→ 输入事件（信道 2）→ 显示控制 get_state。
+
+              P2PRemote.Client --export-diagnostics <path>
+              P2PRemote.App.exe --export-diagnostics <path>
+                  导出脱敏诊断包（zip 路径或目录，省略输出到桌面）：版本/进程/脱敏配置/脱敏日志（≤50MB）/
+                  网络/端口与防火墙/到 Auth、Punch、Relay 的连通性；不采集屏幕、剪贴板、文件内容。
             """);
     }
 

@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using System.Threading.Channels;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Lan;
 using P2PRemote.Transport;
 
@@ -64,6 +66,10 @@ public sealed class PunchClient : IAsyncDisposable
     private readonly string _deviceId;
     private readonly string _deviceSecret;
     private readonly Action<string>? _log;
+    private readonly string _diagRole;
+    private readonly string? _diagSession;
+    private readonly string _maskedDevice;
+    private readonly Stopwatch _diagSw = Stopwatch.StartNew();
     private readonly Channel<IncomingOffer> _incoming = Channel.CreateUnbounded<IncomingOffer>(
         new UnboundedChannelOptions { SingleWriter = true, SingleReader = false });
     private readonly SemaphoreSlim _outgoingGate = new(1, 1);
@@ -103,13 +109,18 @@ public sealed class PunchClient : IAsyncDisposable
         ServerEndpoints endpoints,
         string deviceId,
         string deviceSecret,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        string? diagRole = null,
+        string? diagSession = null)
     {
         _link = link;
         _endpoints = endpoints;
         _deviceId = deviceId;
         _deviceSecret = deviceSecret;
         _log = log;
+        _diagRole = diagRole ?? "controller";
+        _diagSession = diagSession;
+        _maskedDevice = DiagnosticMask.DeviceId(deviceId);
         _link.RemoteEndPoint = endpoints.PunchEndPoint;
         _readTask = Task.Run(ReadLoopAsync);
         _heartbeatTask = Task.Run(HeartbeatLoopAsync);
@@ -484,6 +495,10 @@ public sealed class PunchClient : IAsyncDisposable
         {
             try
             {
+                DiagnosticLog.Write(_diagRole, "punch_re_register_scheduled", _diagSession, null,
+                    ("device", _maskedDevice),
+                    ("reason", DiagnosticMask.SafeText(reason)),
+                    ("backoff_ms", backoff));
                 await Task.Delay(backoff, _cts.Token).ConfigureAwait(false);
                 _log?.Invoke($"[punch] 触发重注册（{reason}），退避 {backoff}ms device={_deviceId}");
                 await SendRegisterAsync(_cts.Token).ConfigureAwait(false);
@@ -631,6 +646,10 @@ public sealed class PunchClient : IAsyncDisposable
                         Interlocked.Exchange(ref _lastRegisteredTicks, DateTimeOffset.UtcNow.Ticks);
                         Interlocked.Exchange(ref _lastHeartbeatAckTicks, DateTimeOffset.UtcNow.Ticks);
                         ResetReRegisterBackoff();
+                        DiagnosticLog.Write(_diagRole, "punch_registered", _diagSession, null,
+                            ("device", _maskedDevice),
+                            ("observed", ObservedEndPoint?.ToString() ?? "-"),
+                            ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                         TaskCompletionSource<bool>? waiter;
                         lock (_stateGate)
                         {
@@ -650,6 +669,16 @@ public sealed class PunchClient : IAsyncDisposable
                             _registerError = error;
                             outgoing = _outgoingWaiter;
                         }
+                        DiagnosticLog.Write(_diagRole, "punch_error_recv", _diagSession,
+                            error.Contains("目标设备不在线", StringComparison.Ordinal) ? DiagnosticCodes.PunchTargetOffline
+                            : error.Contains("频繁", StringComparison.Ordinal) ? DiagnosticCodes.PunchRateLimited
+                            : error.Contains("凭证", StringComparison.Ordinal) ? DiagnosticCodes.PunchRegisterRejected
+                            : error.Contains("授权", StringComparison.Ordinal) ? DiagnosticCodes.AuthRejected
+                            : DiagnosticCodes.PunchError,
+                            ("device", _maskedDevice),
+                            ("error", DiagnosticMask.SafeText(error)),
+                            ("context", registerWaiter is not null ? "register" : outgoing is not null ? "request" : "background"),
+                            ("elapsed_ms", _diagSw.ElapsedMilliseconds));
                         if (registerWaiter is not null)
                         {
                             registerWaiter.TrySetResult(false);

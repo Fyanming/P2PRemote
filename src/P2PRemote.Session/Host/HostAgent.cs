@@ -1,6 +1,7 @@
 using System.Net;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Clipboard;
+using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.Input;
@@ -200,6 +201,10 @@ public sealed class HostAgent : IAsyncDisposable
                 catch (Exception ex)
                 {
                     _log?.Invoke($"[host] 创建设备常驻端点失败: {ex.GetType().Name}: {ex.Message}");
+                    DiagnosticLog.Write("host", "host_endpoint_failed", null, DiagnosticCodes.FromException(ex),
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("error_type", ex.GetType().Name),
+                        ("message", DiagnosticMask.SafeText(ex.Message)));
                     lock (_gate)
                     {
                         _lastError = ex.Message;
@@ -218,6 +223,18 @@ public sealed class HostAgent : IAsyncDisposable
                 }
                 PublishStatus();
                 _log?.Invoke($"[host] 开始监听（常驻端点单 socket）：设备={cfg.DeviceId} 策略={HostPolicyNames.ToWire(cfg.AccessPolicyValue)} LAN={cfg.LanMode} 服务端={_endpoints.PunchHost}:{_endpoints.PunchPort} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
+                DiagnosticLog.Write("host", "host_listen_start", null, null,
+                    ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                    ("policy", HostPolicyNames.ToWire(cfg.AccessPolicyValue)),
+                    ("lan_mode", cfg.LanMode),
+                    ("lan_admission_policy", cfg.LanAdmissionPolicy),
+                    ("lan_enabled", lanOptions is not null && endpoint.Transport.LanEnabled),
+                    ("lan_port", lanOptions?.Port ?? 0),
+                    ("local_endpoint", endpoint.LocalEndPoint.ToString()),
+                    ("registered", endpoint.IsRegistered),
+                    ("network_profile", LanNetworkProfile.Detect().ToString()),
+                    ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
+                    ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
 
                 ArqConnection? conn = null;
                 IVideoCapture? capture = null;
@@ -266,6 +283,15 @@ public sealed class HostAgent : IAsyncDisposable
                     }
                     PublishStatus();
                     _log?.Invoke($"[host] 收到入站连接：路径={path} 认证={info.AuthMode} 同账号={info.SameAccount} 控制端={(string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知(WAN)" : info.ControllerDeviceId)} 对端={info.PeerEndPoint ?? "未知"}");
+                    string hostSession = $"0x{conn.SessionId:X8}";
+                    DiagnosticLog.Write("host", "host_incoming", hostSession, null,
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("path", path),
+                        ("auth_mode", info.AuthMode),
+                        ("same_account", info.SameAccount),
+                        ("controller_device", string.IsNullOrEmpty(info.ControllerDeviceId) ? "-" : DiagnosticMask.DeviceId(info.ControllerDeviceId)),
+                        ("peer_endpoint", info.PeerEndPoint ?? "-"),
+                        ("arq_session", hostSession));
 
                     HostConfig sessionCfg = CurrentConfig;
                     ApprovalDecision approval = await ApproveAsync(sessionCfg, info, listenerCts.Token).ConfigureAwait(false);
@@ -335,10 +361,22 @@ public sealed class HostAgent : IAsyncDisposable
                         _lastError = null;
                     }
                     _log?.Invoke($"[host] 会话结束：采集={result.Video.FramesCaptured} 编码={result.Video.FramesEncoded} 关键帧={result.Video.KeyFrames} fps={result.Video.Fps:F1} 码率={result.Video.BitrateMbps:F2}Mbps 输入收到={result.InputEventsReceived} 输入注入={result.InputEventsInjected}");
+                    string? sessionId = conn is not null ? $"0x{conn.SessionId:X8}" : null;
+                    DiagnosticLog.Write("host", "host_session_end", sessionId, null,
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("path", path),
+                        ("frames_captured", result.Video.FramesCaptured),
+                        ("frames_encoded", result.Video.FramesEncoded),
+                        ("key_frames", result.Video.KeyFrames),
+                        ("fps", result.Video.Fps),
+                        ("bitrate_mbps", result.Video.BitrateMbps),
+                        ("input_received", result.InputEventsReceived),
+                        ("input_injected", result.InputEventsInjected));
                 }
                 catch (OperationCanceledException) when (listenerCts.IsCancellationRequested && !token.IsCancellationRequested)
                 {
                     _log?.Invoke("[host] 监听/会话已被配置变更或断开请求中止");
+                    DiagnosticLog.Write("host", "host_listener_stopped", null, null, ("reason", "cancelled_by_config_or_disconnect"));
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -347,6 +385,10 @@ public sealed class HostAgent : IAsyncDisposable
                 catch (TimeoutException ex)
                 {
                     _log?.Invoke($"[host] 等待入站连接超时，重新注册: {ex.Message}");
+                    DiagnosticLog.Write("host", "host_error", null, DiagnosticCodes.FromException(ex),
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("error_type", ex.GetType().Name),
+                        ("message", DiagnosticMask.SafeText(ex.Message)));
                     lock (_gate)
                     {
                         _lastError = ex.Message;
@@ -355,6 +397,11 @@ public sealed class HostAgent : IAsyncDisposable
                 catch (PunchException ex)
                 {
                     _log?.Invoke($"[host] 打洞注册/等待失败: {ex.Message}");
+                    DiagnosticLog.Write("host", "host_error", null, DiagnosticCodes.FromException(ex),
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("error_type", ex.GetType().Name),
+                        ("message", DiagnosticMask.SafeText(ex.Message)),
+                        ("server_error", DiagnosticMask.SafeText(ex.ServerError)));
                     lock (_gate)
                     {
                         _lastError = ex.Message;
@@ -364,6 +411,10 @@ public sealed class HostAgent : IAsyncDisposable
                 catch (Exception ex)
                 {
                     _log?.Invoke($"[host] 监听/会话异常: {ex.GetType().Name}: {ex.Message}");
+                    DiagnosticLog.Write("host", "host_error", null, DiagnosticCodes.FromException(ex),
+                        ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                        ("error_type", ex.GetType().Name),
+                        ("message", DiagnosticMask.SafeText(ex.Message)));
                     lock (_gate)
                     {
                         _lastError = ex.Message;
@@ -814,10 +865,16 @@ public sealed class HostAgent : IAsyncDisposable
                 _ownerUsername = verify.Owner;
                 _ownerDeviceId = cfg.DeviceId;
                 _log?.Invoke($"[host] 设备凭证校验通过，所属账号={verify.Owner}");
+                DiagnosticLog.Write("host", "host_owner_verified", null, null,
+                    ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                    ("account", DiagnosticMask.Account(verify.Owner)));
             }
             else
             {
                 _log?.Invoke($"[host] 设备凭证校验未通过（继续使用缓存账号信息）: {verify.Error}");
+                DiagnosticLog.Write("host", "host_owner_verify_failed", null, DiagnosticCodes.AuthInvalidCredentials,
+                    ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                    ("error", DiagnosticMask.SafeText(verify.Error)));
             }
         }
         catch (OperationCanceledException)
@@ -827,6 +884,10 @@ public sealed class HostAgent : IAsyncDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"[host] 设备凭证校验异常（不阻断打洞注册）: {ex.Message}");
+            DiagnosticLog.Write("host", "host_owner_verify_failed", null, DiagnosticCodes.FromException(ex),
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("error_type", ex.GetType().Name),
+                ("message", DiagnosticMask.SafeText(ex.Message)));
         }
     }
 
@@ -837,16 +898,31 @@ public sealed class HostAgent : IAsyncDisposable
         HostAccessPolicy policy = cfg.AccessPolicyValue;
         if (policy == HostAccessPolicy.Allow)
         {
+            DiagnosticLog.Write("host", "host_approval", null, null,
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("path", info.Path),
+                ("approved", true),
+                ("reason", "policy_allow"));
             return new ApprovalDecision(true);
         }
         if (policy == HostAccessPolicy.Off)
         {
+            DiagnosticLog.Write("host", "host_approval", null, null,
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("path", info.Path),
+                ("approved", false),
+                ("reason", "policy_off"));
             return new ApprovalDecision(false, "policy_off", "被控端不接受连接（策略 Off）");
         }
         Func<HostApprovalRequest, CancellationToken, Task<bool>>? callback = _options.ApprovalCallback;
         if (callback is null)
         {
             _log?.Invoke("[host] Ask 策略需要本机确认，但当前无确认界面，已拒绝（不静默后台接受）");
+            DiagnosticLog.Write("host", "host_approval", null, null,
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("path", info.Path),
+                ("approved", false),
+                ("reason", "no_callback"));
             return new ApprovalDecision(false, "approval_unavailable", "被控端当前无人确认（Ask 策略），已拒绝连接（无人值守请使用 Allow 策略）", false);
         }
         string controller = string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知（WAN）" : info.ControllerDeviceId;
@@ -866,16 +942,30 @@ public sealed class HostAgent : IAsyncDisposable
         {
             bool approved = await callback(request, timeoutCts.Token).ConfigureAwait(false);
             _log?.Invoke(approved ? "[host] 本机用户已接受入站会话" : "[host] 本机用户已拒绝入站会话");
+            DiagnosticLog.Write("host", "host_approval", null, null,
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("path", info.Path),
+                ("approved", approved));
             return new ApprovalDecision(approved, approved ? null : "approval_denied", approved ? null : "被控端拒绝连接");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             _log?.Invoke("[host] 等待本机确认超时，已拒绝入站会话");
+            DiagnosticLog.Write("host", "host_approval", null, "APPROVAL_TIMEOUT",
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("path", info.Path),
+                ("approved", false),
+                ("reason", "timeout"));
             return new ApprovalDecision(false, "approval_timeout", "被控端等待本机确认超时，已拒绝连接");
         }
         catch (Exception ex)
         {
             _log?.Invoke($"[host] 本机确认回调异常，已拒绝入站会话: {ex.Message}");
+            DiagnosticLog.Write("host", "host_approval", null, "APPROVAL_ERROR",
+                ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
+                ("path", info.Path),
+                ("approved", false),
+                ("message", DiagnosticMask.SafeText(ex.Message)));
             return new ApprovalDecision(false, "approval_failed", "被控端本机确认异常，已拒绝连接");
         }
     }
