@@ -223,3 +223,91 @@
 - **经公网 Relay 的路径当前实测上限约 0.5–0.6 Mbps（双向、共享）**：经 `8.163.29.60:63187` 的 1200B 测试，1 Mbps 报速丢包 23–35%、5 Mbps 丢包 82–83%；两条并发流合计约 0.45 Mbps；同一 frp 隧道上的 SSH/SCP TCP 也只有 ≤0.27–0.59 Mbps 并中断。根因指向 `8.163.29.60` frp 节点/入口链路（内核 ICMP 从 MacBook 0.32 Mbps 就丢包 3.6%、0.61 Mbps 丢包 10.2%；从打洞机 0.14 Mbps 丢包 13.4%），不是 MTU（1492 路径，DF 1464B 0% 丢包）、不是 Relay、不是本机缓冲。
 - **重要干扰项**：排查期间（约 19:53–20:08）Relay 主机（实为 MacBook `39.186.46.183`，经 `8.163.29.60:22266` 接入）上运行了 `C:\tmp\p2p-diag` 下的 `dotnet build/publish` 与 `P2PRemote.App` 诊断，`VBCSCompiler` 占 3.74 核、整机负载 55–100%，同时这些 SSH/文件传输也共享同一条 frp 隧道（仅约 0.5 Mbps）。请尽量把构建/诊断迁到其他主机，或在做三路径/中继性能对比时避开该负载并记录窗口，否则结果会被 CPU 与 0.5 Mbps 隧道双重污染。
 - **实际拓扑提醒**：`8.163.29.60` 是第三方 frp 节点，不是 200Mbps 的 Relay 宿主机；Auth/Relay 实际跑在 MacBook（内网 `192.168.1.195`、出口 `39.186.46.183`、Wi-Fi、i5-5350U 2C4T/8GB）。三路径中 Relay 路径的公网侧吞吐受此 frp 隧道制约；建议 Relay 迁到公网直连主机（方案 A），迁移后按第 6 节回归。
+
+## 8. 补测 A：47.114.87.165 临时 Relay 直连验证（20:20–20:31）
+
+目的：在打洞机 47.114.87.165 上临时起独立 UDP 端口 `47902` 的 Relay 测试实例（复用部署版 Relay 代码与 4MB/1MB 缓冲，不经 frp；不动生产 Punch 3478、不改任务/配置），从外部客户端（MacBook 39.186.46.183 直连公网）测 0.5/1/5/10/20 Mbps，评估 1C2T 能否做临时中继。
+
+- 部署：`C:\p2p-relay-test\relay-test.js`（仅 PORT 改为 47902），启动日志 `[RelayServer] listening on 0.0.0.0:47902/udp recvBuf=4194304 sendBuf=1048576`；生产 Punch PID 5084 / UDP 3478 全程未动。
+- 客户端：MacBook 上发送端/接收端分别注册到 `47.114.87.165:47902`；1200B 不可压缩载荷，每次 10s；延迟为同机时钟相对最小延迟。
+
+| 报速 Mbps | 发送包 | 收到包 | 丢包率 | 有效吞吐 Mbps | 延迟 p50/p95/max（ms，相对） |
+|---:|---:|---:|---:|---:|---|
+| 0.5 | 520 | 520 | 0% | 0.501 | 1.45 / 2.99 / 6.57 |
+| 1 | 1040 | 1040 | 0% | 1.001 | 0.87 / 2.19 / 4.90 |
+| 5 | 5207 | 3843 | 26.17% | 3.698 | 1.43 / 3.23 / 12.61 |
+| 10 | 10404 | 3824 | 63.21% | 3.680 | 0.92 / 3.12 / 11.24 |
+| 20 | 20833 | 3827 | 81.61% | 3.680 | 1.14 / 4.45 / 10.68 |
+
+方向隔离（20 Mbps 报速 10s）：
+- 仅上行 MacBook→打洞机入站→打洞机本机接收：发送 20804，收到 11478，丢包 44.78%，有效 **11.041 Mbps**（相对 p50 1.74 / p95 3.17 / max 8.79 ms）。与 MacBook 上行能力（此前直连 SCP 9.12 Mbps）一致。
+- 仅下行 打洞机本机发送→MacBook 接收：发送 20824，收到 3832，丢包 81.60%，有效 **3.686 Mbps**。
+
+资源与判定：
+- 打洞机采样（1 秒粒度，覆盖全部测试）：Relay 测试进程 CPU 最高 **0.30 核**，整机利用率 2–16%，Punch 进程 0.00 核 → **1C2T CPU 不是瓶颈**，Node Relay 单线程开销很小。
+- 下行封顶约 **3.3–3.7 Mbps**，与打洞机 ECS 公网出方向（eject/egress）带宽上限完全吻合（此前直连 SCP 下载 10MB 也仅 3.32 Mbps）；上行入站至少 11 Mbps，由 MacBook 上行限制。
+- **结论**：打洞机 1C2T 的 CPU/Node 能力足够承载 Relay（本地观测 20 Mbps 级别 CPU 占用很低），但当前 ECS 公网**出方向带宽约 3.5 Mbps** 是硬限制。按现状**不能**承载 1080p60（约 8–15 Mbps）或 2.5K60（此前实测约 38–40 Mbps）视频中继，只能作为 ≤2–3 Mbps 低码率/控制信令的临时兜底；若要用作临时 Relay，需先升级 ECS 公网带宽/EIP（建议 ≥50 Mbps，且同时确认入方向与 CPU 余量）或改用高带宽公网宿主机。
+- 清理：已停止临时 Relay 进程、采样进程并删除 `C:\p2p-relay-test`、两端 `C:\p2p-bench-test`；复核 UDP 47902 已关闭，Punch PID 5084/UDP 3478 与 `P2P-PunchServer` 正常。
+
+## 9. 补测 B：Cloudflare 免费 quick tunnel 验证（20:33–20:53）
+
+目的：在 MacBook（经 22266）临时验证 Cloudflare 账号免费 quick tunnel（trycloudflare.com）对临时 TCP/HTTP 吞吐与 HTTPS 的可行性；不动生产 frp/frpmgr/正式端口/既有生产 cloudflared（PID 12020）。
+
+### 9.1 环境与隧道信息
+
+- 版本：`cloudflared version 2026.12.2 (built 2026-12-17T05:15 UTC)`，Windows amd64，下载至 `C:\p2p-cf-test\cloudflared.exe`（56,006,800B，15.9s）。
+- 本地服务：临时 Node HTTP 测试服务 `127.0.0.1:48080`（`/probe`、`/down` 限速流、`/up` 上传流，1200B 载荷）；未占用 8080/3478/3479/63187 等正式端口。
+- 启动命令：`cloudflared tunnel --url http://127.0.0.1:48080 --no-autoupdate --edge-ip-version 4 --config C:\p2p-cf-test\empty.yml --metrics 127.0.0.1:47990`（空配置隔离，避免读取/修改既有 cloudflared 配置）。
+- 隧道：`https://eminem-mark-doc-explicit.trycloudflare.com`；协议 **QUIC**，边缘节点 **lax07（洛杉矶）**，edge IP `198.41.192.107`；`ha_connections=1`、`readyConnections=1`。
+- 创建过程不稳定：首次 `Requesting new quick Tunnel...` 后 `context deadline exceeded`；第二次 `quick tunnel provisioning failed with status 429`（`api.trycloudflare.com/tunnel` 返回 429、error code 1015）；重试循环第 3 次成功。MacBook 直连 `api.trycloudflare.com` 时 TLS/TCP 间歇 6s 超时，正常时约 0.2–0.6s；从打洞机/测试沙箱请求也均返回 429/1015。
+- 连通性预检：UDP/QUIC PASS；TCP 7844 HTTP/2 显示 `blocked or unreachable`；Cloudflare API PASS；`degraded transport`，实际走 QUIC。首次连接 edge `198.41.200.13` QUIC 超时，重试到 `198.41.192.107` 成功。
+- 稳定性：整个约 8 分钟测试窗口内同一连接（connection `262cf0d1-…`）未断线/重连，`Registered tunnel connection` 仅一次；日志仅出现：20/50 Mbps 下行测试客户端到 55s 主动 hard-timeout 导致的 `stream canceled by remote`，以及一次 `Failed to refresh DNS local resolver: lookup region1.v2.argotunnel.com: i/o timeout`。
+- CPU（MacBook 4 线程，采样 420s）：整机利用率均值 22%、峰值 93%；cloudflared 均值 0.064 核、峰值 **1.17 核**；临时 Node HTTP 服务均值 0.025 核、峰值 0.45 核。
+
+### 9.2 吞吐/延迟/丢包（从打洞机 47.114.87.165 发起，每档 30s，1200B 帧）
+
+下行 = MacBook 源站→Cloudflare→打洞机；上行 = 打洞机→Cloudflare→MacBook 源站。TCP 可靠传输，**所有测试应用层序列号丢包均为 0%**、上传字节与帧数在源站全部收齐；下表中“错误”为客户端超时而非缺包。
+
+| 档位 Mbps | 方向 | 有效吞吐 Mbps | 耗时 s | 传输字节 | probe RTT p50 / p95 / max（ms） | 结果/备注 |
+|---:|---|---:|---:|---:|---|---|
+| 1 | 下行 | 0.941 | 31.88 | 3.75 MB | 543 / 1420 / 1511 | 正常完成 |
+| 5 | 下行 | 3.524 | 42.56 | 18.75 MB | 512 / 1440 / 1717 | 正常完成（受限于网络，慢于 30s） |
+| 5（重测） | 下行 | 1.909 | 55.05 | 13.14 MB | 580 / 670 / 1329 | hard-timeout（吞吐波动大） |
+| 10 | 下行 | 8.359 | 35.89 | 37.50 MB | 551 / 983 / 1107 | 正常完成，最佳档 |
+| 20 | 下行 | 7.342 | 55.04 | 50.52 MB | 586 / 1084 / 2847 | hard-timeout（未发完 75MB） |
+| 50 | 下行 | 7.864 | 55.04 | 54.11 MB | 589 / 1085 / 2132 | hard-timeout（未发完 187.5MB） |
+| 1 | 上行 | 0.940 | 31.92 | 3.75 MB | 586 / 1173 / 2063 | 正常，源站全收 |
+| 5 | 上行 | 2.059 | 33.03 | 8.50 MB | 501 / 904 / 1139 | 正常，源站全收 |
+| 10 | 上行 | 2.718 | 32.74 | 11.12 MB | 496 / 568 / 836 | 正常，源站全收 |
+| 20 | 上行 | 2.610 | 37.95 | 12.38 MB | 517 / 1124 / 1941 | 正常，源站全收 |
+| 50 | 上行 | 2.519 | 32.54 | 10.25 MB | 535 / 970 / 1069 | 正常，源站全收 |
+
+- 基线延迟（打洞机 HTTPS `/probe`）：首次冷连接 2800 ms，随后 513–544 ms；负载下 p50 约 486–589 ms，p95 可达 1.0–1.44 s，最高 2.85 s。对比直连 MacBook→打洞机 ICMP 12 ms、现网 frp 路径 28–34 ms。
+- 上限判定：
+  - 下行（源站 MacBook 上行）最佳约 **7.3–8.4 Mbps**，且不稳定（同 5 Mbps 档重测仅 1.9 Mbps）；受 MacBook 上行（此前实测约 9–11 Mbps）与 Cloudflare/QUIC 跨境链路限制。
+  - 上行封顶约 **2.5–2.7 Mbps**；打洞机 ECS 公网出方向此前已证实约 3.3 Mbps，属客户端侧 ECS 出带宽瓶颈叠加协议开销，不代表 Cloudflare 无限速能力，但从此侧测试得到的可用上限即为此值。
+- UDP 验证：`cloudflared access --help` 仅支持 `tcp, rdp, ssh, smb`，无 UDP；quick tunnel 公共 hostname 仅提供 HTTP/HTTPS（443/80），`--url udp://127.0.0.1:48082` 不构成可用的公共 UDP 转发路径（且尝试时 quick tunnel 创建仍遇 429）。结论：**UDP 不能通过 quick tunnel**（符合预期）。
+- 丢包口径：TCP 隧道下应用层无丢包/无数据缺失；拥塞/链路质量以吞吐下降、RTT 升高、连接流被取消与重传体现。客户端侧 wrapper 的 `netstat` TCP 计数解析未取到值（返回 0），不以此作为丢包依据。
+
+### 9.3 HTTPS 证书与信任
+
+- quick tunnel hostname 实际证书：Subject `CN=trycloudflare.com`，Issuer `C=US, O=Google Trust Services, CN=WE1`，SAN `trycloudflare.com, *.trycloudflare.com`，有效期 2026-12-03 → 2027-03-03。
+- 打洞机 Windows 系统信任校验：`curl.exe`（Schannel）与 PowerShell `Invoke-WebRequest`（不加跳过证书校验）访问 `https://eminem-mark-doc-explicit.trycloudflare.com/` 与 `/probe` 均返回 HTTP 200 及正确 JSON，**证书被 Windows 系统信任**。
+
+### 9.4 结论（TCP 中继备选 / HTTPS 域名方案）
+
+1. **Cloudflare quick tunnel 作为 TCP 中继备选：不值得，不能承载视频中继**。
+   - 可用吞吐上限：下行最佳约 8 Mbps（常见 2–8 Mbps 波动）、上行约 2.6 Mbps（受打洞机 ECS 出带宽限制）；远低于 2.5K60 实测约 38–40 Mbps，也无法稳定承载 1080p60 的 8–15 Mbps。
+   - 延迟：RTT 约 **0.5–0.6 s（p50）**，p95 1–1.4 s，峰值 2.8 s；对远程控制交互、ARQ/首帧、输入回传不可接受。
+   - 稳定性/可用性：quick tunnel 账号免费无 SLA、hostname 每次重启随机变化；创建 API 多次超时/429（error 1015）；边缘落到洛杉矶 lax07、TCP 7844 预检失败仅剩 QUIC 单路；期间未断线，但延迟吞吐波动大，且 MacBook 源站为 Wi-Fi/共享构建主机。
+   - 适合场景：仅可做低流量控制/探测/临时演示；不适合作为媒体中继备选。
+2. **Auth / 更新清单挂 Cloudflare 的可行性**：
+   - **证书与 HTTPS 本身可行**：Cloudflare 公共证书受 Windows 信任，HTTPS 小请求正常。
+   - **quick tunnel 不可用于生产**：随机域名、创建限流 429、无 SLA、约 500 ms 延迟、源站经由 MacBook 家宽；不能作为正式 Auth/更新域名。
+   - **生产如需 Cloudflare，必须用命名隧道（named tunnel）+ 自定义域名**：证书自动签发且受信任、域名固定；但需 Cloudflare 账号/自有域名与 DNS 配置（现有生产 cloudflared 已是 token 命名隧道模式，可评估复用运维体系但需独立规划，不能复用其现有 token 做未授权变更）。同时需处理：Auth 看到的来源变为 cloudflared/Cloudflare 边缘（来源限速需基于 `CF-Connecting-IP` 并正确配置信任代理，否则限速失真）、WAF/Access 与安全暴露面、国内到 Cloudflare 边缘延迟（本次实测 ~500 ms）、Cloudflare 套餐/ToS 约束。
+   - 结论建议：更新清单（小 JSON）可考虑命名隧道+自定义域名作为 HTTPS 备用源；**Auth 不建议长期挂 MacBook+Cloudflare quick tunnel**，若走 HTTPS 更建议迁到有公网 IP/自有域名证书的正式云主机；安装包等大文件应放 CDN/对象存储，不走 MacBook 隧道（上行仅 ~8 Mbps 且主机共享构建负载）。
+
+### 9.5 清理与复核
+
+- 已停止临时 cloudflared（`p2p-cf-test` 进程，含采样/重试脚本）、临时 Node HTTP 服务（48080）及全部测试进程；删除 MacBook 与打洞机的 `C:\p2p-cf-test` 临时目录；未触碰既有生产 cloudflared PID 12020、frpmgr PID 5556/7832、Punch PID 5084。
+- 复核：`P2P-AuthServer`/`P2P-RelayServer`/`P2P-UpdateServer` Running，frpmgr 正常连接 8.163.29.60:1210；本地 Auth 404，看门狗 `public10163=True/tunnel=True`；打洞机 `P2P-PunchServer` Running、UDP 3478 仍为 PID 5084；临时端口 48080/47990/47902 已释放；未改 frp/frpmgr/正式端口/云安全组/计划任务。
