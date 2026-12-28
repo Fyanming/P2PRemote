@@ -71,6 +71,18 @@ internal static class Program
         await Run("助手 IPC 帧/视频/剪贴板载荷编解码与校验", AutostartTests.TestHelperPipeCodec);
         await Run("服务-助手桌面状态流转（等待→active→切换→恢复+SAS）", AutostartTests.TestHostDesktopStateFlow);
         await Run("旧控制端无桌面收到明确 error 后断开（不黑屏）", AutostartTests.TestLegacyClientRejectedWithoutDesktop);
+        await Run("TLS 固定：自签名 HTTPS SPKI 指纹匹配/不匹配（base64/hex）", UpdateTrustTests.TestTlsPinningSelfSignedHttps);
+        await Run("清单 Ed25519 签名校验/篡改/未知 key/多 key 轮换/expires_at 过期", UpdateTrustTests.TestManifestSignatureAndExpiry);
+        await Run("更新清单解析/HTTPS 强制/SemVer 比较", UpdateTests.TestManifestParsingAndHttpsOnly);
+        await Run("更新包下载 SHA-256 校验失败拒绝与重试", UpdateTests.TestClientDownloadVerifyAndFailure);
+        await Run("更新协调器下载重试/安装前钩子/失败恢复", UpdateTests.TestCoordinatorDownloadRetryAndInstallHook);
+        await Run("更新协调器强制自动安装/匿名 install_id 持久化", UpdateTests.TestCoordinatorForcedAutoInstallAndInstallId);
+        await Run("强制更新下载校验失败恢复会话（先暂停再下载，失败 session.resume）", UpdateTests.TestForcedDownloadFailureRestoresSession);
+        await Run("单文件自替换换位/健康确认/失败回滚", UpdateTests.TestSelfReplaceEngineHealthyAndRollback);
+        await Run("更新健康确认参数写入与剥离", UpdateTests.TestHealthArguments);
+        await Run("会话暂停/恢复（session.pause/paused/resume + 视频/输入暂停）", SessionPauseTests.TestSessionPauseResumeAndHostUpdating);
+        await Run("被控端发起暂停与 downloading/applying/resume/bye 更新状态", SessionPauseTests.TestHostInitiatedPauseAndUpdatingStates);
+        await Run("被控端更新通知（session.updating + bye updating）与剪贴板暂停闸门", SessionPauseTests.TestClipboardPauseGate);
 
         Console.WriteLine();
         if (_failed == 0)

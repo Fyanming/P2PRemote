@@ -19,6 +19,7 @@ using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
+using P2PRemote.Update;
 using P2PRemote.Video;
 
 namespace P2PRemote.App.ViewModels;
@@ -44,9 +45,22 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
+    private readonly UpdateCoordinator? _updateCoordinator;
+    private readonly UpdateResumeStore? _updateResumeStore;
     private readonly DispatcherTimer _hideTimer;
     private readonly DispatcherTimer _waitTimer;
     private readonly SemaphoreSlim _cleanupGate = new(1, 1);
+    private IDisposable? _updateHook;
+    private SessionPauseState? _sessionPause;
+    private bool _sessionPausedByUpdate;
+    private bool _isUpdatingLocal;
+    private string _updateBannerText = string.Empty;
+    private bool _isPeerUpdating;
+    private int _peerRetryAfterMs = 3000;
+    private bool _silentReconnect;
+    private CancellationTokenSource? _peerReconnectCts;
+    private Task? _peerReconnectTask;
+    private int _peerReconnectGeneration;
 
     private CancellationTokenSource? _cts;
     private ArqConnection? _connection;
@@ -137,12 +151,30 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private bool _virtualDisplayOn;
     private bool _displayStateSynced;
 
-    public RemoteViewModel(RemoteRequest request, AuthService auth, SettingsService settings, ToastService toast)
+    public RemoteViewModel(
+        RemoteRequest request,
+        AuthService auth,
+        SettingsService settings,
+        ToastService toast,
+        UpdateCoordinator? updateCoordinator = null)
     {
         _request = request;
         _auth = auth;
         _settings = settings;
         _toast = toast;
+        _updateCoordinator = updateCoordinator;
+        if (updateCoordinator is not null)
+        {
+            _updateResumeStore = new UpdateResumeStore(settings.DataDirectory);
+            _updateHook = updateCoordinator.RegisterInstallHook(
+                PrepareForUpdateAsync,
+                ResumeAfterUpdateCanceledAsync,
+                isActive: () => IsConnected && !IsFailed && _controller is not null,
+                reportProgress: ReportLocalUpdateProgressAsync,
+                applying: SendLocalApplyingAsync,
+                finalize: SendLocalByeUpdatingAsync);
+            updateCoordinator.StateChanged += OnUpdateCoordinatorStateChanged;
+        }
 
         var s = settings.Current;
         _resolutionIndex = Math.Clamp(s.ResolutionIndex, 0, 3);
@@ -260,19 +292,30 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public bool HasBackdropWallpaper => !string.IsNullOrEmpty(_request.Device.WallpaperUri) && !_request.IsAssist;
     public string? BackdropWallpaperUri => _request.IsAssist ? null : _request.Device.WallpaperUri;
     public string SessionUser => _auth.Session?.Username ?? "本机";
-    public string ModeShortLabel => !IsConnected || IsFailed
-        ? "未连接"
-        : IsViewOnly
-            ? "仅观看"
-            : !HasVideoFrame || !IsStreaming
-                ? "等待首帧"
-                : IsInputPaused ? "控制已暂停" : "鼠标控制";
+    public bool IsUpdating => _isUpdatingLocal || _isPeerUpdating;
+    public bool IsPeerUpdating => _isPeerUpdating;
+    public bool ShowUpdateBanner => IsUpdating;
+    public string UpdateBannerText => _updateBannerText;
+
+    public string ModeShortLabel => IsUpdating
+        ? "正在更新"
+        : !IsConnected || IsFailed
+            ? "未连接"
+            : IsViewOnly
+                ? "仅观看"
+                : !HasVideoFrame || !IsStreaming
+                    ? "等待首帧"
+                    : IsInputPaused ? "控制已暂停" : "鼠标控制";
     public string SessionCapsuleText => $"{SessionUser} · {ModeShortLabel}";
     public string DisconnectText => IsViewOnly ? "结束观看" : "断开";
     public string ModeStatusText
     {
         get
         {
+            if (IsUpdating)
+            {
+                return _isPeerUpdating ? "被控端正在更新 · 等待自动重连" : "正在更新 · 远控会话已暂停";
+            }
             if (!IsConnected || IsFailed)
             {
                 return "未连接";
@@ -300,8 +343,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public bool IsWaitActive => _waitMachine is { IsOverlayVisible: true };
     public bool IsTimedOut => _waitMachine?.State == FirstFrameWaitState.TimedOut;
     public bool IsRetrying => _retryInProgress;
-    public bool CanPauseControl => IsConnected && !IsFailed && IsControlMode && HasVideoFrame && IsStreaming;
-    public bool CanSendInput => IsConnected && !IsFailed && IsControlMode && !IsInputPaused
+    public bool CanPauseControl => IsConnected && !IsFailed && !IsUpdating && IsControlMode && HasVideoFrame && IsStreaming;
+    public bool CanSendInput => IsConnected && !IsFailed && !IsUpdating && !_sessionPausedByUpdate && IsControlMode && !IsInputPaused
         && _inputController is not null && HasVideoFrame && IsStreaming;
     public bool IsInputActive => CanSendInput;
 
@@ -311,6 +354,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         get
         {
+            if (IsUpdating)
+            {
+                return "更新中";
+            }
             if (!IsConnected || IsFailed)
             {
                 return "未连接";
@@ -1237,6 +1284,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         var session = _auth.Session;
         if (session is null || string.IsNullOrEmpty(session.DeviceId) || string.IsNullOrEmpty(session.DeviceSecret))
         {
+            if (_silentReconnect)
+            {
+                IsConnecting = false;
+                return;
+            }
             const string title = "本机设备未注册";
             const string message = "当前账号缺少本机设备凭证，无法向打洞服务登记。";
             const string hint = "请返回设备列表重新登录或刷新设备列表。";
@@ -1281,6 +1333,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
 
             _connection = conn;
+            _sessionPause = new SessionPauseState();
             _sameAccount = negotiator.LastSameOwner ?? !_request.IsAssist;
             ConnectionPath path = negotiator.LastPathKind != ConnectionPath.Unknown
                 ? negotiator.LastPathKind
@@ -1318,10 +1371,28 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 _decoder,
                 renderer,
                 HandleLog,
-                helloTimeout: Timeout.InfiniteTimeSpan);
+                helloTimeout: Timeout.InfiniteTimeSpan,
+                agentVersion: P2PRemote.App.Infrastructure.BuildInfo.Version);
             _controller = controller;
             controller.HostHelloReceived += hello => OnUi(() => ApplyHostHello(capturedAttempt, hello));
             controller.DesktopStateReceived += state => OnUi(() => ApplyHostDesktopState(capturedAttempt, state));
+            controller.SessionUpdatingReceived += msg => OnUi(() => OnHostUpdating(capturedAttempt, msg));
+            controller.ByeReceived += msg =>
+            {
+                if (string.Equals(msg.ByeReason ?? msg.Reason, "updating", StringComparison.OrdinalIgnoreCase) || msg.Updating == true)
+                {
+                    OnUi(() => OnHostUpdating(capturedAttempt, msg));
+                }
+            };
+            controller.SessionPauseReceived += msg => OnUi(() => OnHostPausedByPeer(capturedAttempt, msg));
+            controller.SessionResumed += msg => OnUi(() => OnHostResumed(capturedAttempt));
+            controller.ErrorReceived += msg =>
+            {
+                if (msg.Updating == true)
+                {
+                    OnUi(() => OnHostUpdating(capturedAttempt, msg));
+                }
+            };
 
             _runTask = Task.Run(async () =>
             {
@@ -1330,7 +1401,19 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                     await controller.RunAsync(ct).ConfigureAwait(false);
                     if (!ct.IsCancellationRequested)
                     {
-                        OnUi(() => OnSessionEnded(capturedAttempt, "会话已结束", "被控端已断开连接或视频流已结束。", "可点击「重试」重新连接，或返回设备列表。"));
+                        bool peerUpdating = controller.HostUpdating
+                            || string.Equals(controller.ByeReason, "updating", StringComparison.OrdinalIgnoreCase);
+                        OnUi(() =>
+                        {
+                            if (peerUpdating)
+                            {
+                                OnPeerUpdateDisconnected(capturedAttempt);
+                            }
+                            else
+                            {
+                                OnSessionEnded(capturedAttempt, "会话已结束", "被控端已断开连接或视频流已结束。", "可点击「重试」重新连接，或返回设备列表。");
+                            }
+                        });
                     }
                 }
                 catch (OperationCanceledException)
@@ -1340,7 +1423,19 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 {
                     if (!ct.IsCancellationRequested)
                     {
-                        OnUi(() => OnSessionEnded(capturedAttempt, "会话异常", ex.Message, "视频流传输中断，可尝试重试。"));
+                        bool peerUpdating = controller.HostUpdating
+                            || string.Equals(controller.ByeReason, "updating", StringComparison.OrdinalIgnoreCase);
+                        OnUi(() =>
+                        {
+                            if (peerUpdating)
+                            {
+                                OnPeerUpdateDisconnected(capturedAttempt);
+                            }
+                            else
+                            {
+                                OnSessionEnded(capturedAttempt, "会话异常", ex.Message, "视频流传输中断，可尝试重试。");
+                            }
+                        });
                     }
                 }
             }, CancellationToken.None);
@@ -1710,7 +1805,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void ResetTransientState()
+    private void ResetTransientState(bool preserveUpdating = false)
     {
         _waitTimer.Stop();
         _waitMachine = null;
@@ -1752,6 +1847,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         IsFileTransferBusy = false;
         FileTransferStatusText = "选择远端文件下载，或上传本地文件/目录";
         PortMapMessage = string.Empty;
+        if (!preserveUpdating)
+        {
+            CancelPeerReconnect();
+            _isPeerUpdating = false;
+            _silentReconnect = false;
+            if (!_sessionPausedByUpdate)
+            {
+                _isUpdatingLocal = false;
+                _updateBannerText = string.Empty;
+            }
+            NotifyUpdatingChanged();
+        }
         NotifyDisplayChanged();
         NotifyConnectionFlags();
         NotifyInputState();
@@ -1759,10 +1866,34 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(DisplaySummary));
     }
 
+    private void NotifyUpdatingChanged()
+    {
+        OnPropertyChanged(nameof(IsUpdating));
+        OnPropertyChanged(nameof(IsPeerUpdating));
+        OnPropertyChanged(nameof(ShowUpdateBanner));
+        OnPropertyChanged(nameof(UpdateBannerText));
+        OnPropertyChanged(nameof(ModeShortLabel));
+        OnPropertyChanged(nameof(SessionCapsuleText));
+        OnPropertyChanged(nameof(ModeStatusText));
+        OnPropertyChanged(nameof(InputStatusText));
+        OnPropertyChanged(nameof(CanPauseControl));
+        OnPropertyChanged(nameof(CanSendInput));
+        OnPropertyChanged(nameof(IsInputActive));
+        UpdateInputGate();
+    }
+
     private void HandleConnectError(int attemptId, Exception ex)
     {
         if (!IsAttemptCurrent(attemptId))
         {
+            return;
+        }
+        if (_silentReconnect)
+        {
+            // 被控端更新后自动重连中的瞬时失败不呈现为断线错误，由重连循环继续重试。
+            IsConnecting = false;
+            StatusText = "被控端正在更新，等待自动重连…";
+            HandleLog($"[ui] 被控端更新中重连暂未成功（将自动重试）: {ex.Message}");
             return;
         }
         string title;
@@ -1857,6 +1988,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
+        if (_isPeerUpdating || _controller?.HostUpdating == true)
+        {
+            OnPeerUpdateDisconnected(attemptId);
+            return;
+        }
         // 先隐藏预显示的原生视频子窗口，再切换覆盖层/显示错误卡片，避免黑窗暴露一帧（FFW-07）。
         HasVideoFrame = false;
         ShowVideoSurface = false;
@@ -1930,6 +2066,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             HasVideoFrame = true;
             ShowVideoSurface = true;
             StatusText = "已连接";
+            _isPeerUpdating = false;
+            _silentReconnect = false;
+            _sessionPausedByUpdate = false;
+            _isUpdatingLocal = false;
+            _updateBannerText = string.Empty;
+            CancelPeerReconnect();
+            NotifyUpdatingChanged();
             ResolutionChipText = $"{width}×{height}";
             NotifyDisplayChanged();
             OnPropertyChanged(nameof(ResolutionHeaderText));
@@ -2015,6 +2158,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             if (conn is null)
             {
                 continue;
+            }
+            if (_isPeerUpdating)
+            {
+                OnUi(() => RefreshPeerUpdatingStatus(attemptId));
             }
             double rtt = 0;
             try
@@ -2166,9 +2313,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         var controller = _inputController;
         if (controller is not null)
         {
-            // 首帧门控：只有首帧已 Present、覆盖层淡出完成进入 Streaming 后才启用输入注入。
-            controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly && HasVideoFrame && IsStreaming);
-            controller.SetPaused(_isInputPaused);
+            // 首帧门控：只有首帧已 Present、覆盖层淡出完成进入 Streaming 后才启用输入注入；更新期间暂停且释放按键。
+            controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly && HasVideoFrame && IsStreaming
+                && !IsUpdating && !_sessionPausedByUpdate);
+            controller.SetPaused(_isInputPaused || IsUpdating || _sessionPausedByUpdate);
         }
         NotifyInputState();
     }
@@ -2372,6 +2520,503 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    private static Task RunOnUiAsync(Action action)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        return dispatcher.InvokeAsync(action).Task;
+    }
+
+    // ===== 远控中更新（本地更新暂停会话 + 被控端更新自动重连） =====
+    private void OnUpdateCoordinatorStateChanged(object? sender, EventArgs e)
+    {
+        OnUi(RefreshLocalUpdateBanner);
+    }
+
+    private void RefreshLocalUpdateBanner()
+    {
+        if (_disposed || _updateCoordinator is null || _sessionPausedByUpdate)
+        {
+            return;
+        }
+        UpdateCoordinator coordinator = _updateCoordinator;
+        if (!IsConnected || IsFailed)
+        {
+            if (_isUpdatingLocal)
+            {
+                _isUpdatingLocal = false;
+                _updateBannerText = string.Empty;
+                NotifyUpdatingChanged();
+            }
+            return;
+        }
+        string? version = coordinator.Manifest?.Version;
+        string? text = coordinator.Phase switch
+        {
+            UpdatePhase.Available when coordinator.IsForced => $"正在更新 v{version} · 准备下载…",
+            UpdatePhase.Downloading => $"正在更新 v{version} · 下载 {coordinator.DownloadProgress:F0}%",
+            UpdatePhase.Verifying => $"正在更新 v{version} · 校验安装包…",
+            UpdatePhase.Ready when coordinator.IsForced => $"正在更新 v{version} · 准备安装…",
+            UpdatePhase.Installing => $"正在更新 v{version} · 准备重启…",
+            _ => null,
+        };
+        if (text is not null)
+        {
+            _isUpdatingLocal = true;
+            _updateBannerText = text;
+        }
+        else if (_isUpdatingLocal)
+        {
+            _isUpdatingLocal = false;
+            _updateBannerText = string.Empty;
+        }
+        NotifyUpdatingChanged();
+    }
+
+    /// <summary>更新协调器安装前钩子：保存重连交接并请求被控端暂停会话，不呈现为断线错误。</summary>
+    private async Task PrepareForUpdateAsync(CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        RemoteSessionController? controller = _controller;
+        bool connected = IsConnected;
+        string? version = _updateCoordinator?.Manifest?.Version;
+        if (!connected || controller is null)
+        {
+            return;
+        }
+        if (!controller.HostSupportsUpdateProtocol)
+        {
+            if (_updateCoordinator?.IsForced != true)
+            {
+                HandleLog("[ui] 对端未声明 session.update.v1，非强制更新放弃并保持当前远控会话");
+                _toast.Show("对端版本不支持远控中更新暂停协议，已取消本次更新并保持当前会话", ToastKind.Warning, 3600);
+                throw new UpdateInstallAbortedException("对端未声明 session.update.v1，放弃非强制远控中安装");
+            }
+            HandleLog("[ui] 对端未声明 session.update.v1，强制更新按 best-effort 告别并重启重连");
+        }
+        try
+        {
+            _updateResumeStore?.Save(new UpdateResumeInfo
+            {
+                DeviceId = _request.Device.DeviceId,
+                DeviceName = DeviceName,
+                IsViewOnly = IsViewOnly,
+                IsAssist = IsAssist,
+                ConnectionPassword = _request.ConnectionPassword,
+                WallpaperKey = _request.Device.WallpaperKey,
+            });
+        }
+        catch (Exception ex)
+        {
+            HandleLog($"[ui] 更新重连交接信息保存失败: {ex.Message}");
+        }
+        await RunOnUiAsync(() =>
+        {
+            _sessionPausedByUpdate = true;
+            _isUpdatingLocal = true;
+            _updateBannerText = string.IsNullOrEmpty(version)
+                ? "正在更新 · 已暂停远控会话，准备下载…"
+                : $"正在更新到 v{version} · 已暂停远控会话，准备下载…";
+            _sessionPause?.SetPaused(true);
+            _inputController?.SetEnabled(false);
+            _inputController?.SetPaused(true);
+            try
+            {
+                _clipboardSync?.Stop();
+            }
+            catch
+            {
+            }
+            IsControlCenterOpen = false;
+            ActiveSubmenu = string.Empty;
+            IsFileTransferOpen = false;
+            IsPortMapOpen = false;
+            IsPlaceholderOpen = false;
+            IsShortcutsOpen = false;
+            IsChromeVisible = true;
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+        HandleLog("[ui] 本地更新：正在按协议暂停远控会话（信道 0 与 ARQ 保活继续）");
+        try
+        {
+            bool acked = await controller.SendSessionPauseAsync("update", TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            HandleLog(acked
+                ? "[ui] 本地更新：被控端已确认暂停会话（session.paused）"
+                : "[ui] 本地更新：未收到 session.paused 回执，继续本地更新流程");
+        }
+        catch (Exception ex)
+        {
+            HandleLog($"[ui] 本地更新：暂停会话请求异常已忽略: {ex.Message}");
+        }
+        await RunOnUiAsync(() =>
+        {
+            _updateBannerText = string.IsNullOrEmpty(version)
+                ? "正在更新 · 等待下载校验…"
+                : $"正在更新到 v{version} · 等待下载校验…";
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>下载阶段钩子：更新本机横幅并通过会话信道 0 广播 session.updating(downloading, progress)。</summary>
+    private async Task ReportLocalUpdateProgressAsync(string version, int percent, CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        await RunOnUiAsync(() =>
+        {
+            if (_disposed || !(_sessionPausedByUpdate || _isUpdatingLocal))
+            {
+                return;
+            }
+            _updateBannerText = string.IsNullOrEmpty(version)
+                ? $"正在更新 · 下载 {percent}%"
+                : $"正在更新到 v{version} · 下载 {percent}%";
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+        RemoteSessionController? controller = _controller;
+        if (controller is not null && controller.HostSupportsUpdateProtocol)
+        {
+            await controller.SendSessionUpdatingAsync("controller", "downloading", version, percent, null, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>切换 exe 前钩子：广播 session.updating(applying)。</summary>
+    private async Task SendLocalApplyingAsync(CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        string? version = _updateCoordinator?.Manifest?.Version;
+        await RunOnUiAsync(() =>
+        {
+            if (_disposed || !(_sessionPausedByUpdate || _isUpdatingLocal))
+            {
+                return;
+            }
+            _updateBannerText = string.IsNullOrEmpty(version)
+                ? "正在更新 · 正在切换版本…"
+                : $"正在更新到 v{version} · 正在切换版本…";
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+        RemoteSessionController? controller = _controller;
+        if (controller is not null && controller.HostSupportsUpdateProtocol)
+        {
+            await controller.SendSessionUpdatingAsync("controller", "applying", version, null, 4000, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>辅助进程已启动、退出前钩子：发送 bye(byeReason=updating, updateRole=controller) 并短暂等待发送完成。</summary>
+    private async Task SendLocalByeUpdatingAsync(CancellationToken ct)
+    {
+        RemoteSessionController? controller = _controller;
+        string? version = _updateCoordinator?.Manifest?.Version;
+        if (controller is null || !controller.HostSupportsUpdateProtocol)
+        {
+            return;
+        }
+        await controller.SendByeUpdatingAsync("controller", version, 4000, ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Delay(200, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <summary>安装未能启动时恢复本地会话与远控（session.resume）。</summary>
+    private async Task ResumeAfterUpdateCanceledAsync(CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        try
+        {
+            _updateResumeStore?.Clear();
+        }
+        catch
+        {
+        }
+        RemoteSessionController? controller = _controller;
+        bool wasConnected = IsConnected;
+        await RunOnUiAsync(() =>
+        {
+            _sessionPausedByUpdate = false;
+            _isUpdatingLocal = false;
+            _updateBannerText = string.Empty;
+            _sessionPause?.SetPaused(false);
+            if (_clipboardSession is not null && _settings.Current.ClipboardSyncEnabled
+                && ResolveClipboardPolicy() != ClipboardHostPolicy.Off)
+            {
+                SetClipboardSyncState(true);
+            }
+            UpdateInputGate();
+            NotifyUpdatingChanged();
+        }).ConfigureAwait(false);
+        if (wasConnected && controller is not null)
+        {
+            try
+            {
+                await controller.SendSessionResumeAsync("update_cancelled", ct).ConfigureAwait(false);
+                HandleLog("[ui] 更新未执行，已恢复远控会话（session.resume）");
+            }
+            catch (Exception ex)
+            {
+                HandleLog($"[ui] 恢复会话请求失败: {ex.Message}");
+            }
+        }
+    }
+
+    private void OnHostUpdating(int attemptId, ControlMessage msg)
+    {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
+        _isPeerUpdating = true;
+        _silentReconnect = false;
+        _peerRetryAfterMs = msg.RetryAfterMs ?? _peerRetryAfterMs;
+        string? version = msg.UpdateVersion ?? msg.Version;
+        string state = (msg.UpdateState ?? string.Empty).ToLowerInvariant();
+        _updateBannerText = state switch
+        {
+            "downloading" when msg.UpdateProgress is int progress =>
+                $"被控端正在更新{(string.IsNullOrEmpty(version) ? string.Empty : " " + version)} · {progress}%",
+            "applying" => $"被控端正在更新{(string.IsNullOrEmpty(version) ? string.Empty : " " + version)} · 正在重启…",
+            _ => "被控端正在更新，稍后自动重连…",
+        };
+        IsChromeVisible = true;
+        HandleLog($"[ui] 被控端通知正在更新 role={msg.UpdateRole ?? "host"} state={msg.UpdateState ?? "无"} version={version ?? "未知"} progress={msg.UpdateProgress?.ToString() ?? "无"} reason={msg.ByeReason ?? msg.Reason ?? "无"} retryAfterMs={msg.RetryAfterMs?.ToString() ?? "无"}");
+        NotifyUpdatingChanged();
+    }
+
+    private void OnHostPausedByPeer(int attemptId, ControlMessage msg)
+    {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
+        // 被控端发起 session.pause（如被控端本机更新）：暂停本地输入与功能信道，保持连接与信道 0。
+        _sessionPause?.SetPaused(true);
+        _inputController?.SetEnabled(false);
+        _inputController?.SetPaused(true);
+        try
+        {
+            _clipboardSync?.Stop();
+        }
+        catch
+        {
+        }
+        _isPeerUpdating = true;
+        _updateBannerText = "被控端正在更新，已暂停远控会话…";
+        IsChromeVisible = true;
+        HandleLog($"[ui] 被控端请求暂停会话 reason={msg.Reason ?? "无"} resumeId={msg.ResumeId ?? "无"}");
+        NotifyUpdatingChanged();
+    }
+
+    private void OnHostResumed(int attemptId)
+    {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
+        _sessionPause?.SetPaused(false);
+        _isPeerUpdating = false;
+        _updateBannerText = string.Empty;
+        if (_clipboardSession is not null && _settings.Current.ClipboardSyncEnabled
+            && ResolveClipboardPolicy() != ClipboardHostPolicy.Off)
+        {
+            SetClipboardSyncState(true);
+        }
+        UpdateInputGate();
+        NotifyUpdatingChanged();
+        HandleLog("[ui] 被控端已恢复会话（session.resume）");
+    }
+
+    private void RefreshPeerUpdatingStatus(int attemptId)
+    {
+        if (!IsAttemptCurrent(attemptId) || !_isPeerUpdating)
+        {
+            return;
+        }
+        if (string.IsNullOrEmpty(_updateBannerText))
+        {
+            _updateBannerText = "被控端正在更新，等待自动重连…";
+            NotifyUpdatingChanged();
+        }
+    }
+
+    private void OnPeerUpdateDisconnected(int attemptId)
+    {
+        if (!IsAttemptCurrent(attemptId))
+        {
+            return;
+        }
+        _isPeerUpdating = true;
+        _silentReconnect = false;
+        int retryMs = _controller?.HostRetryAfterMs ?? _peerRetryAfterMs;
+        HasVideoFrame = false;
+        ShowVideoSurface = false;
+        IsFailed = false;
+        IsConnecting = false;
+        IsConnected = false;
+        ErrorTitle = string.Empty;
+        ErrorMessage = string.Empty;
+        ErrorHint = string.Empty;
+        IsChromeVisible = true;
+        _updateBannerText = "被控端正在更新，等待自动重连…";
+        HandleLog($"[ui] 被控端正在更新，连接已暂停但按更新处理（非断线报错）；约 {Math.Max(1, retryMs / 1000)} 秒后自动重连");
+        NotifyConnectionFlags();
+        NotifyUpdatingChanged();
+        EnsurePeerReconnectLoop(retryMs);
+    }
+
+    private void EnsurePeerReconnectLoop(int retryMs)
+    {
+        if (_disposed || _peerReconnectTask is { IsCompleted: false })
+        {
+            return;
+        }
+        CancelPeerReconnect();
+        var cts = new CancellationTokenSource();
+        _peerReconnectCts = cts;
+        int generation = Interlocked.Increment(ref _peerReconnectGeneration);
+        HandleLog("[ui] 启动被控端更新后自动重连循环（最长等待约 3 分钟）");
+        _peerReconnectTask = Task.Run(() => PeerReconnectLoopAsync(retryMs, generation, cts.Token), CancellationToken.None);
+    }
+
+    private async Task PeerReconnectLoopAsync(int initialDelayMs, int generation, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(Math.Clamp(initialDelayMs, 1000, 15000), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        long deadline = Environment.TickCount64 + 180_000;
+        while (!ct.IsCancellationRequested && !_disposed && generation == _peerReconnectGeneration
+               && Environment.TickCount64 < deadline)
+        {
+            int attemptId = 0;
+            await RunOnUiAsync(() =>
+            {
+                if (_disposed || ct.IsCancellationRequested || generation != _peerReconnectGeneration)
+                {
+                    return;
+                }
+                _silentReconnect = true;
+                _isPeerUpdating = true;
+                ResetTransientState(preserveUpdating: true);
+                attemptId = BeginAttempt("被控端更新中，正在重连…");
+                _updateBannerText = "被控端正在更新，等待自动重连…";
+                NotifyUpdatingChanged();
+            }).ConfigureAwait(false);
+            if (attemptId == 0)
+            {
+                break;
+            }
+            await CleanupSessionAsync().ConfigureAwait(false);
+            if (ct.IsCancellationRequested || _disposed || generation != _peerReconnectGeneration)
+            {
+                break;
+            }
+            try
+            {
+                await StartCoreAsync(reuseAttempt: true).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            if (ct.IsCancellationRequested || _disposed || generation != _peerReconnectGeneration)
+            {
+                break;
+            }
+            bool connected = false;
+            await RunOnUiAsync(() => { connected = attemptId == _attemptId && IsConnected && !IsFailed; }).ConfigureAwait(false);
+            if (connected)
+            {
+                long waitUntil = Environment.TickCount64 + 20_000;
+                while (Environment.TickCount64 < waitUntil && !ct.IsCancellationRequested && !_disposed
+                       && generation == _peerReconnectGeneration)
+                {
+                    bool streaming = false;
+                    bool lost = false;
+                    await RunOnUiAsync(() =>
+                    {
+                        streaming = attemptId == _attemptId && IsConnected && IsStreaming && !IsFailed;
+                        lost = attemptId != _attemptId || IsFailed || !IsConnected;
+                    }).ConfigureAwait(false);
+                    if (streaming)
+                    {
+                        return;
+                    }
+                    if (lost)
+                    {
+                        break;
+                    }
+                    try
+                    {
+                        await Task.Delay(120, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                }
+            }
+            try
+            {
+                await Task.Delay(3000, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+        if (ct.IsCancellationRequested || _disposed || generation != _peerReconnectGeneration)
+        {
+            return;
+        }
+        await RunOnUiAsync(() =>
+        {
+            _silentReconnect = false;
+            if (_isPeerUpdating)
+            {
+                _isPeerUpdating = false;
+                _updateBannerText = string.Empty;
+                NotifyUpdatingChanged();
+                OnSessionEnded(_attemptId, "被控端暂时离线", "被控端更新后未在预期时间内恢复连接。", "可点击「重试连接」重新连接，或返回设备列表。");
+            }
+        }).ConfigureAwait(false);
+    }
+
+    private void CancelPeerReconnect()
+    {
+        try
+        {
+            _peerReconnectCts?.Cancel();
+        }
+        catch
+        {
+        }
+        _peerReconnectCts = null;
+        _peerReconnectTask = null;
+        Interlocked.Increment(ref _peerReconnectGeneration);
+    }
+
     private async Task CleanupSessionAsync()
     {
         // 清理串行化：DisposeAsync 与 RetryAsync 共享同一门，避免重复 dispose/并发操作连接与任务。
@@ -2531,6 +3176,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         _connection = null;
         _controller = null;
+        _sessionPause = null;
         IDisposable? sessionLease = _endpointSessionLease;
         _endpointSessionLease = null;
         try
@@ -2585,6 +3231,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         var s = _settings.Current;
         ClipboardHostPolicy policy = ResolveClipboardPolicy();
+        _sessionPause ??= new SessionPauseState();
         _clipboardSession = new ClipboardSession(
             conn,
             string.IsNullOrEmpty(localDeviceId) ? "local" : localDeviceId,
@@ -2592,7 +3239,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
                 Policy = policy,
                 SameAccount = _sameAccount,
-            });
+            },
+            pause: _sessionPause);
         _clipboardSession.AllowSensitiveAutoSend = s.ClipboardAllowSensitiveContent;
         _clipboardSession.ApprovalCallback = ConfirmClipboardOfferAsync;
         _clipboardSync = new ClipboardSyncService(_clipboardSession,
@@ -2600,7 +3248,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _clipboardRunTask = Task.Run(() => _clipboardSession.RunAsync(ct), CancellationToken.None);
         SetClipboardSyncState(s.ClipboardSyncEnabled && policy != ClipboardHostPolicy.Off);
 
-        _fileClient = new FileTransferClient(conn, HandleLog);
+        _fileClient = new FileTransferClient(conn, HandleLog, _sessionPause);
         _fileRunTask = Task.Run(() => _fileClient.RunAsync(ct), CancellationToken.None);
 
         _portClient = new PortMappingClient(
@@ -2610,7 +3258,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 AllowNonLoopbackListen = s.PortMappingAllowNonLoopback,
                 AllowedListenHosts = ParseHostList(s.PortMappingAllowedHosts),
             },
-            HandleLog);
+            HandleLog,
+            _sessionPause);
         _portClient.Changed += OnPortMappingsChanged;
         _portRunTask = Task.Run(() => _portClient.RunAsync(ct), CancellationToken.None);
         HandleLog("[ui] 功能信道就绪：剪贴板(3) / 文件传输(5) / 端口映射(7)（输入信道 2 随控制闸门启用）");
@@ -3187,6 +3836,19 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _disposed = true;
+        CancelPeerReconnect();
+        try
+        {
+            _updateHook?.Dispose();
+            _updateHook = null;
+            if (_updateCoordinator is not null)
+            {
+                _updateCoordinator.StateChanged -= OnUpdateCoordinatorStateChanged;
+            }
+        }
+        catch
+        {
+        }
         _hideTimer.Stop();
         _waitTimer.Stop();
         try

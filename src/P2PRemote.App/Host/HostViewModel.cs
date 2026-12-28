@@ -572,6 +572,99 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         await EnsureStartedAsync().ConfigureAwait(true);
     }
 
+    /// <summary>被控端即将本地更新（旧接口）：通知控制端 session.updating + bye(reason=updating) 并结束当前会话。</summary>
+    public async Task PrepareForUpdateAsync(CancellationToken ct = default)
+    {
+        HostAgent? agent = _agent;
+        if (agent is null)
+        {
+            return;
+        }
+        try
+        {
+            await agent.PrepareForUpdateAsync(TimeSpan.FromSeconds(4), ct).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _log.Write($"[host][ui] 更新前通知控制端失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>强制/手动更新下载前暂停当前入站会话（session.pause → session.paused）。</summary>
+    public async Task PauseForUpdateAsync(CancellationToken ct = default)
+    {
+        HostAgent? agent = _agent;
+        if (agent is null)
+        {
+            return;
+        }
+        try
+        {
+            await agent.PauseForUpdateAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _log.Write($"[host][ui] 更新前暂停入站会话失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>下载阶段/切换前广播 session.updating（downloading + progress / applying）。</summary>
+    public async Task BroadcastUpdateStateAsync(string state, int? progress, string? version, CancellationToken ct = default)
+    {
+        HostAgent? agent = _agent;
+        if (agent is null)
+        {
+            return;
+        }
+        try
+        {
+            TimeSpan? retry = string.Equals(state, "applying", StringComparison.OrdinalIgnoreCase)
+                ? TimeSpan.FromSeconds(4)
+                : null;
+            await agent.BroadcastUpdatingAsync(state, progress, version, retry, ct).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _log.Write($"[host][ui] 广播更新状态失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>更新失败/取消：恢复当前入站会话。</summary>
+    public async Task ResumeAfterUpdateCanceledAsync(CancellationToken ct = default)
+    {
+        HostAgent? agent = _agent;
+        if (agent is null)
+        {
+            return;
+        }
+        try
+        {
+            await agent.ResumeAfterUpdateCanceledAsync(ct).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _log.Write($"[host][ui] 恢复入站会话失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>辅助替换进程已启动：bye(updating) 告别并结束当前入站会话。</summary>
+    public async Task FinalizeForUpdateAsync(CancellationToken ct = default)
+    {
+        HostAgent? agent = _agent;
+        if (agent is null)
+        {
+            return;
+        }
+        try
+        {
+            await agent.FinalizeForUpdateAsync(TimeSpan.FromSeconds(4), ct).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _log.Write($"[host][ui] 更新告别失败: {ex.Message}");
+        }
+    }
+
     /// <summary>已绑定设备身份时自动启动被控端监听（App 启动后调用）。</summary>
     public async Task EnsureStartedAsync()
     {
@@ -1012,6 +1105,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
                 ClipboardApprovalCallback = RequestClipboardApprovalAsync,
                 Log = msg => _log.Write(msg),
                 StatusChanged = OnAgentStatus,
+                AppVersion = BuildInfo.Version,
             });
             _agent = agent;
             AgentRunning = true;

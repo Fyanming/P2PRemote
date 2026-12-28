@@ -12,6 +12,7 @@ using P2PRemote.App.Views;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Host;
+using P2PRemote.Update;
 
 namespace P2PRemote.App;
 
@@ -29,6 +30,9 @@ public partial class App : Application
     private string _instanceKey = string.Empty;
     private bool _allowClose;
     private bool _exiting;
+    private UpdateCoordinator? _updateCoordinator;
+    private UpdateResumeStore? _updateResumeStore;
+    private IDisposable? _hostUpdateHook;
 
     public App() : this(new AppStartupOptions())
     {
@@ -90,7 +94,47 @@ public partial class App : Application
         _host = new HostViewModel(_options.HostArgs, autoStart: false, settings: settingsService);
         _host.ConnectionPasswordChanged += (_, _) => _auth?.MarkLocalPasswordSet();
         var toast = new ToastService();
-        _mainViewModel = new MainViewModel(_auth, settingsService, toast, _host, RequestExit);
+        _updateResumeStore = new UpdateResumeStore(settingsService.DataDirectory);
+        UpdatePreferences updatePreferences = new UpdatePreferencesStore(settingsService.DataDirectory).LoadOrCreate();
+        UpdateTrustConfig updateTrust = UpdateTrustConfig.Default.WithManifestBaseUri(
+            UpdateConfiguration.ResolveManifestBaseUri(
+                _options.HostArgs.UpdateBaseUrl,
+                updatePreferences.ManifestBaseUrl));
+        _updateCoordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
+        {
+            DataDirectory = settingsService.DataDirectory,
+            CurrentVersion = BuildInfo.Version,
+            TrustConfig = updateTrust,
+            Channel = UpdateConfiguration.ResolveChannel(
+                _options.HostArgs.UpdateChannel,
+                updatePreferences.Channel),
+            AutoCheck = UpdateConfiguration.ResolveAutoCheck(
+                _options.HostArgs.NoUpdateCheck,
+                updatePreferences.AutoCheck),
+            StartupDelay = UpdateConfiguration.ResolveStartupDelay(),
+            CheckInterval = UpdateConfiguration.ResolveCheckInterval(),
+            RestartArguments = _options.RawArgs,
+            Log = WriteUpdateLog,
+        });
+        _updateCoordinator.ExitForInstall = () =>
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                RequestExit();
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(new Action(RequestExit));
+            }
+        };
+        _hostUpdateHook = _updateCoordinator.RegisterInstallHook(
+            prepare: ct => _host?.PauseForUpdateAsync(ct) ?? Task.CompletedTask,
+            resume: ct => _host?.ResumeAfterUpdateCanceledAsync(ct) ?? Task.CompletedTask,
+            isActive: () => _host?.IsSessionActive == true,
+            reportProgress: (ver, pct, ct) => _host?.BroadcastUpdateStateAsync("downloading", pct, ver, ct) ?? Task.CompletedTask,
+            applying: ct => _host?.BroadcastUpdateStateAsync("applying", null, null, ct) ?? Task.CompletedTask,
+            finalize: ct => _host?.FinalizeForUpdateAsync(ct) ?? Task.CompletedTask);
+        _mainViewModel = new MainViewModel(_auth, settingsService, toast, _host, RequestExit, _updateCoordinator, _updateResumeStore);
         _mainWindow = new MainWindow(settingsService) { DataContext = _mainViewModel };
         MainWindow = _mainWindow;
         _mainWindow.Closing += OnMainWindowClosing;
@@ -110,6 +154,22 @@ public partial class App : Application
         {
             // 未登录时必须让用户看到登录界面；已恢复会话时保持托盘最小化启动。
             _mainWindow.Show();
+        }
+        // 新版本启动成功：写健康确认标记（辅助替换进程据此判定不回滚）。
+        UpdateHealth.ReportIfRequested(_options.RawArgs);
+        _updateCoordinator?.Start();
+    }
+
+    private static void WriteUpdateLog(string message)
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PRemote");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "update.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
+        }
+        catch
+        {
         }
     }
 
@@ -324,12 +384,19 @@ public partial class App : Application
             Measure(shellView, 900, 600);
             Step("ShellView/DevicesView OK");
 
-            for (int tab = 0; tab < 4; tab++)
+            for (int tab = 0; tab < 5; tab++)
             {
                 shellVm.ShowSettings(tab);
                 shellView.UpdateLayout();
                 Step($"SettingsView tab {tab} OK");
             }
+            shellVm.ShowSettings(4);
+            shellView.UpdateLayout();
+            if (shellVm.SettingsPage.UpdateServiceAvailable)
+            {
+                throw new InvalidOperationException("冒烟测试环境不应启用真实更新服务");
+            }
+            Step("UpdatePage OK");
             shellVm.ShowHost();
             shellView.UpdateLayout();
             if (!shellVm.IsHostPage || !ReferenceEquals(shellVm.CurrentPage, hostVm))
@@ -581,6 +648,20 @@ public partial class App : Application
         try
         {
             _tray?.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _hostUpdateHook?.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _updateCoordinator?.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
         catch
         {

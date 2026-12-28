@@ -1,17 +1,20 @@
 using System.Net;
 using System.Net.Sockets;
+using P2PRemote.App.Infrastructure;
+using P2PRemote.App.Services;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
+using P2PRemote.Update;
 
 namespace P2PRemote.App.Host;
 
-/// <summary>无头 Host 运行器：用于计划任务/服务形态与联调（不创建窗口，日志写控制台/文件）。</summary>
+/// <summary>无头 Host 运行器：用于计划任务/服务形态与联调（不创建窗口，日志写控制台/文件）；共用更新协调器。</summary>
 public static class HostHeadlessRunner
 {
-    public static async Task<int> RunAsync(HostArguments args)
+    public static async Task<int> RunAsync(HostArguments args, string[]? rawArgs = null)
     {
-        DpiAwareness.EnsurePerMonitorAware();
+        P2PRemote.Media.Windows.DpiAwareness.EnsurePerMonitorAware();
         var store = new HostConfigStore(args.ConfigPath);
         HostConfig config = store.Load();
         if (!string.IsNullOrWhiteSpace(args.PolicyOverride))
@@ -85,6 +88,34 @@ public static class HostHeadlessRunner
             _ = Task.Run(() => EchoLoopAsync(echoListener, echoCts.Token));
         }
 
+        UpdatePreferences updatePreferences = new UpdatePreferencesStore(store.DirectoryPath).LoadOrCreate();
+        UpdateTrustConfig updateTrust = UpdateTrustConfig.Default.WithManifestBaseUri(
+            UpdateConfiguration.ResolveManifestBaseUri(args.UpdateBaseUrl, updatePreferences.ManifestBaseUrl));
+        await using var coordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
+        {
+            DataDirectory = store.DirectoryPath,
+            CurrentVersion = BuildInfo.Version,
+            TrustConfig = updateTrust,
+            Channel = UpdateConfiguration.ResolveChannel(args.UpdateChannel, updatePreferences.Channel),
+            AutoCheck = UpdateConfiguration.ResolveAutoCheck(args.NoUpdateCheck, updatePreferences.AutoCheck),
+            AutoInstallOptional = true,
+            StartupDelay = UpdateConfiguration.ResolveStartupDelay(),
+            CheckInterval = UpdateConfiguration.ResolveCheckInterval(),
+            RestartArguments = rawArgs ?? Array.Empty<string>(),
+            Log = msg => log.Write(msg),
+        });
+        coordinator.ExitForInstall = () =>
+        {
+            log.Write("[host] 更新已提交，退出当前进程以便辅助进程替换单文件 exe");
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
+        };
+
         await using var agent = new HostAgent(new HostAgentOptions
         {
             ConfigStore = store,
@@ -94,9 +125,36 @@ public static class HostHeadlessRunner
             ApprovalCallback = approval,
             Log = msg => log.Write(msg),
             StatusChanged = OnStatus,
+            AppVersion = BuildInfo.Version,
         });
+        using IDisposable updateHook = coordinator.RegisterInstallHook(
+            prepare: async ct =>
+            {
+                log.Write("[host] 收到更新协调器下载前通知：暂停当前入站会话（session.pause）");
+                await agent.PauseForUpdateAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            },
+            resume: ct => agent.ResumeAfterUpdateCanceledAsync(ct),
+            isActive: () => agent.Status.CurrentSession is not null,
+            reportProgress: (ver, pct, ct) => agent.BroadcastUpdatingAsync("downloading", pct, ver, null, ct),
+            applying: ct => agent.BroadcastUpdatingAsync("applying", null, null, TimeSpan.FromSeconds(4), ct),
+            finalize: ct => agent.FinalizeForUpdateAsync(TimeSpan.FromSeconds(4), ct));
 
         Task agentTask = agent.RunAsync(cts.Token);
+        coordinator.Start();
+        if (rawArgs is not null)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(400, cts.Token).ConfigureAwait(false);
+                    UpdateHealth.ReportIfRequested(rawArgs);
+                }
+                catch
+                {
+                }
+            }, CancellationToken.None);
+        }
         Task clipboardHookTask = Task.CompletedTask;
         if (!string.IsNullOrWhiteSpace(args.TestClipboardText))
         {

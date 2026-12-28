@@ -38,6 +38,7 @@ public sealed class FileTransferHost : IAsyncDisposable
     private readonly MuxChannel _channel;
     private readonly FileTransferHostOptions _options;
     private readonly Action<string>? _log;
+    private readonly SessionPauseState? _pause;
     private readonly Dictionary<int, DownloadTransfer> _downloads = new();
     private readonly Dictionary<int, UploadTransfer> _uploads = new();
     private readonly object _gate = new();
@@ -45,14 +46,18 @@ public sealed class FileTransferHost : IAsyncDisposable
     private int _nextTransferId;
     private int _disposed;
 
-    public FileTransferHost(ArqConnection connection, FileTransferHostOptions options, Action<string>? log = null)
+    public FileTransferHost(ArqConnection connection, FileTransferHostOptions options, Action<string>? log = null, SessionPauseState? pause = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(options);
         _channel = connection.GetChannel(MuxChannelIds.FileTransfer);
         _options = options;
         _log = log;
+        _pause = pause;
     }
+
+    private ValueTask WaitPausedAsync(CancellationToken ct) =>
+        _pause?.WaitWhilePausedAsync(ct) ?? ValueTask.CompletedTask;
 
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -65,6 +70,7 @@ public sealed class FileTransferHost : IAsyncDisposable
                 byte[]? message;
                 try
                 {
+                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -117,6 +123,7 @@ public sealed class FileTransferHost : IAsyncDisposable
 
     private async Task HandleControlAsync(FileTransferControl control, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case FileTransferControlTypes.List:
@@ -394,6 +401,7 @@ public sealed class FileTransferHost : IAsyncDisposable
             long pos = transfer.StartOffset;
             while (pos < transfer.Size)
             {
+                await WaitPausedAsync(ct).ConfigureAwait(false);
                 await WaitSendWindowAsync(transfer, ct).ConfigureAwait(false);
                 int want = (int)Math.Min(buffer.Length, transfer.Size - pos);
                 int n = await stream.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);

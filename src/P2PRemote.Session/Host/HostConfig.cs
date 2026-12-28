@@ -149,6 +149,8 @@ public sealed class HostConfig
     [JsonPropertyName("start_minimized")]
     public bool StartMinimized { get; set; }
 
+    // 自动更新偏好单独存放于 update/preferences.json（见 UpdatePreferencesStore），不塞进 Host 配置。
+
     // 可选服务端端点覆盖（默认线上地址；测试/内网部署可覆盖）
     [JsonPropertyName("auth_host")]
     public string? AuthHost { get; set; }

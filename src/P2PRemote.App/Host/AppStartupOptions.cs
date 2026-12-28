@@ -37,7 +37,8 @@ public sealed class AppStartupOptions
         }
         // 兼容旧 P2PRemote.Host 的直接参数形式（不写 host 子命令）。
         if (remaining.Any(a => a is "--headless" or "--config" or "--log-file" or "--policy" or "--ask-answer"
-                or "--record-input" or "--test-echo-port" or "--test-clipboard-text" or "--no-autostart" or "--minimized"))
+                or "--record-input" or "--test-echo-port" or "--test-clipboard-text" or "--no-autostart" or "--minimized"
+                or "--update-base-url" or "--update-channel" or "--no-update-check"))
         {
             result.HostMode = true;
         }

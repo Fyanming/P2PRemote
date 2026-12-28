@@ -18,11 +18,15 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly ControlChannel _control;
     private readonly Action<string>? _log;
     private readonly TimeSpan _helloTimeout;
+    private readonly string? _agentVersion;
     private readonly SemaphoreSlim _displayGate = new(1, 1);
     private readonly SemaphoreSlim _sasGate = new(1, 1);
+    private string? _resumeId;
     private readonly object _pendingGate = new();
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingSas = new(StringComparer.Ordinal);
+    private readonly TaskCompletionSource<ControlMessage> _pauseAck =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource? _runCts;
     private Task? _controlLoopTask;
     private long _lastKeyFrameRequestMs;
@@ -38,7 +42,8 @@ public sealed class RemoteSessionController : IAsyncDisposable
         IVideoDecoder decoder,
         IVideoRenderer renderer,
         Action<string>? log = null,
-        TimeSpan? helloTimeout = null)
+        TimeSpan? helloTimeout = null,
+        string? agentVersion = null)
     {
         _connection = connection;
         _decoder = decoder;
@@ -47,6 +52,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
         _control = new ControlChannel(connection);
         _log = log;
         _helloTimeout = helloTimeout ?? TimeSpan.FromSeconds(15);
+        _agentVersion = agentVersion;
     }
 
     /// <summary>收到被控端 hello 时在控制器线程触发（不改变会话流程；切换/新世代可能重复触发）。</summary>
@@ -54,6 +60,15 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
     /// <summary>收到被控端 desktop_state（等待登录/无桌面/切换/恢复）时触发。</summary>
     public event Action<DesktopStateWire>? DesktopStateReceived;
+
+    /// <summary>被控端通知正在更新（session.updating）时触发。</summary>
+    public event Action<ControlMessage>? SessionUpdatingReceived;
+
+    /// <summary>收到 bye（含 reason/code/retryAfterMs）时触发。</summary>
+    public event Action<ControlMessage>? ByeReceived;
+
+    /// <summary>会话建立后收到 error（扩展 code/updating 字段）时触发。</summary>
+    public event Action<ControlMessage>? ErrorReceived;
 
     /// <summary>最近一次从被控端 hello 收到的能力信息。</summary>
     public ControlMessage? HostHello { get; private set; }
@@ -66,6 +81,28 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
     /// <summary>旧控制端兼容模拟：为 true 时不发送 client_hello（用于验证旧客户端兼容矩阵）。</summary>
     public bool LegacyMode { get; set; }
+
+    /// <summary>会话是否已按控制信道协议暂停。</summary>
+    public bool IsPaused { get; private set; }
+
+    /// <summary>被控端是否正在更新（session.updating 或 bye(reason=updating)）。</summary>
+    public bool HostUpdating { get; private set; }
+
+    /// <summary>被控端是否在 hello 中声明 session.update.v1 能力（旧版对端为 false）。</summary>
+    public bool HostSupportsUpdateProtocol => HostCapabilities.Contains(ControlChannel.UpdateCapability, StringComparer.Ordinal)
+        || HostHello?.Capabilities?.Contains(ControlChannel.UpdateCapability) == true;
+
+    /// <summary>收到被控端方向 session.pause 请求时触发（控制端据此暂停本地捕获/功能）。</summary>
+    public event Action<ControlMessage>? SessionPauseReceived;
+
+    /// <summary>收到 session.resume 时触发。</summary>
+    public event Action<ControlMessage>? SessionResumed;
+
+    public string? ByeReason { get; private set; }
+
+    public string? ByeMessage { get; private set; }
+
+    public int? HostRetryAfterMs { get; private set; }
 
     /// <summary>最近一次被控端上报/回执的显示状态。</summary>
     public DisplayState? HostDisplayState { get; private set; }
@@ -91,7 +128,12 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     Capabilities = Session.Host.HostCapabilities.ClientHello,
                 }, runCts.Token).ConfigureAwait(false);
             }
-            await _control.SendAsync(new ControlMessage { Type = ControlMessageTypes.StartVideo }, runCts.Token).ConfigureAwait(false);
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.StartVideo,
+                AgentVersion = _agentVersion,
+                Capabilities = new[] { ControlChannel.UpdateCapability },
+            }, runCts.Token).ConfigureAwait(false);
 
             ControlMessage? hello = null;
             using (var helloTcs = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
@@ -415,6 +457,177 @@ public sealed class RemoteSessionController : IAsyncDisposable
     public Task<ControlMessage> QueryDisplayStateAsync(CancellationToken ct = default) =>
         SendDisplayRequestAsync(DisplayActions.GetState, ct: ct);
 
+    /// <summary>
+    /// 请求被控端暂停会话（session.pause → 等待 session.paused）。只暂停视频/输入/剪贴板/文件/端口映射，
+    /// 信道 0 与 ARQ Ping 保活保持。超时或失败返回 false（调用方仍可继续本地更新流程）。
+    /// </summary>
+    public async Task<bool> SendSessionPauseAsync(
+        string? reason = null,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null)
+        {
+            return false;
+        }
+        if (HostHello is not null && !HostSupportsUpdateProtocol)
+        {
+            _log?.Invoke("[controller] 被控端未声明 session.update.v1 能力，跳过 session.pause 握手");
+            return false;
+        }
+        string resumeId = Guid.NewGuid().ToString("N");
+        _resumeId = resumeId;
+        int graceMs = (int)Math.Clamp((timeout ?? TimeSpan.FromSeconds(2)).TotalMilliseconds, 100, 30000);
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionPause,
+                Reason = reason ?? "update",
+                ResumeId = resumeId,
+                GraceMs = graceMs,
+                Version = _agentVersion,
+                AgentVersion = _agentVersion,
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return false;
+        }
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(2));
+            ControlMessage ack = await _pauseAck.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            IsPaused = true;
+            _log?.Invoke($"[controller] 被控端已确认暂停会话 reason={ack.Reason ?? reason ?? "无"}");
+            return true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            _log?.Invoke("[controller] 等待 session.paused 回执超时，继续本地更新流程");
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 等待 session.paused 失败: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>请求被控端恢复会话（session.resume）；用于本地更新失败/取消后继续远控。</summary>
+    public async Task SendSessionResumeAsync(string? reason = null, CancellationToken ct = default)
+    {
+        if (_runCts is null)
+        {
+            return;
+        }
+        IsPaused = false;
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionResume,
+                Reason = reason ?? "update_cancelled",
+                ResumeId = _resumeId,
+            }, ct).ConfigureAwait(false);
+            _log?.Invoke($"[controller] 已请求恢复被控端会话 reason={reason ?? "update_cancelled"}");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 发送 session.resume 失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>控制端广播更新状态（session.updating：downloading/applying 等），供被控端展示。</summary>
+    public async Task SendSessionUpdatingAsync(
+        string updateRole,
+        string updateState,
+        string? version,
+        int? progress = null,
+        int? retryAfterMs = null,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null || HostHello is not null && !HostSupportsUpdateProtocol)
+        {
+            return;
+        }
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionUpdating,
+                Updating = true,
+                UpdateRole = updateRole,
+                UpdateState = updateState,
+                UpdateVersion = version,
+                Version = version,
+                AgentVersion = _agentVersion,
+                UpdateProgress = progress,
+                RetryAfterMs = retryAfterMs,
+                ResumeId = _resumeId,
+                Message = string.Equals(updateState, "downloading", StringComparison.OrdinalIgnoreCase)
+                    ? "控制端正在下载更新包"
+                    : "控制端正在切换版本",
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 发送 session.updating 失败: {ex.Message}");
+        }
+    }
+
+    /// <summary>控制端退出切换前发送 bye(byeReason=updating, updateRole=controller)。</summary>
+    public async Task SendByeUpdatingAsync(
+        string updateRole,
+        string? version,
+        int retryAfterMs,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null || HostHello is not null && !HostSupportsUpdateProtocol)
+        {
+            return;
+        }
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.Bye,
+                Updating = true,
+                ByeReason = "updating",
+                Reason = "updating",
+                UpdateRole = updateRole,
+                UpdateVersion = version,
+                Version = version,
+                RetryAfterMs = retryAfterMs,
+                ResumeId = _resumeId,
+                Message = "正在更新，稍后自动重连",
+            }, ct).ConfigureAwait(false);
+            _log?.Invoke($"[controller] 已发送 bye(updating) role={updateRole} retryAfterMs={retryAfterMs}");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 发送 bye(updating) 失败: {ex.Message}");
+        }
+    }
+
     private async Task ControlLoopAsync(CancellationToken ct)
     {
         try
@@ -452,14 +665,14 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 }
                 if (msg.Type == ControlMessageTypes.InputSasResult && msg.RequestId is not null)
                 {
-                    TaskCompletionSource<ControlMessage>? tcs = null;
+                    TaskCompletionSource<ControlMessage>? sasTcs = null;
                     lock (_pendingGate)
                     {
-                        if (_pendingSas.Remove(msg.RequestId, out tcs))
+                        if (_pendingSas.Remove(msg.RequestId, out sasTcs))
                         {
                         }
                     }
-                    tcs?.TrySetResult(msg);
+                    sasTcs?.TrySetResult(msg);
                     continue;
                 }
                 if (msg.Type == ControlMessageTypes.DesktopState && msg.DesktopState is not null)
@@ -472,20 +685,81 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     UpdateHostHello(msg);
                     HostHello = msg;
                     HostDisplayState = msg.Display;
-                    try
-                    {
-                        HostHelloReceived?.Invoke(msg);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log?.Invoke($"[controller] 新 hello 事件订阅者异常已忽略: {ex.Message}");
-                    }
+                    InvokeSafe(HostHelloReceived, msg);
                     continue;
                 }
-                if (msg.Type == ControlMessageTypes.Error)
+                switch (msg.Type)
                 {
-                    _log?.Invoke($"[controller] 被控端错误 code={msg.Code ?? "-"} message={msg.Message ?? "-"} retryable={msg.Retryable}");
-                    continue;
+                    case ControlMessageTypes.SessionPaused:
+                        IsPaused = true;
+                        if (msg.Reason is not null)
+                        {
+                            _log?.Invoke($"[controller] 收到 session.paused reason={msg.Reason} resumeId={msg.ResumeId ?? "无"}");
+                        }
+                        _pauseAck.TrySetResult(msg);
+                        continue;
+                    case ControlMessageTypes.SessionPause:
+                        IsPaused = true;
+                        _log?.Invoke($"[controller] 被控端请求暂停会话 reason={msg.Reason ?? "无"}（回应 session.paused）");
+                        try
+                        {
+                            await _control.SendAsync(new ControlMessage
+                            {
+                                Type = ControlMessageTypes.SessionPaused,
+                                RequestId = msg.RequestId,
+                                Reason = msg.Reason,
+                                ResumeId = msg.ResumeId,
+                                Paused = true,
+                                Accepted = true,
+                            }, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        catch (ConnectionClosedException)
+                        {
+                        }
+                        InvokeSafe(SessionPauseReceived, msg);
+                        continue;
+                    case ControlMessageTypes.SessionResume:
+                        IsPaused = false;
+                        _log?.Invoke($"[controller] 被控端恢复会话 reason={msg.Reason ?? "无"}");
+                        InvokeSafe(SessionResumed, msg);
+                        continue;
+                    case ControlMessageTypes.SessionUpdating:
+                        HostUpdating = true;
+                        if (msg.RetryAfterMs is int updatingRetry)
+                        {
+                            HostRetryAfterMs = updatingRetry;
+                        }
+                        _log?.Invoke($"[controller] 被控端正在更新 role={msg.UpdateRole ?? "无"} state={msg.UpdateState ?? "无"} version={msg.UpdateVersion ?? msg.Version ?? "未知"} progress={msg.UpdateProgress?.ToString() ?? "无"} retryAfterMs={msg.RetryAfterMs?.ToString() ?? "无"}");
+                        InvokeSafe(SessionUpdatingReceived, msg);
+                        continue;
+                    case ControlMessageTypes.Bye:
+                        string? byeReason = msg.ByeReason ?? msg.Reason;
+                        ByeReason = byeReason;
+                        ByeMessage = msg.Message;
+                        if (msg.RetryAfterMs is int byeRetry)
+                        {
+                            HostRetryAfterMs = byeRetry;
+                        }
+                        if (string.Equals(byeReason, "updating", StringComparison.OrdinalIgnoreCase)
+                            || msg.Updating == true
+                            || string.Equals(msg.UpdateRole, "host", StringComparison.OrdinalIgnoreCase) && msg.Updating != false && !string.IsNullOrEmpty(msg.UpdateState))
+                        {
+                            HostUpdating = true;
+                        }
+                        _log?.Invoke($"[controller] 收到 bye reason={byeReason ?? "无"} role={msg.UpdateRole ?? "无"} message={msg.Message ?? "无"}");
+                        InvokeSafe(ByeReceived, msg);
+                        continue;
+                    case ControlMessageTypes.Error:
+                        if (msg.Updating == true || string.Equals(msg.ErrorCode, "host_updating", StringComparison.OrdinalIgnoreCase))
+                        {
+                            HostUpdating = true;
+                        }
+                        _log?.Invoke($"[controller] 收到 error code={msg.ErrorCode ?? msg.Code ?? "无"} message={msg.Message ?? "无"}");
+                        InvokeSafe(ErrorReceived, msg);
+                        continue;
                 }
                 _log?.Invoke($"[controller] 收到未处理控制消息 type={msg.Type}");
             }
@@ -560,6 +834,22 @@ public sealed class RemoteSessionController : IAsyncDisposable
         foreach (var tcs in pending)
         {
             tcs.TrySetException(error);
+        }
+    }
+
+    private void InvokeSafe(Action<ControlMessage>? handler, ControlMessage msg)
+    {
+        if (handler is null)
+        {
+            return;
+        }
+        try
+        {
+            handler(msg);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] 事件订阅者异常已忽略: {ex.Message}");
         }
     }
 

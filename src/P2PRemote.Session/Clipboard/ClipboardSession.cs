@@ -42,6 +42,7 @@ public sealed class ClipboardSession : IAsyncDisposable
     private readonly ClipboardSessionOptions _options;
     private readonly string _sourceDeviceId;
     private readonly ClipboardDeduplicator _dedup;
+    private readonly SessionPauseState? _pause;
     private readonly Dictionary<Guid, PendingSend> _pendingSends = new();
     private readonly Dictionary<Guid, Reassembly> _reassemblies = new();
     private readonly object _gate = new();
@@ -53,7 +54,8 @@ public sealed class ClipboardSession : IAsyncDisposable
         ArqConnection connection,
         string sourceDeviceId,
         ClipboardSessionOptions? options = null,
-        MuxChannel? channel = null)
+        MuxChannel? channel = null,
+        SessionPauseState? pause = null)
     {
         ArgumentNullException.ThrowIfNull(connection);
         if (string.IsNullOrEmpty(sourceDeviceId) || sourceDeviceId.Length > ClipboardLimits.MaxSourceDeviceIdChars)
@@ -66,7 +68,11 @@ public sealed class ClipboardSession : IAsyncDisposable
         _policy = _options.Policy ?? (_options.SameAccount ? ClipboardHostPolicy.Allow : ClipboardHostPolicy.Ask);
         AllowSensitiveAutoSend = _options.AllowSensitiveAutoSend;
         _dedup = new ClipboardDeduplicator(_options.DedupCapacity, _options.DedupTtlMs, _options.TimeProvider);
+        _pause = pause;
     }
+
+    private ValueTask WaitPausedAsync(CancellationToken ct) =>
+        _pause?.WaitWhilePausedAsync(ct) ?? ValueTask.CompletedTask;
 
     /// <summary>接收策略（主机侧；默认同账号 Allow、跨账号 Ask）。</summary>
     public ClipboardHostPolicy Policy
@@ -112,6 +118,7 @@ public sealed class ClipboardSession : IAsyncDisposable
                 byte[]? message;
                 try
                 {
+                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -164,6 +171,7 @@ public sealed class ClipboardSession : IAsyncDisposable
     public async Task<ClipboardSendResult> SendAsync(ClipboardPayload payload, bool automatic = true, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(payload);
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         Guid clipboardId = Guid.NewGuid();
         if (!ClipboardValidation.TryValidate(payload, out string error, out _, out _))
         {
@@ -210,6 +218,7 @@ public sealed class ClipboardSession : IAsyncDisposable
             int chunkCount = (payload.Data.Length + chunkSize - 1) / chunkSize;
             for (int i = 0; i < chunkCount; i++)
             {
+                await WaitPausedAsync(ct).ConfigureAwait(false);
                 int offset = i * chunkSize;
                 int len = Math.Min(chunkSize, payload.Data.Length - offset);
                 byte[] chunk = ClipboardWire.BuildChunk(clipboardId, i, payload.Data.AsSpan(offset, len));
@@ -244,6 +253,7 @@ public sealed class ClipboardSession : IAsyncDisposable
 
     private async Task HandleMessageAsync(byte[] message, CancellationToken ct)
     {
+        await WaitPausedAsync(ct).ConfigureAwait(false);
         if (!ClipboardWire.TryParseHeader(message, out byte type, out _, out Guid clipboardId))
         {
             return;
