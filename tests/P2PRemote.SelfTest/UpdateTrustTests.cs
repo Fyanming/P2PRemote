@@ -305,12 +305,27 @@ internal static class UpdateTrustTests
             }
             Assert(otherCertRejected, "其他证书 SPKI 指纹未被拒绝");
 
-            // 发布默认占位配置必须 fail closed（未内置真实值）
-            Assert(UpdateTrustConfig.Default.HasPlaceholderValues(), "默认信任配置占位值应可识别");
+            // 发布默认信任配置必须内置真实且可解析的值（占位值应可识别）；测试用占位配置仍须 fail closed
+            Assert(!UpdateTrustConfig.Default.HasPlaceholderValues(), "默认信任配置不应仍是占位值");
+            Assert(UpdateTrustConfig.Default.SpkiSha256Pins.Any(pin => UpdateTrustConfig.TryDecodeSpkiPin(pin, out _)),
+                "默认内置 SPKI 指纹无法解析");
+            Assert(UpdateTrustConfig.Default.Ed25519PublicKeys.Count > 0
+                && UpdateTrustConfig.Default.Ed25519PublicKeys.All(kv => UpdateTrustConfig.TryDecodeEd25519PublicKey(kv.Value, out _)),
+                "默认内置 Ed25519 公钥无法解析");
+            var placeholderTrust = new UpdateTrustConfig
+            {
+                ManifestBaseUri = new Uri(server.BaseUrl),
+                SpkiSha256Pins = new[] { "REPLACE_WITH_ACTUAL_SPKI_SHA256_BASE64" },
+                Ed25519PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["REPLACE_WITH_ACTUAL_KEY_ID"] = "REPLACE_WITH_ACTUAL_ED25519_PUBLIC_KEY_BASE64",
+                },
+            };
+            Assert(placeholderTrust.HasPlaceholderValues(), "占位信任配置应可识别");
             bool placeholderRejected = false;
             try
             {
-                using var client = new UpdateClient(UpdateTrustConfig.Default);
+                using var client = new UpdateClient(placeholderTrust);
                 await client.FetchManifestAsync("install-5", "stable", "win-x64", "0.2.4");
             }
             catch (UpdateSecurityException ex)

@@ -14,15 +14,17 @@ namespace P2PRemote.Update;
 /// </summary>
 public sealed class UpdateTrustConfig
 {
-    /// <summary>默认清单基址（占位，待服务端确认最终域名/端口/证书；不得回退为 HTTP）。</summary>
+    /// <summary>默认清单基址（服务端更新服务 HTTPS 入口；不得回退为 HTTP）。</summary>
     public const string DefaultManifestBaseUrl = "https://8.163.29.60:10443/";
 
-    // ===== 发布内置信任根（占位值；服务器构建师给出实际值后替换） =====
-    // SPKI SHA-256 指纹：支持 base64 或 64 位 hex（可带冒号），支持多枚指纹便于轮换。
-    public const string BuiltInManifestSpkiSha256Pin = "REPLACE_WITH_ACTUAL_SPKI_SHA256_BASE64";
+    // ===== 发布内置信任根（真实值，由服务器构建师提供；测试可通过构造参数注入） =====
+    // SPKI SHA-256 指纹（base64）：F0fYgUd1l1+/qO7zyq+q4yH3+u/Gf2s06CiejT5cWKY=
+    // 对应 hex：1747d8814775975fbfa8eef3caafaae321f7faefc67f6b34e8289e8d3e5c58a6
+    // 支持 base64 或 64 位 hex（可带冒号），支持多枚指纹便于轮换。
+    public const string BuiltInManifestSpkiSha256Pin = "F0fYgUd1l1+/qO7zyq+q4yH3+u/Gf2s06CiejT5cWKY=";
     // 清单签名 Ed25519 公钥（base64，32 字节；支持多把公钥按 key_id 轮换）。
-    public const string BuiltInKeyId = "REPLACE_WITH_ACTUAL_KEY_ID";
-    public const string BuiltInEd25519PublicKeyBase64 = "REPLACE_WITH_ACTUAL_ED25519_PUBLIC_KEY_BASE64";
+    public const string BuiltInKeyId = "p2p-update-20261228";
+    public const string BuiltInEd25519PublicKeyBase64 = "05doTgqhWO0ugFz+Ex3PrMWBIgl1zlyapQ/Cf0pRIXU=";
 
     public Uri ManifestBaseUri { get; init; } = new(DefaultManifestBaseUrl);
 
