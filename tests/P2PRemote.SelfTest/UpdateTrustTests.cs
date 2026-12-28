@@ -245,6 +245,8 @@ internal static class UpdateTrustTests
             ManifestBaseUri = new Uri(server.BaseUrl),
             SpkiSha256Pins = new[] { pin },
             Ed25519PublicKeys = keys,
+            // 测试清单下载地址指向 github.com（仅测试配置放行；生产默认仅允许清单基址主机）
+            AllowedDownloadHosts = new[] { "github.com" },
         };
     }
 
@@ -458,6 +460,7 @@ internal static class UpdateTrustTests
                     ["old-key"] = oldPublicKey,
                     [ServerKeyId] = Convert.ToBase64String(Ed25519.GetPublicKey(ServerSeed)),
                 },
+                AllowedDownloadHosts = new[] { "github.com" },
             };
             using (var client = new UpdateClient(rotationTrust))
             {

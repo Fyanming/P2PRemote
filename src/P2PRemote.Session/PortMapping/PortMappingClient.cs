@@ -50,6 +50,42 @@ public sealed class PortMappingClient : IAsyncDisposable
         _options = options ?? new PortMappingClientOptions();
         _log = log;
         _pause = pause;
+        if (_pause is not null)
+        {
+            _pause.Changed += OnPauseChanged;
+        }
+    }
+
+    private void OnPauseChanged(bool paused)
+    {
+        if (paused)
+        {
+            _ = CloseAllStreamsForPauseAsync();
+        }
+    }
+
+    private async Task CloseAllStreamsForPauseAsync()
+    {
+        List<TunnelStream> streams;
+        lock (_gate)
+        {
+            streams = _streams.Values.ToList();
+            foreach (var open in _pendingStreamOpens.Values)
+            {
+                open.TrySetResult(new PortMappingControl { Ok = false, ErrorCode = "session_paused", Error = "会话已暂停" });
+            }
+            _pendingStreamOpens.Clear();
+        }
+        foreach (TunnelStream stream in streams)
+        {
+            try
+            {
+                await stream.CloseLocalAsync(sendClose: true, "session_paused").ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
     }
 
     private ValueTask WaitPausedAsync(CancellationToken ct) =>
@@ -68,7 +104,6 @@ public sealed class PortMappingClient : IAsyncDisposable
                 byte[]? message;
                 try
                 {
-                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -453,7 +488,7 @@ public sealed class PortMappingClient : IAsyncDisposable
                                ReferenceEquals(current, mapping) &&
                                mapping.Listener is not null &&
                                mapping.Status == PortMappingStatus.Listening;
-            if (!stillActive ||
+            if (_pause?.IsPaused == true || !stillActive ||
                 mapping.Streams.Count >= PortMappingLimits.MaxStreamsPerMapping ||
                 _streams.Count >= PortMappingLimits.MaxStreamsPerSession)
             {
@@ -464,7 +499,7 @@ public sealed class PortMappingClient : IAsyncDisposable
                 catch
                 {
                 }
-                _log?.Invoke($"[portmap] 映射 {mapping.MappingId} 流数量超限或已停用，拒绝新连接");
+                _log?.Invoke($"[portmap] 映射 {mapping.MappingId} 会话暂停或流数量超限，拒绝新连接");
                 return;
             }
             streamId = Interlocked.Increment(ref _nextStreamId);
@@ -544,7 +579,6 @@ public sealed class PortMappingClient : IAsyncDisposable
 
     private async Task HandleControlAsync(PortMappingControl control, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case PortMappingControlTypes.MapResult:
@@ -720,14 +754,16 @@ public sealed class PortMappingClient : IAsyncDisposable
 
     private async ValueTask SendDataFrameAsync(int streamId, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
+        if (_pause?.IsPaused == true)
+        {
+            throw new OperationCanceledException("session_paused");
+        }
         byte[] frame = PortMappingWire.BuildData(streamId, data.Span);
         await _channel.SendAsync(frame, ct).ConfigureAwait(false);
     }
 
     private async ValueTask SendControlAsync(PortMappingControl control, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         await _channel.SendAsync(PortMappingWire.BuildControl(control), ct).ConfigureAwait(false);
     }
 
@@ -738,6 +774,10 @@ public sealed class PortMappingClient : IAsyncDisposable
             return;
         }
         _disposeCts.Cancel();
+        if (_pause is not null)
+        {
+            _pause.Changed -= OnPauseChanged;
+        }
         FailPending();
         await CloseAllAsync().ConfigureAwait(false);
         _disposeCts.Dispose();

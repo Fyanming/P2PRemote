@@ -18,6 +18,9 @@ public sealed class UpdateClient : IDisposable
     private readonly bool _ownsHttp;
     private readonly Uri _baseUri;
     private readonly UpdateTrustConfig _trust;
+    private static readonly TimeSpan ManifestTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DownloadIdleTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DownloadTotalTimeout = TimeSpan.FromMinutes(20);
 
     public UpdateClient(UpdateTrustConfig? trust = null, HttpMessageHandler? httpHandler = null)
     {
@@ -25,8 +28,8 @@ public sealed class UpdateClient : IDisposable
         _baseUri = _trust.ManifestBaseUri;
         RequireHttps(_baseUri, "更新清单基址");
         _http = httpHandler is null
-            ? new HttpClient(_trust.CreateHttpClientHandler()) { Timeout = TimeSpan.FromSeconds(30) }
-            : new HttpClient(httpHandler) { Timeout = TimeSpan.FromSeconds(30) };
+            ? new HttpClient(_trust.CreateHttpClientHandler()) { Timeout = Timeout.InfiniteTimeSpan }
+            : new HttpClient(httpHandler) { Timeout = Timeout.InfiniteTimeSpan };
         _ownsHttp = true;
     }
 
@@ -64,6 +67,9 @@ public sealed class UpdateClient : IDisposable
             throw new UpdateSecurityException("更新信任配置未内置真实值（需替换 SPKI SHA-256 指纹与 Ed25519 公钥，fail closed）");
         }
         Uri uri = BuildManifestUri(installId, channel, platform, currentVersion);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(ManifestTimeout);
+        CancellationToken requestCt = timeoutCts.Token;
         HttpResponseMessage response;
         try
         {
@@ -71,11 +77,22 @@ public sealed class UpdateClient : IDisposable
             {
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 request.Headers.UserAgent.ParseAdd($"P2PRemote/{currentVersion} ({platform}; {channel})");
-            }, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            }, HttpCompletionOption.ResponseHeadersRead, requestCt, hop =>
+            {
+                // 清单重定向仅允许留在配置的清单主机（SPKI 固定只对该主机生效）。
+                if (!string.Equals(hop.Host, _baseUri.Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UpdateSecurityException($"更新清单重定向到非清单主机：{hop.Host}（fail closed）");
+                }
+            }).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            throw new UpdateServiceException($"更新清单请求超时（{ManifestTimeout.TotalSeconds:F0} 秒）", null, null, ex);
         }
         catch (UpdateSecurityException)
         {
@@ -87,23 +104,53 @@ public sealed class UpdateClient : IDisposable
         }
         using (response)
         {
-            if (!response.IsSuccessStatusCode)
+            try
             {
-                throw BuildStatusException(response, "更新服务");
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw BuildStatusException(response, "更新服务");
+                }
+                byte[] body = await response.Content.ReadAsByteArrayAsync(requestCt).ConfigureAwait(false);
+                if (body.Length > 64 * 1024)
+                {
+                    throw new UpdateSecurityException("更新清单超过 64 KiB 上限（fail closed）");
+                }
+                // 先验签原样响应体字节，再校验 expires_at，最后才反序列化使用。
+                VerifyManifestSignature(response, body);
+                ValidateExpiresAt(body);
+                string json = Encoding.UTF8.GetString(body);
+                UpdateManifest manifest = ParseManifest(json, currentVersion);
+                manifest.Channel ??= channel;
+                manifest.Platform ??= platform;
+                if (manifest.UpdateAvailable && !string.IsNullOrWhiteSpace(manifest.Url))
+                {
+                    if (!Uri.TryCreate(manifest.Url, UriKind.Absolute, out Uri? downloadUri))
+                    {
+                        throw new UpdateServiceException("更新清单缺少合法下载地址");
+                    }
+                    EnsureDownloadHostAllowed(downloadUri);
+                }
+                return manifest;
             }
-            byte[] body = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-            if (body.Length > 64 * 1024)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                throw new UpdateSecurityException("更新清单超过 64 KiB 上限（fail closed）");
+                throw;
             }
-            // 先验签原样响应体字节，再校验 expires_at，最后才反序列化使用。
-            VerifyManifestSignature(response, body);
-            ValidateExpiresAt(body);
-            string json = Encoding.UTF8.GetString(body);
-            UpdateManifest manifest = ParseManifest(json, currentVersion);
-            manifest.Channel ??= channel;
-            manifest.Platform ??= platform;
-            return manifest;
+            catch (OperationCanceledException ex)
+            {
+                throw new UpdateServiceException($"更新清单响应读取超时（{ManifestTimeout.TotalSeconds:F0} 秒）", null, null, ex);
+            }
+        }
+    }
+
+    private void EnsureDownloadHostAllowed(Uri downloadUri)
+    {
+        string host = downloadUri.Host;
+        bool allowed = string.Equals(host, _baseUri.Host, StringComparison.OrdinalIgnoreCase)
+            || _trust.AllowedDownloadHosts.Any(h => string.Equals(h, host, StringComparison.OrdinalIgnoreCase));
+        if (!allowed)
+        {
+            throw new UpdateSecurityException($"更新包下载地址主机不在白名单：{host}（fail closed）");
         }
     }
 
@@ -111,12 +158,14 @@ public sealed class UpdateClient : IDisposable
         Uri initialUri,
         Action<HttpRequestMessage> configure,
         HttpCompletionOption completionOption,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<Uri>? validateHop = null)
     {
         Uri current = initialUri;
         for (int hop = 0; hop <= 5; hop++)
         {
             RequireHttps(current, "更新请求地址");
+            validateHop?.Invoke(current);
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
             configure(request);
             HttpResponseMessage response = await _http.SendAsync(request, completionOption, ct).ConfigureAwait(false);
@@ -130,6 +179,7 @@ public sealed class UpdateClient : IDisposable
                 }
                 Uri next = location.IsAbsoluteUri ? location : new Uri(current, location);
                 RequireHttps(next, "更新请求重定向地址");
+                validateHop?.Invoke(next);
                 response.Dispose();
                 current = next;
                 continue;
@@ -481,6 +531,7 @@ public sealed class UpdateClient : IDisposable
             throw new UpdateServiceException("更新包下载地址无效");
         }
         RequireHttps(downloadUri, "更新包下载地址");
+        EnsureDownloadHostAllowed(downloadUri);
         if (!IsSha256Hex(manifest.Sha256))
         {
             throw new UpdateVerificationException("更新清单 SHA-256 格式错误");
@@ -501,19 +552,22 @@ public sealed class UpdateClient : IDisposable
                 progress?.Report(percent);
             }
         }
+        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        totalCts.CancelAfter(DownloadTotalTimeout);
+        CancellationToken totalCt = totalCts.Token;
         try
         {
             await ReportAsync(0).ConfigureAwait(false);
             using HttpResponseMessage response = await SendGetWithRedirectsAsync(downloadUri, request =>
             {
                 request.Headers.UserAgent.ParseAdd("P2PRemote-Updater/1.0");
-            }, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            }, HttpCompletionOption.ResponseHeadersRead, totalCt, EnsureDownloadHostAllowed).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 throw BuildStatusException(response, "下载更新包");
             }
             long? contentLength = response.Content.Headers.ContentLength ?? manifest.SizeBytes;
-            await using Stream input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            await using Stream input = await response.Content.ReadAsStreamAsync(totalCt).ConfigureAwait(false);
             await using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
             {
                 using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -522,12 +576,24 @@ public sealed class UpdateClient : IDisposable
                 double lastPercent = -1;
                 while (true)
                 {
-                    int read = await input.ReadAsync(buffer, ct).ConfigureAwait(false);
+                    int read;
+                    using (var idleCts = CancellationTokenSource.CreateLinkedTokenSource(totalCt))
+                    {
+                        idleCts.CancelAfter(DownloadIdleTimeout);
+                        try
+                        {
+                            read = await input.ReadAsync(buffer, idleCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested && !totalCt.IsCancellationRequested)
+                        {
+                            throw new TimeoutException($"读取更新包超时（{DownloadIdleTimeout.TotalSeconds:F0} 秒无数据）");
+                        }
+                    }
                     if (read <= 0)
                     {
                         break;
                     }
-                    await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    await output.WriteAsync(buffer.AsMemory(0, read), totalCt).ConfigureAwait(false);
                     hasher.AppendData(buffer, 0, read);
                     totalBytes += read;
                     if (totalBytes - lastReport >= 262144)
@@ -553,10 +619,20 @@ public sealed class UpdateClient : IDisposable
                 {
                     throw new UpdateVerificationException($"更新包 SHA-256 校验失败（期望 {manifest.Sha256}，实际 {actual}）");
                 }
-                await output.FlushAsync(ct).ConfigureAwait(false);
+                await output.FlushAsync(totalCt).ConfigureAwait(false);
             }
             File.Move(partPath, fullDestination, overwrite: true);
             await ReportAsync(100).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            TryDelete(partPath);
+            throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            TryDelete(partPath);
+            throw new TimeoutException($"下载更新包超时（总时限 {DownloadTotalTimeout.TotalMinutes:F0} 分钟）", ex);
         }
         catch
         {

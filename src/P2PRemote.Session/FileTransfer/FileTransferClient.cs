@@ -53,6 +53,46 @@ public sealed class FileTransferClient : IAsyncDisposable
         _channel = connection.GetChannel(MuxChannelIds.FileTransfer);
         _log = log;
         _pause = pause;
+        if (_pause is not null)
+        {
+            _pause.Changed += OnPauseChanged;
+        }
+    }
+
+    private void OnPauseChanged(bool paused)
+    {
+        if (!paused)
+        {
+            return;
+        }
+        List<ClientDownload> downloads;
+        List<ClientUpload> uploads;
+        List<TaskCompletionSource<FileTransferControl>> requests;
+        lock (_gate)
+        {
+            downloads = _downloads.Values.ToList();
+            uploads = _uploads.Values.ToList();
+            requests = _pendingRequests.Values.ToList();
+            _openingDownloads.Clear();
+        }
+        var error = new FileTransferException("session_paused", "会话已暂停，传输已取消");
+        foreach (ClientDownload d in downloads)
+        {
+            lock (d.Gate)
+            {
+                d.Cancelled = true;
+            }
+            d.End.TrySetException(error);
+        }
+        foreach (ClientUpload u in uploads)
+        {
+            u.Result.TrySetException(error);
+            u.WindowPulse.Pulse();
+        }
+        foreach (TaskCompletionSource<FileTransferControl> tcs in requests)
+        {
+            tcs.TrySetResult(new FileTransferControl { ErrorCode = "session_paused", Error = "会话已暂停" });
+        }
     }
 
     private ValueTask WaitPausedAsync(CancellationToken ct) =>
@@ -69,7 +109,6 @@ public sealed class FileTransferClient : IAsyncDisposable
                 byte[]? message;
                 try
                 {
-                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -122,6 +161,11 @@ public sealed class FileTransferClient : IAsyncDisposable
 
     public async Task<FileListResult> ListAsync(string path = "", CancellationToken ct = default)
     {
+        if (_pause?.IsPaused == true)
+        {
+            string pausedPath = NormalizeRelative(path);
+            return new FileListResult(false, pausedPath, Array.Empty<FileTransferEntry>(), "会话已暂停", "session_paused");
+        }
         string normalized = NormalizeRelative(path);
         FileTransferControl response = await RequestAsync(new FileTransferControl
         {
@@ -169,6 +213,10 @@ public sealed class FileTransferClient : IAsyncDisposable
         CancellationToken ct = default)
     {
         remotePath = NormalizeRelative(remotePath);
+        if (_pause?.IsPaused == true)
+        {
+            throw new FileTransferException("session_paused", "会话已暂停，暂不能发起新下载");
+        }
         string fullLocal = Path.GetFullPath(localPath);
         if (File.Exists(fullLocal) && !overwrite)
         {
@@ -332,6 +380,10 @@ public sealed class FileTransferClient : IAsyncDisposable
         IProgress<FileTransferProgress>? progress = null,
         CancellationToken ct = default)
     {
+        if (_pause?.IsPaused == true)
+        {
+            throw new FileTransferException("session_paused", "会话已暂停，暂不能发起新上传");
+        }
         string fullLocal = Path.GetFullPath(localPath);
         if (!File.Exists(fullLocal))
         {
@@ -385,7 +437,11 @@ public sealed class FileTransferClient : IAsyncDisposable
                 while (pos < size)
                 {
                     ct.ThrowIfCancellationRequested();
-                    await WaitPausedAsync(ct).ConfigureAwait(false);
+                    if (_pause?.IsPaused == true)
+                    {
+                        await SendCancelAsync(transferId).ConfigureAwait(false);
+                        throw new FileTransferException("session_paused", "会话已暂停，上传已取消");
+                    }
                     await WaitUploadWindowAsync(state, ct).ConfigureAwait(false);
                     int want = (int)Math.Min(buffer.Length, size - pos);
                     int n = await stream.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
@@ -558,7 +614,6 @@ public sealed class FileTransferClient : IAsyncDisposable
 
     private async Task HandleControlAsync(FileTransferControl control, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case FileTransferControlTypes.Ack:
@@ -769,6 +824,10 @@ public sealed class FileTransferClient : IAsyncDisposable
 
     private async Task<FileTransferControl> RequestAsync(FileTransferControl request, CancellationToken ct)
     {
+        if (_pause?.IsPaused == true)
+        {
+            throw new FileTransferException("session_paused", "会话已暂停");
+        }
         string requestId = Guid.NewGuid().ToString("N");
         request.RequestId = requestId;
         var tcs = new TaskCompletionSource<FileTransferControl>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -886,6 +945,10 @@ public sealed class FileTransferClient : IAsyncDisposable
             return ValueTask.CompletedTask;
         }
         _disposeCts.Cancel();
+        if (_pause is not null)
+        {
+            _pause.Changed -= OnPauseChanged;
+        }
         FailAllPending();
         _disposeCts.Dispose();
         return ValueTask.CompletedTask;

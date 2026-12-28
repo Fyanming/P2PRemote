@@ -174,6 +174,29 @@ internal static class AgentE2E
                 Check("host-clipboard-received", FakeClipboardBridge.ReceivedCount > 0, $"received={FakeClipboardBridge.ReceivedCount}");
             }
 
+            // 1.5) 强制待更新：拒绝新入站并返回 errorCode=host_updating；解除后可重新连接
+            agent.SetForcedUpdatePending(true);
+            GuestConnect cUpdating = await ConnectAsync(endpoints, sameGuestId, sameGuestSecret, hostId, null, null, cts.Token, log);
+            await using (ArqConnection updatingConn = cUpdating.Connection)
+            {
+                var updatingControl = new ControlChannel(updatingConn);
+                ControlMessage? updatingErr;
+                using (var errCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+                {
+                    errCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    updatingErr = await updatingControl.ReceiveAsync(errCts.Token);
+                }
+                Check("host-updating-rejects-new-inbound",
+                    updatingErr is not null && updatingErr.Type == ControlMessageTypes.Error
+                    && (updatingErr.Code == "host_updating" || updatingErr.ErrorCode == "host_updating")
+                    && updatingErr.Updating == true && updatingErr.Retryable == true,
+                    $"type={updatingErr?.Type} code={updatingErr?.Code}/{updatingErr?.ErrorCode} updating={updatingErr?.Updating} retryable={updatingErr?.Retryable}");
+                await updatingConn.DisposeAsync();
+            }
+            agent.SetForcedUpdatePending(false);
+            bool recoveredListening = await WaitListeningAsync(agent, TimeSpan.FromSeconds(8));
+            Check("host-updating-resume-listening", recoveredListening, $"sessions={agent.Status.SessionsServed} err={agent.Status.LastError}");
+
             // 2) 跨账号设备码 + 密码票据
             GuestConnect c2 = await ConnectAsync(endpoints, crossGuestId, crossGuestSecret, hostId, hostPassword, null, cts.Token, log);
             await using (ArqConnection conn = c2.Connection)

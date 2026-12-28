@@ -61,6 +61,8 @@ internal static class UpdateTests
         {
             [keyId] = TestPublicKeyBase64,
         },
+        // 测试专用放行下载主机（生产默认仅允许清单基址主机）
+        AllowedDownloadHosts = new[] { "updates.test", "github.com", "cdn.example.test" },
     };
 
     private static HttpResponseMessage SignedJson(string json, string keyId = "test-key")
@@ -184,6 +186,64 @@ internal static class UpdateTests
         Assert(UpdateVersionUtil.IsNewer("0.10.0", "0.2.4"), "SemVer 数值比较错误");
         Assert(!UpdateVersionUtil.IsNewer("0.2.4-beta.1", "0.2.4"), "预发布版本应低于正式版");
         Assert(UpdateVersionUtil.IsNewer("0.2.4", "0.2.4-beta.1"), "正式版应高于预发布版本");
+        // SemVer 预发布逐段比较：数字按数值、数字低于字母、段数多者更高
+        Assert(UpdateVersionUtil.IsNewer("0.2.4-alpha.10", "0.2.4-alpha.2"), "预发布数字标识符未按数值比较");
+        Assert(UpdateVersionUtil.IsNewer("0.2.4-alpha.2", "0.2.4-alpha.1"), "预发布 alpha.2 应高于 alpha.1");
+        Assert(UpdateVersionUtil.IsNewer("0.2.4-alpha.beta", "0.2.4-alpha.1"), "预发布字母标识符应高于数字标识符");
+        Assert(UpdateVersionUtil.IsNewer("0.2.4-alpha.1.1", "0.2.4-alpha.1"), "预发布段数多者应更高");
+        Assert(UpdateVersionUtil.Compare("0.2.4-beta", "0.2.4-beta") == 0, "相同预发布版本应相等");
+        Assert(!UpdateVersionUtil.IsNewer("0.2.4-beta.2", "0.2.4-beta.10"), "预发布比较方向错误");
+
+        // download_url 主机白名单：未列入主机 fail closed（清单获取与下载均校验）
+        UpdateTrustConfig strictTrust = new()
+        {
+            ManifestBaseUri = new Uri("https://updates.test/"),
+            SpkiSha256Pins = new[] { Convert.ToBase64String(new byte[32]) },
+            Ed25519PublicKeys = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["test-key"] = TestPublicKeyBase64,
+            },
+        };
+        string evilHostManifest = $$"""
+            {"ok":true,"update_available":true,"version":"0.3.0","expires_at":"{{FutureExpires}}",
+             "download_url":"https://evil.example.test/P2PRemote.App.exe","sha256":"{{payloadHash}}"}
+            """;
+        var evilHandler = new FakeUpdateHandler
+        {
+            Responder = _ => SignedJson(evilHostManifest),
+        };
+        using (var hostClient = new UpdateClient(strictTrust, evilHandler))
+        {
+            bool manifestHostRejected = false;
+            try
+            {
+                await hostClient.FetchManifestAsync("iid-host", "stable", "win-x64", "0.2.4");
+            }
+            catch (UpdateSecurityException ex)
+            {
+                manifestHostRejected = ex.Message.Contains("白名单", StringComparison.Ordinal);
+            }
+            Assert(manifestHostRejected, "清单中未列入白名单的 download_url 主机未被拒绝");
+        }
+        using (var downloadClient = new UpdateClient(strictTrust, evilHandler))
+        {
+            bool downloadHostRejected = false;
+            try
+            {
+                await downloadClient.DownloadAsync(new UpdateManifest
+                {
+                    UpdateAvailable = true,
+                    Version = "0.3.0",
+                    Url = "https://evil.example.test/P2PRemote.App.exe",
+                    Sha256 = payloadHash,
+                }, Path.Combine(Path.GetTempPath(), "p2p-host-" + Guid.NewGuid().ToString("N") + ".exe"));
+            }
+            catch (UpdateSecurityException ex)
+            {
+                downloadHostRejected = ex.Message.Contains("白名单", StringComparison.Ordinal);
+            }
+            Assert(downloadHostRejected, "DownloadAsync 未拒绝白名单外下载主机");
+        }
         using var client = new UpdateClient(TestTrust("https://updates.example.test/"));
         Uri manifestUri = client.BuildManifestUri("install123", "beta", "win-x64", "0.2.4");
         Assert(manifestUri.Scheme == "https" && manifestUri.AbsolutePath == "/api/update/manifest", "清单地址拼接错误");
@@ -281,6 +341,8 @@ internal static class UpdateTests
         bool exitCalled = false;
         int prepareCalls = 0;
         int resumeCalls = 0;
+        int persistCalls = 0;
+        var hookEvents = new List<string>();
         try
         {
             var coordinator = new UpdateCoordinator(new UpdateCoordinatorOptions
@@ -297,20 +359,38 @@ internal static class UpdateTests
                 HelperLauncher = (job, _) =>
                 {
                     capturedJob = job;
+                    lock (hookEvents) hookEvents.Add("launch");
                     return Task.FromResult(true);
                 },
                 ExitForInstall = () => exitCalled = true,
             });
-            coordinator.ExitForInstall = () => exitCalled = true;
+            coordinator.ExitForInstall = () => { exitCalled = true; };
             using IDisposable hook = coordinator.RegisterInstallHook(
                 _ =>
                 {
                     prepareCalls++;
+                    lock (hookEvents) hookEvents.Add("prepare");
                     return Task.CompletedTask;
                 },
                 _ =>
                 {
                     resumeCalls++;
+                    return Task.CompletedTask;
+                },
+                applying: _ =>
+                {
+                    lock (hookEvents) hookEvents.Add("applying");
+                    return Task.CompletedTask;
+                },
+                finalize: _ =>
+                {
+                    lock (hookEvents) hookEvents.Add("finalize");
+                    return Task.CompletedTask;
+                },
+                persistResume: _ =>
+                {
+                    persistCalls++;
+                    lock (hookEvents) hookEvents.Add("persist");
                     return Task.CompletedTask;
                 });
 
@@ -336,13 +416,35 @@ internal static class UpdateTests
             Assert(exitCalled, "安装提交后未触发退出回调");
             Assert(capturedJob is not null, "未提交辅助替换任务");
             UpdateJob job = capturedJob!;
-            Assert(job.TargetExe == targetExe && job.StagedExe == coordinator.Paths.StagedExePath("0.3.0"), "任务文件路径错误");
+            Assert(job.JobId.Length == 32 && job.JobId.All(Uri.IsHexDigit), "任务缺少合法 JobId");
+            Assert(job.StagedExe == UpdateJobSecurity.StagedCopyPathFor(targetExe, job.JobId), "任务文件 StagedExe 路径错误");
+            Assert(File.Exists(job.StagedExe) && UpdateClient.ComputeFileSha256(job.StagedExe) == goodSha, "安装目录 staged 副本缺失或哈希不符");
             Assert(job.ExpectedSha256 == goodSha && job.FromVersion == "0.2.4" && job.ToVersion == "0.3.0", "任务文件哈希/版本错误");
             Assert(job.ParentPid == Environment.ProcessId && !string.IsNullOrEmpty(job.HealthToken) && !string.IsNullOrEmpty(job.HealthFile), "任务文件健康确认字段缺失");
+            Assert(job.HealthFile == UpdateJobSecurity.HealthFilePathFor(targetExe, job.JobId), "健康确认文件路径未限定在安装目录受控命名");
+            Assert(job.ResultFile == UpdateJobSecurity.UpdatesResultPathFor(targetExe) && job.LogFile == UpdateJobSecurity.UpdatesLogPathFor(targetExe),
+                "结果/日志路径未限定在安装目录 updates 下");
+            Assert(job.HelperTokenSha256.Length == 64, "任务缺少一次性令牌哈希");
             Assert(job.RestartArgs.Contains("--config") && !job.RestartArgs.Contains("--update-health-file")
                 && !job.RestartArgs.Contains("--update-health-token"), "重启参数未剥离健康确认参数");
             Assert(File.Exists(coordinator.Paths.ResultFile) == false, "安装提交前不应写入安装结果");
+            // 顺序：下载校验通过后 persist → applying → launch → finalize → exit
+            Assert(persistCalls == 1, $"重连交接持久化钩子调用次数错误: {persistCalls}");
+            string[] order;
+            lock (hookEvents) order = hookEvents.ToArray();
+            int iPersist = Array.IndexOf(order, "persist");
+            int iApplying = Array.IndexOf(order, "applying");
+            int iLaunch = Array.IndexOf(order, "launch");
+            int iFinalize = Array.IndexOf(order, "finalize");
+            Assert(iPersist >= 0 && iApplying > iPersist && iLaunch > iApplying && iFinalize > iLaunch,
+                $"钩子顺序应为 persist→applying→launch→finalize: {string.Join(",", order)}");
+            // 更新锁在 helper 提交后继续持有直到 Dispose（避免其它实例抢跑）
+            Assert(!UpdateInstallLock.TryAcquire(targetExe, out _, null), "安装提交后更新锁应仍被协调器持有直到退出/Dispose");
             await coordinator.DisposeAsync();
+            using (UpdateInstallLock reacquired = UpdateInstallLock.Acquire(targetExe))
+            {
+                Assert(File.Exists(reacquired.LockFilePath), "释放后应能重新获取更新锁");
+            }
 
             // 4) 辅助进程启动失败 → Failed 并调用恢复钩子（session.resume）
             var failing = new UpdateCoordinator(new UpdateCoordinatorOptions
@@ -536,7 +638,7 @@ internal static class UpdateTests
                 applying: _ => { Record("applying"); return Task.CompletedTask; },
                 finalize: _ => { Record("finalize"); return Task.CompletedTask; });
             await coordinator.CheckNowAsync(UpdateCheckTrigger.Manual);
-            Assert(coordinator.IsForced, "强制标记丢失");
+            Assert(coordinator.IsForced && coordinator.IsForcedUpdatePending, "强制标记丢失或强制待更新状态未置位");
             Task winner = await Task.WhenAny(exited.Task, Task.Delay(TimeSpan.FromSeconds(5)));
             Assert(ReferenceEquals(winner, exited.Task), "强制更新未自动进入安装流程");
             Assert(coordinator.Phase == UpdatePhase.Installing && Volatile.Read(ref prepareCalls) == 1, "强制更新自动安装状态错误");
@@ -634,6 +736,7 @@ internal static class UpdateTests
                 reportProgress: (_, pct, _) => { lock (events) events.Add($"progress:{pct}"); return Task.CompletedTask; });
             await coordinator.CheckNowAsync(UpdateCheckTrigger.Manual);
             Assert(coordinator.Phase == UpdatePhase.Failed, "强制下载校验失败应进入 Failed");
+            Assert(coordinator.IsForced && coordinator.IsForcedUpdatePending, "强制更新失败后仍应处于强制待更新（继续阻断新远控）");
             Assert(coordinator.ErrorText.Contains("SHA-256", StringComparison.OrdinalIgnoreCase), "强制下载校验失败文案缺少 SHA-256");
             Assert(coordinator.ErrorText.Contains("已恢复远控会话", StringComparison.Ordinal), "强制下载失败后未提示恢复远控会话");
             string[] order;
@@ -674,6 +777,9 @@ internal static class UpdateTests
                 ParentAliveChecksRemaining = 2,
                 OnStart = (file, args) =>
                 {
+                    // 换位后目标路径始终存在新版本，且旧版本备份保留用于回滚
+                    Assert(File.Exists(target) && File.ReadAllBytes(target).SequenceEqual(newBytes), "换位后目标 exe 缺失或不是新版本");
+                    Assert(File.Exists(target + ".old") && File.ReadAllBytes(target + ".old").SequenceEqual(oldBytes), "换位后缺少旧版本备份 .old");
                     if (args.Contains("--update-health-file"))
                     {
                         string hf = args[args.ToList().IndexOf("--update-health-file") + 1];
@@ -768,6 +874,377 @@ internal static class UpdateTests
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    public static Task TestSelfReplaceRollbackFailedNoRestart()
+    {
+        return Task.Run(async () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "p2p-update-rollbackfail-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string target = Path.Combine(dir, "P2PRemote.App.exe");
+                string staged = Path.Combine(dir, "staged.exe");
+                string healthFile = Path.Combine(dir, "health.txt");
+                string resultFile = Path.Combine(dir, "result.json");
+                byte[] oldBytes = "old-good-exe"u8.ToArray();
+                byte[] newBytes = "new-bad-exe"u8.ToArray();
+                string newSha = Sha256Hex(newBytes);
+                await File.WriteAllBytesAsync(target, oldBytes);
+                await File.WriteAllBytesAsync(staged, newBytes);
+                var control = new FakeProcessControl
+                {
+                    // 模拟健康失败期间旧版本备份丢失/被占用，使回滚必然失败
+                    OnStart = (file, args) =>
+                    {
+                        try
+                        {
+                            File.Delete(target + ".old");
+                        }
+                        catch
+                        {
+                        }
+                        return new FakeLaunchedProcess(exited: true);
+                    },
+                };
+                var job = new UpdateJob
+                {
+                    TargetExe = target,
+                    StagedExe = staged,
+                    ExpectedSha256 = newSha,
+                    FromVersion = "0.2.4",
+                    ToVersion = "0.3.0",
+                    ParentPid = 0,
+                    RestartArgs = new List<string> { "--minimized" },
+                    RestartWorkingDir = dir,
+                    HealthToken = "tok-rollback-fail",
+                    HealthFile = healthFile,
+                    HealthTimeoutMs = 400,
+                    ResultFile = resultFile,
+                };
+                UpdateInstallResult result = await SelfReplaceEngine.RunAsync(job, control);
+                Assert(!result.Ok && result.RollbackFailed && !result.RolledBack, $"回滚失败应上报 RollbackFailed: {result.Error}");
+                Assert(result.RollbackError is not null && result.BackupPath is not null, "回滚失败结果缺少错误与备份路径");
+                Assert(result.Error is not null && result.Error.Contains("回滚失败", StringComparison.Ordinal), "错误文案未指出回滚失败");
+                // 禁止重启已知坏版本：只启动过一次新版本（健康确认），失败后不得再启动 target
+                Assert(control.Starts.Count == 1, $"回滚失败不得重启已知坏版本，实际启动次数={control.Starts.Count}");
+                Assert((await File.ReadAllBytesAsync(target)).SequenceEqual(newBytes), "回滚失败后目标仍应是待确认坏版本（保留证据等待人工处理）");
+                UpdateJournal? journal = UpdateRecovery.TryRead(target);
+                Assert(journal is not null && journal.Phase == UpdateRecovery.PhaseRollbackFailed && !string.IsNullOrEmpty(journal.Error),
+                    "回滚失败必须保留 rollback_failed journal 证据");
+                string resultJson = await File.ReadAllTextAsync(resultFile);
+                UpdateInstallResult? persisted = JsonSerializer.Deserialize<UpdateInstallResult>(resultJson);
+                Assert(persisted is { Ok: false, RollbackFailed: true }, "结果文件未记录回滚失败");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+    }
+
+    public static Task TestUpdateLockAndJournalRecovery()
+    {
+        return Task.Run(async () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "p2p-update-recovery-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string target = Path.Combine(dir, "P2PRemote.App.exe");
+                string oldPath = UpdateRecovery.OldPathFor(target);
+                string newPath = UpdateRecovery.NewPathFor(target);
+                byte[] oldBytes = "old-version"u8.ToArray();
+                byte[] newBytes = "new-version"u8.ToArray();
+                string newSha = Sha256Hex(newBytes);
+                void Reset()
+                {
+                    foreach (string p in new[] { target, oldPath, newPath, UpdateRecovery.JournalPathFor(target), UpdateRecovery.EvidencePathFor(target) })
+                    {
+                        try { if (File.Exists(p)) File.Delete(p); } catch { }
+                    }
+                }
+
+                // 1) 跨进程更新锁：持有期间第二个获取者失败，释放后可重新获取
+                using (UpdateInstallLock held = UpdateInstallLock.Acquire(target))
+                {
+                    Assert(File.Exists(held.LockFilePath), "更新锁文件未创建");
+                    Assert(!UpdateInstallLock.TryAcquire(target, out _, null), "持有更新锁时第二实例应获取失败");
+                    bool lockThrew = false;
+                    try
+                    {
+                        UpdateInstallLock.Acquire(target);
+                    }
+                    catch (UpdateLockException)
+                    {
+                        lockThrew = true;
+                    }
+                    Assert(lockThrew, "并发 Acquire 应抛 UpdateLockException");
+                }
+                using (UpdateInstallLock reacquired = UpdateInstallLock.Acquire(target))
+                {
+                    Assert(File.Exists(reacquired.LockFilePath), "更新锁释放后无法重新获取");
+                }
+
+                // 2) 目标 exe 缺失且存在 .old：启动对账还原备份，程序不会消失
+                Reset();
+                await File.WriteAllBytesAsync(oldPath, oldBytes);
+                await File.WriteAllBytesAsync(newPath, newBytes);
+                UpdateRecovery.Write(target, new UpdateJournal
+                {
+                    JobId = new string('a', 32),
+                    Phase = UpdateRecovery.PhaseBackupCreated,
+                    TargetExe = target,
+                    OldExe = oldPath,
+                    NewExe = newPath,
+                    ExpectedSha256 = newSha,
+                });
+                UpdateRecoveryResult restored = UpdateRecovery.ReconcileOnStartup(target);
+                Assert(restored.Ok && restored.Action == "restored_backup", $"目标缺失应还原备份: {restored.Action} {restored.Message}");
+                Assert(File.Exists(target) && (await File.ReadAllBytesAsync(target)).SequenceEqual(oldBytes), "未还原旧版备份内容");
+                Assert(!File.Exists(oldPath) && !File.Exists(newPath), "还原备份后未清理残留");
+                Assert(UpdateRecovery.TryRead(target) is null, "还原备份后未清理 journal");
+
+                // 3) 目标存在 + .old 存在 + 未确认 journal：保留备份等待健康确认，确认后清理
+                Reset();
+                await File.WriteAllBytesAsync(target, newBytes);
+                await File.WriteAllBytesAsync(oldPath, oldBytes);
+                UpdateRecovery.Write(target, new UpdateJournal
+                {
+                    Phase = UpdateRecovery.PhaseSwapped,
+                    TargetExe = target,
+                    OldExe = oldPath,
+                    NewExe = newPath,
+                    ExpectedSha256 = newSha,
+                });
+                UpdateRecoveryResult pending = UpdateRecovery.ReconcileOnStartup(target);
+                Assert(pending.Ok && pending.Action == "kept_backup_pending_health", $"应保留备份等待健康确认: {pending.Action}");
+                Assert(File.Exists(oldPath) && UpdateRecovery.TryRead(target) is not null, "健康确认前不应删除备份/journal");
+                UpdateRecovery.ConfirmHealthy(target);
+                Assert(!File.Exists(oldPath) && UpdateRecovery.TryRead(target) is null, "健康确认后应清理旧版备份与 journal");
+                Assert(File.Exists(target) && (await File.ReadAllBytesAsync(target)).SequenceEqual(newBytes), "健康确认不应改动目标 exe");
+
+                // 4) rollback_failed：保留备份与证据，ConfirmHealthy 不得清除
+                Reset();
+                await File.WriteAllBytesAsync(target, newBytes);
+                await File.WriteAllBytesAsync(oldPath, oldBytes);
+                UpdateRecovery.Write(target, new UpdateJournal
+                {
+                    Phase = UpdateRecovery.PhaseRollbackFailed,
+                    TargetExe = target,
+                    OldExe = oldPath,
+                    Error = "rename failed",
+                });
+                UpdateRecoveryResult attention = UpdateRecovery.ReconcileOnStartup(target);
+                Assert(attention.Ok && attention.Action == "needs_attention", $"rollback_failed 应上报 needs_attention: {attention.Action}");
+                UpdateRecovery.ConfirmHealthy(target);
+                Assert(File.Exists(oldPath), "rollback_failed 的旧版备份不得被 ConfirmHealthy 删除");
+                Assert(UpdateRecovery.TryRead(target)?.Phase == UpdateRecovery.PhaseRollbackFailed, "rollback_failed journal 不得被清除");
+                Assert(File.Exists(UpdateRecovery.EvidencePathFor(target)), "启动对账应写持久化证据文件");
+
+                // 5) 半完成 .new：目标存在且无 .old 时清理；目标缺失且无 .old 时仅 SHA 匹配才提升
+                Reset();
+                await File.WriteAllBytesAsync(target, oldBytes);
+                await File.WriteAllBytesAsync(newPath, newBytes);
+                UpdateRecoveryResult cleaned = UpdateRecovery.ReconcileOnStartup(target);
+                Assert(cleaned.Action == "cleaned_stale" && !File.Exists(newPath), "目标存在时应清理残留 .new");
+
+                Reset();
+                await File.WriteAllBytesAsync(newPath, newBytes);
+                UpdateRecovery.Write(target, new UpdateJournal { Phase = UpdateRecovery.PhaseSwapped, ExpectedSha256 = newSha });
+                UpdateRecoveryResult promoted = UpdateRecovery.ReconcileOnStartup(target);
+                Assert(promoted.Ok && promoted.Action == "promoted_new" && File.Exists(target), "目标缺失且新包哈希匹配时应收敛到新包");
+
+                Reset();
+                await File.WriteAllBytesAsync(newPath, newBytes);
+                UpdateRecovery.Write(target, new UpdateJournal { Phase = UpdateRecovery.PhaseSwapped, ExpectedSha256 = new string('0', 64) });
+                UpdateRecoveryResult rejected = UpdateRecovery.ReconcileOnStartup(target);
+                Assert(!rejected.Ok && rejected.Action == "failed" && !File.Exists(target), "SHA 不匹配的 .new 不得被提升为目标 exe");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+    }
+
+    public static Task TestJobSecurityValidation()
+    {
+        return Task.Run(async () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "p2p-update-jobsec-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string target = Path.Combine(dir, "P2PRemote.App.exe");
+                string helper = Path.Combine(dir, "P2PRemote.App.updater.exe");
+                string jobId = new string('a', 32);
+                string token = new string('b', 64);
+                string jobFile = UpdateJobSecurity.JobFilePathFor(target, jobId);
+                UpdateJob baseJob = new()
+                {
+                    JobId = jobId,
+                    TargetExe = target,
+                    StagedExe = UpdateJobSecurity.StagedCopyPathFor(target, jobId),
+                    ExpectedSha256 = new string('c', 64),
+                    ParentPid = 999999,
+                    HealthToken = jobId,
+                    HealthFile = UpdateJobSecurity.HealthFilePathFor(target, jobId),
+                    ResultFile = UpdateJobSecurity.UpdatesResultPathFor(target),
+                    LogFile = UpdateJobSecurity.UpdatesLogPathFor(target),
+                    RestartWorkingDir = dir,
+                    RestartArgs = new List<string> { "host", "--headless", "--config", "host.json", "--update-base-url", "https://updates.test/" },
+                    HelperTokenSha256 = UpdateJobSecurity.ComputeTokenHash(token),
+                };
+                UpdateJob Copy() => JsonSerializer.Deserialize<UpdateJob>(JsonSerializer.Serialize(baseJob))!;
+
+                Assert(UpdateJobSecurity.TryValidateJobFilePath(jobFile, helper, out string resolved, out string err) && resolved == jobFile,
+                    $"受控 job 文件路径应通过: {err}");
+                Assert(!UpdateJobSecurity.TryValidateJobFilePath(Path.Combine(dir, "..", "evil.json"), helper, out _, out _),
+                    "安装目录外 job 文件应拒绝");
+                Assert(!UpdateJobSecurity.TryValidateJobFilePath(jobFile, Path.Combine(dir, "evil.exe"), out _, out _),
+                    "非 .updater.exe 辅助进程名应拒绝");
+
+                Assert(UpdateJobSecurity.TryValidate(baseJob, helper, jobFile, token, out err), $"合法 job 应通过: {err}");
+
+                void Reject(UpdateJob job, string label, string? tokenOverride = null, string? helperOverride = null, string? jobFileOverride = null)
+                {
+                    bool ok = UpdateJobSecurity.TryValidate(job, helperOverride ?? helper, jobFileOverride ?? jobFile, tokenOverride ?? token, out string e);
+                    Assert(!ok && !string.IsNullOrEmpty(e), $"应拒绝不可信 job：{label}");
+                }
+
+                Reject(Copy(), "错误令牌", tokenOverride: new string('d', 64));
+                Reject(Copy(), "令牌长度/哈希不匹配", tokenOverride: token + "x");
+                UpdateJob wrongIdFile = Copy();
+                Reject(wrongIdFile, "job 文件名与 JobId 不一致", jobFileOverride: UpdateJobSecurity.JobFilePathFor(target, new string('d', 32)));
+                Reject(Copy(), "辅助进程名与目标不匹配", helperOverride: Path.Combine(dir, "Other.updater.exe"));
+                UpdateJob badStaged = Copy(); badStaged.StagedExe = Path.Combine(dir, "evil.exe"); Reject(badStaged, "任意 staged 路径");
+                UpdateJob stagedTarget = Copy(); stagedTarget.StagedExe = target; Reject(stagedTarget, "staged 指向目标 exe");
+                UpdateJob badHealth = Copy(); badHealth.HealthFile = Path.Combine(dir, "health.txt"); Reject(badHealth, "非受控健康文件路径");
+                UpdateJob badResult = Copy(); badResult.ResultFile = Path.Combine(dir, "sub", "updates", "result.json"); Reject(badResult, "非安装目录 updates 结果路径");
+                UpdateJob outsideResult = Copy(); outsideResult.ResultFile = Path.Combine(Path.GetTempPath(), "updates", "result.json"); Reject(outsideResult, "安装目录外结果路径");
+                UpdateJob badLog = Copy(); badLog.LogFile = Path.Combine(dir, "updates", "other.log"); Reject(badLog, "非法日志文件名");
+                UpdateJob badParent = Copy(); badParent.ParentPid = Environment.ProcessId; Reject(badParent, "父进程为自身");
+                UpdateJob zeroParent = Copy(); zeroParent.ParentPid = 0; Reject(zeroParent, "父进程 PID 非法");
+                UpdateJob badSha = Copy(); badSha.ExpectedSha256 = "not-sha"; Reject(badSha, "非法 SHA-256");
+                UpdateJob shortHealth = Copy(); shortHealth.HealthToken = "short"; Reject(shortHealth, "过短健康令牌");
+                UpdateJob badWd = Copy(); badWd.RestartWorkingDir = Path.GetTempPath(); Reject(badWd, "重启工作目录越界");
+                UpdateJob forbiddenArg = Copy(); forbiddenArg.RestartArgs = new List<string> { "host", "--update-helper", "x", "--update-token", token }; Reject(forbiddenArg, "重启参数含更新辅助参数");
+                UpdateJob unknownFlag = Copy(); unknownFlag.RestartArgs = new List<string> { "host", "--evil-flag" }; Reject(unknownFlag, "重启参数不在白名单");
+                UpdateJob positional = Copy(); positional.RestartArgs = new List<string> { "evil.exe", "--headless" }; Reject(positional, "重启位置参数不在白名单");
+                UpdateJob httpUpdateUrl = Copy(); httpUpdateUrl.RestartArgs = new List<string> { "host", "--update-base-url", "http://updates.test/" }; Reject(httpUpdateUrl, "非 HTTPS 更新基址");
+                UpdateJob inlineForbidden = Copy(); inlineForbidden.RestartArgs = new List<string> { "host", "--update-token=abc" }; Reject(inlineForbidden, "内联更新令牌参数");
+
+                // 父进程校验：已退出放行；存活且可执行文件不匹配拒绝；匹配放行（Linux 可验证）
+                UpdateJob parentJob = Copy();
+                parentJob.ParentPid = 999999;
+                Assert(UpdateJobSecurity.TryValidateParentProcess(parentJob, out err), $"父进程已退出应放行: {err}");
+                if (OperatingSystem.IsLinux() && File.Exists("/usr/bin/sleep"))
+                {
+                    using System.Diagnostics.Process sleep = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "/usr/bin/sleep",
+                        Arguments = "5",
+                        UseShellExecute = false,
+                    })!;
+                    try
+                    {
+                        string? actualParent = File.ResolveLinkTarget($"/proc/{sleep.Id}/exe", returnFinalTarget: true)?.FullName;
+                        Assert(!string.IsNullOrEmpty(actualParent), "无法读取测试父进程 /proc/<pid>/exe");
+                        parentJob.ParentPid = sleep.Id;
+                        parentJob.TargetExe = actualParent!;
+                        Assert(UpdateJobSecurity.TryValidateParentProcess(parentJob, out err), $"父进程可执行文件匹配应通过: {err}");
+                        parentJob.TargetExe = target;
+                        Assert(!UpdateJobSecurity.TryValidateParentProcess(parentJob, out _), "父进程可执行文件不匹配应拒绝");
+                    }
+                    finally
+                    {
+                        try { sleep.Kill(); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+    }
+
+    public static Task TestPrecheckAndResumeStore()
+    {
+        return Task.Run(async () =>
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "p2p-update-precheck-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                string target = Path.Combine(dir, "P2PRemote.App.exe");
+                // 磁盘空间不足预检
+                bool diskFull = false;
+                try
+                {
+                    UpdateInstallPrecheck.Check(target, 4096, _ => 1024);
+                }
+                catch (UpdatePrecheckException ex) when (ex.Code == "disk_full")
+                {
+                    diskFull = true;
+                }
+                Assert(diskFull, "可用空间不足应报 disk_full");
+                UpdateInstallPrecheck.Check(target, 4096, _ => 100L * 1024 * 1024);
+
+                // 安装目录不可写预检（目录路径指向已有文件）
+                string blocker = Path.Combine(dir, "blocker-file");
+                await File.WriteAllTextAsync(blocker, "x");
+                string badTarget = Path.Combine(blocker, "P2PRemote.App.exe");
+                bool notWritable = false;
+                try
+                {
+                    UpdateInstallPrecheck.Check(badTarget, 4096, _ => 100L * 1024 * 1024);
+                }
+                catch (UpdatePrecheckException ex) when (ex.Code == "install_dir_not_writable")
+                {
+                    notWritable = true;
+                }
+                Assert(notWritable, "安装目录不可写应报 install_dir_not_writable");
+
+                // resume 多会话文件区分 + TTL/Touch + TryTakeAll 消费
+                string dataDir = Path.Combine(dir, "data");
+                // 每个远控窗口持有独立 store 实例（与 RemoteViewModel 一致），按 SessionKey 写各自文件
+                var storeA = new UpdateResumeStore(dataDir);
+                var storeB = new UpdateResumeStore(dataDir);
+                string fileA = Path.Combine(dataDir, "update", "resume-keyA.bin");
+                string fileB = Path.Combine(dataDir, "update", "resume-keyB.bin");
+                storeA.Save(new UpdateResumeInfo { SessionKey = "keyA", DeviceId = "111111111", DeviceName = "A", IsViewOnly = true });
+                storeB.Save(new UpdateResumeInfo { SessionKey = "keyB", DeviceId = "222222222", DeviceName = "B" });
+                Assert(File.Exists(fileA) && File.Exists(fileB), "多会话交接文件未按会话区分写入");
+                Assert(!File.Exists(Path.Combine(dataDir, "update", "resume.bin")), "多会话不应写回共享 resume.bin");
+                long createdA = JsonSerializer.Deserialize<UpdateResumeInfo>(await File.ReadAllTextAsync(fileA))!.CreatedUnixMs;
+                await Task.Delay(30);
+                storeB.Touch(); // 只刷新 B 自己的会话
+                long createdAAfterB = JsonSerializer.Deserialize<UpdateResumeInfo>(await File.ReadAllTextAsync(fileA))!.CreatedUnixMs;
+                Assert(createdAAfterB == createdA, "另一个会话的 Touch 不应改动 A 文件 TTL");
+                storeA.Touch();
+                long touchedA = JsonSerializer.Deserialize<UpdateResumeInfo>(await File.ReadAllTextAsync(fileA))!.CreatedUnixMs;
+                Assert(touchedA > createdA, "Touch 未刷新本会话 TTL 起点");
+
+                IReadOnlyList<UpdateResumeInfo> taken = storeA.TryTakeAll();
+                Assert(taken.Count == 2, $"TryTakeAll 应消费全部会话文件: {taken.Count}");
+                Assert(taken.Any(i => i.DeviceId == "111111111" && i.SessionKey == "keyA" && i.IsViewOnly)
+                    && taken.Any(i => i.DeviceId == "222222222" && i.SessionKey == "keyB"), "多会话恢复内容错误");
+                Assert(!File.Exists(fileA) && !File.Exists(fileB), "TryTakeAll 后应删除交接文件");
+                Assert(storeA.TryTakeAll().Count == 0, "TryTakeAll 不应重复消费");
+
+                // TTL 过期丢弃
+                storeA.Save(new UpdateResumeInfo { SessionKey = "expired", DeviceId = "333333333" });
+                Assert(storeA.TryTake(TimeSpan.FromMilliseconds(-1)) is null, "过期交接信息应被丢弃");
+                Assert(!File.Exists(Path.Combine(dataDir, "update", "resume-expired.bin")), "过期交接文件未清理");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
     }
 
     public static async Task TestHealthArguments()

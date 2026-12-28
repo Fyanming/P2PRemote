@@ -19,6 +19,9 @@ SKIP_BUILD=0
 SKIP_TAG=0
 SKIP_UPLOAD=0
 ALLOW_DIRTY=0
+ALLOW_UNTAGGED=0
+BUILD_ONLY=0
+SAW_SKIP_TAG=0
 FROM_TAG=""
 
 usage() {
@@ -26,12 +29,12 @@ usage() {
 用法: scripts/release/release.sh [选项]
 
 选项:
-  --build-only          仅构建本地发布基线包并生成说明/SHA-256（等价 --skip-tag --skip-upload）
-  --skip-build          跳过构建，复用已有 artifacts/release/v<Version>/win-x64 产物
-  --skip-tag            不创建/推送 git tag
-  --skip-upload         不上传 GitHub Release
+  --build-only          仅构建本地发布基线包并生成说明/SHA-256（不创建 tag、不上传；不做发布一致性/远端校验）
+  --skip-build          跳过构建，复用已有 artifacts/release/v<Version>/win-x64 产物（仍须通过 tag/产物/清单一致校验）
+  --allow-untagged      显式允许不创建/推送 git tag（不能与上传同时使用；单独 --skip-tag 会被拒绝）
+  --skip-upload         不上传 GitHub Release（仍会创建/推送 tag 并校验一致性）
   --from-tag <tag>      指定生成 Release 说明的起始 tag（默认取 HEAD 可达的最近 v* tag，排除当前版本 tag）
-  --allow-dirty         允许工作区不干净时打 tag（默认拒绝；--build-only 不禁用脏工作区）
+  --allow-dirty         允许工作区不干净时继续（默认拒绝脏工作区，包括 --build-only）
   -h, --help            显示帮助
 
 环境变量:
@@ -52,9 +55,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build-only) SKIP_TAG=1; SKIP_UPLOAD=1 ;;
+    --build-only) SKIP_TAG=1; SKIP_UPLOAD=1; BUILD_ONLY=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
-    --skip-tag) SKIP_TAG=1 ;;
+    --skip-tag) SKIP_TAG=1; SAW_SKIP_TAG=1 ;;
+    --allow-untagged) SKIP_TAG=1; ALLOW_UNTAGGED=1 ;;
     --skip-upload) SKIP_UPLOAD=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --from-tag)
@@ -75,8 +79,19 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "缺少命令 $1"
 }
 
+if [[ "$SAW_SKIP_TAG" -eq 1 && "$ALLOW_UNTAGGED" -eq 0 && "$BUILD_ONLY" -eq 0 ]]; then
+  echo "错误: --skip-tag 不允许静默跳过 tag；仅本地构建请使用 --build-only，明确接受无 tag 必须显式传 --allow-untagged（且不能上传）" >&2
+  exit 2
+fi
+if [[ "$SKIP_TAG" -eq 1 && "$SKIP_UPLOAD" -eq 0 ]]; then
+  echo "错误: 不上传 tag 不能上传 GitHub Release（请去掉 --allow-untagged，或使用 --build-only）" >&2
+  exit 2
+fi
+
 require_cmd dotnet
 require_cmd git
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
 
 # 版本号只从 App csproj 读取；同时拒绝 Directory.Build.props 再次定义 Version
 if grep -Eq '<Version>[^<]+</Version>' "$ROOT/Directory.Build.props" 2>/dev/null; then
@@ -106,6 +121,11 @@ NOTES_FILE="$OUT_DIR/release-notes.md"
 echo "==> 版本号(来自 App csproj): $VERSION"
 echo "==> Tag: $TAG"
 echo "==> 产物目录: $OUT_DIR"
+
+# 默认拒绝脏工作区（包括 --build-only）；必须显式 --allow-dirty。
+if [[ "$ALLOW_DIRTY" -eq 0 ]] && [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
+  fail "工作区不干净，拒绝发布/构建（请先提交；或显式传 --allow-dirty）"
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   mkdir -p "$OUT_DIR"
@@ -139,12 +159,16 @@ else
 fi
 
 [[ -f "$ARTIFACT" ]] || fail "产物不存在: $ARTIFACT"
+sha256_of() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  else
+    shasum -a 256 "$file" | awk '{print $1}'
+  fi
+}
 SIZE_BYTES="$(wc -c < "$ARTIFACT" | tr -d '[:space:]')"
-if command -v sha256sum >/dev/null 2>&1; then
-  SHA256="$(sha256sum "$ARTIFACT" | awk '{print $1}')"
-else
-  SHA256="$(shasum -a 256 "$ARTIFACT" | awk '{print $1}')"
-fi
+SHA256="$(sha256_of "$ARTIFACT")"
 printf '%s  %s\n' "$SHA256" "$ARTIFACT_NAME" > "$SHA_FILE"
 echo "==> 产物: $ARTIFACT"
 echo "==> 大小: ${SIZE_BYTES} bytes"
@@ -222,6 +246,75 @@ done < <(git -C "$ROOT" log --no-merges --format='%h%x09%s' "$LOG_RANGE" 2>/dev/
 } > "$NOTES_FILE"
 echo "==> Release 说明: $NOTES_FILE"
 
+# ===== 一致性校验：版本/tag/产物/说明/SHA-256 清单必须互相一致 =====
+verify_release_consistency() {
+  local require_tag="$1"
+  [[ "$TAG" == "v${VERSION}" ]] || fail "tag 与版本号不一致: $TAG != v$VERSION"
+  [[ "$(basename "$ARTIFACT")" == "$ARTIFACT_NAME" ]] || fail "产物文件名与版本不一致: $(basename "$ARTIFACT") != $ARTIFACT_NAME"
+  [[ -f "$ARTIFACT" ]] || fail "产物不存在: $ARTIFACT"
+  local actual_size actual_sha
+  actual_size="$(wc -c < "$ARTIFACT" | tr -d '[:space:]')"
+  actual_sha="$(sha256_of "$ARTIFACT")"
+  [[ "$actual_size" == "$SIZE_BYTES" ]] || fail "产物大小与记录不一致: $actual_size != $SIZE_BYTES"
+  [[ "$actual_sha" == "$SHA256" ]] || fail "产物 SHA-256 与记录不一致: $actual_sha != $SHA256"
+  [[ -f "$SHA_FILE" ]] || fail "缺少 SHA-256 清单: $SHA_FILE"
+  local sha_line expected_line
+  sha_line="$(tr -d '\r\n' < "$SHA_FILE")"
+  expected_line="${SHA256}  ${ARTIFACT_NAME}"
+  [[ "$sha_line" == "$expected_line" ]] || fail "SHA-256 清单内容不一致: '$sha_line' != '$expected_line'"
+  [[ -f "$NOTES_FILE" ]] || fail "缺少 Release 说明: $NOTES_FILE"
+  grep -Fq -- "# P2PRemote ${TAG}" "$NOTES_FILE" || fail "Release 说明版本标题不一致"
+  grep -Fq -- '- 版本: `'"${VERSION}"'`' "$NOTES_FILE" || fail "Release 说明版本字段不一致"
+  grep -Fq -- '- 提交: `'"${HEAD_COMMIT}"'`' "$NOTES_FILE" || fail "Release 说明提交字段与 HEAD 不一致"
+  grep -Fq -- '- 文件名: `'"${ARTIFACT_NAME}"'`' "$NOTES_FILE" || fail "Release 说明产物名不一致"
+  grep -Fq -- '- 大小: `'"${SIZE_BYTES}"'` bytes' "$NOTES_FILE" || fail "Release 说明大小字段不一致"
+  grep -Fq -- '- SHA-256: `'"${SHA256}"'`' "$NOTES_FILE" || fail "Release 说明 SHA-256 字段不一致"
+  if git -C "$ROOT" rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+    local tag_commit
+    tag_commit="$(git -C "$ROOT" rev-list -n1 "$TAG")"
+    [[ "$tag_commit" == "$HEAD_COMMIT" ]] || fail "tag ${TAG} 指向 ${tag_commit} != HEAD ${HEAD_COMMIT}，禁止发布不一致产物"
+  elif [[ "$require_tag" == "1" ]]; then
+    fail "发布要求本地 tag ${TAG} 存在且指向 HEAD"
+  fi
+  echo "==> 一致性校验通过: tag=${TAG} version=${VERSION} artifact=${ARTIFACT_NAME} size=${SIZE_BYTES} sha256=${SHA256}"
+}
+
+# 上传后从 GitHub 下载远端资产并校验大小 + SHA-256（不只校验 size）。
+verify_remote_asset() {
+  local api_url="$1" digest="$2"
+  require_cmd curl
+  [[ -n "$api_url" ]] || fail "无法确定远端资产 API 地址，拒绝声明上传成功"
+  if [[ -n "$digest" && "$digest" != "-" && "$digest" != "sha256:${SHA256}" ]]; then
+    fail "远端资产 digest 与本地 SHA-256 不一致: $digest"
+  fi
+  local body="$WORK_TMP/remote-asset.bin" headers="$WORK_TMP/remote-asset.headers"
+  local code location remote_size remote_sha
+  code="$(curl -sS -D "$headers" -o "$body" -w '%{http_code}' \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Accept: application/octet-stream" \
+    "$api_url")" || fail "下载远端资产失败（网络/凭据错误），无法校验 SHA-256"
+  if [[ "$code" == "301" || "$code" == "302" || "$code" == "303" || "$code" == "307" || "$code" == "308" ]]; then
+    location="$(tr -d '\r' < "$headers" | awk 'tolower($1)=="location:"{print $2; exit}')"
+    [[ -n "$location" ]] || fail "远端资产重定向缺少 Location，无法校验 SHA-256"
+    rm -f "$body"
+    curl -fsSL -o "$body" "$location" || fail "下载远端资产重定向内容失败，无法校验 SHA-256"
+  elif [[ "$code" != "200" ]]; then
+    fail "下载远端资产失败 HTTP ${code}，无法校验 SHA-256"
+  fi
+  remote_size="$(wc -c < "$body" | tr -d '[:space:]')"
+  [[ "$remote_size" == "$SIZE_BYTES" ]] || fail "远端资产大小不符: 远端 $remote_size != 本地 $SIZE_BYTES"
+  remote_sha="$(sha256_of "$body")"
+  [[ "$remote_sha" == "$SHA256" ]] || fail "远端资产 SHA-256 不符: 远端 $remote_sha != 本地 $SHA256"
+  echo "==> 远端资产大小与 SHA-256 校验通过: ${remote_size} bytes ${remote_sha}"
+}
+
+if [[ "$BUILD_ONLY" -eq 0 ]]; then
+  verify_release_consistency 0
+else
+  # build-only 也校验已有 tag（若存在）与产物/说明一致，但允许尚未打 tag。
+  verify_release_consistency 0
+fi
+
 # ===== 打 tag 并推送 =====
 push_tag() {
   local push_url="${P2P_RELEASE_GIT_URL:-}"
@@ -250,9 +343,6 @@ push_tag() {
 }
 
 if [[ "$SKIP_TAG" -eq 0 ]]; then
-  if [[ -n "$(git -C "$ROOT" status --porcelain)" && "$ALLOW_DIRTY" -eq 0 ]]; then
-    fail "工作区不干净，拒绝打发布 tag（请先提交；或显式 --allow-dirty / --skip-tag）"
-  fi
   if git -C "$ROOT" rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
     existing_tag_commit="$(git -C "$ROOT" rev-list -n1 "$TAG")"
     if [[ "$existing_tag_commit" != "$HEAD_COMMIT" ]]; then
@@ -264,8 +354,10 @@ if [[ "$SKIP_TAG" -eq 0 ]]; then
     echo "==> 已创建 annotated tag ${TAG}"
   fi
   push_tag
+  # 打/推 tag 后再次校验 tag 与产物/说明一致（防止并发移动 tag 或 HEAD 变化）。
+  verify_release_consistency 1
 else
-  echo "==> 跳过 tag 创建/推送（--skip-tag / --build-only）"
+  echo "==> 跳过 tag 创建/推送（--build-only / --allow-untagged）"
 fi
 
 # ===== 上传 GitHub Release =====
@@ -290,6 +382,7 @@ if [[ -z "$TOKEN" ]]; then
 EOF
   exit 1
 fi
+require_cmd python3
 
 PRERELEASE_ARGS=()
 if [[ "$VERSION" == *-* ]]; then
@@ -304,12 +397,27 @@ if command -v gh >/dev/null 2>&1; then
     --notes-file "$NOTES_FILE" \
     --verify-tag \
     "${PRERELEASE_ARGS[@]}"
-  # 以 GitHub API 返回为准校验资产存在且大小一致（不伪造成功）
-  asset_info="$(GH_TOKEN="$TOKEN" gh release view "$TAG" --repo "$REPO_SLUG" --json assets,url --jq '.url as $u | .assets[] | select(.name == "'"$ARTIFACT_NAME"'") | [$u, .name, .size] | @tsv')"
+  # 以 GitHub API 为准：资产存在、名称/大小/摘要一致，并下载远端资产回读 SHA-256（不伪造成功）
+  release_json="$(GH_TOKEN="$TOKEN" gh api "repos/${REPO_SLUG}/releases/tags/${TAG}")" || fail "无法查询 GitHub Release ${TAG}"
+  release_url="$(printf '%s' "$release_json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("html_url",""))' 2>/dev/null || true)"
+  asset_info="$(printf '%s' "$release_json" | python3 -c '
+import json, sys
+name = sys.argv[1]
+d = json.load(sys.stdin)
+for a in d.get("assets", []):
+    if a.get("name") == name:
+        print("\t".join([str(a.get("id", "")), a.get("name", ""), str(a.get("size", "")), a.get("digest") or "-", a.get("url") or ""]))
+        break
+' "$ARTIFACT_NAME")"
   [[ -n "$asset_info" ]] || fail "上传后未在 GitHub Release 中找到资产 ${ARTIFACT_NAME}"
-  IFS=$'\t' read -r release_url uploaded_name uploaded_size <<< "$asset_info"
+  IFS=$'\t' read -r asset_id uploaded_name uploaded_size asset_digest asset_api_url <<< "$asset_info"
   [[ "$uploaded_name" == "$ARTIFACT_NAME" ]] || fail "上传资产名不符: $uploaded_name"
   [[ "$uploaded_size" == "$SIZE_BYTES" ]] || fail "上传资产大小不符: 远端 $uploaded_size != 本地 $SIZE_BYTES"
+  # 优先用 API asset url；缺失时按 id 构造
+  if [[ -z "$asset_api_url" && -n "$asset_id" ]]; then
+    asset_api_url="https://api.github.com/repos/${REPO_SLUG}/releases/assets/${asset_id}"
+  fi
+  verify_remote_asset "$asset_api_url" "$asset_digest"
   echo "==> GitHub Release 上传成功: ${release_url}"
   echo "==> 已确认远端资产: ${uploaded_name} (${uploaded_size} bytes)"
 else
@@ -329,8 +437,7 @@ print(json.dumps({
 }))
 PY
 )"
-  response_file="$(mktemp)"
-  trap 'rm -f "$response_file"' EXIT
+  response_file="$WORK_TMP/release-create.json"
   http_code="$(curl -sS -o "$response_file" -w '%{http_code}' \
     -H "Authorization: Bearer ${TOKEN}" \
     -H "Accept: application/vnd.github+json" \
@@ -346,7 +453,7 @@ PY
 )
   [[ -n "$upload_url" ]] || fail "GitHub Release 响应缺少 upload_url"
   upload_url="${upload_url%%\{*}"
-  upload_resp="$(mktemp)"
+  upload_resp="$WORK_TMP/upload-response.json"
   upload_code="$(curl -sS -o "$upload_resp" -w '%{http_code}' \
     -H "Authorization: Bearer ${TOKEN}" \
     -H "Accept: application/vnd.github+json" \
@@ -354,16 +461,16 @@ PY
     -X POST "${upload_url}?name=${ARTIFACT_NAME}" \
     --data-binary @"$ARTIFACT")"
   if [[ "$upload_code" != "201" ]]; then
-    rm -f "$upload_resp"
     fail "上传资产失败 HTTP ${upload_code}: $(cat "$upload_resp")"
   fi
-  uploaded_size="$(python3 - "$upload_resp" <<'PY'
+  read -r uploaded_size asset_api_url asset_digest < <(python3 - "$upload_resp" <<'PY'
 import json, sys
-print(json.load(open(sys.argv[1])).get("size", ""))
+d = json.load(open(sys.argv[1]))
+print(d.get("size", ""), d.get("url", ""), d.get("digest") or "-")
 PY
-)"
-  rm -f "$upload_resp"
+)
   [[ "$uploaded_size" == "$SIZE_BYTES" ]] || fail "上传资产大小不符: 远端 $uploaded_size != 本地 $SIZE_BYTES"
+  verify_remote_asset "$asset_api_url" "$asset_digest"
   echo "==> GitHub Release 上传成功: ${release_url}"
   echo "==> 已确认远端资产: ${ARTIFACT_NAME} (${uploaded_size} bytes)"
 fi

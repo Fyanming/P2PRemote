@@ -54,6 +54,20 @@ public sealed class FileTransferHost : IAsyncDisposable
         _options = options;
         _log = log;
         _pause = pause;
+        if (_pause is not null)
+        {
+            _pause.Changed += OnPauseChanged;
+        }
+    }
+
+    private void OnPauseChanged(bool paused)
+    {
+        if (!paused)
+        {
+            return;
+        }
+        // 暂停时主动取消进行中的上传/下载，而不是阻塞接收循环。
+        CleanupAll();
     }
 
     private ValueTask WaitPausedAsync(CancellationToken ct) =>
@@ -70,7 +84,6 @@ public sealed class FileTransferHost : IAsyncDisposable
                 byte[]? message;
                 try
                 {
-                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -123,7 +136,6 @@ public sealed class FileTransferHost : IAsyncDisposable
 
     private async Task HandleControlAsync(FileTransferControl control, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case FileTransferControlTypes.List:
@@ -158,6 +170,12 @@ public sealed class FileTransferHost : IAsyncDisposable
             RequestId = control.RequestId,
             Path = NormalizeRelative(control.Path),
         };
+        if (_pause?.IsPaused == true)
+        {
+            SetError(response, "session_paused", "会话已暂停，暂不接受新请求");
+            await SendControlAsync(response, ct).ConfigureAwait(false);
+            return;
+        }
         if (!_options.Enabled)
         {
             SetError(response, "disabled", "文件传输未启用");
@@ -241,6 +259,12 @@ public sealed class FileTransferHost : IAsyncDisposable
             RequestId = control.RequestId,
             Path = NormalizeRelative(control.Path),
         };
+        if (_pause?.IsPaused == true)
+        {
+            SetError(response, "session_paused", "会话已暂停，暂不接受新请求");
+            await SendControlAsync(response, ct).ConfigureAwait(false);
+            return;
+        }
         if (!_options.Enabled || !_options.AllowMkdir)
         {
             SetError(response, "disabled", "目录创建未启用");
@@ -283,6 +307,12 @@ public sealed class FileTransferHost : IAsyncDisposable
             RequestId = control.RequestId,
             Path = NormalizeRelative(control.Path),
         };
+        if (_pause?.IsPaused == true)
+        {
+            SetError(response, "session_paused", "会话已暂停，暂不接受新下载");
+            await SendControlAsync(response, ct).ConfigureAwait(false);
+            return;
+        }
         if (!_options.Enabled || !_options.AllowDownload)
         {
             SetError(response, "disabled", "下载未启用");
@@ -401,7 +431,10 @@ public sealed class FileTransferHost : IAsyncDisposable
             long pos = transfer.StartOffset;
             while (pos < transfer.Size)
             {
-                await WaitPausedAsync(ct).ConfigureAwait(false);
+                if (_pause?.IsPaused == true)
+                {
+                    throw new OperationCanceledException("session_paused");
+                }
                 await WaitSendWindowAsync(transfer, ct).ConfigureAwait(false);
                 int want = (int)Math.Min(buffer.Length, transfer.Size - pos);
                 int n = await stream.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
@@ -429,6 +462,22 @@ public sealed class FileTransferHost : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            if (_pause?.IsPaused == true)
+            {
+                try
+                {
+                    await SendControlAsync(new FileTransferControl
+                    {
+                        Type = FileTransferControlTypes.DownloadEnd,
+                        TransferId = transfer.TransferId,
+                        ErrorCode = "session_paused",
+                        Error = "会话已暂停，下载已取消",
+                    }, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
         }
         catch (ConnectionClosedException)
         {
@@ -483,6 +532,12 @@ public sealed class FileTransferHost : IAsyncDisposable
             RequestId = control.RequestId,
             Path = NormalizeRelative(control.Path),
         };
+        if (_pause?.IsPaused == true)
+        {
+            SetError(response, "session_paused", "会话已暂停，暂不接受新上传");
+            await SendControlAsync(response, ct).ConfigureAwait(false);
+            return;
+        }
         if (!_options.Enabled || !_options.AllowUpload)
         {
             SetError(response, "disabled", "上传未启用");
@@ -921,6 +976,14 @@ public sealed class FileTransferHost : IAsyncDisposable
         await _channel.SendAsync(FileTransferWire.BuildControl(control), ct).ConfigureAwait(false);
     }
 
+    private void UnsubscribePause()
+    {
+        if (_pause is not null)
+        {
+            _pause.Changed -= OnPauseChanged;
+        }
+    }
+
     public ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -928,6 +991,7 @@ public sealed class FileTransferHost : IAsyncDisposable
             return ValueTask.CompletedTask;
         }
         _disposeCts.Cancel();
+        UnsubscribePause();
         CleanupAll();
         _disposeCts.Dispose();
         return ValueTask.CompletedTask;

@@ -138,17 +138,29 @@ public static class HostHeadlessRunner
             reportProgress: (ver, pct, ct) => agent.BroadcastUpdatingAsync("downloading", pct, ver, null, ct),
             applying: ct => agent.BroadcastUpdatingAsync("applying", null, null, TimeSpan.FromSeconds(4), ct),
             finalize: ct => agent.FinalizeForUpdateAsync(TimeSpan.FromSeconds(4), ct));
+        coordinator.StateChanged += (_, _) =>
+        {
+            agent.SetForcedUpdatePending(coordinator.IsForcedUpdatePending);
+        };
+        agent.SetForcedUpdatePending(coordinator.IsForcedUpdatePending);
 
         Task agentTask = agent.RunAsync(cts.Token);
         coordinator.Start();
-        if (rawArgs is not null)
+        if (rawArgs is not null && UpdateHealth.TryGetRequest(rawArgs, out _))
         {
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(400, cts.Token).ConfigureAwait(false);
+                    // Host 真正监听就绪信号后才写健康确认标记（不是固定 400ms 延时）。
+                    await agent.WaitUntilReadyAsync(cts.Token).ConfigureAwait(false);
                     UpdateHealth.ReportIfRequested(rawArgs);
+                    string? exe = Environment.ProcessPath;
+                    if (!string.IsNullOrWhiteSpace(exe))
+                    {
+                        UpdateRecovery.ConfirmHealthy(exe);
+                    }
+                    log.Write("[host] 新版本 Host 监听就绪，已写健康确认标记");
                 }
                 catch
                 {

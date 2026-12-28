@@ -28,6 +28,12 @@ public sealed class UpdateTrustConfig
 
     public Uri ManifestBaseUri { get; init; } = new(DefaultManifestBaseUrl);
 
+    /// <summary>允许的下载地址主机白名单（始终额外允许清单基址主机）；拒绝未列入的下载主机。</summary>
+    public IReadOnlyList<string> AllowedDownloadHosts { get; init; } = new[]
+    {
+        new Uri(DefaultManifestBaseUrl).Host,
+    };
+
     public IReadOnlyList<string> SpkiSha256Pins { get; init; } = new[] { BuiltInManifestSpkiSha256Pin };
 
     public IReadOnlyDictionary<string, string> Ed25519PublicKeys { get; init; } = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -46,6 +52,7 @@ public sealed class UpdateTrustConfig
             ManifestBaseUri = manifestBaseUri,
             SpkiSha256Pins = SpkiSha256Pins,
             Ed25519PublicKeys = Ed25519PublicKeys,
+            AllowedDownloadHosts = AllowedDownloadHosts,
         };
     }
 

@@ -33,6 +33,8 @@ public sealed class UpdateCoordinatorOptions
     public string ExecutablePath { get; init; } = Environment.ProcessPath ?? string.Empty;
     public IReadOnlyList<string> RestartArguments { get; init; } = Array.Empty<string>();
     public HttpMessageHandler? HttpMessageHandler { get; init; }
+    /// <summary>测试注入：安装目录可用空间（字节）；默认读取 DriveInfo。</summary>
+    public Func<string, long>? FreeSpaceProvider { get; init; }
     /// <summary>测试注入：替代复制 exe/启动辅助进程；返回是否成功提交替换任务。</summary>
     public Func<UpdateJob, CancellationToken, Task<bool>>? HelperLauncher { get; init; }
     /// <summary>服务模式：若开机自启服务已安装，先经 UAC Broker 原子更新服务二进制并健康检查/回滚。</summary>
@@ -56,6 +58,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         public Func<string, int, CancellationToken, Task>? ReportProgress { get; init; }
         public Func<CancellationToken, Task>? Applying { get; init; }
         public Func<CancellationToken, Task>? Finalize { get; init; }
+        /// <summary>下载校验通过、切换前才写入重连交接（resume.bin），TTL 从切换时刻起算。</summary>
+        public Func<CancellationToken, Task>? PersistResume { get; init; }
     }
 
     private sealed class InstallEarlyAbortException : Exception
@@ -104,6 +108,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     private List<HookRegistration>? _preparedHooks;
     private string? _preparedManifestVersion;
     private bool _autoInstallPending;
+    private UpdateInstallLock? _installLock;
 
     public UpdateCoordinator(UpdateCoordinatorOptions options)
     {
@@ -117,6 +122,35 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         {
             LastInstallResult = lastResult;
             _paths.DeleteInstallResult();
+        }
+        else
+        {
+            // 新版 helper 将结果写到安装目录 updates/result.json（受限路径），新进程优先读取并清理。
+            try
+            {
+                string exe = ResolveExecutablePath();
+                if (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe))
+                {
+                    string installDir = Path.GetDirectoryName(Path.GetFullPath(exe)) ?? string.Empty;
+                    if (!string.IsNullOrEmpty(installDir))
+                    {
+                        var installPaths = new UpdatePaths(installDir);
+                        UpdateInstallResult? installResult = installPaths.TryReadInstallResult();
+                        if (installResult is not null)
+                        {
+                            LastInstallResult = installResult;
+                            installPaths.DeleteInstallResult();
+                            lastResult = installResult;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+        if (lastResult is not null)
+        {
             if (!lastResult.Ok)
             {
                 _phase = UpdatePhase.Failed;
@@ -141,6 +175,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
     public double DownloadProgress => _downloadProgress;
     public DateTimeOffset? LastCheckedAt => _lastCheckedAt;
     public bool IsForced => _manifest is { UpdateAvailable: true, Force: true };
+    /// <summary>强制待更新：阻断发起新远控（被控端另由 HostAgent 拒绝新入站 errorCode=host_updating）。</summary>
+    public bool IsForcedUpdatePending => IsForced && _phase is UpdatePhase.Checking or UpdatePhase.Available
+        or UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Ready or UpdatePhase.Failed or UpdatePhase.Installing;
     public bool IsBusy => _phase is UpdatePhase.Checking or UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.Installing;
     public bool HasAvailableUpdate => _manifest is { UpdateAvailable: true };
     public UpdateInstallResult? LastInstallResult { get; }
@@ -173,7 +210,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         Func<bool>? isActive = null,
         Func<string, int, CancellationToken, Task>? reportProgress = null,
         Func<CancellationToken, Task>? applying = null,
-        Func<CancellationToken, Task>? finalize = null)
+        Func<CancellationToken, Task>? finalize = null,
+        Func<CancellationToken, Task>? persistResume = null)
     {
         var hook = new HookRegistration
         {
@@ -183,6 +221,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             ReportProgress = reportProgress,
             Applying = applying,
             Finalize = finalize,
+            PersistResume = persistResume,
         };
         lock (_hookGate)
         {
@@ -273,6 +312,76 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 Log($"[update] applying 广播钩子异常已忽略: {ex.Message}");
             }
         }
+    }
+
+    private async Task InvokePersistResumeHooksAsync(CancellationToken ct)
+    {
+        foreach (HookRegistration hook in HooksSnapshot())
+        {
+            if (hook.PersistResume is null)
+            {
+                continue;
+            }
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
+                await hook.PersistResume(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"[update] 重连交接保存钩子异常已忽略: {ex.Message}");
+            }
+        }
+    }
+
+    private bool EnsureInstallTargetReadyLocked(UpdateManifest manifest)
+    {
+        string target = ResolveExecutablePath();
+        if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
+        {
+            SetState(UpdatePhase.Failed, error: "当前不是单文件 exe 部署（找不到可替换的可执行文件），无法自替换");
+            return false;
+        }
+        try
+        {
+            UpdateInstallPrecheck.Check(Path.GetFullPath(target), manifest.SizeBytes, _options.FreeSpaceProvider);
+            if (_installLock is null)
+            {
+                _installLock = UpdateInstallLock.Acquire(target);
+            }
+            return true;
+        }
+        catch (UpdateLockException ex)
+        {
+            SetState(UpdatePhase.Failed, error: $"{ex.Message}（请等待另一个实例完成更新后重试）");
+            Log($"[update] 获取更新锁失败: {ex.Message}");
+            return false;
+        }
+        catch (UpdatePrecheckException ex)
+        {
+            SetState(UpdatePhase.Failed, error: ex.Message);
+            Log($"[update] 安装前预检失败 code={ex.Code}: {ex.Message}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            SetState(UpdatePhase.Failed, error: $"安装目录检查失败：{ex.Message}");
+            Log($"[update] 安装目录检查异常: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void ReleaseInstallLock()
+    {
+        try
+        {
+            _installLock?.Dispose();
+        }
+        catch
+        {
+        }
+        _installLock = null;
     }
 
     private async Task InvokeFinalizeHooksAsync()
@@ -417,6 +526,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             List<HookRegistration>? prepared = null;
             if (forcedAuto)
             {
+                if (!EnsureInstallTargetReadyLocked(manifest))
+                {
+                    return;
+                }
                 // 强制更新：先暂停远控会话，再下载校验；失败时恢复会话。
                 try
                 {
@@ -425,6 +538,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 catch (UpdateInstallAbortedException abort)
                 {
                     Log($"[update] 强制更新暂停钩子放弃: {abort.Message}");
+                    ReleaseInstallLock();
                     SetState(UpdatePhase.Available, error: string.Empty);
                     return;
                 }
@@ -438,6 +552,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 List<HookRegistration> hooksToResume = _preparedHooks ?? prepared ?? new List<HookRegistration>();
                 _preparedHooks = null;
                 _preparedManifestVersion = null;
+                ReleaseInstallLock();
                 if (hooksToResume.Count > 0)
                 {
                     await ResumeHooksAsync(hooksToResume).ConfigureAwait(false);
@@ -507,6 +622,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 bool pauseFirst = manifest.Force && _options.AutoInstallForced;
                 if (pauseFirst)
                 {
+                    if (!EnsureInstallTargetReadyLocked(manifest))
+                    {
+                        return false;
+                    }
                     try
                     {
                         _preparedHooks = await PrepareHooksAsync(ct).ConfigureAwait(false);
@@ -515,6 +634,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     catch (UpdateInstallAbortedException abort)
                     {
                         Log($"[update] 下载前暂停钩子放弃: {abort.Message}");
+                        ReleaseInstallLock();
                         return false;
                     }
                 }
@@ -525,6 +645,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 preparedForResume = _preparedHooks;
                 _preparedHooks = null;
                 _preparedManifestVersion = null;
+                ReleaseInstallLock();
             }
             else if (ShouldAutoInstall(manifest))
             {
@@ -693,6 +814,12 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 _preparedManifestVersion = null;
                 await ResumeHooksAsync(stale).ConfigureAwait(false);
             }
+            // 安装目录可写/磁盘空间预检 + 跨进程更新锁必须在暂停会话前完成，失败不暂停。
+            if (!EnsureInstallTargetReadyLocked(manifest))
+            {
+                return false;
+            }
+            string target = ResolveExecutablePath();
             prepared = _preparedHooks;
             bool needDownload = _phase != UpdatePhase.Ready || !File.Exists(staged);
             if (prepared is null)
@@ -708,6 +835,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     Log($"[update] 安装被钩子放弃（保持远控会话）: {abort.Message}");
                     _preparedHooks = null;
                     _preparedManifestVersion = null;
+                    ReleaseInstallLock();
                     SetState(File.Exists(staged) ? UpdatePhase.Ready : UpdatePhase.Available, error: string.Empty);
                     return false;
                 }
@@ -720,17 +848,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     preparedForResume = prepared;
                     _preparedHooks = null;
                     _preparedManifestVersion = null;
+                    ReleaseInstallLock();
                     return false;
                 }
-            }
-            string target = ResolveExecutablePath();
-            if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
-            {
-                SetState(UpdatePhase.Failed, error: "当前不是单文件 exe 部署（找不到可替换的可执行文件），无法自替换");
-                preparedForResume = prepared;
-                _preparedHooks = null;
-                _preparedManifestVersion = null;
-                return false;
             }
             if (!File.Exists(staged))
             {
@@ -738,6 +858,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 preparedForResume = prepared;
                 _preparedHooks = null;
                 _preparedManifestVersion = null;
+                ReleaseInstallLock();
                 return false;
             }
 
@@ -778,36 +899,50 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 throw new InstallEarlyAbortException("当前客户端位于受保护目录，无法自更新；请以管理员运行客户端或使用发布脚本更新");
             }
 
+            // 下载校验通过、切换前才写入重连交接（resume.bin），TTL 从切换时刻起算。
+            await InvokePersistResumeHooksAsync(ct).ConfigureAwait(false);
+
+            string jobId = Guid.NewGuid().ToString("N");
+            string installDir = Path.GetDirectoryName(target) ?? Environment.CurrentDirectory;
+            string stagedInInstallDir = UpdateJobSecurity.StagedCopyPathFor(target, jobId);
+            CopyFileWithRetry(staged, stagedInInstallDir);
+            string stagedCopySha = UpdateClient.ComputeFileSha256(stagedInInstallDir);
+            if (!string.Equals(stagedCopySha, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDelete(stagedInInstallDir);
+                throw new UpdateVerificationException("复制待安装文件到安装目录后 SHA-256 不一致");
+            }
             SetState(UpdatePhase.Installing, error: string.Empty);
             _installBanner = $"正在更新到 v{manifest.Version}…";
             NotifyStateChanged();
             // 切换 exe 前广播 session.updating(applying)
             await InvokeApplyingHooksAsync(ct).ConfigureAwait(false);
 
-            string jobId = Guid.NewGuid().ToString("N");
-            string healthFile = Path.Combine(_paths.UpdatesDirectory, $"health-{jobId}.txt");
-            string jobFile = _paths.JobFilePath(jobId);
+            string healthFile = UpdateJobSecurity.HealthFilePathFor(target, jobId);
+            string jobFile = UpdateJobSecurity.JobFilePathFor(target, jobId);
+            string helperToken = UpdateJobSecurity.NewToken();
             List<string> restartArgs = UpdateHealth.StripHealthArguments(_options.RestartArguments)
-                .Where(a => a != "--update-helper")
+                .Where(a => a is not "--update-helper" and not "--update-token")
                 .ToList();
             var job = new UpdateJob
             {
+                JobId = jobId,
                 TargetExe = target,
-                StagedExe = staged,
+                StagedExe = stagedInInstallDir,
                 ExpectedSha256 = manifest.Sha256,
                 FromVersion = _options.CurrentVersion,
                 ToVersion = manifest.Version,
                 ParentPid = Environment.ProcessId,
                 WaitParentExitMs = 30000,
                 RestartArgs = restartArgs,
-                RestartWorkingDir = Path.GetDirectoryName(target) ?? Environment.CurrentDirectory,
+                HelperTokenSha256 = UpdateJobSecurity.ComputeTokenHash(helperToken),
                 HealthToken = jobId,
                 HealthFile = healthFile,
                 HealthTimeoutMs = 45000,
-                ResultFile = _paths.ResultFile,
-                LogFile = _paths.LogFile,
+                RestartWorkingDir = installDir,
+                ResultFile = UpdateJobSecurity.UpdatesResultPathFor(target),
+                LogFile = UpdateJobSecurity.UpdatesLogPathFor(target),
             };
-            Directory.CreateDirectory(_paths.JobsDirectory);
             File.WriteAllText(jobFile, JsonSerializer.Serialize(job, new JsonSerializerOptions { WriteIndented = true }));
 
             bool ok;
@@ -817,15 +952,18 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             }
             else
             {
-                ok = LaunchHelperProcess(jobFile, target, jobId);
+                ok = LaunchHelperProcess(jobFile, target, jobId, helperToken);
             }
             if (!ok)
             {
+                TryDelete(jobFile);
+                TryDelete(stagedInInstallDir);
                 throw new InvalidOperationException("启动更新辅助进程失败");
             }
             launched = true;
             Log($"[update] 辅助替换进程已启动：{_options.CurrentVersion} -> {manifest.Version} job={jobFile}");
-            // 辅助进程已提交：退出前发送 bye(updating) 告别并允许对端按计划内更新处理
+            // 辅助进程已提交：退出前发送 bye(updating) 告别并允许对端按计划内更新处理；
+            // 更新锁保持到本进程退出/Dispose，辅助进程在父进程退出后接管，避免其它实例抢跑。
             await InvokeFinalizeHooksAsync().ConfigureAwait(false);
             _preparedHooks = null;
             _preparedManifestVersion = null;
@@ -865,6 +1003,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         }
         finally
         {
+            if (!launched)
+            {
+                ReleaseInstallLock();
+            }
             _gate.Release();
         }
 
@@ -907,7 +1049,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         }
     }
 
-    private bool LaunchHelperProcess(string jobFile, string targetExe, string jobId)
+    private bool LaunchHelperProcess(string jobFile, string targetExe, string jobId, string helperToken)
     {
         try
         {
@@ -924,6 +1066,8 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             };
             info.ArgumentList.Add("--update-helper");
             info.ArgumentList.Add(jobFile);
+            info.ArgumentList.Add("--update-token");
+            info.ArgumentList.Add(helperToken);
             using Process? process = Process.Start(info);
             if (process is null)
             {
@@ -937,6 +1081,25 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             Log($"[update] 启动辅助进程失败: {ex.Message}");
             return false;
         }
+    }
+
+    private static void CopyFileWithRetry(string source, string destination)
+    {
+        Exception? last = null;
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            try
+            {
+                File.Copy(source, destination, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                last = ex;
+                Thread.Sleep(200);
+            }
+        }
+        throw new IOException($"复制待安装文件失败：{last?.Message}", last);
     }
 
     private string ResolveExecutablePath()
@@ -1029,6 +1192,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             {
             }
         }
+        ReleaseInstallLock();
         _client.Dispose();
         _lifetimeCts.Dispose();
     }

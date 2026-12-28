@@ -57,8 +57,8 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private readonly List<long> _sasTimes = new();
     private readonly SessionPauseState _pauseState;
     private bool? _controllerSupportsUpdateProtocol;
-    private TaskCompletionSource<ControlMessage> _hostPauseAck =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _hostPauseGate = new();
+    private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _hostPauseAcks = new(StringComparer.Ordinal);
     private string? _hostUpdateResumeId;
 
     private InputHostSession? _inputHost;
@@ -858,7 +858,19 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                         }, runCts.Token).ConfigureAwait(false);
                         break;
                     case ControlMessageTypes.SessionPaused:
-                        if (msg.Accepted != false)
+                        TaskCompletionSource<ControlMessage>? pendingHostAck = null;
+                        lock (_hostPauseGate)
+                        {
+                            if (!string.IsNullOrEmpty(msg.ResumeId))
+                            {
+                                _hostPauseAcks.TryGetValue(msg.ResumeId, out pendingHostAck);
+                                if (pendingHostAck is not null)
+                                {
+                                    _hostPauseAcks.Remove(msg.ResumeId);
+                                }
+                            }
+                        }
+                        if (msg.Accepted != false && pendingHostAck is not null)
                         {
                             _pauseState.SetPaused(true);
                             if (_inputHost is not null)
@@ -866,8 +878,8 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                                 UpdateInputPaused();
                             }
                         }
-                        _hostPauseAck.TrySetResult(msg);
-                        _log?.Invoke($"[host] 控制端已确认暂停会话 reason={msg.Reason ?? "无"} resumeId={msg.ResumeId ?? "无"}");
+                        _log?.Invoke($"[host] 控制端已确认暂停会话 reason={msg.Reason ?? "无"} resumeId={msg.ResumeId ?? "无"} accepted={msg.Accepted != false}");
+                        pendingHostAck?.TrySetResult(msg);
                         break;
                     case ControlMessageTypes.SessionResume:
                         _pauseState.SetPaused(false);
@@ -1256,9 +1268,13 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             _log?.Invoke("[host] 控制端未声明 session.update.v1，跳过 session.pause 握手（best-effort）");
             return false;
         }
-        _hostPauseAck = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         string resumeId = Guid.NewGuid().ToString("N");
         _hostUpdateResumeId = resumeId;
+        var ackTcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_hostPauseGate)
+        {
+            _hostPauseAcks[resumeId] = ackTcs;
+        }
         int graceMs = (int)Math.Clamp(grace.TotalMilliseconds, 100, 30000);
         try
         {
@@ -1273,7 +1289,12 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             }, ct).ConfigureAwait(false);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(grace);
-            ControlMessage ack = await _hostPauseAck.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            ControlMessage ack = await ackTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (!string.Equals(ack.ResumeId, resumeId, StringComparison.Ordinal))
+            {
+                _log?.Invoke($"[host] session.paused resumeId 不匹配（期望 {resumeId}，收到 {ack.ResumeId ?? "无"}），拒绝假成功");
+                return false;
+            }
             bool accepted = ack.Accepted != false;
             if (accepted)
             {
@@ -1295,6 +1316,13 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         {
             _log?.Invoke($"[host] 更新前暂停会话握手异常: {ex.Message}");
             return false;
+        }
+        finally
+        {
+            lock (_hostPauseGate)
+            {
+                _hostPauseAcks.Remove(resumeId);
+            }
         }
     }
 

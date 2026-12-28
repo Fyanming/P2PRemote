@@ -3,6 +3,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows;
+using System.Windows.Threading;
 using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
@@ -144,6 +145,11 @@ public partial class App : Application
             reportProgress: (ver, pct, ct) => _host?.BroadcastUpdateStateAsync("downloading", pct, ver, ct) ?? Task.CompletedTask,
             applying: ct => _host?.BroadcastUpdateStateAsync("applying", null, null, ct) ?? Task.CompletedTask,
             finalize: ct => _host?.FinalizeForUpdateAsync(ct) ?? Task.CompletedTask);
+        _updateCoordinator.StateChanged += (_, _) =>
+        {
+            _host?.SetForcedUpdatePending(_updateCoordinator?.IsForcedUpdatePending == true);
+        };
+        _host.SetForcedUpdatePending(_updateCoordinator.IsForcedUpdatePending);
         _mainViewModel = new MainViewModel(_auth, settingsService, toast, _host, RequestExit, _updateCoordinator, _updateResumeStore);
         _mainWindow = new MainWindow(settingsService) { DataContext = _mainViewModel };
         MainWindow = _mainWindow;
@@ -165,8 +171,21 @@ public partial class App : Application
             // 未登录时必须让用户看到登录界面；已恢复会话时保持托盘最小化启动。
             _mainWindow.Show();
         }
-        // 新版本启动成功：写健康确认标记（辅助替换进程据此判定不回滚）。
+        // 新版本启动成功：等 WPF Dispatcher 进入空闲（窗口已加载、主视图初始化完成）后才写健康确认标记，
+        // 不使用固定延时；辅助替换进程据此判定不回滚。
+        await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         UpdateHealth.ReportIfRequested(_options.RawArgs);
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(exe))
+            {
+                UpdateRecovery.ConfirmHealthy(exe);
+            }
+        }
+        catch
+        {
+        }
         _updateCoordinator?.Start();
     }
 

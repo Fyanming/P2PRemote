@@ -11,4 +11,10 @@ public sealed class RemoteRequest
 
     /// <summary>连接结果回写设备在线状态（Online 仅连接成功；Offline 仅服务端明确判定离线）。</summary>
     public Action<string, DevicePresence>? ReportDevicePresence { get; init; }
+
+    /// <summary>本窗口来自更新后 resume.bin 恢复：宽限期内连接失败自动多次重试。</summary>
+    public bool ResumeAfterUpdate { get; init; }
+
+    /// <summary>更新恢复宽限截止时间（Unix 毫秒，切换时刻 + 180s）。</summary>
+    public long ResumeDeadlineUnixMs { get; init; }
 }

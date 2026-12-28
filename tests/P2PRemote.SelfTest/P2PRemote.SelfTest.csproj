@@ -7,6 +7,7 @@
   <ItemGroup>
     <!-- 更新协调器位于 App（内嵌，无 WPF 依赖）：链接源码以便在跨平台 SelfTest 中验证同一实现 -->
     <Compile Include="..\..\src\P2PRemote.App\Services\UpdateCoordinator.cs" Link="Linked\UpdateCoordinator.cs" />
+    <Compile Include="..\..\src\P2PRemote.App\Services\UpdateResumeStore.cs" Link="Linked\UpdateResumeStore.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\P2PRemote.Transport\P2PRemote.Transport.csproj" />

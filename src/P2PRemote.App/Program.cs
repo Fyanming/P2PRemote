@@ -46,6 +46,32 @@ public static class Program
         {
             return UpdateHelper.Run(args);
         }
+        // 启动对账（先于 UI/Host）：目标 exe 缺失/换位半完成时还原 .old 备份。
+        try
+        {
+            string? startupExe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(startupExe))
+            {
+                P2PRemote.Update.UpdateRecovery.ReconcileOnStartup(startupExe, message =>
+                {
+                    try
+                    {
+                        string logDir = System.IO.Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PRemote");
+                        System.IO.Directory.CreateDirectory(logDir);
+                        System.IO.File.AppendAllText(
+                            System.IO.Path.Combine(logDir, "update.log"),
+                            $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
+                    }
+                    catch
+                    {
+                    }
+                });
+            }
+        }
+        catch
+        {
+        }
         DpiAwareness.EnsurePerMonitorV2();
         AppStartupOptions options = AppStartupOptions.Parse(args);
         if (options.ExportDiagnosticsPath is not null)

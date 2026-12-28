@@ -124,6 +124,12 @@ internal static class HostAgentTests
                 await Task.Delay(30);
             }
             Assert(agent.Status.Listening, $"HostAgent 未进入监听: {agent.Status.LastError}");
+            await agent.WaitUntilReadyAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(1));
+            Assert(!agent.IsUpdating, "初始不应处于更新阻断态");
+            agent.SetForcedUpdatePending(true);
+            Assert(agent.IsUpdating, "强制待更新时 HostAgent 应处于更新阻断态（拒绝新入站 host_updating）");
+            agent.SetForcedUpdatePending(false);
+            Assert(!agent.IsUpdating, "强制待更新解除后应复位更新阻断态");
             endpoint = LocalDeviceEndpointRegistry.Acquire(deviceId, deviceSecret, endpoints, null);
             Assert(endpoint.LanOptions is not null, "HostAgent 常驻端点缺少 LAN 选项");
             Assert(endpoint.LanOptions!.AccountToken == token, "HostAgent.BuildLanOptions 未携带 AccountToken");

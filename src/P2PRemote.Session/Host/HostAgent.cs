@@ -67,6 +67,9 @@ public sealed class HostAgent : IAsyncDisposable
     private bool _inputAvailable;
     private int _started;
     private int _disposed;
+    private bool _updating;
+    private bool _forcedUpdatePending;
+    private readonly TaskCompletionSource _readyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private LocalDeviceEndpoint? _endpoint;
     private PresenceBeacon? _presenceBeacon;
     private string _endpointKey = string.Empty;
@@ -92,6 +95,37 @@ public sealed class HostAgent : IAsyncDisposable
                 return BuildStatusLocked();
             }
         }
+    }
+
+    /// <summary>强制待更新/更新中：拒绝新入站连接（errorCode=host_updating）。</summary>
+    public bool IsUpdating
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _updating || _forcedUpdatePending;
+            }
+        }
+    }
+
+    /// <summary>强制待更新（协调器检测到强制更新未完成）：持续拒绝新入站，直到更新完成或重启。</summary>
+    public void SetForcedUpdatePending(bool pending)
+    {
+        lock (_gate)
+        {
+            _forcedUpdatePending = pending;
+        }
+    }
+
+    /// <summary>Host 监听真正就绪信号（用于新版本健康确认，不使用固定延时）。</summary>
+    public Task WaitUntilReadyAsync(CancellationToken ct = default)
+    {
+        if (Status.Listening)
+        {
+            return Task.CompletedTask;
+        }
+        return _readyTcs.Task.WaitAsync(ct);
     }
 
     public HostConfig CurrentConfig
@@ -235,6 +269,7 @@ public sealed class HostAgent : IAsyncDisposable
                     _currentSession = null;
                 }
                 PublishStatus();
+                _readyTcs.TrySetResult();
                 _log?.Invoke($"[host] 开始监听（常驻端点单 socket）：设备={cfg.DeviceId} 策略={HostPolicyNames.ToWire(cfg.AccessPolicyValue)} LAN={cfg.LanMode} 服务端={_endpoints.PunchHost}:{_endpoints.PunchPort} local={endpoint.LocalEndPoint} registered={endpoint.IsRegistered}");
                 DiagnosticLog.Write("host", "host_listen_start", null, null,
                     ("device", DiagnosticMask.DeviceId(cfg.DeviceId)),
@@ -306,6 +341,19 @@ public sealed class HostAgent : IAsyncDisposable
                         ("peer_endpoint", info.PeerEndPoint ?? "-"),
                         ("arq_session", hostSession));
 
+                    if (IsUpdating)
+                    {
+                        _log?.Invoke("[host] 正在更新/强制待更新：拒绝新入站连接（host_updating）");
+                        await SendErrorAsync(conn, "被控端正在更新，请稍后重连", "host_updating", retryable: true, updating: true, retryAfterMs: 5000).ConfigureAwait(false);
+                        await conn.DisposeAsync().ConfigureAwait(false);
+                        conn = null;
+                        lock (_gate)
+                        {
+                            _currentSession = null;
+                        }
+                        PublishStatus();
+                        continue;
+                    }
                     HostConfig sessionCfg = CurrentConfig;
                     ApprovalDecision approval = await ApproveAsync(sessionCfg, info, listenerCts.Token).ConfigureAwait(false);
                     if (!approval.Approved)
@@ -549,6 +597,7 @@ public sealed class HostAgent : IAsyncDisposable
         HostSessionRunner? runner;
         lock (_gate)
         {
+            _updating = true;
             runner = _currentRunner;
         }
         if (runner is not null)
@@ -579,6 +628,7 @@ public sealed class HostAgent : IAsyncDisposable
         HostSessionRunner? runner;
         lock (_gate)
         {
+            _updating = true;
             runner = _currentRunner;
         }
         if (runner is null)
@@ -631,6 +681,7 @@ public sealed class HostAgent : IAsyncDisposable
         HostSessionRunner? runner;
         lock (_gate)
         {
+            _updating = false;
             runner = _currentRunner;
         }
         if (runner is null)
@@ -992,7 +1043,13 @@ public sealed class HostAgent : IAsyncDisposable
         }
     }
 
-    private static async Task SendErrorAsync(ArqConnection conn, string message, string? code = null, bool retryable = false)
+    private static async Task SendErrorAsync(
+        ArqConnection conn,
+        string message,
+        string? code = null,
+        bool retryable = false,
+        bool updating = false,
+        int? retryAfterMs = null)
     {
         try
         {
@@ -1003,7 +1060,10 @@ public sealed class HostAgent : IAsyncDisposable
                 Type = ControlMessageTypes.Error,
                 Message = message,
                 Code = code,
+                ErrorCode = code,
                 Retryable = retryable ? true : null,
+                Updating = updating ? true : null,
+                RetryAfterMs = retryAfterMs,
             }, cts.Token).ConfigureAwait(false);
             await Task.Delay(200, cts.Token).ConfigureAwait(false);
         }

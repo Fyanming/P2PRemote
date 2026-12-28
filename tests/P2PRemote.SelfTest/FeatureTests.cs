@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using P2PRemote.Session;
 using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.PortMapping;
@@ -1235,6 +1236,182 @@ internal static class FeatureTests
             catch
             {
             }
+        }
+    }
+
+    /// <summary>暂停语义：文件传输/端口映射暂停时主动拒绝新请求/新流并取消进行中，恢复后重新可用。</summary>
+    public static async Task TestModulesPauseRejectAndCancel()
+    {
+        string baseDir = Path.Combine(Path.GetTempPath(), "p2p-pause-mod-" + Guid.NewGuid().ToString("N"));
+        string remoteRoot = Path.Combine(baseDir, "remote");
+        string localDir = Path.Combine(baseDir, "local");
+        Directory.CreateDirectory(remoteRoot);
+        Directory.CreateDirectory(localDir);
+        byte[] smallBytes = Encoding.UTF8.GetBytes("pause-module-test");
+        File.WriteAllBytes(Path.Combine(remoteRoot, "small.txt"), smallBytes);
+        byte[] bigBytes = MakeBytes(41, 8 * 1024 * 1024);
+        File.WriteAllBytes(Path.Combine(remoteRoot, "big.bin"), bigBytes);
+        string uploadLocal = Path.Combine(baseDir, "upload-small.txt");
+        File.WriteAllBytes(uploadLocal, smallBytes);
+        try
+        {
+            // ---------- 文件传输 ----------
+            await using (ArqPair pair = await ArqPair.CreateAsync())
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                var hostPause = new SessionPauseState();
+                var clientPause = new SessionPauseState();
+                await using var host = new FileTransferHost(pair.B, new FileTransferHostOptions
+                {
+                    RootDirectory = remoteRoot,
+                    MaxFileSizeBytes = 32 * 1024 * 1024,
+                }, pause: hostPause);
+                await using var client = new FileTransferClient(pair.A, pause: clientPause);
+                Task hostRun = Task.Run(() => host.RunAsync(cts.Token));
+                Task clientRun = Task.Run(() => client.RunAsync(cts.Token));
+                await Task.Delay(30);
+
+                Assert((await client.ListAsync("", cts.Token)).Ok, "暂停前列目录失败");
+
+                // 控制端暂停：新请求立即拒绝
+                clientPause.SetPaused(true);
+                FileListResult localRejected = await client.ListAsync("", cts.Token);
+                Assert(!localRejected.Ok && localRejected.ErrorCode == "session_paused", "控制端暂停未拒绝列目录");
+                await AssertFilePausedAsync(() => client.DownloadAsync("small.txt", Path.Combine(localDir, "x.txt"), overwrite: true, ct: cts.Token),
+                    "控制端暂停未拒绝新下载");
+                await AssertFilePausedAsync(() => client.UploadAsync(uploadLocal, "", overwrite: true, ct: cts.Token),
+                    "控制端暂停未拒绝新上传");
+                clientPause.SetPaused(false);
+                Assert((await client.ListAsync("", cts.Token)).Ok, "控制端恢复后列目录失败");
+
+                // 被控端暂停：控制端未暂停时也被主动拒绝
+                hostPause.SetPaused(true);
+                FileListResult hostRejected = await client.ListAsync("", cts.Token);
+                Assert(!hostRejected.Ok && hostRejected.ErrorCode == "session_paused", "被控端暂停未拒绝列目录");
+                await AssertFilePausedAsync(() => client.DownloadAsync("small.txt", Path.Combine(localDir, "y.txt"), overwrite: true, ct: cts.Token),
+                    "被控端暂停未拒绝新下载");
+                await AssertFilePausedAsync(() => client.UploadAsync(uploadLocal, "", overwrite: true, ct: cts.Token),
+                    "被控端暂停未拒绝新上传");
+                hostPause.SetPaused(false);
+
+                // 恢复可用
+                Assert((await client.ListAsync("", cts.Token)).Ok, "被控端恢复后列目录失败");
+                string resumedPath = Path.Combine(localDir, "resumed.txt");
+                await client.DownloadAsync("small.txt", resumedPath, overwrite: true, ct: cts.Token);
+                Assert(File.ReadAllBytes(resumedPath).AsSpan().SequenceEqual(smallBytes), "恢复后下载内容不一致");
+
+                // 进行中的下载在暂停时被取消（不是继续传完）
+                bool triggered = false;
+                bool cancelled = false;
+                try
+                {
+                    await client.DownloadAsync("big.bin", Path.Combine(localDir, "big.bin"), overwrite: true,
+                        progress: new SyncProgress(p =>
+                        {
+                            if (!triggered && p.BytesTransferred > 0)
+                            {
+                                triggered = true;
+                                hostPause.SetPaused(true);
+                            }
+                        }), ct: cts.Token);
+                }
+                catch (FileTransferException ex) when (ex.Code == "session_paused")
+                {
+                    cancelled = true;
+                }
+                Assert(triggered, "未触发下载进度以验证进行中取消");
+                Assert(cancelled, "暂停时应取消进行中的下载并返回 session_paused");
+                hostPause.SetPaused(false);
+                Assert((await client.ListAsync("", cts.Token)).Ok, "取消进行中下载后恢复失败");
+            }
+
+            // ---------- 端口映射 ----------
+            await using (var echo = new EchoServer())
+            await using (ArqPair pair2 = await ArqPair.CreateAsync())
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                var hostPause = new SessionPauseState();
+                var clientPause = new SessionPauseState();
+                await using var host = new PortMappingHost(pair2.B, new PortMappingHostOptions(), pause: hostPause);
+                await using var client = new PortMappingClient(pair2.A, new PortMappingClientOptions(), pause: clientPause);
+                Task hostRun = Task.Run(() => host.RunAsync(cts.Token));
+                Task clientRun = Task.Run(() => client.RunAsync(cts.Token));
+                await Task.Delay(30);
+                var mapping = await client.AddMappingAsync(new PortMappingDefinition
+                {
+                    LocalHost = "127.0.0.1",
+                    LocalPort = 0,
+                    TargetHost = "127.0.0.1",
+                    TargetPort = echo.Port,
+                }, cts.Token);
+                Assert(mapping.Status == PortMappingStatus.Listening && mapping.BoundLocalPort > 0,
+                    $"暂停前映射未监听: {mapping.Status}/{mapping.Error}");
+                await EchoRoundTripAsync(mapping.BoundLocalPort, Encoding.ASCII.GetBytes("before-pause"), cts.Token);
+
+                // 控制端暂停：拒绝新连接、关闭进行中的流；恢复后可重新连接
+                using (TcpClient active = await OpenEchoStreamAsync(mapping.BoundLocalPort, cts.Token))
+                {
+                    clientPause.SetPaused(true);
+                    await ExpectClosedAsync(mapping.BoundLocalPort, cts.Token);
+                    Assert(await StreamClosesAsync(active, cts.Token), "控制端暂停未关闭进行中的端口映射流");
+                    clientPause.SetPaused(false);
+                }
+                await WaitUntilAsync(() => client.GetMappings().Single(m => m.MappingId == mapping.MappingId).ActiveStreams == 0, 3000);
+                await EchoRoundTripAsync(mapping.BoundLocalPort, Encoding.ASCII.GetBytes("after-client-resume"), cts.Token);
+
+                // 被控端暂停：新流被拒绝（session_paused）、进行中的流被关闭；恢复后可用
+                using (TcpClient active = await OpenEchoStreamAsync(mapping.BoundLocalPort, cts.Token))
+                {
+                    hostPause.SetPaused(true);
+                    await ExpectClosedAsync(mapping.BoundLocalPort, cts.Token);
+                    Assert(await StreamClosesAsync(active, cts.Token), "被控端暂停未关闭进行中的端口映射流");
+                    hostPause.SetPaused(false);
+                }
+                await WaitUntilAsync(() => client.GetMappings().Single(m => m.MappingId == mapping.MappingId).ActiveStreams == 0, 3000);
+                await EchoRoundTripAsync(mapping.BoundLocalPort, Encoding.ASCII.GetBytes("after-host-resume"), cts.Token);
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true); } catch { }
+        }
+    }
+
+    private static async Task AssertFilePausedAsync(Func<Task> action, string message)
+    {
+        try
+        {
+            await action();
+        }
+        catch (FileTransferException ex) when (ex.Code == "session_paused")
+        {
+            return;
+        }
+        throw new Exception(message);
+    }
+
+    private static async Task<bool> StreamClosesAsync(TcpClient client, CancellationToken ct)
+    {
+        try
+        {
+            NetworkStream stream = client.GetStream();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            byte[] buffer = new byte[16];
+            int n = await stream.ReadAsync(buffer, timeout.Token);
+            return n == 0;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (SocketException)
+        {
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
         }
     }
 

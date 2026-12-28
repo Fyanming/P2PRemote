@@ -174,43 +174,55 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    /// <summary>本地更新重启后，按交接文件自动重连原远控目标（不伪造状态：文件不存在则无操作）。</summary>
+    /// <summary>本地更新重启后，按会话交接文件自动重连原远控目标（支持多会话，不伪造状态：无文件则无操作）。</summary>
     private bool TryResumeAfterUpdate()
     {
         if (_updateResumeStore is null || _auth.Session is null)
         {
             return false;
         }
-        UpdateResumeInfo? info = _updateResumeStore.TryTake();
-        if (info is null || string.IsNullOrEmpty(info.DeviceId) || info.DeviceId == _auth.Session.DeviceId)
+        IReadOnlyList<UpdateResumeInfo> infos = _updateResumeStore.TryTakeAll();
+        bool opened = false;
+        foreach (UpdateResumeInfo info in infos)
         {
-            return false;
+            if (string.IsNullOrEmpty(info.DeviceId) || info.DeviceId == _auth.Session.DeviceId)
+            {
+                continue;
+            }
+            var target = new DeviceModel
+            {
+                DeviceId = info.DeviceId,
+                IsLocal = false,
+                DisplayName = string.IsNullOrWhiteSpace(info.DeviceName)
+                    ? $"设备 {info.DeviceId[^Math.Min(4, info.DeviceId.Length)..]}"
+                    : info.DeviceName,
+                SpecText = $"设备码 {DeviceModel.FormatDeviceCode(info.DeviceId)}",
+                SecondaryText = "更新后自动重连",
+                Presence = DevicePresence.Unknown,
+                WallpaperKey = string.IsNullOrWhiteSpace(info.WallpaperKey) ? "home" : info.WallpaperKey,
+            };
+            target.ApplyWallpaper(true);
+            OpenRemoteWindow(new RemoteRequest
+            {
+                Device = target,
+                ConnectionPassword = info.ConnectionPassword,
+                IsViewOnly = info.IsViewOnly,
+                IsAssist = info.IsAssist,
+                ResumeAfterUpdate = true,
+                ResumeDeadlineUnixMs = info.CreatedUnixMs + (long)UpdateResumeStore.DefaultTtl.TotalMilliseconds,
+            });
+            opened = true;
         }
-        var target = new DeviceModel
-        {
-            DeviceId = info.DeviceId,
-            IsLocal = false,
-            DisplayName = string.IsNullOrWhiteSpace(info.DeviceName)
-                ? $"设备 {info.DeviceId[^Math.Min(4, info.DeviceId.Length)..]}"
-                : info.DeviceName,
-            SpecText = $"设备码 {DeviceModel.FormatDeviceCode(info.DeviceId)}",
-            SecondaryText = "更新后自动重连",
-            Presence = DevicePresence.Unknown,
-            WallpaperKey = string.IsNullOrWhiteSpace(info.WallpaperKey) ? "home" : info.WallpaperKey,
-        };
-        target.ApplyWallpaper(true);
-        OpenRemoteWindow(new RemoteRequest
-        {
-            Device = target,
-            ConnectionPassword = info.ConnectionPassword,
-            IsViewOnly = info.IsViewOnly,
-            IsAssist = info.IsAssist,
-        });
-        return true;
+        return opened;
     }
 
     private void OpenRemoteWindow(RemoteRequest request)
     {
+        if (_updateCoordinator?.IsForcedUpdatePending == true)
+        {
+            _toast.Show("强制更新未完成，暂不能发起新的远控", ToastKind.Warning, 3600);
+            return;
+        }
         var vm = new RemoteViewModel(request, _auth, _settings, _toast, _updateCoordinator);
         var window = new RemoteWindow { DataContext = vm };
         vm.RequestClose = () =>

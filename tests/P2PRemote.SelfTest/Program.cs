@@ -50,6 +50,7 @@ internal static class Program
         await Run("文件传输端到端（浏览/断点/覆盖/取消/路径安全）", FeatureTests.TestFileTransferEndToEnd);
         await Run("文件传输权限与大小/数量限额", FeatureTests.TestFileTransferLimits);
         await Run("端口映射端到端（多映射/限额/非回环授权）", FeatureTests.TestPortMappingEndToEnd);
+        await Run("暂停模块语义：文件传输/端口映射拒绝新流并取消进行中、恢复可用", FeatureTests.TestModulesPauseRejectAndCancel);
         await Run("LAN 发现/TOFU/密码准入/直连（单机回环 47820）", TestLanDirectEndToEnd);
         await Run("LAN 同 device_id 双角色 + 同账号 token 直连（回归）", TestLanDualRoleSameAccountToken);
         await Run("LAN 被拒/忙/公钥不一致/策略 Off 不回退", TestLanRejections);
@@ -61,7 +62,8 @@ internal static class Program
         await Run("输入信道 2 端到端收发与消息边界校验", InputTests.TestInputChannelEndToEnd);
         await Run("输入发送移动合并限速与顺序", InputTests.TestInputSenderCoalescing);
         await Run("输入控制端闸门/暂停释放/快捷键开关", InputTests.TestInputControllerGateAndRelease);
-        await Run("输入被控端注入会话（暂停/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
+        await Run("输入被控端注入会话（暂停释放按键/权限/非法消息/不记内容）", InputTests.TestInputHostSession);
+        await Run("输入被控端暂停释放鼠标键与晚到 keyup 处理", InputTests.TestInputHostPauseReleasesMouseAndLateKeyUp);
         await Run("中继在线信标/探测（上线可见/下线判定/快速重启/去抖与 TTL）", TestRelayPresence);
         await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
         await Run("HostAgent LAN 选项携带同账号 AccountToken（回归）", HostAgentTests.TestHostAgentLanOptionsIncludeAccountToken);
@@ -83,9 +85,14 @@ internal static class Program
         await Run("更新协调器强制自动安装/匿名 install_id 持久化", UpdateTests.TestCoordinatorForcedAutoInstallAndInstallId);
         await Run("强制更新下载校验失败恢复会话（先暂停再下载，失败 session.resume）", UpdateTests.TestForcedDownloadFailureRestoresSession);
         await Run("单文件自替换换位/健康确认/失败回滚", UpdateTests.TestSelfReplaceEngineHealthyAndRollback);
+        await Run("单文件自替换回滚失败上报/保留证据/禁止重启坏版本", UpdateTests.TestSelfReplaceRollbackFailedNoRestart);
+        await Run("跨进程更新锁与换位 journal 启动对账恢复", UpdateTests.TestUpdateLockAndJournalRecovery);
+        await Run("辅助进程可信 job 校验（路径/令牌/父进程/参数白名单）", UpdateTests.TestJobSecurityValidation);
+        await Run("安装预检与多会话 resume 交接（TTL/Touch/TryTakeAll）", UpdateTests.TestPrecheckAndResumeStore);
         await Run("更新健康确认参数写入与剥离", UpdateTests.TestHealthArguments);
         await Run("会话暂停/恢复（session.pause/paused/resume + 视频/输入暂停）", SessionPauseTests.TestSessionPauseResumeAndHostUpdating);
         await Run("被控端发起暂停与 downloading/applying/resume/bye 更新状态", SessionPauseTests.TestHostInitiatedPauseAndUpdatingStates);
+        await Run("暂停 ack 按 resumeId 隔离/校验 Accepted/禁止假成功", SessionPauseTests.TestPauseAckResumeIdIsolation);
         await Run("被控端更新通知（session.updating + bye updating）与剪贴板暂停闸门", SessionPauseTests.TestClipboardPauseGate);
         await Run("诊断脱敏/错误码映射", DiagnosticsTests.TestMasking);
         await Run("诊断导出（zip/manifest/脱敏/排除私钥）", DiagnosticsTests.TestExporter);

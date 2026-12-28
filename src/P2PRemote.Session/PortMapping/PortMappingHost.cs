@@ -36,6 +36,37 @@ public sealed class PortMappingHost : IAsyncDisposable
         _options = options ?? new PortMappingHostOptions();
         _log = log;
         _pause = pause;
+        if (_pause is not null)
+        {
+            _pause.Changed += OnPauseChanged;
+        }
+    }
+
+    private void OnPauseChanged(bool paused)
+    {
+        if (paused)
+        {
+            _ = CloseAllStreamsForPauseAsync();
+        }
+    }
+
+    private async Task CloseAllStreamsForPauseAsync()
+    {
+        List<TunnelStream> streams;
+        lock (_gate)
+        {
+            streams = _streams.Values.ToList();
+        }
+        foreach (TunnelStream stream in streams)
+        {
+            try
+            {
+                await stream.CloseLocalAsync(sendClose: true, "session_paused").ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
     }
 
     private ValueTask WaitPausedAsync(CancellationToken ct) =>
@@ -63,7 +94,6 @@ public sealed class PortMappingHost : IAsyncDisposable
                 byte[]? message;
                 try
                 {
-                    await WaitPausedAsync(token).ConfigureAwait(false);
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -123,7 +153,6 @@ public sealed class PortMappingHost : IAsyncDisposable
 
     private async Task HandleControlAsync(PortMappingControl control, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         switch (control.Type)
         {
             case PortMappingControlTypes.MapRegister:
@@ -300,6 +329,13 @@ public sealed class PortMappingHost : IAsyncDisposable
         };
 
         HostMapping? mapping;
+        if (_pause?.IsPaused == true)
+        {
+            failure.ErrorCode = "session_paused";
+            failure.Error = "会话已暂停，暂不接受新流";
+            await SendControlAsync(failure, ct).ConfigureAwait(false);
+            return;
+        }
         lock (_gate)
         {
             if (!_mappings.TryGetValue(mappingId, out mapping))
@@ -487,14 +523,16 @@ public sealed class PortMappingHost : IAsyncDisposable
 
     private async ValueTask SendDataFrameAsync(int streamId, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
+        if (_pause?.IsPaused == true)
+        {
+            throw new OperationCanceledException("session_paused");
+        }
         byte[] frame = PortMappingWire.BuildData(streamId, data.Span);
         await _channel.SendAsync(frame, ct).ConfigureAwait(false);
     }
 
     private async ValueTask SendControlAsync(PortMappingControl control, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         await _channel.SendAsync(PortMappingWire.BuildControl(control), ct).ConfigureAwait(false);
     }
 
@@ -505,6 +543,10 @@ public sealed class PortMappingHost : IAsyncDisposable
             return;
         }
         _disposeCts.Cancel();
+        if (_pause is not null)
+        {
+            _pause.Changed -= OnPauseChanged;
+        }
         await CloseAllAsync().ConfigureAwait(false);
         _disposeCts.Dispose();
     }

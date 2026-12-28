@@ -51,6 +51,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     private Task? _serviceStatusTask;
     private readonly SemaphoreSlim _modeSwitchGate = new(1, 1);
     private bool _suppressSettingsSync;
+    private bool _updateForcedPending;
     private bool _disposed;
 
     private bool _passwordVisible;
@@ -755,6 +756,14 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
+    /// <summary>强制待更新时拒绝新入站（errorCode=host_updating）；由更新协调器状态变化驱动。</summary>
+    public void SetForcedUpdatePending(bool pending)
+    {
+        _updateForcedPending = pending;
+        HostAgent? agent = _agent;
+        agent?.SetForcedUpdatePending(pending);
+    }
+
     /// <summary>已绑定设备身份时自动启动被控端监听（App 启动后调用）。</summary>
     public async Task EnsureStartedAsync()
     {
@@ -1292,6 +1301,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
                 AppVersion = BuildInfo.Version,
             });
             _agent = agent;
+            agent.SetForcedUpdatePending(_updateForcedPending);
             AgentRunning = true;
             CancellationToken token = _agentCts.Token;
             _agentTask = Task.Run(async () =>

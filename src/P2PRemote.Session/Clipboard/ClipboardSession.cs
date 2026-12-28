@@ -69,6 +69,29 @@ public sealed class ClipboardSession : IAsyncDisposable
         AllowSensitiveAutoSend = _options.AllowSensitiveAutoSend;
         _dedup = new ClipboardDeduplicator(_options.DedupCapacity, _options.DedupTtlMs, _options.TimeProvider);
         _pause = pause;
+        if (_pause is not null)
+        {
+            _pause.Changed += OnPauseChanged;
+        }
+    }
+
+    private void OnPauseChanged(bool paused)
+    {
+        if (!paused)
+        {
+            return;
+        }
+        List<PendingSend> pending;
+        lock (_gate)
+        {
+            _reassemblies.Clear();
+            pending = _pendingSends.Values.ToList();
+        }
+        foreach (PendingSend send in pending)
+        {
+            send.Ack.TrySetResult((ClipboardWire.AckRejected, "session_paused"));
+            send.Complete.TrySetResult(ClipboardWire.CompleteTimeout);
+        }
     }
 
     private ValueTask WaitPausedAsync(CancellationToken ct) =>
@@ -118,7 +141,7 @@ public sealed class ClipboardSession : IAsyncDisposable
                 byte[]? message;
                 try
                 {
-                    await WaitPausedAsync(token).ConfigureAwait(false);
+                    // 暂停期间保持接收循环以主动拒绝新 Offer/取消进行中，而不是只阻塞接收。
                     message = await _channel.ReceiveAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -171,7 +194,10 @@ public sealed class ClipboardSession : IAsyncDisposable
     public async Task<ClipboardSendResult> SendAsync(ClipboardPayload payload, bool automatic = true, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(payload);
-        await WaitPausedAsync(ct).ConfigureAwait(false);
+        if (_pause?.IsPaused == true)
+        {
+            return new ClipboardSendResult(ClipboardSendStatus.Rejected, Guid.NewGuid(), "session_paused");
+        }
         Guid clipboardId = Guid.NewGuid();
         if (!ClipboardValidation.TryValidate(payload, out string error, out _, out _))
         {
@@ -218,7 +244,10 @@ public sealed class ClipboardSession : IAsyncDisposable
             int chunkCount = (payload.Data.Length + chunkSize - 1) / chunkSize;
             for (int i = 0; i < chunkCount; i++)
             {
-                await WaitPausedAsync(ct).ConfigureAwait(false);
+                if (_pause?.IsPaused == true)
+                {
+                    return new ClipboardSendResult(ClipboardSendStatus.Rejected, clipboardId, "session_paused");
+                }
                 int offset = i * chunkSize;
                 int len = Math.Min(chunkSize, payload.Data.Length - offset);
                 byte[] chunk = ClipboardWire.BuildChunk(clipboardId, i, payload.Data.AsSpan(offset, len));
@@ -253,7 +282,6 @@ public sealed class ClipboardSession : IAsyncDisposable
 
     private async Task HandleMessageAsync(byte[] message, CancellationToken ct)
     {
-        await WaitPausedAsync(ct).ConfigureAwait(false);
         if (!ClipboardWire.TryParseHeader(message, out byte type, out _, out Guid clipboardId))
         {
             return;
@@ -264,7 +292,10 @@ public sealed class ClipboardSession : IAsyncDisposable
                 await HandleOfferAsync(message, ct).ConfigureAwait(false);
                 break;
             case ClipboardWire.TypeChunk:
-                HandleChunk(message);
+                if (_pause?.IsPaused != true)
+                {
+                    HandleChunk(message);
+                }
                 break;
             case ClipboardWire.TypeAck:
                 if (ClipboardWire.TryParseAck(message, out clipboardId, out byte status, out string reason))
@@ -301,6 +332,11 @@ public sealed class ClipboardSession : IAsyncDisposable
     {
         if (!ClipboardWire.TryParseOffer(message, out var offer) || offer is null)
         {
+            return;
+        }
+        if (_pause?.IsPaused == true)
+        {
+            await SendAckAsync(offer.ClipboardId, ClipboardWire.AckRejected, "session_paused", ct).ConfigureAwait(false);
             return;
         }
 
@@ -594,6 +630,10 @@ public sealed class ClipboardSession : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return ValueTask.CompletedTask;
+        }
+        if (_pause is not null)
+        {
+            _pause.Changed -= OnPauseChanged;
         }
         _disposeCts.Cancel();
         _disposeCts.Dispose();

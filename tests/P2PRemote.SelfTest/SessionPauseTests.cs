@@ -253,35 +253,195 @@ internal static class SessionPauseTests
         await using ArqPair pair = await ArqPair.CreateAsync();
         ArqConnection hostConn = pair.Host;
         ArqConnection clientConn = pair.Controller;
-        var pause = new SessionPauseState();
+        var hostPause = new SessionPauseState();
+        var clientPause = new SessionPauseState();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var host = new ClipboardSession(
             hostConn,
             "222222222",
             new ClipboardSessionOptions { SameAccount = true, ReassemblyTimeoutMs = 3000 },
-            pause: pause);
+            pause: hostPause);
         await using var client = new ClipboardSession(
             clientConn,
             "111111111",
             new ClipboardSessionOptions { SameAccount = true },
-            pause: pause);
+            pause: clientPause);
         var received = new SemaphoreSlim(0, 4);
         host.ContentReceived += (_, _) => received.Release();
         Task hostTask = Task.Run(() => host.RunAsync(cts.Token));
         Task clientTask = Task.Run(() => client.RunAsync(cts.Token));
         await Task.Delay(40);
 
-        pause.SetPaused(true);
-        Task<ClipboardSendResult> sendTask = client.SendAsync(ClipboardPayload.FromText("paused-clipboard-text"), ct: cts.Token);
-        await Task.Delay(250);
-        Assert(!sendTask.IsCompleted, "暂停期间剪贴板发送未被暂停");
-        pause.SetPaused(false);
-        ClipboardSendResult result = await sendTask.WaitAsync(TimeSpan.FromSeconds(5));
+        // 控制端暂停：SendAsync 立即拒绝（不阻塞、不假成功）
+        clientPause.SetPaused(true);
+        var sw = Stopwatch.StartNew();
+        ClipboardSendResult clientPaused = await client.SendAsync(ClipboardPayload.FromText("paused-by-client"), ct: cts.Token);
+        Assert(clientPaused.Status == ClipboardSendStatus.Rejected && clientPaused.Reason == "session_paused",
+            $"控制端暂停应主动拒绝发送: {clientPaused.Status} {clientPaused.Reason}");
+        Assert(sw.ElapsedMilliseconds < 1000, $"控制端暂停拒绝不应阻塞: {sw.ElapsedMilliseconds}ms");
+        Assert(!await received.WaitAsync(200), "控制端暂停时不应发出内容");
+        clientPause.SetPaused(false);
+
+        // 被控端暂停：控制端未暂停也会收到主动拒绝（Offer 被拒绝）
+        hostPause.SetPaused(true);
+        ClipboardSendResult hostPaused = await client.SendAsync(ClipboardPayload.FromText("paused-by-host"), ct: cts.Token)
+            .WaitAsync(TimeSpan.FromSeconds(3));
+        Assert(hostPaused.Status == ClipboardSendStatus.Rejected && hostPaused.Reason == "session_paused",
+            $"被控端暂停应主动拒绝 Offer: {hostPaused.Status} {hostPaused.Reason}");
+        Assert(!await received.WaitAsync(200), "被控端暂停时不应接收内容");
+        hostPause.SetPaused(false);
+
+        // 恢复后重新可用
+        ClipboardSendResult result = await client.SendAsync(ClipboardPayload.FromText("resumed-clipboard-text"), ct: cts.Token)
+            .WaitAsync(TimeSpan.FromSeconds(5));
         Assert(result.Status == ClipboardSendStatus.Sent, $"恢复后剪贴板发送失败: {result.Status} {result.Reason}");
         Assert(await received.WaitAsync(TimeSpan.FromSeconds(3)), "恢复后被控端未收到剪贴板内容");
 
         cts.Cancel();
         try { await hostTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         try { await clientTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+    }
+
+    /// <summary>暂停 ack 必须按 resumeId 独立等待且校验 Accepted；第二次 pause 不得复用旧回执 0ms 假成功。</summary>
+    public static async Task TestPauseAckResumeIdIsolation()
+    {
+        await using ArqPair pair = await ArqPair.CreateAsync();
+        var options = new VideoPipelineOptions { Width = 320, Height = 180, FrameRate = 30, BitRate = 1_000_000 };
+        await using var decoder = new SyntheticVideoDecoder();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var renderer = new NullVideoRenderer();
+        var controller = new RemoteSessionController(pair.Controller, decoder, renderer, helloTimeout: TimeSpan.FromSeconds(5));
+        var peer = new ControlChannel(pair.Host);
+        Task controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        try
+        {
+            // 等待控制端 start_video 后回 hello（声明更新协议能力），进入控制循环
+            ControlMessage? start = null;
+            while (start is null || start.Type != ControlMessageTypes.StartVideo)
+            {
+                start = await peer.ReceiveAsync(cts.Token);
+                Assert(start is not null, "控制端提前断开");
+            }
+            await peer.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.Hello,
+                Encoder = "fake",
+                Width = 320,
+                Height = 180,
+                Fps = 30,
+                Hardware = false,
+                Capabilities = new[] { ControlChannel.UpdateCapability },
+            }, cts.Token);
+            var swWait = Stopwatch.StartNew();
+            while (controller.HostHello is null && swWait.ElapsedMilliseconds < 3000)
+            {
+                await Task.Delay(20);
+            }
+            Assert(controller.HostHello is not null, "未完成 hello 握手");
+
+            async Task<ControlMessage> ReadSessionPauseAsync(string resumeIdMustDifferFrom = "")
+            {
+                while (true)
+                {
+                    ControlMessage? msg = await peer.ReceiveAsync(cts.Token);
+                    Assert(msg is not null, "等待 session.pause 时连接断开");
+                    if (msg!.Type == ControlMessageTypes.SessionPause)
+                    {
+                        Assert(!string.IsNullOrEmpty(msg.ResumeId), "session.pause 缺少 resumeId");
+                        Assert(msg.ResumeId != resumeIdMustDifferFrom, "第二次 pause 复用了旧 resumeId");
+                        return msg;
+                    }
+                }
+            }
+
+            // 1) 第一次 pause 对端不回执：超时返回 false（不是 0ms 假成功），且不置暂停
+            var sw1 = Stopwatch.StartNew();
+            bool first = await controller.SendSessionPauseAsync("update", TimeSpan.FromMilliseconds(250), cts.Token);
+            sw1.Stop();
+            Assert(!first && !controller.IsPaused, "未收到回执不应成功暂停");
+            Assert(sw1.ElapsedMilliseconds >= 150, $"第一次 pause 不应 0ms 返回: {sw1.ElapsedMilliseconds}ms");
+            ControlMessage pause1 = await ReadSessionPauseAsync();
+            string resumeId1 = pause1.ResumeId!;
+
+            // 2) 第二次 pause 到达时，收到第一次 resumeId 的迟到回执必须被忽略（不得假成功）
+            Task<bool> secondTask = controller.SendSessionPauseAsync("update", TimeSpan.FromMilliseconds(350), cts.Token);
+            ControlMessage pause2 = await ReadSessionPauseAsync(resumeId1);
+            await peer.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionPaused,
+                ResumeId = resumeId1,
+                Accepted = true,
+                Paused = true,
+                Reason = "stale",
+            }, cts.Token);
+            bool second = await secondTask;
+            Assert(!second && !controller.IsPaused, "迟到旧 resumeId 回执不得让第二次 pause 假成功");
+
+            // 3) 第三次 pause：延迟 120ms 回复正确 resumeId + Accepted=true，应等待并成功
+            Task<bool> thirdTask = controller.SendSessionPauseAsync("update", TimeSpan.FromMilliseconds(1000), cts.Token);
+            ControlMessage pause3 = await ReadSessionPauseAsync(pause2.ResumeId!);
+            var sw3 = Stopwatch.StartNew();
+            await Task.Delay(120);
+            await peer.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionPaused,
+                ResumeId = pause3.ResumeId,
+                Accepted = true,
+                Paused = true,
+                Reason = "update",
+            }, cts.Token);
+            bool third = await thirdTask;
+            sw3.Stop();
+            Assert(third && controller.IsPaused, "正确 resumeId + Accepted 的暂停回执应成功");
+            Assert(sw3.ElapsedMilliseconds >= 80, $"pause 应在收到回执后才返回: {sw3.ElapsedMilliseconds}ms");
+
+            // 4) session.resume 后再次 pause 收到 Accepted=false：必须返回 false 且保持未暂停
+            await controller.SendSessionResumeAsync("test_reset", cts.Token);
+            Assert(!controller.IsPaused, "session.resume 后本地暂停标记未复位");
+            Task<bool> fourthTask = controller.SendSessionPauseAsync("update", TimeSpan.FromMilliseconds(1000), cts.Token);
+            ControlMessage pause4 = await ReadSessionPauseAsync(pause3.ResumeId!);
+            await peer.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionPaused,
+                ResumeId = pause4.ResumeId,
+                Accepted = false,
+                Paused = false,
+                Reason = "busy",
+            }, cts.Token);
+            bool fourth = await fourthTask;
+            Assert(!fourth && !controller.IsPaused, "Accepted=false 的暂停回执不得成功");
+
+            // 5) host 侧 resume 后 HostUpdating 复位
+            await peer.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionUpdating,
+                Updating = true,
+                UpdateRole = "host",
+                UpdateState = "applying",
+                UpdateVersion = "9.9.9",
+            }, cts.Token);
+            var sw5 = Stopwatch.StartNew();
+            while (!controller.HostUpdating && sw5.ElapsedMilliseconds < 2000)
+            {
+                await Task.Delay(10);
+            }
+            Assert(controller.HostUpdating, "未进入 HostUpdating 状态");
+            await peer.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.SessionResume,
+                Reason = "update_failed",
+            }, cts.Token);
+            sw5.Restart();
+            while (controller.HostUpdating && sw5.ElapsedMilliseconds < 2000)
+            {
+                await Task.Delay(10);
+            }
+            Assert(!controller.HostUpdating && controller.ByeReason is null, "session.resume 后 HostUpdating 未复位");
+        }
+        finally
+        {
+            cts.Cancel();
+            try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
+        }
     }
 }

@@ -871,7 +871,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         UpdatePhase.Downloading => "更新包下载完成后会自动进行 SHA-256 校验。",
         UpdatePhase.Verifying => "正在校验更新包完整性，校验通过后才会安装；失败不会替换当前版本。",
         UpdatePhase.Ready => IsForcedUpdate
-            ? "这是强制更新，不能跳过；安装时会自动暂停远控会话并在完成后重连。"
+            ? "这是强制更新，不能跳过；安装时会自动暂停远控会话并在完成后重连，未完成更新前无法发起新的远控。"
             : "更新包已校验通过；点击「立即更新」安装，安装时会暂停远控会话并在完成后自动重连。",
         UpdatePhase.Installing => "正在暂停远控会话并启动辅助替换进程，应用将自动重启…",
         UpdatePhase.Failed => UpdateErrorText,

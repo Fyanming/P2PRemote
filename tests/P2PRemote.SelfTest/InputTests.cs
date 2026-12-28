@@ -356,34 +356,39 @@ internal static class InputTests
             await WaitUntilAsync(() => host.Stats.EventsInjected == 4 && host.Stats.MalformedMessages == 2, 2000, "非法消息未按边界拒绝/丢弃");
             Assert(injector.Events.Count == 4, "非法消息不应注入");
 
-            // 暂停：忽略事件
+            // 暂停：主动释放此前按下的 0x41（避免卡键），暂停期间新事件被忽略
             host.Paused = true;
+            Assert(injector.Events.Count == 5, "暂停时应主动释放已按下按键");
+            Assert(injector.Events[^1].Type == InputEventType.KeyUp && injector.Events[^1].VirtualKey == 0x41,
+                "暂停释放事件应为 KeyUp 0x41");
             await sender.SendAsync(InputEvent.KeyEvent(true, 0x42, 0x30));
-            await WaitUntilAsync(() => host.Stats.EventsIgnored >= 1, 2000, "暂停期间未忽略事件");
-            Assert(injector.Events.Count == 4, "暂停期间不应注入");
+            await sender.SendAsync(InputEvent.KeyEvent(false, 0x41, 0x1E));
+            await WaitUntilAsync(() => host.Stats.EventsIgnored >= 2, 2000, "暂停期间未忽略事件（含晚到 KeyUp）");
+            Assert(injector.Events.Count == 5, "暂停期间不应注入（晚到 KeyUp 也不回放）");
             host.Paused = false;
 
             // 权限关闭：忽略事件
             host.Enabled = false;
             await sender.SendAsync(InputEvent.KeyEvent(true, 0x43, 0x2E));
-            await WaitUntilAsync(() => host.Stats.EventsIgnored >= 2, 2000, "权限关闭未忽略事件");
-            Assert(injector.Events.Count == 4, "权限关闭不应注入");
+            await WaitUntilAsync(() => host.Stats.EventsIgnored >= 3, 2000, "权限关闭未忽略事件");
+            Assert(injector.Events.Count == 5, "权限关闭不应注入");
             host.Enabled = true;
 
             // 注入器不可用：忽略事件
             injector.Available = false;
             await sender.SendAsync(InputEvent.KeyEvent(true, 0x44, 0x20));
-            await WaitUntilAsync(() => host.Stats.EventsIgnored >= 3, 2000, "注入器不可用未忽略事件");
-            Assert(injector.Events.Count == 4, "注入器不可用不应注入");
+            await WaitUntilAsync(() => host.Stats.EventsIgnored >= 4, 2000, "注入器不可用未忽略事件");
+            Assert(injector.Events.Count == 5, "注入器不可用不应注入");
             injector.Available = true;
 
             await sender.SendAsync(InputEvent.KeyEvent(false, 0x41, 0x1E));
             await WaitUntilAsync(() => host.Stats.EventsInjected == 5, 2000, "恢复后未继续注入");
+            Assert(injector.Events.Count == 6, "恢复后应正常注入 KeyUp");
 
             InputHostStats stats = host.Stats;
-            Assert(stats.EventsReceived == 8, $"收到事件计数错误: {stats.EventsReceived}");
+            Assert(stats.EventsReceived == 9, $"收到事件计数错误: {stats.EventsReceived}");
             Assert(stats.EventsInjected == 5, $"注入事件计数错误: {stats.EventsInjected}");
-            Assert(stats.EventsIgnored == 3, $"忽略事件计数错误: {stats.EventsIgnored}");
+            Assert(stats.EventsIgnored == 4, $"忽略事件计数错误: {stats.EventsIgnored}");
             Assert(stats.MalformedMessages == 2, $"非法消息计数错误: {stats.MalformedMessages}");
             Assert(stats.InjectErrors == 0, $"注入失败计数错误: {stats.InjectErrors}");
 
@@ -394,6 +399,49 @@ internal static class InputTests
                    !joined.Contains("0x1E", StringComparison.OrdinalIgnoreCase) &&
                    !joined.Contains("(100,200)", StringComparison.Ordinal),
                 "主机日志不应记录按键/坐标内容");
+        }
+        finally
+        {
+            cts.Cancel();
+            try { await hostTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+        }
+    }
+
+    public static async Task TestInputHostPauseReleasesMouseAndLateKeyUp()
+    {
+        await using ArqPair pair = await ArqPair.CreateAsync();
+        var sender = new InputChannel(pair.A);
+        var injector = new RecordingInjector();
+        var host = new InputHostSession(pair.B, injector, new InputHostOptions { MaxEventsPerSecond = 1000 });
+        using var cts = new CancellationTokenSource();
+        Task hostTask = Task.Run(() => host.RunAsync(cts.Token));
+        try
+        {
+            await sender.SendAsync(InputEvent.KeyEvent(true, 0x41, 0x1E));
+            await sender.SendAsync(InputEvent.MouseButtonEvent(MouseButton.Left, true, 100, 200));
+            await WaitUntilAsync(() => host.Stats.EventsInjected == 2, 2000, "前 2 条按下事件未注入");
+            Assert(injector.Events.Count == 2, "按下事件计数错误");
+
+            // 暂停主动释放按下的键盘与鼠标键
+            host.Paused = true;
+            Assert(injector.Events.Count == 4, $"暂停应释放键盘和鼠标按下事件: {injector.Events.Count}");
+            Assert(injector.Events.Skip(2).Any(e => e.Type == InputEventType.KeyUp && e.VirtualKey == 0x41),
+                "暂停缺少 KeyUp 释放");
+            Assert(injector.Events.Skip(2).Any(e => e.Type == InputEventType.MouseButton && !e.IsButtonDown && e.Button == (byte)MouseButton.Left),
+                "暂停缺少鼠标抬起释放");
+
+            // 晚到 keyup 在暂停期间不回放、不延迟到恢复后
+            await sender.SendAsync(InputEvent.KeyEvent(false, 0x41, 0x1E));
+            await WaitUntilAsync(() => host.Stats.EventsIgnored == 1, 2000, "晚到 keyup 未忽略");
+            Assert(injector.Events.Count == 4, "晚到 keyup 不应重复注入");
+
+            // 恢复后输入状态一致：新的 KeyDown/KeyUp 正常注入
+            host.Paused = false;
+            await sender.SendAsync(InputEvent.KeyEvent(true, 0x41, 0x1E));
+            await sender.SendAsync(InputEvent.KeyEvent(false, 0x41, 0x1E));
+            await WaitUntilAsync(() => host.Stats.EventsInjected == 4, 2000, "恢复后输入未继续注入");
+            Assert(injector.Events[^2].Type == InputEventType.KeyDown && injector.Events[^1].Type == InputEventType.KeyUp,
+                "恢复后键序不一致");
         }
         finally
         {

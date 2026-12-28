@@ -23,11 +23,11 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly SemaphoreSlim _displayGate = new(1, 1);
     private readonly SemaphoreSlim _sasGate = new(1, 1);
     private string? _resumeId;
+    public string? LastPauseResumeId => _resumeId;
     private readonly object _pendingGate = new();
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingSas = new(StringComparer.Ordinal);
-    private readonly TaskCompletionSource<ControlMessage> _pauseAck =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pauseAcks = new(StringComparer.Ordinal);
     private CancellationTokenSource? _runCts;
     private Task? _controlLoopTask;
     private long _lastKeyFrameRequestMs;
@@ -511,39 +511,54 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
         string resumeId = Guid.NewGuid().ToString("N");
         _resumeId = resumeId;
+        var ackTcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pendingGate)
+        {
+            _pauseAcks[resumeId] = ackTcs;
+        }
         int graceMs = (int)Math.Clamp((timeout ?? TimeSpan.FromSeconds(2)).TotalMilliseconds, 100, 30000);
         try
         {
-            await _control.SendAsync(new ControlMessage
+            try
             {
-                Type = ControlMessageTypes.SessionPause,
-                Reason = reason ?? "update",
-                ResumeId = resumeId,
-                GraceMs = graceMs,
-                Version = _agentVersion,
-                AgentVersion = _agentVersion,
-            }, ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch
-        {
-            return false;
-        }
-        try
-        {
+                await _control.SendAsync(new ControlMessage
+                {
+                    Type = ControlMessageTypes.SessionPause,
+                    Reason = reason ?? "update",
+                    ResumeId = resumeId,
+                    GraceMs = graceMs,
+                    Version = _agentVersion,
+                    AgentVersion = _agentVersion,
+                }, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return false;
+            }
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(2));
-            ControlMessage ack = await _pauseAck.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            ControlMessage ack = await ackTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (!string.Equals(ack.ResumeId, resumeId, StringComparison.Ordinal))
+            {
+                _log?.Invoke($"[controller] session.paused resumeId 不匹配（期望 {resumeId}，收到 {ack.ResumeId ?? "无"}），拒绝假成功");
+                return false;
+            }
+            if (ack.Accepted == false)
+            {
+                _log?.Invoke($"[controller] 被控端拒绝暂停会话 reason={ack.Reason ?? "无"} resumeId={resumeId}");
+                return false;
+            }
             IsPaused = true;
-            _log?.Invoke($"[controller] 被控端已确认暂停会话 reason={ack.Reason ?? reason ?? "无"}");
+            _log?.Invoke($"[controller] 被控端已确认暂停会话 reason={ack.Reason ?? reason ?? "无"} resumeId={resumeId}");
             return true;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            _log?.Invoke("[controller] 等待 session.paused 回执超时，继续本地更新流程");
+            _log?.Invoke($"[controller] 等待 session.paused 回执超时，继续本地更新流程");
             return false;
         }
         catch (OperationCanceledException)
@@ -554,6 +569,13 @@ public sealed class RemoteSessionController : IAsyncDisposable
         {
             _log?.Invoke($"[controller] 等待 session.paused 失败: {ex.Message}");
             return false;
+        }
+        finally
+        {
+            lock (_pendingGate)
+            {
+                _pauseAcks.Remove(resumeId);
+            }
         }
     }
 
@@ -725,12 +747,31 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 switch (msg.Type)
                 {
                     case ControlMessageTypes.SessionPaused:
-                        IsPaused = true;
+                        TaskCompletionSource<ControlMessage>? pendingAck;
+                        lock (_pendingGate)
+                        {
+                            if (!string.IsNullOrEmpty(msg.ResumeId))
+                            {
+                                _pauseAcks.TryGetValue(msg.ResumeId, out pendingAck);
+                                if (pendingAck is not null)
+                                {
+                                    _pauseAcks.Remove(msg.ResumeId);
+                                }
+                            }
+                            else
+                            {
+                                pendingAck = null;
+                            }
+                        }
+                        if (msg.Accepted != false && pendingAck is not null)
+                        {
+                            IsPaused = true;
+                        }
                         if (msg.Reason is not null)
                         {
-                            _log?.Invoke($"[controller] 收到 session.paused reason={msg.Reason} resumeId={msg.ResumeId ?? "无"}");
+                            _log?.Invoke($"[controller] 收到 session.paused reason={msg.Reason} resumeId={msg.ResumeId ?? "无"} accepted={msg.Accepted != false}");
                         }
-                        _pauseAck.TrySetResult(msg);
+                        pendingAck?.TrySetResult(msg);
                         continue;
                     case ControlMessageTypes.SessionPause:
                         IsPaused = true;
@@ -757,6 +798,9 @@ public sealed class RemoteSessionController : IAsyncDisposable
                         continue;
                     case ControlMessageTypes.SessionResume:
                         IsPaused = false;
+                        // 被控端已恢复：复位更新中状态，避免后续断线被误判为更新中
+                        HostUpdating = false;
+                        ByeReason = null;
                         _log?.Invoke($"[controller] 被控端恢复会话 reason={msg.Reason ?? "无"}");
                         InvokeSafe(SessionResumed, msg);
                         continue;

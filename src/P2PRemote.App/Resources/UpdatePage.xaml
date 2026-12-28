@@ -488,7 +488,7 @@
                             <StackPanel Orientation="Horizontal">
                                 <Path Data="{StaticResource Icon.Lock}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.WarnInk}" StrokeThickness="1.8" VerticalAlignment="Top" Margin="0,1,8,0"/>
                                 <TextBlock FontSize="11.5" LineHeight="17" Foreground="{StaticResource Brush.WarnInk}" TextWrapping="Wrap"
-                                           Text="强制更新不可跳过；安装时会自动暂停远控会话并在完成后重连。"/>
+                                           Text="强制更新不可跳过；安装时会自动暂停远控会话并在完成后重连，未完成更新前无法发起新的远控。"/>
                             </StackPanel>
                         </Border>
 

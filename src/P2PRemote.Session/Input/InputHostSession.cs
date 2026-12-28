@@ -39,6 +39,9 @@ public sealed class InputHostSession : IAsyncDisposable
     private readonly Action<string>? _log;
     private volatile bool _enabled;
     private volatile bool _paused;
+    private readonly object _inputStateGate = new();
+    private readonly Dictionary<uint, InputEvent> _pressedKeys = new();
+    private readonly Dictionary<byte, InputEvent> _pressedButtons = new();
     private long _received;
     private long _injected;
     private long _ignored;
@@ -75,12 +78,21 @@ public sealed class InputHostSession : IAsyncDisposable
         get => _enabled;
         set
         {
-            if (_enabled == value)
+            int released = 0;
+            lock (_inputStateGate)
             {
-                return;
+                if (_enabled == value)
+                {
+                    return;
+                }
+                _enabled = value;
+                if (!value)
+                {
+                    // 权限关闭（如切到仅观看）同样释放已按下键鼠，避免卡键。
+                    released = ReleaseInjectedInputsLocked();
+                }
             }
-            _enabled = value;
-            _log?.Invoke($"[host] 输入注入权限: {(value ? "允许" : "拒绝（仅观看/策略关闭）")}");
+            _log?.Invoke($"[host] 输入注入权限: {(value ? "允许" : "拒绝（仅观看/策略关闭）")}" + (released > 0 ? $"（已释放按下键鼠 {released} 个）" : string.Empty));
         }
     }
 
@@ -89,12 +101,78 @@ public sealed class InputHostSession : IAsyncDisposable
         get => _paused;
         set
         {
-            if (_paused == value)
+            int released = 0;
+            lock (_inputStateGate)
             {
-                return;
+                if (_paused == value)
+                {
+                    return;
+                }
+                _paused = value;
+                if (value)
+                {
+                    // 暂停时主动释放已注入按键/鼠标键，避免远端来不及发 KeyUp 导致卡键；与注入同一把锁保证无竞态。
+                    released = ReleaseInjectedInputsLocked();
+                }
             }
-            _paused = value;
-            _log?.Invoke($"[host] 输入注入: {(value ? "已暂停" : "已恢复")}");
+            if (value)
+            {
+                _log?.Invoke($"[host] 输入注入: 已暂停（已释放按下键鼠 {released} 个）");
+            }
+            else
+            {
+                _log?.Invoke("[host] 输入注入: 已恢复");
+            }
+        }
+    }
+
+    private int ReleaseInjectedInputsLocked()
+    {
+        List<InputEvent> releases = new();
+        foreach (InputEvent down in _pressedButtons.Values)
+        {
+            releases.Add(InputEvent.MouseButtonEvent(
+                (MouseButton)down.Button, down: false, down.X, down.Y, down.IsVirtualDesktop));
+        }
+        _pressedButtons.Clear();
+        foreach (InputEvent down in _pressedKeys.Values)
+        {
+            releases.Add(InputEvent.KeyEvent(false, down.VirtualKey, down.ScanCode16, down.IsExtendedKey));
+        }
+        _pressedKeys.Clear();
+        int sent = 0;
+        foreach (InputEvent release in releases)
+        {
+            try
+            {
+                if (_injector.TryInject(release, out _))
+                {
+                    sent++;
+                }
+            }
+            catch
+            {
+            }
+        }
+        return sent;
+    }
+
+    private void TrackInjectedStateLocked(InputEvent evt)
+    {
+        switch (evt.Type)
+        {
+            case InputEventType.KeyDown:
+                _pressedKeys[evt.ScanCode] = evt;
+                break;
+            case InputEventType.KeyUp:
+                _pressedKeys.Remove(evt.ScanCode);
+                break;
+            case InputEventType.MouseButton when evt.IsButtonDown:
+                _pressedButtons[evt.Button] = evt;
+                break;
+            case InputEventType.MouseButton:
+                _pressedButtons.Remove(evt.Button);
+                break;
         }
     }
 
@@ -160,6 +238,38 @@ public sealed class InputHostSession : IAsyncDisposable
                 }
 
                 Interlocked.Increment(ref _received);
+                if (_paused && (inputEvent.Value.Type is InputEventType.KeyUp
+                        || inputEvent.Value.Type is InputEventType.MouseButton && !inputEvent.Value.IsButtonDown))
+                {
+                    // 晚到 KeyUp/鼠标抬起：暂停时已主动释放；若仍跟踪到对应按下则补发释放，否则忽略（不回放到恢复后）。
+                    bool injectedLate = false;
+                    lock (_inputStateGate)
+                    {
+                        bool tracked = inputEvent.Value.Type == InputEventType.KeyUp
+                            ? _pressedKeys.Remove(inputEvent.Value.ScanCode)
+                            : _pressedButtons.Remove(inputEvent.Value.Button);
+                        if (tracked && _injector.IsAvailable)
+                        {
+                            try
+                            {
+                                injectedLate = _injector.TryInject(inputEvent.Value, out _);
+                            }
+                            catch
+                            {
+                                injectedLate = false;
+                            }
+                        }
+                    }
+                    if (injectedLate)
+                    {
+                        Interlocked.Increment(ref _injected);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref _ignored);
+                    }
+                    continue;
+                }
                 if (!_enabled || _paused || !_injector.IsAvailable)
                 {
                     Interlocked.Increment(ref _ignored);
@@ -179,7 +289,38 @@ public sealed class InputHostSession : IAsyncDisposable
                     continue;
                 }
 
-                if (_injector.TryInject(inputEvent.Value, out string? error))
+                bool injected = false;
+                string? error = null;
+                bool skipped = false;
+                lock (_inputStateGate)
+                {
+                    // 与 Paused/Enabled 切换共用锁：暂停释放时不会被并发注入的新按下事件污染。
+                    if (_paused || !_enabled || !_injector.IsAvailable)
+                    {
+                        skipped = true;
+                    }
+                    else
+                    {
+                        try
+                        {
+                            injected = _injector.TryInject(inputEvent.Value, out error);
+                        }
+                        catch (Exception ex)
+                        {
+                            injected = false;
+                            error = ex.Message;
+                        }
+                        if (injected)
+                        {
+                            TrackInjectedStateLocked(inputEvent.Value);
+                        }
+                    }
+                }
+                if (skipped)
+                {
+                    Interlocked.Increment(ref _ignored);
+                }
+                else if (injected)
                 {
                     Interlocked.Increment(ref _injected);
                 }

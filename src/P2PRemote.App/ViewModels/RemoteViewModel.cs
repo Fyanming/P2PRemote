@@ -62,6 +62,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource? _peerReconnectCts;
     private Task? _peerReconnectTask;
     private int _peerReconnectGeneration;
+    private readonly string _updateResumeSessionKey = Guid.NewGuid().ToString("N");
+    private bool _resumeAfterUpdate;
+    private long _resumeDeadlineUnixMs;
+    private bool _resumeRetryScheduled;
 
     private CancellationTokenSource? _cts;
     private ArqConnection? _connection;
@@ -176,9 +180,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 isActive: () => IsConnected && !IsFailed && _controller is not null,
                 reportProgress: ReportLocalUpdateProgressAsync,
                 applying: SendLocalApplyingAsync,
-                finalize: SendLocalByeUpdatingAsync);
+                finalize: SendLocalByeUpdatingAsync,
+                persistResume: SaveUpdateResumeAsync);
             updateCoordinator.StateChanged += OnUpdateCoordinatorStateChanged;
         }
+        _resumeAfterUpdate = request.ResumeAfterUpdate;
+        _resumeDeadlineUnixMs = request.ResumeDeadlineUnixMs;
 
         var s = settings.Current;
         _resolutionIndex = Math.Clamp(s.ResolutionIndex, 0, 3);
@@ -298,7 +305,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public string SessionUser => _auth.Session?.Username ?? "本机";
     public bool IsUpdating => _isUpdatingLocal || _isPeerUpdating;
     public bool IsPeerUpdating => _isPeerUpdating;
-    public bool ShowUpdateBanner => IsUpdating;
+    /// <summary>更新横幅与断线错误卡片严格互斥。</summary>
+    public bool ShowUpdateBanner => IsUpdating && !IsFailed;
     public string UpdateBannerText => _updateBannerText;
 
     public string ModeShortLabel => IsUpdating
@@ -595,7 +603,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     }
 
     public bool ShowBackdrop => !ShowVideoSurface;
-    public bool ShowFailedOverlay => IsFailed && string.IsNullOrEmpty(RenderErrorText);
+    public bool ShowFailedOverlay => IsFailed && !IsUpdating && string.IsNullOrEmpty(RenderErrorText);
     public bool ShowRenderError => !string.IsNullOrEmpty(RenderErrorText);
 
     public string StatusText
@@ -1353,6 +1361,17 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         if (_disposed)
         {
+            return;
+        }
+        if (_updateCoordinator?.IsForcedUpdatePending == true)
+        {
+            const string title = "需要先完成强制更新";
+            const string message = "检测到强制更新，未完成更新前无法发起新的远控。";
+            const string hint = "请在设置「软件更新」中完成强制更新后重试。";
+            int blockedAttempt = reuseAttempt ? _attemptId : BeginAttempt("需要先完成强制更新…");
+            FailWaitAttempt(blockedAttempt, title, message, hint);
+            SetFailed(title, message, hint);
+            HandleLog("[ui] 强制待更新期间阻断发起新远控");
             return;
         }
         int attemptId;
@@ -2233,6 +2252,59 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         UpdateInputGate();
         // 首帧前/后失败均立即异步清理连接、控制器与功能模块任务，避免错误卡片背后会话继续存活（FFW-03）。
         BeginFailureCleanup();
+        ScheduleUpdateResumeRetryIfNeeded();
+    }
+
+    /// <summary>更新后自动恢复在宽限期内多次重试（不是单次），直到首帧成功或宽限过期。</summary>
+    private void ScheduleUpdateResumeRetryIfNeeded()
+    {
+        if (!_resumeAfterUpdate || _disposed || _resumeRetryScheduled)
+        {
+            return;
+        }
+        if (_updateCoordinator?.IsForcedUpdatePending == true)
+        {
+            // 强制待更新期间禁止自动重试发起远控，等待用户完成更新后重启恢复。
+            return;
+        }
+        if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _resumeDeadlineUnixMs)
+        {
+            _resumeAfterUpdate = false;
+            return;
+        }
+        _resumeRetryScheduled = true;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1500).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            if (_disposed)
+            {
+                return;
+            }
+            await RunOnUiAsync(() =>
+            {
+                _resumeRetryScheduled = false;
+                if (_disposed || !_resumeAfterUpdate)
+                {
+                    return;
+                }
+                if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= _resumeDeadlineUnixMs)
+                {
+                    _resumeAfterUpdate = false;
+                    return;
+                }
+                if (IsFailed || !IsConnected)
+                {
+                    HandleLog("[ui] 更新后恢复宽限期内自动重试连接");
+                    _ = RetryAsync();
+                }
+            }).ConfigureAwait(false);
+        }, CancellationToken.None);
     }
 
     private void BeginFailureCleanup()
@@ -2278,6 +2350,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             _sessionPausedByUpdate = false;
             _isUpdatingLocal = false;
             _updateBannerText = string.Empty;
+            _resumeAfterUpdate = false;
+            _resumeRetryScheduled = false;
             CancelPeerReconnect();
             NotifyUpdatingChanged();
             ResolutionChipText = $"{width}×{height}";
@@ -2823,22 +2897,6 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
             HandleLog("[ui] 对端未声明 session.update.v1，强制更新按 best-effort 告别并重启重连");
         }
-        try
-        {
-            _updateResumeStore?.Save(new UpdateResumeInfo
-            {
-                DeviceId = _request.Device.DeviceId,
-                DeviceName = DeviceName,
-                IsViewOnly = IsViewOnly,
-                IsAssist = IsAssist,
-                ConnectionPassword = _request.ConnectionPassword,
-                WallpaperKey = _request.Device.WallpaperKey,
-            });
-        }
-        catch (Exception ex)
-        {
-            HandleLog($"[ui] 更新重连交接信息保存失败: {ex.Message}");
-        }
         await RunOnUiAsync(() =>
         {
             _sessionPausedByUpdate = true;
@@ -2886,6 +2944,34 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }).ConfigureAwait(false);
     }
 
+    /// <summary>下载校验通过、切换前写入重连交接（resume.bin），按本窗口会话区分避免多窗口互相覆盖。</summary>
+    private Task SaveUpdateResumeAsync(CancellationToken ct)
+    {
+        if (_disposed)
+        {
+            return Task.CompletedTask;
+        }
+        try
+        {
+            _updateResumeStore?.Save(new UpdateResumeInfo
+            {
+                SessionKey = _updateResumeSessionKey,
+                DeviceId = _request.Device.DeviceId,
+                DeviceName = DeviceName,
+                IsViewOnly = IsViewOnly,
+                IsAssist = IsAssist,
+                ConnectionPassword = _request.ConnectionPassword,
+                WallpaperKey = _request.Device.WallpaperKey,
+            });
+            HandleLog("[ui] 更新重连交接信息已写入（下载校验通过后、切换前）");
+        }
+        catch (Exception ex)
+        {
+            HandleLog($"[ui] 更新重连交接信息保存失败: {ex.Message}");
+        }
+        return Task.CompletedTask;
+    }
+
     /// <summary>下载阶段钩子：更新本机横幅并通过会话信道 0 广播 session.updating(downloading, progress)。</summary>
     private async Task ReportLocalUpdateProgressAsync(string version, int percent, CancellationToken ct)
     {
@@ -2911,12 +2997,20 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    /// <summary>切换 exe 前钩子：广播 session.updating(applying)。</summary>
+    /// <summary>切换 exe 前钩子：刷新交接 TTL 起点并广播 session.updating(applying)。</summary>
     private async Task SendLocalApplyingAsync(CancellationToken ct)
     {
         if (_disposed)
         {
             return;
+        }
+        // TTL 从切换（applying）时刻起算，而不是下载开始时刻。
+        try
+        {
+            _updateResumeStore?.Touch();
+        }
+        catch
+        {
         }
         string? version = _updateCoordinator?.Manifest?.Version;
         await RunOnUiAsync(() =>
@@ -2965,7 +3059,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         try
         {
-            _updateResumeStore?.Clear();
+            _updateResumeStore?.ClearSession(_updateResumeSessionKey);
         }
         catch
         {
@@ -3009,6 +3103,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _isPeerUpdating = true;
         _silentReconnect = false;
         _peerRetryAfterMs = msg.RetryAfterMs ?? _peerRetryAfterMs;
+        // 更新横幅与断线错误卡片严格互斥：进入更新态时清掉错误卡片状态。
+        IsFailed = false;
+        ErrorTitle = string.Empty;
+        ErrorMessage = string.Empty;
+        ErrorHint = string.Empty;
         string? version = msg.UpdateVersion ?? msg.Version;
         string state = (msg.UpdateState ?? string.Empty).ToLowerInvariant();
         _updateBannerText = state switch
@@ -3020,6 +3119,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         };
         IsChromeVisible = true;
         HandleLog($"[ui] 被控端通知正在更新 role={msg.UpdateRole ?? "host"} state={msg.UpdateState ?? "无"} version={version ?? "未知"} progress={msg.UpdateProgress?.ToString() ?? "无"} reason={msg.ByeReason ?? msg.Reason ?? "无"} retryAfterMs={msg.RetryAfterMs?.ToString() ?? "无"}");
+        NotifyConnectionFlags();
         NotifyUpdatingChanged();
     }
 

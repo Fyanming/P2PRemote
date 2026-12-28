@@ -94,6 +94,16 @@ public sealed class UpdateInstallResult
 
     [JsonPropertyName("rolled_back")]
     public bool RolledBack { get; set; }
+
+    /// <summary>回滚失败：旧版本备份仍保留，禁止重启已知坏版本。</summary>
+    [JsonPropertyName("rollback_failed")]
+    public bool RollbackFailed { get; set; }
+
+    [JsonPropertyName("rollback_error")]
+    public string? RollbackError { get; set; }
+
+    [JsonPropertyName("backup_path")]
+    public string? BackupPath { get; set; }
 }
 
 /// <summary>辅助替换进程任务文件（从已退出父进程交给复制出来的辅助 exe）。</summary>
@@ -125,6 +135,13 @@ public sealed class UpdateJob
 
     [JsonPropertyName("restart_working_dir")]
     public string RestartWorkingDir { get; set; } = string.Empty;
+
+    [JsonPropertyName("job_id")]
+    public string JobId { get; set; } = string.Empty;
+
+    /// <summary>一次性更新令牌的 SHA-256（令牌本身仅经辅助进程命令行传入，不落盘在 job）。</summary>
+    [JsonPropertyName("helper_token_sha256")]
+    public string HelperTokenSha256 { get; set; } = string.Empty;
 
     [JsonPropertyName("health_token")]
     public string HealthToken { get; set; } = string.Empty;
@@ -169,7 +186,7 @@ public static class UpdatePlatform
 
 public static class UpdateVersionUtil
 {
-    /// <summary>比较版本号（支持 1.2.3 与 1.2.3-beta.1；数值段按整数比较）。无法解析时按字符串比较。</summary>
+    /// <summary>SemVer 版本号比较（数值段整数比较；预发布按标识符逐段比较，数字标识符按数值比较且低于字母标识符；正式版高于同版本预发布）。</summary>
     public static int Compare(string? left, string? right)
     {
         if (TryParse(left, out Version lv, out string? lpre) && TryParse(right, out Version rv, out string? rpre))
@@ -186,9 +203,46 @@ public static class UpdateVersionUtil
             {
                 return lPre ? -1 : 1;
             }
-            return string.Compare(lpre, rpre, StringComparison.OrdinalIgnoreCase);
+            if (!lPre)
+            {
+                return 0;
+            }
+            return ComparePrerelease(lpre!, rpre!);
         }
         return string.Compare(left ?? string.Empty, right ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int ComparePrerelease(string left, string right)
+    {
+        string[] lp = left.Split('.');
+        string[] rp = right.Split('.');
+        int count = Math.Min(lp.Length, rp.Length);
+        for (int i = 0; i < count; i++)
+        {
+            string a = lp[i];
+            string b = rp[i];
+            bool an = long.TryParse(a, out long av);
+            bool bn = long.TryParse(b, out long bv);
+            int cmp;
+            if (an && bn)
+            {
+                cmp = av.CompareTo(bv);
+            }
+            else if (an != bn)
+            {
+                // SemVer：数字标识符低于字母标识符
+                cmp = an ? -1 : 1;
+            }
+            else
+            {
+                cmp = string.Compare(a, b, StringComparison.Ordinal);
+            }
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+        }
+        return lp.Length.CompareTo(rp.Length);
     }
 
     public static bool IsNewer(string? candidate, string? current) => Compare(candidate, current) > 0;
