@@ -1,0 +1,4 @@
+target=http://8.163.29.60:10163/api/meta
+reachable=true status=200 elapsed_ms=197
+server_date=2026-12-28T14:09:55.0000000+00:00 clock_skew_seconds=-0.7
+note=任何 HTTP 响应都表示 Auth TCP 可达；/api/meta 仅用于取 Date/延迟，未携带任何凭据

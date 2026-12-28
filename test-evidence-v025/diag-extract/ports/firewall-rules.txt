@@ -1,0 +1,118 @@
+requires_admin=true elevated=True
+# 相关防火墙规则（P2PRemote / UDP 47820）；非管理员可能无法读取
+
+
+Name        : P2PRemote.App
+DisplayName : P2PRemote.App
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Private, Public
+Protocol    : TCP
+LocalPort   : Any
+Program     : C:\tmp\p2p-v023fix\src\p2premote.app\bin\release\net10.0-windows\win-x64\p2premote.app.exe
+
+Name        : P2PRemote.App
+DisplayName : P2PRemote.App
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Private, Public
+Protocol    : UDP
+LocalPort   : Any
+Program     : C:\tmp\p2p-v023fix\src\p2premote.app\bin\release\net10.0-windows\win-x64\p2premote.app.exe
+
+Name        : P2PRemote.App
+DisplayName : P2PRemote.App
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Private, Public
+Protocol    : TCP
+LocalPort   : Any
+Program     : C:\tmp\p2p-v022\src\p2premote.app\bin\release\net10.0-windows\win-x64\p2premote.app.exe
+
+Name        : P2PRemote.App
+DisplayName : P2PRemote.App
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Private, Public
+Protocol    : UDP
+LocalPort   : Any
+Program     : C:\tmp\p2p-v022\src\p2premote.app\bin\release\net10.0-windows\win-x64\p2premote.app.exe
+
+Name        : P2PRemote.App
+DisplayName : P2PRemote.App
+Enabled     : True
+Direction   : Inbound
+Action      : Block
+Profile     : Private, Public
+Protocol    : TCP
+LocalPort   : Any
+Program     : C:\tmp\p2p-diag\win-diag\p2premote.app.exe
+
+Name        : P2PRemote.App
+DisplayName : P2PRemote.App
+Enabled     : True
+Direction   : Inbound
+Action      : Block
+Profile     : Private, Public
+Protocol    : UDP
+LocalPort   : Any
+Program     : C:\tmp\p2p-diag\win-diag\p2premote.app.exe
+
+Name        : P2PRemote LAN Direct (UDP 47820, Private)
+DisplayName : P2PRemote LAN Direct (UDP 47820, Private)
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Private
+Protocol    : UDP
+LocalPort   : 47820
+Program     : Any
+
+Name        : P2PRemote App LAN Direct (UDP 47820, Private)
+DisplayName : P2PRemote App LAN Direct (UDP 47820, Private)
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Private
+Protocol    : UDP
+LocalPort   : 47820
+Program     : C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe
+
+Name        : P2PRemote LAN Direct (UDP 47820, Public, LocalSubnet)
+DisplayName : P2PRemote LAN Direct (UDP 47820, Public, LocalSubnet)
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Public
+Protocol    : UDP
+LocalPort   : 47820
+Program     : Any
+
+Name        : P2PRemote App LAN Direct (UDP 47820, Public, LocalSubnet)
+DisplayName : P2PRemote App LAN Direct (UDP 47820, Public, LocalSubnet)
+Enabled     : True
+Direction   : Inbound
+Action      : Allow
+Profile     : Public
+Protocol    : UDP
+LocalPort   : 47820
+Program     : C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe
+
+--- netsh advfirewall show allprofiles state ---
+
+域配置文件 设置: 
+----------------------------------------------------------------------
+状态                                  启用
+
+专用配置文件 设置: 
+----------------------------------------------------------------------
+状态                                  启用
+
+公用配置文件 设置: 
+----------------------------------------------------------------------
+状态                                  启用
+确定。

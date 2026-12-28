@@ -1,0 +1,9 @@
+# P2PRemote 进程（角色由命令行推断；仅自身与同名进程，不采集其它进程）
+name=P2PRemote.App pid=16328 role=cli-export session=0 start=2026-12-28 22:09:38 working_set_mb=38.9
+  path=C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe
+  file_version=0.2.5.0 product_version=0.2.5
+  command_line="C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe" --export-diagnostics C:\tmp\p2p-v025\diag.zip --config C:\tmp\p2p-v025\qa\hostA\host.json 
+name=P2PRemote.App(4) pid=18504 role=unified-controller+host session=1 start=2026-12-28 19:28:47 working_set_mb=231.4
+  path=C:\Users\l***i\Desktop\P2PRemote.App(4).exe
+  file_version=0.2.4.0 product_version=0.2.4
+  command_line="C:\Users\l***i\Desktop\P2PRemote.App(4).exe" 

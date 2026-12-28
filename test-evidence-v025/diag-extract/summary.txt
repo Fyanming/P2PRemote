@@ -1,0 +1,69 @@
+P2PRemote 诊断包摘要（脱敏）
+generated_at=2026-12-28T22:09:55.901+08:00
+masking=token/password/secret/ticket → <redacted>; 设备码保留后 3 位; 账号保留首尾; 不采集屏幕/剪贴板/文件内容
+
+== 应用/系统 ==
+app_version=0.2.5 machine=DESKTOP-N24G7E3 user=r***t
+os=Microsoft Windows 10.0.26200 framework=.NET 10.0.14
+process_session=0 admin=True
+local_time=2026-12-28T22:09:38.876+08:00 utc=2026-12-28T14:09:38.876Z
+data_dir=C:\Users\r***t\AppData\Local\P2PRemote config=C:\tmp\p2p-v025\qa\hostA\host.json log_dir=C:\Users\r***t\AppData\Local\P2PRemote\logs
+== 进程 ==
+pid=16328 role=cli-export session=0 start=2026-12-28 22:09:38 version=0.2.5 path=C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe
+pid=18504 role=unified-controller+host session=1 start=2026-12-28 19:28:47 version=0.2.4 path=C:\Users\l***i\Desktop\P2PRemote.App(4).exe
+== 配置摘要（脱敏） ==
+device_id=******915 username=q***7 password_set=True
+access_policy=allow lan_mode=on lan_admission_policy=same_account_and_device_code lan_bind=0.0.0.0:47820 network_profile=Public
+lan_extra_discovery=[] endpoints auth=8.163.29.60:10163 punch=47.114.87.165:3478 relay=8.163.29.60:63187
+== 日志 ==
+files=1 log_dir=C:\Users\r***t\AppData\Local\P2PRemote\logs structured_log_dir=C:\Users\r***t\AppData\Local\P2PRemote\logs
+  p2premote-20261228.log: source=C:\Users\r***t\AppData\Local\P2PRemote\logs\p2premote-20261228.log bytes_in=149775 bytes_out=147456 truncated=False
+== 网络 ==
+iface=Tailscale ipv4=100.66.88.2/32 gw=
+iface=WLAN ipv4=192.168.1.195/24 gw=fe80::1%12,192.168.1.1
+iface=本地连接* 6-WFP Native MAC Layer LightWeight Filter-0000 ipv4= gw=
+iface=本地连接* 6-QoS Packet Scheduler-0000 ipv4= gw=
+iface=本地连接* 7-WFP Native MAC Layer LightWeight Filter-0000 ipv4= gw=
+iface=本地连接* 7-QoS Packet Scheduler-0000 ipv4= gw=
+iface=本地连接* 8-WFP Native MAC Layer LightWeight Filter-0000 ipv4= gw=
+iface=本地连接* 8-QoS Packet Scheduler-0000 ipv4= gw=
+iface=本地连接* 6 ipv4= gw=
+iface=本地连接* 7 ipv4= gw=
+iface=本地连接* 8 ipv4= gw=
+iface=WLAN-WFP Native MAC Layer LightWeight Filter-0000 ipv4= gw=
+iface=WLAN-Virtual WiFi Filter Driver-0000 ipv4= gw=
+iface=WLAN-Native WiFi Filter Driver-0000 ipv4= gw=
+iface=WLAN-QoS Packet Scheduler-0000 ipv4= gw=
+iface=WLAN-WFP 802.3 MAC Layer LightWeight Filter-0000 ipv4= gw=
+lan_network_profile=Public
+== 端口/防火墙（管理员项） ==
+udp_47820_listeners=none(see ports/udp-47820.txt)
+firewall_rules_ok=True firewall_query_requires_admin=true
+  Name        : P2PRemote.App
+  DisplayName : P2PRemote.App
+  Enabled     : True
+  LocalPort   : Any
+  Name        : P2PRemote.App
+  DisplayName : P2PRemote.App
+  Enabled     : True
+  LocalPort   : Any
+  Name        : P2PRemote.App
+  DisplayName : P2PRemote.App
+  Enabled     : True
+  LocalPort   : Any
+  Name        : P2PRemote.App
+  DisplayName : P2PRemote.App
+  Enabled     : True
+  LocalPort   : Any
+  Name        : P2PRemote.App
+  DisplayName : P2PRemote.App
+  Enabled     : True
+  LocalPort   : Any
+== 连通性 ==
+auth_http: reachable=True status=200 elapsed_ms=197
+auth_tcp: connected=True elapsed_ms=46 error=
+punch_udp: ok=True response=heartbeat_ack elapsed_ms=15 error= icmp=True
+relay_udp: ok=True frame=0x03 elapsed_ms=74 error= icmp=True
+
+== 采集告警 ==
+- Get-NetUDPEndpoint 查询失败（通常需管理员，已用 netstat 兜底）：

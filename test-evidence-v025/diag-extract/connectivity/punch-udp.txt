@@ -1,0 +1,4 @@
+target=47.114.87.165:3478 resolved=47.114.87.165
+udp_probe=heartbeat(dummy_device=000000000,no_credentials) response_type=heartbeat_ack ok=True elapsed_ms=15 error=
+icmp_ping ok=True elapsed_ms=17 error=Success
+note=UDP 探测仅发送 heartbeat（无效设备码不会注册/不影响在线设备）；无响应不等同于 UDP 不可达（可能被中间网络丢弃）

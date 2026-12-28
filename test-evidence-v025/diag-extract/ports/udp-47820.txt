@@ -1,0 +1,5 @@
+requires_admin=true elevated=True
+# UDP 47820（LAN 发现/直连）、3478（Punch）、63187（Relay）监听与 P2PRemote 进程占用
+# 查询失败（可能需管理员权限）: 
+--- netstat -ano -p UDP (fallback) ---
+

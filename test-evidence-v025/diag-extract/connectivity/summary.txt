@@ -1,0 +1,4 @@
+auth_http: reachable=True status=200 elapsed_ms=197
+auth_tcp: connected=True elapsed_ms=46 error=
+punch_udp: ok=True response=heartbeat_ack elapsed_ms=15 error= icmp=True
+relay_udp: ok=True frame=0x03 elapsed_ms=74 error= icmp=True

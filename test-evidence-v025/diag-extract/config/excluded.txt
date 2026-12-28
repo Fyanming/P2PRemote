@@ -1,0 +1,3 @@
+lan_identity.json: 不采集（包含 LAN Ed25519 种子/私钥）
+屏幕画面、剪贴板内容、文件传输内容: 不采集
+脱敏规则: token/password/secret/ticket 等字段 → <redacted>；设备码保留后 3 位；账号保留首尾；日志中长十六进制票据/令牌 → <redacted>

@@ -1,0 +1,8 @@
+# Host v0.2.5 lan_mode=on (PID 18340, Session 1), netstat:
+  UDP    0.0.0.0:47820          *:*                                    18340
+# Second UDP socket bind attempts on 0.0.0.0:47820 while host listening (22266, Windows):
+default=BIND_FAIL:AddressAlreadyInUse
+reuse=BIND_OK
+exclusive=BIND_FAIL:AddressAlreadyInUse
+# => HostAgent still sets SO_REUSEADDR (src/P2PRemote.Session/Host/HostAgent.cs:991 ReuseAddress = true),
+#    so a second SO_REUSEADDR UDP socket can bind 47820: NOT exclusive.

@@ -1,0 +1,5 @@
+# command=netsh winhttp show proxy ok=True requires_admin=False
+
+当前的 WinHTTP 代理服务器设置:
+
+    直接访问(没有代理服务器)。

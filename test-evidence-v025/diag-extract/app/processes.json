@@ -1,0 +1,26 @@
+[
+  {
+    "Name": "P2PRemote.App",
+    "Pid": 16328,
+    "Role": "cli-export",
+    "SessionId": 0,
+    "StartTime": "2026-12-28T22:09:38.5373155\u002B08:00",
+    "Path": "C:\\tmp\\p2p-v025\\src\\P2PRemote.App\\bin\\Release\\net10.0-windows\\win-x64\\P2PRemote.App.exe",
+    "FileVersion": "0.2.5.0",
+    "ProductVersion": "0.2.5",
+    "WorkingSetBytes": 40820736,
+    "CommandLine": "\u0022C:\\tmp\\p2p-v025\\src\\P2PRemote.App\\bin\\Release\\net10.0-windows\\win-x64\\P2PRemote.App.exe\u0022 --export-diagnostics C:\\tmp\\p2p-v025\\diag.zip --config C:\\tmp\\p2p-v025\\qa\\hostA\\host.json "
+  },
+  {
+    "Name": "P2PRemote.App(4)",
+    "Pid": 18504,
+    "Role": "unified-controller\u002Bhost",
+    "SessionId": 1,
+    "StartTime": "2026-12-28T19:28:47.7798995\u002B08:00",
+    "Path": "C:\\Users\\l***i\\Desktop\\P2PRemote.App(4).exe",
+    "FileVersion": "0.2.4.0",
+    "ProductVersion": "0.2.4",
+    "WorkingSetBytes": 242601984,
+    "CommandLine": "\u0022C:\\Users\\l***i\\Desktop\\P2PRemote.App(4).exe\u0022 "
+  }
+]

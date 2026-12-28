@@ -1,0 +1,4 @@
+target=8.163.29.60:63187 resolved=8.163.29.60
+udp_probe=0x01_register(diag_session,device=000000000) response_frame=0x03 ok=True elapsed_ms=74 status={"ok":true,"ready":1,"initiator":true} error=
+icmp_ping ok=True elapsed_ms=33 error=Success
+note=使用临时 UDP 端口登记一次性诊断 session，服务端 120 秒空闲自动清理；不携带真实设备凭证，不影响真实会话

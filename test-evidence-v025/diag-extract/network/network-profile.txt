@@ -1,0 +1,14 @@
+# command=Get-NetConnectionProfile ok=True requires_admin=False
+
+
+Name             : Tailscale
+InterfaceAlias   : Tailscale
+NetworkCategory  : Private
+IPv4Connectivity : NoTraffic
+IPv6Connectivity : LocalNetwork
+
+Name             : 2506-5G 2
+InterfaceAlias   : WLAN
+NetworkCategory  : Public
+IPv4Connectivity : Internet
+IPv6Connectivity : Internet

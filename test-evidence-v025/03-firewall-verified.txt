@@ -1,0 +1,11 @@
+# v0.2.5 install-lan-firewall.ps1 -Profile Current -ProgramPath <built P2PRemote.App.exe>
+PROFILES=Private;Public
+INSTALLED=P2PRemote LAN Direct (UDP 47820, Private);P2PRemote App LAN Direct (UDP 47820, Private);P2PRemote LAN Direct (UDP 47820, Public, LocalSubnet);P2PRemote App LAN Direct (UDP 47820, Public, LocalSubnet)
+P2PRemote LAN Direct (UDP 47820, Private) | Enabled=True Dir=Inbound Action=Allow Profile=Private Proto=UDP LocalPort=47820 Remote=Any Program=Any
+P2PRemote App LAN Direct (UDP 47820, Private) | Enabled=True Dir=Inbound Action=Allow Profile=Private Proto=UDP LocalPort=47820 Remote=Any Program=C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe
+P2PRemote LAN Direct (UDP 47820, Public, LocalSubnet) | Enabled=True Dir=Inbound Action=Allow Profile=Public Proto=UDP LocalPort=47820 Remote=LocalSubnet Program=Any
+P2PRemote App LAN Direct (UDP 47820, Public, LocalSubnet) | Enabled=True Dir=Inbound Action=Allow Profile=Public Proto=UDP LocalPort=47820 Remote=LocalSubnet Program=C:\tmp\p2p-v025\src\P2PRemote.App\bin\Release\net10.0-windows\win-x64\P2PRemote.App.exe
+# LanFirewallService.DetectAsync (via UI test): 已配置（4 条）
+# -Remove output:
+REMOVED=P2PRemote App LAN Direct (UDP 47820, Private);P2PRemote App LAN Direct (UDP 47820, Public, LocalSubnet);P2PRemote LAN Direct (UDP 47820, Private);P2PRemote LAN Direct (UDP 47820, Public, LocalSubnet)
+# remaining rules count: 0
