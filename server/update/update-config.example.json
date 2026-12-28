@@ -14,7 +14,8 @@
     "trust_proxy": false,
     "allowed_platforms": [
       "win-x64"
-    ]
+    ],
+    "device_rate_limit_per_min": 30
   },
   "channels": {
     "stable": {
@@ -40,7 +41,8 @@
               "11111111-1111-4111-8111-111111111111"
             ],
             "deny_install_ids": []
-          }
+          },
+          "placeholder": true
         },
         {
           "release_id": "win-x64-stable-0.2.5",
@@ -61,7 +63,8 @@
               "22222222-2222-4222-8222-222222222222"
             ],
             "deny_install_ids": []
-          }
+          },
+          "placeholder": true
         }
       ]
     },
@@ -85,7 +88,8 @@
           "rollout": {
             "mode": "none",
             "deny_install_ids": []
-          }
+          },
+          "placeholder": true
         }
       ]
     }

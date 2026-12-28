@@ -31,6 +31,11 @@ if (process.env.P2P_UPDATE_RATE_MAX !== undefined) {
   const n = Number(process.env.P2P_UPDATE_RATE_MAX);
   if (Number.isInteger(n) && n > 0) rateMaxOverride = n;
 }
+let deviceRateMaxOverride = null;
+if (process.env.P2P_UPDATE_DEVICE_RATE_MAX !== undefined) {
+  const n = Number(process.env.P2P_UPDATE_DEVICE_RATE_MAX);
+  if (Number.isInteger(n) && n > 0) deviceRateMaxOverride = n;
+}
 
 // ---------- 工具 ----------
 function log(msg) {
@@ -173,6 +178,7 @@ function loadState() {
     key_id: svcRaw.key_id,
     packages_dir: svcRaw.packages_dir === undefined ? 'packages' : String(svcRaw.packages_dir),
     rate_limit_per_min: svcRaw.rate_limit_per_min === undefined ? 60 : svcRaw.rate_limit_per_min,
+    device_rate_limit_per_min: svcRaw.device_rate_limit_per_min === undefined ? 30 : svcRaw.device_rate_limit_per_min,
     manifest_ttl_seconds: svcRaw.manifest_ttl_seconds === undefined ? 300 : svcRaw.manifest_ttl_seconds,
     trust_proxy: svcRaw.trust_proxy === true,
     allowed_platforms: svcRaw.allowed_platforms === undefined ? ['win-x64'] : svcRaw.allowed_platforms,
@@ -212,6 +218,9 @@ function loadState() {
   const rateMax = rateMaxOverride !== null ? rateMaxOverride : service.rate_limit_per_min;
   if (!Number.isInteger(rateMax) || rateMax < 1 || rateMax > 100000) fail('service.rate_limit_per_min 必须是 1..100000 整数');
   service.rate_limit_per_min = rateMax;
+  const deviceRateMax = deviceRateMaxOverride !== null ? deviceRateMaxOverride : service.device_rate_limit_per_min;
+  if (!Number.isInteger(deviceRateMax) || deviceRateMax < 1 || deviceRateMax > 100000) fail('service.device_rate_limit_per_min 必须是 1..100000 整数');
+  service.device_rate_limit_per_min = deviceRateMax;
   if (!Number.isInteger(service.manifest_ttl_seconds) || service.manifest_ttl_seconds < 1 || service.manifest_ttl_seconds > 86400) {
     fail('service.manifest_ttl_seconds 必须是 1..86400 整数');
   }
@@ -289,8 +298,10 @@ function loadState() {
       if (Buffer.byteLength(notes, 'utf8') > MAX_NOTES_BYTES) fail(`${ctx}.notes 超过 16KiB 上限`);
       if (rRaw.mandatory !== undefined && typeof rRaw.mandatory !== 'boolean') fail(`${ctx}.mandatory 必须是布尔值`);
       if (rRaw.active !== undefined && typeof rRaw.active !== 'boolean') fail(`${ctx}.active 必须是布尔值`);
+      if (rRaw.placeholder !== undefined && typeof rRaw.placeholder !== 'boolean') fail(`${ctx}.placeholder 必须是布尔值`);
       const mandatory = rRaw.mandatory === true;
       const active = rRaw.active !== false;
+      const placeholder = rRaw.placeholder === true;
 
       let resolvedFile = null;
       let fileName = null;
@@ -330,6 +341,12 @@ function loadState() {
       }
 
       const rollout = normalizeRollout(rRaw.rollout, ctx);
+      if (placeholder && channelName === 'stable') {
+        if (mandatory) fail(`${ctx}.placeholder=true 在 stable 渠道不得设置 mandatory=true（占位包不能强制下发）`);
+        if (rollout.mode !== 'allowlist' || rollout.allow_install_ids.length === 0) {
+          fail(`${ctx}.placeholder=true 在 stable 渠道仅允许 rollout.mode=allowlist 且 allow_install_ids 非空（防止占位包面向正式用户下发）`);
+        }
+      }
       const release = {
         release_id: releaseId,
         channel: channelName,
@@ -346,6 +363,7 @@ function loadState() {
         notes,
         mandatory,
         active,
+        placeholder,
         rollout,
       };
       releases.push(release);
@@ -416,6 +434,15 @@ function maybeReloadConfig(force) {
     lastReloadErrorSig = null;
     log(`CONFIG loaded: channels=${[...loaded.channels.keys()].join(',')} releases=${loaded.releaseCount} key_id=${loaded.keyId}` +
       (previousKeyId && previousKeyId !== loaded.keyId ? ` (key_id changed from ${previousKeyId})` : ''));
+    const activePlaceholders = [];
+    for (const ch of loaded.channels.values()) {
+      for (const r of ch.releases) {
+        if (r.active && r.placeholder) activePlaceholders.push(`${ch.name}/${r.release_id}`);
+      }
+    }
+    if (activePlaceholders.length > 0) {
+      log(`WARN non-production placeholder release(s) active: ${activePlaceholders.join(', ')} (run validate-config.js --production before formal release)`);
+    }
   } catch (e) {
     lastReloadErrorSig = sig;
     if (!state) throw e;
@@ -622,19 +649,41 @@ function etagMatches(ifNoneMatch, etag) {
 }
 
 // ---------- 限速 ----------
-const rateBuckets = new Map(); // source -> [timestamps]
+// 键选择：install_id 合法时按设备（每设备 30 次/分，互不影响）；缺省/非法时回退来源 IP（60 次/分）。
+// 来源 IP 仅在 trust_proxy=true 时读取 X-Forwarded-For 首项；frp 后默认仍为 127.0.0.1，但不影响带 install_id 的正常清单请求。
+const rateBuckets = new Map(); // key -> [timestamps]
 let lastRatePrune = Date.now();
 
-function clientSource(req) {
-  if (state && state.config.service.trust_proxy) {
-    const xff = req.headers['x-forwarded-for'];
-    if (xff) return String(xff).split(',')[0].trim();
+function clientSource(req, trustProxy) {
+  if (trustProxy) {
+    const xff = req.headers && req.headers['x-forwarded-for'];
+    if (xff) {
+      const first = String(xff).split(',')[0].trim();
+      if (first) return first;
+    }
   }
-  return req.socket.remoteAddress || 'unknown';
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
 }
 
-function checkRateLimit(source, maxPerMin) {
-  const now = Date.now();
+function resolveRateLimitTarget(service, installIdParam, req) {
+  const installId = parseInstallId(installIdParam);
+  if (installId) {
+    return {
+      keyType: 'device',
+      key: 'device:' + installId,
+      limit: service.device_rate_limit_per_min,
+    };
+  }
+  const source = clientSource(req, service.trust_proxy === true);
+  return {
+    keyType: 'ip',
+    key: 'ip:' + source,
+    limit: service.rate_limit_per_min,
+    source,
+  };
+}
+
+function checkRateLimit(key, maxPerMin, now = Date.now()) {
   if (now - lastRatePrune > 60000) {
     lastRatePrune = now;
     for (const [k, arr] of rateBuckets) {
@@ -643,16 +692,21 @@ function checkRateLimit(source, maxPerMin) {
       else rateBuckets.set(k, kept);
     }
   }
-  let arr = rateBuckets.get(source) || [];
+  let arr = rateBuckets.get(key) || [];
   arr = arr.filter(t => now - t < RATE_WINDOW_MS);
   if (arr.length >= maxPerMin) {
-    rateBuckets.set(source, arr);
+    rateBuckets.set(key, arr);
     const retryAfterSec = Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - arr[0])) / 1000));
     return { allowed: false, retryAfterSec };
   }
   arr.push(now);
-  rateBuckets.set(source, arr);
+  rateBuckets.set(key, arr);
   return { allowed: true, retryAfterSec: 0 };
+}
+
+function resetRateLimits() {
+  rateBuckets.clear();
+  lastRatePrune = Date.now();
 }
 
 // ---------- 请求处理 ----------
@@ -670,14 +724,14 @@ function handleManifest(req, res, url) {
     res.setHeader('Allow', 'GET');
     return sendJsonError(res, 405, 'method_not_allowed', 'only GET is allowed');
   }
-  const source = clientSource(req);
-  const rate = checkRateLimit(source, state.config.service.rate_limit_per_min);
+  const q = url.searchParams;
+  const target = resolveRateLimitTarget(state.config.service, q.get('install_id'), req);
+  const rate = checkRateLimit(target.key, target.limit);
   if (!rate.allowed) {
-    log(`MANIFEST rate_limited source=${source} retry_after=${rate.retryAfterSec}`);
+    log(`MANIFEST rate_limited key_type=${target.keyType} retry_after=${rate.retryAfterSec}`);
     return sendJsonError(res, 429, 'rate_limited', 'too many requests', { retryAfterSec: rate.retryAfterSec });
   }
 
-  const q = url.searchParams;
   for (const name of ['install_id', 'channel', 'platform', 'current_version']) {
     if (!q.has(name) || !String(q.get(name) || '').trim()) {
       return sendJsonError(res, 400, 'invalid_query', `missing query parameter: ${name}`);
@@ -718,6 +772,7 @@ function handleManifest(req, res, url) {
     sha256: decision.release.sha256,
     notes: decision.release.notes,
     mandatory: decision.release.mandatory,
+    placeholder: decision.release.placeholder,
   } : null;
 
   const issuedAt = new Date();
@@ -989,4 +1044,7 @@ module.exports = {
   computeBucket,
   decide,
   loadState,
+  resolveRateLimitTarget,
+  checkRateLimit,
+  resetRateLimits,
 };

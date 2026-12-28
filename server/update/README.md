@@ -47,7 +47,8 @@
     "size_bytes": 1048576,
     "sha256": "f568fc220304d71e6149ee64b4ffe183be9bbec1363f32dc6d0621720b146a60",
     "notes": "## v0.2.6\n- ...",
-    "mandatory": false
+    "mandatory": false,
+    "placeholder": true
   }
 }
 ```
@@ -56,11 +57,13 @@
 - `forced_reason` 仅 `release_mandatory` / `below_min_compatible` / `null`。
 - 无更新或灰度未命中时 `release=null`；`update_available=false`。
 - `release.sha256` 64 位小写 hex；`size_bytes` 1..536870912（512MiB）；`notes` ≤ 16KiB（UTF-8 字节）；`download_url` 必须 `https://`、无 userinfo、≤2048 字符且发布前验证可下载；**加载配置时强制 `download_url` 与 `service.public_base_url` 同源（协议+主机+端口，生产 `https://8.163.29.60:10443`）**，避免客户端证书/公钥 pin 覆盖不到下载主机。
+- `release.placeholder`（布尔，`release` 字段内，兼容旧客户端忽略未知字段）：`true` 表示非生产占位包/测试载荷，仅用于联调，不得作为正式版本下发。服务端对 `stable` 渠道强制校验：`placeholder=true` 必须 `mandatory=false` 且 `rollout.mode=allowlist` 且 `allow_install_ids` 非空，否则配置加载失败；加载含 active 占位发布时会记录 `WARN non-production placeholder release(s) active`；`tools/validate-config.js --production` 遇到任何 active placeholder 直接退出码 1 阻断正式发布。
+- 限速与占位字段详见 `update-config.example.json`：`service.rate_limit_per_min=60`（IP 回退）、`service.device_rate_limit_per_min=30`（每设备 install_id）。
 - `rollout` 仅诊断：`bucket = readUInt32BE(0, SHA-256("p2pupdate:" + salt + ":" + install_id)) % 100`；`deny_install_ids` 优先于 `allow_install_ids` 和百分比；`allow_install_ids` 名单命中直接放行。
 - 失败体统一 `{"ok":false,"error":"<可读>","error_code":"<稳定码>","retry_after"?:秒}`，`Cache-Control: no-store`：
   - 400：`invalid_query`（缺参/install_id 非法）、`invalid_version`、`unsupported_platform`、`unknown_channel`
   - 404：`not_found`；405：`method_not_allowed`（带 `Allow`）
-  - 429：`rate_limited`，带 `Retry-After` 秒与 `retry_after`（默认每 IP 60 次/分，仅清单接口计数，健康检查不限流）
+  - 429：`rate_limited`，带 `Retry-After` 秒与 `retry_after`。限速键 **install_id 优先**：`install_id` 合法时按设备限速，默认 `device_rate_limit_per_min=30`（每设备 30 次/分，不同设备互不影响）；缺省/非法时回退来源 IP，默认 `rate_limit_per_min=60`。来源 IP 仅在 `service.trust_proxy=true` 时取 `X-Forwarded-For` 首项，否则用 socket 地址（frp 后为 127.0.0.1，但正常请求带 install_id 不受影响）；仅清单接口计数，健康检查不限流
   - 500：`internal_error`；503：`release_unavailable`（`current_version < min_compatible_version` 且无满足条件的有效发布，带 `Retry-After: 30`）
 
 ### 1.2 服务端决议规则
@@ -135,7 +138,7 @@ C:\p2p-update\
 ├── backup\predeploy-*\ deploy-*\
 └── stage\                                                            # 上传暂存目录
 ```
-`.gitignore` 已排除 `server/update/keys/`、`packages/`、`stage/`、`backup/`、`update-config.json`、`*.pem`、`*.key`；仓库不保存任何私钥与线上配置。
+`.gitignore` 已排除 `server/update/keys/`、`packages/`、`stage/`、`backup/`、`update-config.json`、`*.pem`、`*.key`；仓库不保存任何私钥与线上配置。复核命令：`git check-ignore -v server/update/keys/server-key.pem server/update/keys/manifest-ed25519.key.pem`、`git ls-files | grep -Ei '\.(pem|key|pfx|p12|cer)$'`（应为空）。
 
 ## 4. 运营修改（无需重启服务）
 
@@ -151,11 +154,13 @@ C:\p2p-update\
    (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
    ```
 3. 编辑 `update-config.json` 的 `channels.<channel>.releases`：新增/更新 `release_id`(唯一)、`version`(SemVer，同频道/平台唯一)、`published_at`、`download_url`（https）、`file`（相对 `packages_dir`）、`size_bytes`、`sha256`、`notes`（≤16KiB）、`mandatory`、`active`、`rollout`（`mode: all|percent|allowlist|none`、`percent`、`allow_install_ids`、`deny_install_ids`）。录入配置前先改 `rollout` 为 `allowlist`/`percent` 灰度，再扩大。
-4. 先校验（只读，不启动服务）：
+4. 先校验（只读，不启动服务）；测试/灰度阶段可不带参数，**正式发布前必须加 `--production` 确认没有 active 的 `placeholder=true` 发布**：
    ```powershell
    $env:P2P_UPDATE_CONFIG='C:\p2p-update\update-config.json'
    & 'C:\Program Files\nodejs\node.exe' C:\p2p-update\tools\validate-config.js
+   & 'C:\Program Files\nodejs\node.exe' C:\p2p-update\tools\validate-config.js --production
    ```
+   限速逻辑单测：`node --test server/update/tests/rate-limit.test.js`（覆盖不同 install_id 互不影响、每设备 30 次/分、IP 回退与 trust_proxy）。
 5. 原子保存配置（临时文件 + `Move-Item -Force`）；约 1 秒后热加载，日志出现 `CONFIG loaded: ...`。无需重启，进程 PID 不变。
 6. 公网验证（隧道打通后）：
    ```bash
@@ -223,7 +228,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\p2p-update\stage\deploy-u
 
 ## 7. 测试用示例版本条目（2026-12-28 部署占位）
 
-> 当前 `packages/` 中为 1MiB 级**占位测试载荷**（文件名是 `.exe`，内容为重复文本，不是真实安装包），仅用于验证清单/签名/灰度/下载/Range；正式发布前必须替换为真实 `P2PRemote.App.exe` 并重算 `size_bytes`/`sha256`。
+> 当前 `packages/` 中为 1MiB 级**占位测试载荷**（文件名是 `.exe`，内容为重复文本，不是真实安装包），三条发布均已标 `"placeholder": true`，清单 `release.placeholder=true` 返回该标记；仅用于验证清单/签名/灰度/下载/Range。正式发布前必须替换为真实 `P2PRemote.App.exe`、重算 `size_bytes`/`sha256`、去掉 `placeholder`（或置 false），并确保 `validate-config.js --production` 输出 `CONFIG_VALID_PRODUCTION`。
 > 为避免影响真实客户端：`stable` 两个条目均为 `allowlist` 白名单（普通 install_id 返回 `not_in_rollout`，不会下载占位包）；`beta` 条目为强制更新测试（任何切到 beta 的客户端都会收到 `mandatory=true`），正式使用 beta 渠道前请停用/替换该条目。
 
 | release_id | 频道 | 版本 | 灰度/强制 | 文件大小 | SHA-256 |
