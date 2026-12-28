@@ -190,3 +190,38 @@ echo | openssl s_client -connect 127.0.0.1:10443 2>/dev/null | openssl x509 -pub
 
 - `validate-config.js`：`CONFIG_VALID`；部署配置 `public_base_url=https://8.163.29.60:10443`、`manifest_ttl_seconds=300`；三条发布 `download_origin=https://8.163.29.60:10443 same_origin=True`。
 - 本地临时实例（端口 18448，TTL=120）：hit/miss/mandatory 三者 `expires_at` 均存在、ttl=120s、签名与契约校验通过；`download_url` 改为 `https://github.com/...` 的配置被拒绝（`FATAL ... 必须与 service.public_base_url 同源`，exit 1）；跨时间条件请求返回 200 与新 ETag（避免 304 旧体）。
+
+## 9. 补丁：限速键、占位包标记与密钥排除复核（2026-12-28）
+
+### 9.1 变更内容
+
+- **限速键改为 install_id 优先**：
+  - `install_id` 合法（UUID 或 32-hex，统一小写）时使用独立设备桶 `device:<install_id>`，默认 `service.device_rate_limit_per_min=30`（每设备 30 次/分，不同 install_id 互不影响）；
+  - 缺省/非法时回退来源 IP 桶 `ip:<source>`，默认 `service.rate_limit_per_min=60`；仅当 `service.trust_proxy=true` 时取 `X-Forwarded-For` 首项，否则用 socket 地址（frp 后为 127.0.0.1，但正常清单请求带 install_id，不再形成全局 60 次/分误伤）；
+  - 429 日志只记录 `key_type=device|ip` 与 `retry_after`，不写 install_id；`device_rate_limit_per_min` / `rate_limit_per_min` 均可用环境变量 `P2P_UPDATE_DEVICE_RATE_MAX` / `P2P_UPDATE_RATE_MAX` 临时覆盖；
+  - 新增单测 `server/update/tests/rate-limit.test.js`（`node --test`）：不同 install_id 互不影响、每设备 30 次/分、IP 回退、`trust_proxy` 控制 `X-Forwarded-For`、32-hex install_id 归一。
+- **非生产占位包标记/校验**：
+  - 发布配置新增 `placeholder: true|false`（默认 false），清单 `release.placeholder` 返回该标记（兼容旧客户端忽略未知字段）；
+  - `update-server.js` 对 `stable` 渠道硬校验：`placeholder=true` 必须 `mandatory=false` 且 `rollout.mode=allowlist` 且 `allow_install_ids` 非空，否则配置加载失败并保留旧配置；加载到 active 占位发布时日志输出 `WARN non-production placeholder release(s) active: ...`；
+  - `tools/validate-config.js` 输出每条发布 `placeholder=...` 与 `WARN_PLACEHOLDER_ACTIVE=...`；新增 `--production` 模式，遇到任何 active 的 `placeholder=true` 发布输出 `CONFIG_INVALID_PRODUCTION...` 并退出码 1，阻断误把占位包当正式版本发布；
+  - README 正式发布流程要求先执行 `validate-config.js --production`（输出 `CONFIG_VALID_PRODUCTION`）。
+- **密钥目录排除复核**：
+  - `git check-ignore -v` 显示 `server/update/keys/server-cert.pem`、`server-key.pem`、`manifest-ed25519.key.pem` 命中 `.gitignore:13 server/update/keys/`；`update-config.json`、`packages/`、`backup/`、`logs/` 同样被忽略；
+  - `git ls-files | grep -Ei '\.(pem|key|pfx|p12|cer)$'` 为空；`git ls-files server/update | grep -E 'keys|packages|update-config.json$'` 为空；仓库无真实私钥/证书（仅 `git grep "BEGIN .*PRIVATE KEY|BEGIN CERTIFICATE"` 命中检测器正则/测试字符串与 watchdog PEM 解析正则）。
+
+### 9.2 部署记录（8.163.29.60）
+
+- 备份：`C:\p2p-update\backup\deploy-20261228-210234\`（代码部署前快照）、`C:\p2p-update\backup\update-config.json.20261228-210254.bak`（写 `device_rate_limit_per_min=30` 与三条 `placeholder=true` 前配置备份）。
+- 代码更新（限速/占位校验/告警）按部署脚本做 `node --check` 后切换并重启 `P2P-UpdateServer`，当前 PID `18640`；配置变更通过热加载生效：日志刷新 `CONFIG loaded` 并输出 `WARN non-production placeholder release(s) active: stable/win-x64-stable-0.2.6, stable/win-x64-stable-0.2.5, beta/win-x64-beta-0.2.5 (run validate-config.js --production before formal release)`，热加载前后 PID 均为 `18640`。
+- 任务状态：`P2P-UpdateServer Running`、`P2P-UpdateWatchdog Ready`；未触碰 Auth/Relay/Punch 与 GPU 机。
+
+### 9.3 验证输出摘要
+
+- 本机单测：`node --test server/update/tests/rate-limit.test.js` → `tests 2 / pass 2 / fail 0`（`不同 install_id 互不影响，每设备 30 次/分`、`缺省 install_id 回退来源 IP；仅 trust_proxy=true 才使用 X-Forwarded-For`）。
+- 已部署服务（经 SSH 转发）：
+  - 健康检查 `200`，`issued_at/expires_at` 相差 300s、future=true，`SIGNATURE_OK`、`KEY_ID_OK`、`SPKI_PIN_OK`、`HEALTH_CONTRACT_OK`；
+  - 灰度命中：`release=win-x64-stable-0.2.6`、`placeholder=true`、`expires_at` future=true，`SIGNATURE_OK`/`SPKI_PIN_OK`/`CONTRACT_OK`；
+  - 灰度未命中：`reason=not_in_rollout`、`release=null`，`SIGNATURE_OK`/`CONTRACT_OK`；
+  - 强制条目：`mandatory=true`、`release=win-x64-beta-0.2.5`、`placeholder=true`，`SIGNATURE_OK`/`CONTRACT_OK`；
+  - 限速实测（设备 A `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`）：前 30 次 `200`，第 31 次及后续 `429`，响应头 `Retry-After: 41`，体 `{"ok":false,"error":"too many requests","error_code":"rate_limited","retry_after":41}`；随后设备 B `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb` 请求 `200`（`reason=not_in_rollout`），证明不同 install_id 互不影响；日志仅记 `MANIFEST rate_limited key_type=device retry_after=41`，无 install_id 明文。
+- 配置校验：默认模式 `CONFIG_VALID` + `WARN_PLACEHOLDER_ACTIVE=stable/win-x64-stable-0.2.6,stable/win-x64-stable-0.2.5,beta/win-x64-beta-0.2.5`（exit 0）；`--production` 模式 `CONFIG_INVALID_PRODUCTION: active placeholder releases are not allowed for production: ...`（exit 1）；配置为 `rate_limit_per_min=60 device_rate_limit_per_min=30 manifest_ttl_seconds=300 trust_proxy=false`。

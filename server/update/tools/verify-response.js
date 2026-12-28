@@ -126,6 +126,9 @@ function main() {
       assert(Object.prototype.hasOwnProperty.call(r, f), `release 缺少字段 ${f}`);
     }
     assert(/^[0-9a-f]{64}$/.test(r.sha256), 'release.sha256 必须是 64 位小写 hex');
+    if (Object.prototype.hasOwnProperty.call(r, 'placeholder')) {
+      assert(typeof r.placeholder === 'boolean', 'release.placeholder 必须为布尔值');
+    }
     assert(Number.isInteger(r.size_bytes) && r.size_bytes >= 1 && r.size_bytes <= 536870912, 'release.size_bytes 必须在 1..512MiB');
     assert(Buffer.byteLength(String(r.notes), 'utf8') <= 16 * 1024, 'release.notes 超过 16KiB');
     assert(/^https:\/\//.test(r.download_url) && r.download_url.length <= 2048, 'release.download_url 必须为 https 且 ≤2048');
@@ -148,6 +151,7 @@ function main() {
     forced_reason: obj.forced_reason,
     release_id: obj.release ? obj.release.release_id : null,
     release_version: obj.release ? obj.release.version : null,
+    placeholder: obj.release && Object.prototype.hasOwnProperty.call(obj.release, 'placeholder') ? obj.release.placeholder : null,
     rollout: obj.rollout || null,
   }));
 }
