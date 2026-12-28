@@ -122,6 +122,15 @@ echo "==> 版本号(来自 App csproj): $VERSION"
 echo "==> Tag: $TAG"
 echo "==> 产物目录: $OUT_DIR"
 
+# tag 与 HEAD 一致性：版本号对应 tag 已存在时必须指向当前 HEAD（禁止同版本重发/移动 tag）。
+if git -C "$ROOT" rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+  early_tag_commit="$(git -C "$ROOT" rev-list -n1 "$TAG")"
+  early_head="$(git -C "$ROOT" rev-parse HEAD)"
+  if [[ "$early_tag_commit" != "$early_head" ]]; then
+    fail "tag ${TAG} 已存在且指向 ${early_tag_commit} != HEAD ${early_head}；禁止重发同版本，请先提升 App csproj 版本号"
+  fi
+fi
+
 # 默认拒绝脏工作区（包括 --build-only）；必须显式 --allow-dirty。
 if [[ "$ALLOW_DIRTY" -eq 0 ]] && [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
   fail "工作区不干净，拒绝发布/构建（请先提交；或显式传 --allow-dirty）"
