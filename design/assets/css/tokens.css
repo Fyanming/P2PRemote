@@ -135,10 +135,24 @@
   --z-titlebar: 20;
   --z-topbar: 40;
   --z-panel: 50;
+  --z-update-banner: 56;   /* v1.1：更新横幅，高于工具栏 40 / 控制中心 50 / 顶部热区 55，低于弹窗 100 / Toast 120 */
   --z-dropdown: 80;
   --z-drawer: 90;
   --z-modal: 100;
   --z-toast: 120;
+
+  /* ---------- 软件更新 / 远控更新横幅（v1.1 新增，向后兼容，不修改既有 Token） ---------- */
+  --update-track: #eaf0f5;              /* 进度条轨道 */
+  --update-fill: #3a7bfc;               /* 进度条主填充（Brand500） */
+  --update-fill-end: #5d93ff;           /* 进度条渐变末端（Brand400） */
+  --update-banner-bg: rgba(12, 19, 31, .76);
+  --update-banner-border: rgba(255, 255, 255, .16);
+  --update-banner-shadow: 0 14px 34px rgba(0, 0, 0, .30), 0 2px 8px rgba(0, 0, 0, .22);
+  --update-banner-accent: #7ba7ff;      /* 横幅主指示色（Brand300） */
+  --update-banner-muted: rgba(255, 255, 255, .66);
+  --update-banner-chip: rgba(255, 255, 255, .12);
+  --update-ok-banner-bg: rgba(12, 46, 28, .82);
+  --update-ok-banner-border: rgba(106, 226, 121, .34);
 }
 
 @media (prefers-reduced-motion: reduce) {
