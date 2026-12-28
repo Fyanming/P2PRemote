@@ -146,11 +146,12 @@
                                     <TextBlock Text="{Binding CurrentSessionText}" FontSize="13" Foreground="{StaticResource Brush.Ink800}" TextWrapping="Wrap" LineHeight="21" Margin="0,12,0,0"/>
                                     <TextBlock Text="{Binding LastSessionText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="19"/>
                                     <TextBlock Text="{Binding CapabilityText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                                    <TextBlock Text="{Binding ServiceModeText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap" Margin="0,6,0,0"/>
                                     <TextBlock Text="{Binding LastErrorText}" FontSize="11.5" Foreground="{StaticResource Brush.Danger}" TextWrapping="Wrap" Margin="0,6,0,0"
                                                Visibility="{Binding LastErrorText, Converter={StaticResource NullOrEmptyToVis}}"/>
                                     <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
                                         <Button Content="{Binding AgentButtonText}" Style="{StaticResource BtnBrand}" Height="34" Padding="14,0" FontSize="12.5"
-                                                Command="{Binding ToggleAgentCommand}"/>
+                                                Command="{Binding ToggleAgentCommand}" IsEnabled="{Binding CanToggleAgent}"/>
                                         <Button Content="断开当前会话" Style="{StaticResource BtnSecondary}" Height="34" Padding="12,0" FontSize="12.5" Margin="8,0,0,0"
                                                 Command="{Binding DisconnectSessionCommand}"/>
                                     </StackPanel>

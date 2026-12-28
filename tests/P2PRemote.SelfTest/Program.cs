@@ -66,6 +66,11 @@ internal static class Program
         await Run("Host 配置/策略解析与持久化", HostAgentTests.TestHostConfigAndPolicy);
         await Run("HostAgent LAN 选项携带同账号 AccountToken（回归）", HostAgentTests.TestHostAgentLanOptionsIncludeAccountToken);
         await Run("Host 会话整合端到端（视频/剪贴板/文件/端口映射/输入/显示）", HostAgentTests.TestHostSessionRunnerEndToEnd);
+        await Run("开机自启控制协议扩展（client_hello/desktop_state/input.sas/error.code）", AutostartTests.TestControlProtocolExtensions);
+        await Run("首帧等待状态机桌面等待态（不超时/切换/恢复）", AutostartTests.TestFirstFrameWaitDesktopState);
+        await Run("助手 IPC 帧/视频/剪贴板载荷编解码与校验", AutostartTests.TestHelperPipeCodec);
+        await Run("服务-助手桌面状态流转（等待→active→切换→恢复+SAS）", AutostartTests.TestHostDesktopStateFlow);
+        await Run("旧控制端无桌面收到明确 error 后断开（不黑屏）", AutostartTests.TestLegacyClientRejectedWithoutDesktop);
 
         Console.WriteLine();
         if (_failed == 0)

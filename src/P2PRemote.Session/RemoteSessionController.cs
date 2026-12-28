@@ -19,12 +19,15 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly Action<string>? _log;
     private readonly TimeSpan _helloTimeout;
     private readonly SemaphoreSlim _displayGate = new(1, 1);
+    private readonly SemaphoreSlim _sasGate = new(1, 1);
     private readonly object _pendingGate = new();
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingSas = new(StringComparer.Ordinal);
     private CancellationTokenSource? _runCts;
     private Task? _controlLoopTask;
     private long _lastKeyFrameRequestMs;
     private long _requestSeq;
+    private volatile bool _acceptFrames = true;
 
     /// <param name="helloTimeout">
     /// 等待被控端 hello 的超时；null 保持默认 15 秒（CLI/probe 兼容）。
@@ -46,11 +49,23 @@ public sealed class RemoteSessionController : IAsyncDisposable
         _helloTimeout = helloTimeout ?? TimeSpan.FromSeconds(15);
     }
 
-    /// <summary>收到被控端 hello 时在控制器线程触发（不改变会话流程）。</summary>
+    /// <summary>收到被控端 hello 时在控制器线程触发（不改变会话流程；切换/新世代可能重复触发）。</summary>
     public event Action<ControlMessage>? HostHelloReceived;
+
+    /// <summary>收到被控端 desktop_state（等待登录/无桌面/切换/恢复）时触发。</summary>
+    public event Action<DesktopStateWire>? DesktopStateReceived;
 
     /// <summary>最近一次从被控端 hello 收到的能力信息。</summary>
     public ControlMessage? HostHello { get; private set; }
+
+    /// <summary>最近一次被控端声明的能力位（client_hello/desktop_state/hello 合并）。</summary>
+    public string[] HostCapabilities { get; private set; } = Array.Empty<string>();
+
+    /// <summary>最近一次被控端上报的桌面状态（旧 Host 保持 null）。</summary>
+    public DesktopStateWire? HostDesktopState { get; private set; }
+
+    /// <summary>旧控制端兼容模拟：为 true 时不发送 client_hello（用于验证旧客户端兼容矩阵）。</summary>
+    public bool LegacyMode { get; set; }
 
     /// <summary>最近一次被控端上报/回执的显示状态。</summary>
     public DisplayState? HostDisplayState { get; private set; }
@@ -67,6 +82,15 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
         try
         {
+            if (!LegacyMode)
+            {
+                await _control.SendAsync(new ControlMessage
+                {
+                    Type = ControlMessageTypes.ClientHello,
+                    ProtocolVersion = ControlChannel.ExtendedProtocolVersion,
+                    Capabilities = Session.Host.HostCapabilities.ClientHello,
+                }, runCts.Token).ConfigureAwait(false);
+            }
             await _control.SendAsync(new ControlMessage { Type = ControlMessageTypes.StartVideo }, runCts.Token).ConfigureAwait(false);
 
             ControlMessage? hello = null;
@@ -87,11 +111,36 @@ public sealed class RemoteSessionController : IAsyncDisposable
                         }
                         if (msg.Type == ControlMessageTypes.Hello)
                         {
+                            UpdateHostHello(msg);
                             hello = msg;
                             break;
                         }
+                        if (msg.Type == ControlMessageTypes.DesktopState && msg.DesktopState is not null)
+                        {
+                            // 等待用户登录/无可用桌面/切换中：保持连接且不触发首帧超时（规范 9.1/9.3）。
+                            if (_helloTimeout != Timeout.InfiniteTimeSpan)
+                            {
+                                helloTcs.CancelAfter(Timeout.Infinite);
+                            }
+                            UpdateDesktopState(msg.DesktopState, msg.Capabilities);
+                            continue;
+                        }
                         if (msg.Type == ControlMessageTypes.Error)
                         {
+                            if (!LegacyMode && msg.Retryable == true && string.Equals(msg.Code, "desktop_unavailable", StringComparison.Ordinal))
+                            {
+                                if (_helloTimeout != Timeout.InfiniteTimeSpan)
+                                {
+                                    helloTcs.CancelAfter(Timeout.Infinite);
+                                }
+                                UpdateDesktopState(new DesktopStateWire
+                                {
+                                    State = "waiting_for_login",
+                                    Reason = msg.Message,
+                                    RetryAfterMs = 1000,
+                                }, msg.Capabilities);
+                                continue;
+                            }
                             throw new InvalidOperationException(msg.Message ?? "被控端拒绝连接");
                         }
                     }
@@ -134,6 +183,11 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 if (frame is null)
                 {
                     break;
+                }
+                if (!_acceptFrames)
+                {
+                    // 桌面切换/等待中丢弃旧世代帧，防止显示旧桌面/黑帧。
+                    continue;
                 }
                 received++;
                 receivedBytes += frame.WireSize;
@@ -185,6 +239,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
                 }
             }
             FailPendingDisplay(new ConnectionClosedException("会话已结束"));
+            FailPendingSas(new ConnectionClosedException("会话已结束"));
             _controlLoopTask = null;
             _runCts = null;
         }
@@ -286,6 +341,62 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
     }
 
+    /// <summary>发送 Ctrl+Alt+Del 请求（input.sas → input.sas.result）；仅当 HostCapabilities 含 sas 时可用。</summary>
+    public async Task<ControlMessage> SendSasAsync(CancellationToken ct = default)
+    {
+        if (_runCts is null)
+        {
+            throw new InvalidOperationException("会话尚未开始或已结束");
+        }
+        await _sasGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string requestId = Interlocked.Increment(ref _requestSeq).ToString();
+            var tcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_pendingGate)
+            {
+                _pendingSas[requestId] = tcs;
+            }
+            try
+            {
+                await _control.SendAsync(new ControlMessage
+                {
+                    Type = ControlMessageTypes.InputSas,
+                    RequestId = requestId,
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (_pendingGate)
+                {
+                    _pendingSas.Remove(requestId);
+                }
+                throw;
+            }
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("等待 Ctrl+Alt+Del 回执超时");
+            }
+            finally
+            {
+                lock (_pendingGate)
+                {
+                    _pendingSas.Remove(requestId);
+                }
+            }
+        }
+        finally
+        {
+            _sasGate.Release();
+        }
+    }
+
     public Task<ControlMessage> SetDisplayModeAsync(int width, int height, int? refreshHz = null, CancellationToken ct = default) =>
         SendDisplayRequestAsync(DisplayActions.SetMode, width: width, height: height, refreshHz: refreshHz, ct: ct);
 
@@ -339,6 +450,43 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     tcs?.TrySetResult(msg);
                     continue;
                 }
+                if (msg.Type == ControlMessageTypes.InputSasResult && msg.RequestId is not null)
+                {
+                    TaskCompletionSource<ControlMessage>? tcs = null;
+                    lock (_pendingGate)
+                    {
+                        if (_pendingSas.Remove(msg.RequestId, out tcs))
+                        {
+                        }
+                    }
+                    tcs?.TrySetResult(msg);
+                    continue;
+                }
+                if (msg.Type == ControlMessageTypes.DesktopState && msg.DesktopState is not null)
+                {
+                    UpdateDesktopState(msg.DesktopState, msg.Capabilities);
+                    continue;
+                }
+                if (msg.Type == ControlMessageTypes.Hello)
+                {
+                    UpdateHostHello(msg);
+                    HostHello = msg;
+                    HostDisplayState = msg.Display;
+                    try
+                    {
+                        HostHelloReceived?.Invoke(msg);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke($"[controller] 新 hello 事件订阅者异常已忽略: {ex.Message}");
+                    }
+                    continue;
+                }
+                if (msg.Type == ControlMessageTypes.Error)
+                {
+                    _log?.Invoke($"[controller] 被控端错误 code={msg.Code ?? "-"} message={msg.Message ?? "-"} retryable={msg.Retryable}");
+                    continue;
+                }
                 _log?.Invoke($"[controller] 收到未处理控制消息 type={msg.Type}");
             }
         }
@@ -349,6 +497,55 @@ public sealed class RemoteSessionController : IAsyncDisposable
         finally
         {
             FailPendingDisplay(new ConnectionClosedException("控制信道已关闭"));
+            FailPendingSas(new ConnectionClosedException("控制信道已关闭"));
+        }
+    }
+
+    private void UpdateHostHello(ControlMessage hello)
+    {
+        if (hello.Capabilities is { Length: > 0 } caps)
+        {
+            HostCapabilities = caps;
+        }
+        if (hello.DesktopState is not null)
+        {
+            HostDesktopState = hello.DesktopState;
+        }
+        _acceptFrames = true;
+    }
+
+    private void UpdateDesktopState(DesktopStateWire state, string[]? capabilities)
+    {
+        HostDesktopState = state;
+        if (!state.IsActive)
+        {
+            _acceptFrames = false;
+        }
+        if (capabilities is { Length: > 0 } caps)
+        {
+            HostCapabilities = caps;
+        }
+        try
+        {
+            DesktopStateReceived?.Invoke(state);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[controller] desktop_state 事件订阅者异常已忽略: {ex.Message}");
+        }
+    }
+
+    private void FailPendingSas(Exception error)
+    {
+        List<TaskCompletionSource<ControlMessage>> pending;
+        lock (_pendingGate)
+        {
+            pending = _pendingSas.Values.ToList();
+            _pendingSas.Clear();
+        }
+        foreach (var tcs in pending)
+        {
+            tcs.TrySetException(error);
         }
     }
 
@@ -396,6 +593,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
         {
         }
         _displayGate.Dispose();
+        _sasGate.Dispose();
         return ValueTask.CompletedTask;
     }
 }

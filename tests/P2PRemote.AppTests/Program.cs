@@ -55,6 +55,9 @@ internal static class Program
         Run("输入框模板单次 Padding 与设备码连接按钮布局", TestInputPaddingAndAssistButtonLayout);
         Run("主窗口紧凑尺寸/DPI 位置记忆换算与持久化", TestMainWindowPlacement);
         Run("主窗口紧凑尺寸下登录/设备/设置/被控页布局", TestCompactWindowLayouts);
+        RunSync("开机自启：首帧等待桌面等待态映射（等待登录/切换/恢复）", AutostartUiTests.TestFirstFrameWaitDesktopMapping);
+        RunAsync("开机自启：设置开关真实回读/UAC 取消/失败回退", AutostartUiTests.TestSettingsAutoStartReadback);
+        RunSync("开机自启：控制端 Ctrl+Alt+Del 能力门控", AutostartUiTests.TestRemoteSasCapabilityGate);
 
         Console.WriteLine();
         if (_failed == 0)
@@ -94,6 +97,24 @@ internal static class Program
         app.Resources["IntEquals"] = new IntEqualsToBoolConverter();
         app.Resources["NumberEquals"] = new NumberEqualsToBoolConverter();
         app.Resources["EnumEquals"] = new EnumEqualsToBoolConverter();
+    }
+
+    private static void RunSync(string name, Action test) => Run(name, test);
+
+    private static void RunAsync(string name, Func<Task> test)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            test().GetAwaiter().GetResult();
+            Console.WriteLine($"[PASS] {name} ({sw.ElapsedMilliseconds} ms)");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Failures.Add($"{name}: {ex.Message}");
+            Console.WriteLine($"[FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex}");
+        }
     }
 
     private static void Run(string name, Action test)

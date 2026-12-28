@@ -147,6 +147,10 @@ public sealed class GdiDesktopCapture : IVideoCapture
 
     public GdiDesktopCapture()
     {
+        if (System.Diagnostics.Process.GetCurrentProcess().SessionId == 0)
+        {
+            throw new InvalidOperationException("GDI 抓屏禁止在 Session 0 使用（无交互桌面）");
+        }
         DpiAwareness.EnsurePerMonitorAware();
         int width = NativeDisplay.GetSystemMetrics(NativeDisplay.SmCxScreen);
         int height = NativeDisplay.GetSystemMetrics(NativeDisplay.SmCyScreen);

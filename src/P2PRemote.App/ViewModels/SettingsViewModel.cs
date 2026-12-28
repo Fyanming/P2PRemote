@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using P2PRemote.App.Autostart;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
@@ -20,6 +21,10 @@ public sealed class SettingsViewModel : ObservableObject
     private readonly AuthService _auth;
     private readonly SettingsService _settings;
     private readonly ToastService _toast;
+    private readonly IAutostartService _autostart;
+    private AutostartStatus _autoStartStatus = new();
+    private bool _autoStartBusy;
+    private string _autoStartError = string.Empty;
     private int _selectedTabIndex;
     private int _resolutionIndex;
     private int _scaleIndex;
@@ -40,11 +45,12 @@ public sealed class SettingsViewModel : ObservableObject
     private static readonly double[] ScaleFactors = { 1.0, 1.0, 1.22, 1.44, 1.66 };
     private static readonly string[] QualityNames = { "自动", "流畅", "高清", "真彩" };
 
-    public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast)
+    public SettingsViewModel(AuthService auth, SettingsService settings, ToastService toast, IAutostartService? autostart = null)
     {
         _auth = auth;
         _settings = settings;
         _toast = toast;
+        _autostart = autostart ?? new AutostartUacBrokerClient(P2PRemote.Session.Host.HostConfigStore.DefaultPath());
 
         var s = settings.Current;
         _resolutionIndex = Math.Clamp(s.ResolutionIndex, 0, 3);
@@ -72,12 +78,15 @@ public sealed class SettingsViewModel : ObservableObject
         });
         EditShortcutCommand = new RelayCommand(p => _toast.Show($"快捷键录制功能尚未接入（TODO）：{p}", ToastKind.Info));
         CheckUpdateCommand = new AsyncRelayCommand(CheckUpdateAsync);
+        ToggleAutoStartCommand = new AsyncRelayCommand(ToggleAutoStartAsync, () => AutoStartCanToggle);
+        RefreshAutoStartCommand = new AsyncRelayCommand(RefreshAutoStartAsync, () => !AutoStartBusy);
         OpenLogsCommand = new RelayCommand(OpenLogs);
         FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
         _settings.Changed += (_, _) => NotifyHostSettingsChanged();
 
+        _ = RefreshAutoStartAsync();
         Shortcuts = new ObservableCollection<ShortcutItem>
         {
             new() { Action = "全屏 / 退出全屏", Keys = new[] { "Ctrl", "Alt", "F" } },
@@ -95,6 +104,8 @@ public sealed class SettingsViewModel : ObservableObject
     public RelayCommand SelectTabCommand { get; }
     public RelayCommand EditShortcutCommand { get; }
     public AsyncRelayCommand CheckUpdateCommand { get; }
+    public AsyncRelayCommand ToggleAutoStartCommand { get; }
+    public AsyncRelayCommand RefreshAutoStartCommand { get; }
     public RelayCommand OpenLogsCommand { get; }
     public RelayCommand FeedbackCommand { get; }
     public RelayCommand HelpCommand { get; }
@@ -201,6 +212,142 @@ public sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(PortMappingAllowNonLoopback));
         OnPropertyChanged(nameof(PortMappingAllowedHosts));
         NotifyLanChanged();
+    }
+
+    // ===== 开机自启（SCM 服务真实状态回读，不乐观更新） =====
+    public AutostartState AutoStartState => _autoStartStatus.State;
+    public bool AutoStartEnabled => _autoStartStatus.State == AutostartState.On;
+    public string AutoStartStatusText => _autoStartStatus.StatusText;
+    public string AutoStartDetailText => string.IsNullOrEmpty(_autoStartError) ? _autoStartStatus.DetailText : $"{_autoStartStatus.DetailText}\n{_autoStartError}";
+    public string AutoStartActionText => AutoStartCanToggle ? _autoStartStatus.PrimaryActionText : (AutoStartBusy ? "处理中…" : "状态未知");
+    public string AutoStartAskHint => "若被控端准入策略为 Ask，无人登录/锁屏时无法弹出本机确认，将无法无人值守远控；如需无人值守请使用 Allow 策略。";
+    public bool AutoStartBusy
+    {
+        get => _autoStartBusy;
+        private set
+        {
+            if (SetProperty(ref _autoStartBusy, value))
+            {
+                OnPropertyChanged(nameof(AutoStartCanToggle));
+                OnPropertyChanged(nameof(AutoStartActionText));
+                ToggleAutoStartCommand.RaiseCanExecuteChanged();
+                RefreshAutoStartCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+    public bool AutoStartCanToggle => !AutoStartBusy && _autoStartStatus.State != AutostartState.Unknown;
+
+    public async Task RefreshAutoStartAsync()
+    {
+        if (AutoStartBusy)
+        {
+            return;
+        }
+        AutoStartBusy = true;
+        try
+        {
+            AutostartStatus status = await _autostart.ReadAsync().ConfigureAwait(true);
+            ApplyAutoStartStatus(status);
+        }
+        catch (Exception ex)
+        {
+            _autoStartError = ex.Message;
+            ApplyAutoStartStatus(new AutostartStatus
+            {
+                State = AutostartState.Unknown,
+                StatusText = "状态未知",
+                DetailText = $"读取开机自启状态失败：{ex.Message}",
+            });
+        }
+        finally
+        {
+            AutoStartBusy = false;
+        }
+    }
+
+    private async Task ToggleAutoStartAsync()
+    {
+        if (AutoStartBusy)
+        {
+            return;
+        }
+        bool shouldUninstall = _autoStartStatus.State is AutostartState.On or AutostartState.NeedsAttention
+            or AutostartState.Misconfigured or AutostartState.Starting;
+        _autoStartError = string.Empty;
+        AutoStartBusy = true;
+        // 立即撤销 ToggleButton 的本地乐观勾选，等待真实回读刷新。
+        OnPropertyChanged(nameof(AutoStartEnabled));
+        try
+        {
+            AutostartOperationResult result = shouldUninstall
+                ? await _autostart.UninstallAsync().ConfigureAwait(true)
+                : await _autostart.InstallAsync().ConfigureAwait(true);
+            if (result.Cancelled)
+            {
+                AutostartStatus afterCancel = await _autostart.ReadAsync().ConfigureAwait(true);
+                ApplyAutoStartStatus(afterCancel);
+                _toast.Show(shouldUninstall ? "已取消 UAC，服务仍处于启用状态" : "已取消 UAC，开机自启未启用", ToastKind.Warning, 3200);
+                return;
+            }
+            if (!result.Ok)
+            {
+                _autoStartError = result.Error ?? "提权操作失败";
+                AutostartStatus afterFail = await _autostart.ReadAsync().ConfigureAwait(true);
+                ApplyAutoStartStatus(afterFail);
+                _toast.Show($"操作失败：{result.Error}", ToastKind.Error, 4200);
+                return;
+            }
+            AutostartStatus readback = await _autostart.ReadAsync().ConfigureAwait(true);
+            ApplyAutoStartStatus(readback);
+            if (shouldUninstall)
+            {
+                if (readback.State == AutostartState.Off)
+                {
+                    _toast.Show("已关闭开机自启（服务已停止并删除）", ToastKind.Success, 3200);
+                }
+                else
+                {
+                    _toast.Show($"关闭未完成：{readback.StatusText}", ToastKind.Warning, 4000);
+                }
+            }
+            else if (readback.State == AutostartState.On)
+            {
+                _toast.Show("开机自启已启用（LocalSystem 服务，无登录也可在线）", ToastKind.Success, 3200);
+            }
+            else
+            {
+                _toast.Show($"服务已安装但当前状态：{readback.StatusText}", ToastKind.Warning, 4000);
+            }
+        }
+        catch (Exception ex)
+        {
+            _autoStartError = ex.Message;
+            try
+            {
+                AutostartStatus readback = await _autostart.ReadAsync().ConfigureAwait(true);
+                ApplyAutoStartStatus(readback);
+            }
+            catch
+            {
+            }
+            _toast.Show($"开机自启操作异常：{ex.Message}", ToastKind.Error, 4200);
+        }
+        finally
+        {
+            AutoStartBusy = false;
+        }
+    }
+
+    private void ApplyAutoStartStatus(AutostartStatus status)
+    {
+        _autoStartStatus = status;
+        OnPropertyChanged(nameof(AutoStartState));
+        OnPropertyChanged(nameof(AutoStartEnabled));
+        OnPropertyChanged(nameof(AutoStartStatusText));
+        OnPropertyChanged(nameof(AutoStartDetailText));
+        OnPropertyChanged(nameof(AutoStartActionText));
+        OnPropertyChanged(nameof(AutoStartCanToggle));
+        ToggleAutoStartCommand.RaiseCanExecuteChanged();
     }
 
     public string CurrentDeviceText

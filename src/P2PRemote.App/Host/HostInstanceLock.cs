@@ -1,5 +1,7 @@
 using System.IO;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 
@@ -57,13 +59,125 @@ public sealed class NamedMutexLock : IDisposable
     }
 }
 
+/// <summary>
+/// 跨会话 Host 锁：Global\P2PRemote.Host.&lt;hash&gt; 命名互斥（显式 ACL 授予 SYSTEM/Administrators/安装 owner SID），
+/// 服务（Session 0）与 GUI（用户会话）互斥防止双 Host 同时监听 UDP 47820/Punch。
+/// 不依赖线程亲和性（不 ReleaseMutex，释放即关闭句柄）；Global 创建失败时回退 ProgramData 独占锁文件。
+/// </summary>
+public sealed class CrossSessionHostLock : IDisposable
+{
+    private Mutex? _mutex;
+    private FileStream? _fileLock;
+    private int _disposed;
+
+    public CrossSessionHostLock(string hostConfigPath, string? ownerSid = null)
+    {
+        Name = HostLockNames.ForGlobalHost(hostConfigPath);
+        try
+        {
+            var security = new MutexSecurity();
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), MutexRights.FullControl, AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), MutexRights.FullControl, AccessControlType.Allow));
+            if (!string.IsNullOrWhiteSpace(ownerSid) && ownerSid.StartsWith("S-1-", StringComparison.Ordinal))
+            {
+                try
+                {
+                    security.AddAccessRule(new MutexAccessRule(
+                        new SecurityIdentifier(ownerSid), MutexRights.FullControl, AccessControlType.Allow));
+                }
+                catch
+                {
+                }
+            }
+            try
+            {
+                using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+                if (identity.User is not null)
+                {
+                    security.AddAccessRule(new MutexAccessRule(identity.User, MutexRights.FullControl, AccessControlType.Allow));
+                }
+            }
+            catch
+            {
+            }
+            Mutex mutex = MutexAcl.Create(initiallyOwned: false, Name, out bool createdNew, security);
+            if (createdNew)
+            {
+                _mutex = mutex;
+                Acquired = true;
+            }
+            else
+            {
+                mutex.Dispose();
+                Acquired = false;
+                return;
+            }
+            return;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 已存在但无权限打开（由服务/其他用户持有）→ 视为被占用，不误判成功。
+            Acquired = false;
+            return;
+        }
+        catch
+        {
+        }
+
+        // Global 命名空间受限策略时回退 ProgramData 锁文件（独占 FileShare.None，进程退出自动释放）。
+        try
+        {
+            string root = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                root = Path.GetTempPath();
+            }
+            string dir = Path.Combine(root, "P2PRemote", "instances");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, HostLockNames.Hash(Path.GetFullPath(hostConfigPath)) + ".lock");
+            _fileLock = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            Acquired = true;
+        }
+        catch
+        {
+            Acquired = false;
+        }
+    }
+
+    public string Name { get; }
+    public bool Acquired { get; }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        Mutex? mutex = Interlocked.Exchange(ref _mutex, null);
+        mutex?.Dispose();
+        FileStream? file = Interlocked.Exchange(ref _fileLock, null);
+        try
+        {
+            file?.Dispose();
+        }
+        catch
+        {
+        }
+    }
+}
+
 public static class HostLockNames
 {
-    private static string Hash(string value)
+    internal static string Hash(string value)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..12];
 
     /// <summary>沿用旧 P2PRemote.Host 的互斥锁命名，确保 App 与独立 Host/agent 不会同时占用同一 host.json。</summary>
     public static string ForHostConfig(string hostConfigPath) => "P2PRemote.Host." + Hash(Path.GetFullPath(hostConfigPath));
+
+    /// <summary>跨会话 Global 命名空间锁名（服务 Session 0 与用户 GUI 互斥）。</summary>
+    public static string ForGlobalHost(string hostConfigPath) => "Global\\P2PRemote.Host." + Hash(Path.GetFullPath(hostConfigPath));
 
     public static string ForAppInstance(string key) => "P2PRemote.App." + Hash(key);
 

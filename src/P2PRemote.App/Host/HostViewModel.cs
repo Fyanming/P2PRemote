@@ -5,6 +5,7 @@ using System.Windows.Media;
 using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 using System.Windows.Threading;
+using P2PRemote.App.Autostart;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
@@ -39,8 +40,15 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     private HostAgent? _agent;
     private CancellationTokenSource? _agentCts;
     private Task? _agentTask;
-    private NamedMutexLock? _hostLock;
+    private CrossSessionHostLock? _hostLock;
     private string _hostLockMessage = string.Empty;
+    private readonly IAutostartService _autostart;
+    private ServiceStatusSnapshot? _serviceStatus;
+    private bool _serviceBacked;
+    private bool _serviceInstalledStopped;
+    private string _serviceModeMessage = string.Empty;
+    private CancellationTokenSource? _serviceListenerCts;
+    private Task? _serviceStatusTask;
     private bool _suppressSettingsSync;
     private bool _disposed;
 
@@ -66,6 +74,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     {
         _args = args ?? throw new ArgumentNullException(nameof(args));
         _store = new HostConfigStore(args.ConfigPath);
+        _autostart = new AutostartUacBrokerClient(_store.FilePath);
         bool hostFileExisted = File.Exists(_store.FilePath);
         _config = _store.Load();
         if (!string.IsNullOrWhiteSpace(args.PolicyOverride))
@@ -96,7 +105,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         SetPolicyCommand = new RelayCommand(p => SetPolicy(p?.ToString()));
         SaveSettingsCommand = new AsyncRelayCommand(SaveSettingsAsync, () => IsProvisioned);
         ToggleAgentCommand = new AsyncRelayCommand(ToggleAgentAsync, () => IsProvisioned);
-        DisconnectSessionCommand = new RelayCommand(() => _agent?.DisconnectCurrentSession(), () => IsSessionActive);
+        DisconnectSessionCommand = new RelayCommand(DisconnectCurrentSession, () => IsSessionActive);
         SetupLoginCommand = new AsyncRelayCommand(() => SetupAsync(register: false), () => !IsSetupBusy);
         SetupRegisterCommand = new AsyncRelayCommand(() => SetupAsync(register: true), () => !IsSetupBusy);
         ClearMessageCommand = new RelayCommand(() => Message = string.Empty);
@@ -155,6 +164,12 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
 
     public HostConfig Config => _config;
     public HostConfigStore ConfigStore => _store;
+    public IAutostartService AutostartService => _autostart;
+    public bool IsServiceBacked => _serviceBacked;
+    public string ServiceModeText => _serviceBacked
+        ? "当前由开机自启服务（Session 0 LocalSystem）托管网络与桌面助手；GUI 不启动本地 Host，不监听 UDP 47820"
+        : (_serviceInstalledStopped ? _serviceModeMessage : "本地单进程模式（服务未启用）");
+    private string InstanceHash => (_autostart as AutostartUacBrokerClient)?.InstanceHash ?? string.Empty;
 
     public bool IsProvisioned => !string.IsNullOrEmpty(_config.DeviceId) && !string.IsNullOrEmpty(_config.DeviceSecret);
 
@@ -223,6 +238,31 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             {
                 return "被其他实例占用";
             }
+            if (_serviceInstalledStopped)
+            {
+                return "服务未运行（需修复）";
+            }
+            if (_serviceBacked)
+            {
+                ServiceStatusSnapshot? svc = _serviceStatus;
+                if (svc is null)
+                {
+                    return "开机自启服务运行中";
+                }
+                if (svc.HostBusy)
+                {
+                    return "服务模式 · 会话中";
+                }
+                return svc.HelperState switch
+                {
+                    "active" => "服务模式 · 在线（助手就绪）",
+                    "waiting_for_login" => "服务模式 · 在线（等待用户登录/无可用桌面）",
+                    "switching" => "服务模式 · 切换桌面中",
+                    "no_desktop" => "服务模式 · 无可用桌面",
+                    "helper_unavailable" => "服务模式 · 助手重试中",
+                    _ => "服务模式 · 在线",
+                };
+            }
             if (_status.Policy == HostAccessPolicy.Off)
             {
                 return "已关闭（不接受连接）";
@@ -251,6 +291,18 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             {
                 return OfflineBrush;
             }
+            if (_serviceBacked)
+            {
+                if (_serviceStatus is not null && (_serviceStatus.HostBusy || _serviceStatus.HelperState == "active"))
+                {
+                    return WarnBrush;
+                }
+                return OnlineBrush;
+            }
+            if (_serviceInstalledStopped)
+            {
+                return DangerBrush;
+            }
             if (!string.IsNullOrEmpty(_hostLockMessage) || !string.IsNullOrEmpty(_status.LastError))
             {
                 return DangerBrush;
@@ -263,12 +315,18 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    public bool IsSessionActive => _status.CurrentSession is not null;
+    public bool IsSessionActive => _serviceBacked ? _serviceStatus?.HostBusy == true : _status.CurrentSession is not null;
 
     public string CurrentSessionText
     {
         get
         {
+            if (_serviceBacked)
+            {
+                return _serviceStatus?.HostBusy == true
+                    ? "服务模式下存在远程会话（会话详情由服务日志记录）"
+                    : "服务模式由 Session 0 服务托管，当前没有远程会话";
+            }
             HostSessionInfo? session = _status.CurrentSession;
             if (session is null)
             {
@@ -284,6 +342,13 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     {
         get
         {
+            if (_serviceBacked)
+            {
+                ServiceStatusSnapshot? svc = _serviceStatus;
+                return svc is null
+                    ? "服务模式：等待服务状态"
+                    : $"服务模式：累计会话 {svc.SessionsServed} 次 · 助手 {svc.HelperState}（{svc.DesktopKind} · {svc.CaptureSource} · 世代 {svc.HelperGeneration}）";
+            }
             HostSessionRunResult? last = _status.LastSession;
             if (last is null)
             {
@@ -294,12 +359,39 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    public string LastErrorText => !string.IsNullOrEmpty(_hostLockMessage) ? _hostLockMessage : (_status.LastError ?? string.Empty);
+    public string LastErrorText
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(_hostLockMessage))
+            {
+                return _hostLockMessage;
+            }
+            if (_serviceInstalledStopped)
+            {
+                return _serviceModeMessage;
+            }
+            if (_serviceBacked)
+            {
+                ServiceStatusSnapshot? svc = _serviceStatus;
+                if (svc is null)
+                {
+                    return string.Empty;
+                }
+                return string.IsNullOrEmpty(svc.LastError)
+                    ? (svc.HelperReason ?? string.Empty)
+                    : svc.LastError;
+            }
+            return _status.LastError ?? string.Empty;
+        }
+    }
 
-    public string CapabilityText =>
-        $"剪贴板桥：{(_status.ClipboardAvailable ? "已接入（本机剪贴板 ↔ 信道 3）" : "未接入")}  ·  输入注入：{(_status.InputInjectionAvailable ? "已接入（信道 2 → Win32 SendInput）" : "当前会话不可注入（需交互式桌面）")}";
+    public string CapabilityText => _serviceBacked
+        ? $"服务模式：助手 {(_serviceStatus?.HelperState ?? "unknown")} · 抓屏 {(_serviceStatus?.CaptureSource ?? "none")} · 输入 {(_serviceStatus?.InputAvailable == true ? "可用" : "不可用")} · 剪贴板 {(_serviceStatus?.ClipboardAvailable == true ? "可用" : "不可用")}"
+        : $"剪贴板桥：{(_status.ClipboardAvailable ? "已接入（本机剪贴板 ↔ 信道 3）" : "未接入")}  ·  输入注入：{(_status.InputInjectionAvailable ? "已接入（信道 2 → Win32 SendInput）" : "当前会话不可注入（需交互式桌面）")}";
 
-    public string AgentButtonText => _agentRunning ? "停止监听" : "启动监听";
+    public string AgentButtonText => _serviceBacked ? "服务模式托管" : (_serviceInstalledStopped ? "服务未运行" : (_agentRunning ? "停止监听" : "启动监听"));
+    public bool CanToggleAgent => !_serviceBacked && !_serviceInstalledStopped;
 
     public bool AgentRunning
     {
@@ -474,7 +566,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             {
                 _log.Write($"[host][ui] 保存 host.json 失败: {ex.Message}");
             }
-            _agent?.ReloadConfig(_config);
+            NotifyConfigChanged();
             ApplyConfigToProperties();
         }
         await EnsureStartedAsync().ConfigureAwait(true);
@@ -483,11 +575,155 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     /// <summary>已绑定设备身份时自动启动被控端监听（App 启动后调用）。</summary>
     public async Task EnsureStartedAsync()
     {
-        if (_disposed || !IsProvisioned || _agent is not null)
+        if (_disposed || !IsProvisioned || _agent is not null || _serviceBacked || _serviceInstalledStopped)
         {
             return;
         }
+        if (OperatingSystem.IsWindows())
+        {
+            AutostartStatus status;
+            try
+            {
+                status = await _autostart.ReadAsync().ConfigureAwait(true);
+            }
+            catch
+            {
+                status = new AutostartStatus { State = AutostartState.Unknown };
+            }
+            if (status.ServiceInstalled)
+            {
+                if (status.Running)
+                {
+                    EnterServiceBacked(status);
+                    return;
+                }
+                if (status.StartTypeAuto && status.LocalSystemAccount)
+                {
+                    _serviceInstalledStopped = true;
+                    _serviceModeMessage = "检测到开机自启服务已安装但未运行；不自动回退本地 Host（避免双监听），请在设置页修复/重启服务";
+                    _log.Write("[host][ui] " + _serviceModeMessage);
+                    ApplyStatus(BuildIdleStatus());
+                    NotifyServiceDerived();
+                    return;
+                }
+            }
+        }
         await StartAgentAsync().ConfigureAwait(true);
+    }
+
+    private void EnterServiceBacked(AutostartStatus status)
+    {
+        _serviceBacked = true;
+        _serviceInstalledStopped = false;
+        _serviceStatus = status.ServiceStatus;
+        _serviceModeMessage = "开机自启服务运行中；GUI 不启动本地 HostAgent、不申请 UDP 47820/Punch 端点";
+        _hostLockMessage = string.Empty;
+        _log.Write("[host][ui] " + _serviceModeMessage);
+        _serviceListenerCts?.Cancel();
+        _serviceListenerCts?.Dispose();
+        _serviceListenerCts = new CancellationTokenSource();
+        CancellationToken token = _serviceListenerCts.Token;
+        _serviceStatusTask = Task.Run(() => ServiceStatusLoopAsync(token), CancellationToken.None);
+        string hash = InstanceHash;
+        if (!string.IsNullOrEmpty(hash))
+        {
+            _ = Task.Run(() => ServiceControlClient.RunApprovalListenerAsync(hash, async (message, ct) =>
+            {
+                var request = new HostApprovalRequest
+                {
+                    DeviceId = _config.DeviceId,
+                    ControllerDeviceId = message.ControllerDeviceId ?? "未知（WAN）",
+                    PeerEndPoint = message.PeerEndPoint,
+                    Path = message.Path ?? "unknown",
+                    AuthMode = message.AuthMode ?? string.Empty,
+                    SameAccount = message.SameAccount == true,
+                    Summary = message.Summary ?? $"来自 {message.ControllerDeviceId ?? "未知"} 的远程连接请求",
+                };
+                return await RequestApprovalAsync(request, ct).ConfigureAwait(false);
+            }, token), CancellationToken.None);
+        }
+        ApplyStatus(BuildIdleStatus());
+        NotifyServiceDerived();
+    }
+
+    private async Task ServiceStatusLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                string hash = InstanceHash;
+                if (!string.IsNullOrEmpty(hash))
+                {
+                    ServiceStatusSnapshot? snapshot = await ServiceControlClient.GetStatusAsync(hash, TimeSpan.FromMilliseconds(800), ct).ConfigureAwait(false);
+                    if (snapshot is not null)
+                    {
+                        _serviceStatus = snapshot;
+                        RunOnUi(NotifyServiceDerived);
+                    }
+                }
+                await Task.Delay(2000, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                try
+                {
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    private void NotifyServiceDerived()
+    {
+        OnPropertyChanged(nameof(IsServiceBacked));
+        OnPropertyChanged(nameof(ServiceModeText));
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(StatusBrush));
+        OnPropertyChanged(nameof(IsSessionActive));
+        OnPropertyChanged(nameof(CurrentSessionText));
+        OnPropertyChanged(nameof(LastSessionText));
+        OnPropertyChanged(nameof(LastErrorText));
+        OnPropertyChanged(nameof(CapabilityText));
+        OnPropertyChanged(nameof(AgentButtonText));
+        OnPropertyChanged(nameof(CanToggleAgent));
+        DisconnectSessionCommand.RaiseCanExecuteChanged();
+    }
+
+    private void DisconnectCurrentSession()
+    {
+        if (_serviceBacked)
+        {
+            string hash = InstanceHash;
+            if (!string.IsNullOrEmpty(hash))
+            {
+                _ = ServiceControlClient.DisconnectSessionAsync(hash, TimeSpan.FromSeconds(1));
+            }
+            return;
+        }
+        _agent?.DisconnectCurrentSession();
+    }
+
+    private void NotifyConfigChanged()
+    {
+        if (_serviceBacked)
+        {
+            string hash = InstanceHash;
+            if (!string.IsNullOrEmpty(hash))
+            {
+                _ = ServiceControlClient.NotifyConfigChangedAsync(hash, TimeSpan.FromSeconds(1));
+            }
+            return;
+        }
+        _agent?.ReloadConfig(_config);
     }
 
     /// <summary>统一设置/更新连接密码：调用 Auth 服务端接口并同步本地 host.json 与 App 会话状态。</summary>
@@ -518,7 +754,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             {
                 _log.Write($"[host][ui] 保存连接密码失败: {ex.Message}");
             }
-            _agent?.ReloadConfig(_config);
+            NotifyConfigChanged();
             ApplyConfigToProperties();
             ConnectionPasswordChanged?.Invoke(password, result.Updated);
             return result;
@@ -559,8 +795,24 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         catch
         {
         }
-        NamedMutexLock? lockHandle = Interlocked.Exchange(ref _hostLock, null);
+        CrossSessionHostLock? lockHandle = Interlocked.Exchange(ref _hostLock, null);
         lockHandle?.Dispose();
+        try
+        {
+            _serviceListenerCts?.Cancel();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _serviceStatusTask?.Wait(TimeSpan.FromMilliseconds(300));
+        }
+        catch
+        {
+        }
+        _serviceListenerCts?.Dispose();
+        _serviceListenerCts = null;
     }
 
     // ===== 操作 =====
@@ -618,7 +870,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         }
         if (string.Equals(_config.AccessPolicy, normalized, StringComparison.Ordinal))
         {
-            if (normalized != "off" && IsProvisioned && _agent is null && !_disposed)
+            if (normalized != "off" && IsProvisioned && _agent is null && !_disposed && !_serviceBacked && !_serviceInstalledStopped)
             {
                 _ = StartAgentAsync();
             }
@@ -627,7 +879,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         _config.AccessPolicy = normalized;
         PersistConfig();
         _log.Write($"[host][ui] 切换准入策略为 {normalized}");
-        if (normalized != "off" && IsProvisioned && _agent is null && !_disposed)
+        if (normalized != "off" && IsProvisioned && _agent is null && !_disposed && !_serviceBacked && !_serviceInstalledStopped)
         {
             _ = StartAgentAsync();
         }
@@ -701,16 +953,16 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             Message = $"保存设置失败: {ex.Message}";
             return;
         }
-        _agent?.ReloadConfig(_config);
-        if (lanChanged)
+        NotifyConfigChanged();
+        if (lanChanged && !_serviceBacked)
         {
             _agent?.RestartListener();
         }
         SyncConfigToSettings();
         ApplyConfigToProperties();
-        Message = "设置已保存";
+        Message = _serviceBacked ? "设置已保存并通知服务热更新配置" : "设置已保存";
         _log.Write("[host][ui] 设置已保存");
-        if (IsProvisioned && _agent is null && !_disposed)
+        if (IsProvisioned && _agent is null && !_disposed && !_serviceBacked && !_serviceInstalledStopped)
         {
             await StartAgentAsync().ConfigureAwait(true);
         }
@@ -734,20 +986,20 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         await _lifecycleGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            if (_disposed || _agent is not null || !IsProvisioned)
+            if (_disposed || _agent is not null || !IsProvisioned || _serviceBacked || _serviceInstalledStopped)
             {
                 return;
             }
-            var lockHandle = new NamedMutexLock(HostLockNames.ForHostConfig(_store.FilePath));
+            var lockHandle = new CrossSessionHostLock(_store.FilePath, LegacyTaskMigration.CurrentUserSid());
             if (!lockHandle.Acquired)
             {
-                _hostLockMessage = "检测到另一个 P2PRemote 被控端进程正在使用同一配置（host.json），本实例不重复监听；请先退出其他 P2PRemote（含旧 P2PRemote.Host/agent）再启动监听";
+                _hostLockMessage = "检测到另一个 P2PRemote 被控端/服务进程正在使用同一配置（host.json），本实例不重复监听；请先退出其他实例或启用开机自启服务托管";
                 _log.Write("[host][ui] " + _hostLockMessage);
                 ApplyStatus(BuildIdleStatus());
                 Message = _hostLockMessage;
                 return;
             }
-            NamedMutexLock? previousLock = Interlocked.Exchange(ref _hostLock, lockHandle);
+            CrossSessionHostLock? previousLock = Interlocked.Exchange(ref _hostLock, lockHandle);
             previousLock?.Dispose();
             _hostLockMessage = string.Empty;
             _agentCts = new CancellationTokenSource();
@@ -849,7 +1101,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
                 {
                 }
             }
-            NamedMutexLock? lockHandle = Interlocked.Exchange(ref _hostLock, null);
+            CrossSessionHostLock? lockHandle = Interlocked.Exchange(ref _hostLock, null);
             lockHandle?.Dispose();
             _hostLockMessage = string.Empty;
             ApplyStatus(_agent is null ? BuildIdleStatus() : _status);
@@ -1004,13 +1256,13 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         {
             _log.Write($"[host][ui] 同步设置保存失败: {ex.Message}");
         }
-        _agent?.ReloadConfig(_config);
-        if (lanChanged)
+        NotifyConfigChanged();
+        if (lanChanged && !_serviceBacked)
         {
             _agent?.RestartListener();
         }
         ApplyConfigToProperties();
-        if (_config.AccessPolicyValue != HostAccessPolicy.Off && IsProvisioned && _agent is null && !_disposed)
+        if (_config.AccessPolicyValue != HostAccessPolicy.Off && IsProvisioned && _agent is null && !_disposed && !_serviceBacked && !_serviceInstalledStopped)
         {
             _ = StartAgentAsync();
         }
@@ -1144,7 +1396,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         {
             Message = $"保存设置失败: {ex.Message}";
         }
-        _agent?.ReloadConfig(_config);
+        NotifyConfigChanged();
         SyncConfigToSettings();
         ApplyConfigToProperties();
     }
@@ -1283,11 +1535,19 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         }
         try
         {
+            _serviceListenerCts?.Cancel();
+        }
+        catch
+        {
+        }
+        try
+        {
             await StopAgentCoreAsync(useGate: true).ConfigureAwait(false);
         }
         catch
         {
         }
+        _serviceListenerCts?.Dispose();
         _lifecycleGate.Dispose();
     }
 }

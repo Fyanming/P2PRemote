@@ -576,6 +576,17 @@
                                 <TextBlock Text="Ctrl+Alt+F" FontSize="11" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                             </Grid>
                         </Button>
+                        <Button Style="{StaticResource CcItemButton}" Command="{Binding SendSasCommand}"
+                                Visibility="{Binding HasSasCapability, Converter={StaticResource BoolToVis}}"
+                                ToolTip="{Binding SasButtonTooltip}" IsEnabled="{Binding CanSendSas}">
+                            <Grid>
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{StaticResource Icon.Keyboard}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Ctrl+Alt+Del" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock Text="SendSAS" FontSize="11" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                        </Button>
                         <Button Style="{StaticResource CcItemButton}" Command="{Binding DisconnectCommand}" Foreground="{StaticResource Brush.Danger}">
                             <StackPanel Orientation="Horizontal">
                                 <Path Data="{StaticResource Icon.Power}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Danger}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center"/>

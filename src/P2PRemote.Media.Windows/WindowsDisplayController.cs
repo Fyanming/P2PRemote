@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using P2PRemote.Session.Display;
 using Vortice.DXGI;
+using P2PRemote.Media.Windows.Desktop;
 
 namespace P2PRemote.Media.Windows;
 
@@ -122,16 +123,28 @@ public sealed record DisplayModeCandidate(int Width, int Height, int RefreshHz);
 public sealed class WindowsDisplayController : IHostDisplayController
 {
     private readonly object _gate = new();
+    private readonly string _journalPath;
+    private readonly Action<string>? _log;
     private NativeDisplay.DevMode? _originalMode;
     private string? _originalDeviceName;
     private bool _modeApplied;
     private bool _monitorOffApplied;
     private string? _captureSource;
 
-    public WindowsDisplayController(string? captureSource = null)
+    public WindowsDisplayController(string? captureSource = null, string? journalPath = null, Action<string>? log = null)
     {
         DpiAwareness.EnsurePerMonitorAware();
         _captureSource = captureSource;
+        _journalPath = string.IsNullOrWhiteSpace(journalPath) ? DisplayRestoreJournal.DefaultPath : journalPath;
+        _log = log;
+        // 助手重启/上次异常退出遗留的临时显示/关屏状态先恢复，再进入正常抓屏。
+        try
+        {
+            DisplayRestoreJournal.TryRecover(_journalPath, _log);
+        }
+        catch
+        {
+        }
     }
 
     public string? CaptureSource
@@ -206,6 +219,7 @@ public sealed class WindowsDisplayController : IHostDisplayController
                     BuildState()));
             }
             _modeApplied = true;
+            SaveJournalLocked();
             bool verified = TryGetCurrentMode(out NativeDisplay.DevMode after) &&
                             after.DmPelsWidth == target.Width && after.DmPelsHeight == target.Height;
             if (!verified)
@@ -266,6 +280,7 @@ public sealed class WindowsDisplayController : IHostDisplayController
             {
                 _modeApplied = false;
                 _originalMode = null;
+                UpdateJournalLocked();
             }
             return Task.FromResult(new DisplayOperationResult(
                 verified,
@@ -296,6 +311,7 @@ public sealed class WindowsDisplayController : IHostDisplayController
                     BuildState()));
             }
             _monitorOffApplied = off;
+            UpdateJournalLocked();
             return Task.FromResult(new DisplayOperationResult(true, null, BuildState()));
         }
     }
@@ -326,6 +342,52 @@ public sealed class WindowsDisplayController : IHostDisplayController
             }
             return Task.FromResult(new DisplayOperationResult(true, null, state));
         }
+    }
+
+    private void SaveJournalLocked()
+    {
+        if (!_modeApplied && !_monitorOffApplied)
+        {
+            UpdateJournalLocked();
+            return;
+        }
+        int width = 0, height = 0, hz = 0;
+        string? deviceName = _originalDeviceName;
+        if (_originalMode is NativeDisplay.DevMode original)
+        {
+            width = (int)original.DmPelsWidth;
+            height = (int)original.DmPelsHeight;
+            hz = (int)original.DmDisplayFrequency;
+        }
+        else if (TryGetCurrentMode(out NativeDisplay.DevMode current))
+        {
+            width = (int)current.DmPelsWidth;
+            height = (int)current.DmPelsHeight;
+            hz = (int)current.DmDisplayFrequency;
+            deviceName ??= current.DmDeviceName;
+        }
+        if (width <= 0 || height <= 0)
+        {
+            return;
+        }
+        DisplayRestoreJournal.Save(_journalPath, new DisplayRestoreRecord
+        {
+            Width = width,
+            Height = height,
+            RefreshHz = hz,
+            DeviceName = deviceName,
+            MonitorOff = _monitorOffApplied,
+        });
+    }
+
+    private void UpdateJournalLocked()
+    {
+        if (!_modeApplied && !_monitorOffApplied)
+        {
+            DisplayRestoreJournal.Delete(_journalPath);
+            return;
+        }
+        SaveJournalLocked();
     }
 
     private DisplayState BuildState(VirtualDisplaySummary? virtualSummary = null)
@@ -461,6 +523,10 @@ public sealed class WindowsDisplayController : IHostDisplayController
             if (_monitorOffApplied)
             {
                 SetMonitorOffAsync(false).GetAwaiter().GetResult();
+            }
+            if (!_modeApplied && !_monitorOffApplied)
+            {
+                DisplayRestoreJournal.Delete(_journalPath);
             }
         }
         catch

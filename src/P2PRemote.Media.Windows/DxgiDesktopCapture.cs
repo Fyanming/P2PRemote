@@ -47,6 +47,9 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     /// <summary>ACCESS_LOST 后成功重建 duplication 的次数（显示器关闭/分辨率切换后捕获不中断的诊断依据）。</summary>
     public int RebuildCount { get; private set; }
 
+    /// <summary>AcquireNextFrame/ReleaseFrame 收到 DXGI_ERROR_ACCESS_LOST，上层据此重建编码器并清关键帧状态。</summary>
+    public event Action? DuplicationLost;
+
     public DxgiDesktopCapture(DxgiCaptureOptions? options = null)
     {
         DpiAwareness.EnsurePerMonitorAware();
@@ -119,6 +122,13 @@ public sealed class DxgiDesktopCapture : IVideoCapture
             if (result.Code == DxgiErrorAccessLost)
             {
                 ResetDuplication();
+                try
+                {
+                    DuplicationLost?.Invoke();
+                }
+                catch
+                {
+                }
                 continue;
             }
 
@@ -153,6 +163,13 @@ public sealed class DxgiDesktopCapture : IVideoCapture
                 if (release is { Failure: true } && release.Value.Code == DxgiErrorAccessLost)
                 {
                     ResetDuplication();
+                    try
+                    {
+                        DuplicationLost?.Invoke();
+                    }
+                    catch
+                    {
+                    }
                 }
             }
         }

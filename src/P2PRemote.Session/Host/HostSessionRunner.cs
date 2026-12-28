@@ -11,10 +11,14 @@ namespace P2PRemote.Session.Host;
 public sealed class HostSessionOptions
 {
     public required string HostDeviceId { get; init; }
-    public required IVideoCapture Capture { get; init; }
-    public required IVideoEncoder Encoder { get; init; }
+    public IVideoCapture? Capture { get; init; }
+    public IVideoEncoder? Encoder { get; init; }
     public Func<VideoFormat, IVideoEncoder>? EncoderFactory { get; init; }
     public IHostDisplayController? DisplayControl { get; init; }
+    /// <summary>服务模式：桌面上游提供者（IPC 助手）；非空时忽略 Capture/Encoder。</summary>
+    public IHostDesktopMediaProvider? DesktopMedia { get; init; }
+    public IHostDesktopSession? DesktopSession { get; init; }
+    public VideoPipelineOptions? Pipeline { get; init; }
     public bool SameAccount { get; init; } = true;
     public string? ControllerDeviceId { get; init; }
     public string? ControllerName { get; init; }
@@ -64,6 +68,7 @@ public sealed class HostSessionRunner : IAsyncDisposable
         IHostClipboardBridge? bridge = null;
         FileTransferHost? fileHost = null;
         PortMappingHost? portHost = null;
+        LocalDesktopMediaAdapter? localProvider = null;
         try
         {
             if (_options.Clipboard is not null)
@@ -105,19 +110,49 @@ public sealed class HostSessionRunner : IAsyncDisposable
             log?.Invoke($"[host] 会话模块就绪：路径={_options.Path} 认证={_options.AuthMode} 同账号={_options.SameAccount} 剪贴板={(_options.Clipboard is not null)} 文件={(_options.FileTransfer is not null)} 端口映射={(_options.PortMapping is not null)} 输入注入={(_options.InputInjector?.IsAvailable == true)}");
             log?.Invoke("[host] 信道 4 终端（Terminal/AgentExec）尚未实现，仅保留编号");
 
-            var remoteHost = new RemoteSessionHost(
-                _connection,
-                _options.Capture,
-                _options.Encoder,
-                log,
-                new RemoteSessionHostOptions
+            var sessionOptions = new RemoteSessionHostOptions
+            {
+                DisplayControl = _options.DisplayControl,
+                EncoderFactory = _options.EncoderFactory,
+                RestoreDisplayOnExit = true,
+                Pipeline = _options.Pipeline,
+            };
+            RemoteSessionHost remoteHost;
+            IInputInjector? injector = _options.InputInjector;
+            if (_options.DesktopMedia is not null && _options.DesktopSession is not null)
+            {
+                IHostDesktopSession desktopSession = _options.DesktopSession;
+                injector ??= desktopSession.InputInjector;
+                remoteHost = new RemoteSessionHost(
+                    _connection,
+                    _options.DesktopMedia,
+                    desktopSession,
+                    log,
+                    sessionOptions,
+                    inputInjector: injector,
+                    inputOptions: _options.Input ?? new InputHostOptions { Enabled = injector?.IsAvailable == true });
+            }
+            else
+            {
+                if (_options.Capture is null || _options.Encoder is null)
                 {
-                    DisplayControl = _options.DisplayControl,
-                    EncoderFactory = _options.EncoderFactory,
-                    RestoreDisplayOnExit = true,
-                },
-                inputInjector: _options.InputInjector,
-                inputOptions: _options.Input ?? new InputHostOptions { Enabled = _options.InputInjector?.IsAvailable == true });
+                    throw new InvalidOperationException("本地模式缺少 Capture/Encoder，且未提供服务模式 DesktopMedia/DesktopSession");
+                }
+                localProvider = new LocalDesktopMediaAdapter(
+                    _options.Capture,
+                    _options.Encoder,
+                    _options.EncoderFactory,
+                    _options.DisplayControl,
+                    log);
+                remoteHost = new RemoteSessionHost(
+                    _connection,
+                    localProvider,
+                    localProvider,
+                    log,
+                    sessionOptions,
+                    inputInjector: injector,
+                    inputOptions: _options.Input ?? new InputHostOptions { Enabled = injector?.IsAvailable == true });
+            }
 
             HostSessionStats videoStats;
             try
@@ -187,6 +222,16 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 try
                 {
                     await bridge.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            if (localProvider is not null)
+            {
+                try
+                {
+                    await localProvider.DisposeAsync().ConfigureAwait(false);
                 }
                 catch
                 {

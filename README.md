@@ -650,3 +650,16 @@ P2PRemote.Client.exe guest-e2e --config <guest.json> --target <9位设备码> --
 - **中继/打洞/认证**：已按线上真实协议完成联调（HTTP 认证 API、Punch `connect`/`punch`/`incoming` 与服务端 session、Relay `0x01/0x02/0x03` 帧协议、跨账号设备密码与一次性授权票据），但仍受限于测试覆盖：更多 NAT 类型、长时心跳/中继空闲清理、多会话并发与真实 4K 视频流经中继的吞吐未验证；同机经 frp 回环的双进程中继测试存在偶发失败（跨网络稳定），需后续复测定位。认证服务端已提供设备连接密码（scrypt 加盐哈希）/authorize 取票/票据校验接口，客户端协议层已对接并验证；UI 侧密码设置与取票提示待另行接线。
 - **传输层**：视频信道按要求采用可靠有序传输（ARQ 信道 1）；弱网高丢包下可能出现队头阻塞影响实时性，后续可增加不可靠/部分可靠模式或帧级丢弃策略（当前由发送端背压自然降帧）。
 - **测试**：跨平台自测为控制台断言程序（无 xUnit 依赖），覆盖点见 4.2，已在 Linux 与 Windows 通过；Windows 媒体链路目前用 `probe` / `vp-test` / `capture-test` / `loopback` 做实测验证，尚未固化为自动化断言测试。
+
+---
+
+## 开机自启（SCM LocalSystem 服务 + 控制台 SYSTEM 助手）
+
+架构文档见 [docs/specs/autostart-architecture.md](docs/specs/autostart-architecture.md)（设计提交 `afa82a0`）。
+
+- **单程序多角色**：`P2PRemote.App.exe` 仍是唯一发布产物：默认 WPF GUI；`--service` 由 SCM 启动（Session 0 LocalSystem）；`--desktop-helper` 由服务复制 SYSTEM 令牌并 `SetTokenInformation(TokenSessionId)` 到活动控制台会话后经 `CreateProcessAsUserW` 在 `WinSta0\Default` 启动；`--autostart-install/uninstall/status` 为 UAC 提权 Broker/查询入口。
+- **职责边界**：Session 0 服务承载 Punch 注册/心跳、LAN 发现/监听、Relay、ARQ、鉴权准入、文件传输与端口映射、会话监控、助手生命周期与 `SendSAS(false)`；助手只做桌面抓屏/编码（DXGI Desktop Duplication 优先，失败回退 GDI）、输入注入、剪贴板与显示控制，不接触网络、不读 `host.json`、不接触设备密钥/密码/token/票据。服务与助手仅通过仅 SYSTEM 可访问且校验 PID/令牌/会话/世代的命名管道通信。
+- **无登录在线与桌面跟随**：助手专用抓屏线程 `OpenInputDesktop + SetThreadDesktop` 跟随 Default ↔ Winlogon/UAC，桌面切换或 ACCESS_LOST 时释放并重建 duplication 与编码器，清空旧帧，双路径失败进入 `no_desktop`（不输出黑帧/旧桌面帧）。锁屏/解锁/登录/注销不重启助手；控制台会话 ID 变化时服务暂停媒体、恢复输入/显示、Job 终止旧助手并在新会话重启，ARQ 网络端点保持不断。
+- **设置页开关**：设置 → 远控与安全 → 启动与后台。开启经同 exe 的 UAC Broker 注册 `P2PRemoteAutostart`（AutoStart、LocalSystem、失败重启 5s/15s/30s），关闭则停止并删除服务；旧 `P2PRemote-HostAgent` AtLogOn 计划任务在安装/卸载时清理。开关状态只用 `QueryServiceStatusEx/QueryServiceConfigW` + 控制管道 `status.get` 真实回读；UAC 取消/失败保持真实状态并提示，不乐观更新。
+- **服务运行时 GUI 行为**：检测到服务已安装且运行 → ServiceBacked 模式，GUI 不启动本地 HostAgent、不申请 UDP 47820/Punch 端点，仅作为控制端/设置/状态前端；配置修改写入 `host.json` 并通知服务热更新。服务已安装但停止时不自动回退本地 Host（避免双监听），提示修复/重启。服务未安装时保留原有单进程双角色，并改用跨会话 `Global\P2PRemote.Host.*` 锁。
+- **构建/验证环境边界**：Linux 沙箱只能交叉编译 Windows 工程（`dotnet build src/P2PRemote.App/P2PRemote.App.csproj -p:RuntimeIdentifier=win-x64`）并运行跨平台 SelfTest；真实 SCM 安装/启动/删除、`SetTokenInformation/CreateProcessAsUserW`、DXGI/GDI 抓屏、锁屏/登录界面/快速用户切换、`SendSAS` 与 WPF 视觉验收必须在真实 Windows 交互桌面/管理员环境验证，本仓库不把这些项写成已实测通过。

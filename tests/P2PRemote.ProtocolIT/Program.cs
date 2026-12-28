@@ -36,6 +36,7 @@ internal static class Program
                 "host" => await RunPeerAsync(options, initiator: false),
                 "guest" => await RunPeerAsync(options, initiator: true),
                 "agent-e2e" => await AgentE2E.RunAsync(),
+                "autostart-e2e" => await AutostartE2E.RunAsync(),
                 "presence-check" => await RunPresenceCheckAsync(options),
                 _ => throw new ArgumentException($"未知命令: {args[0]}"),
             };
@@ -71,6 +72,10 @@ internal static class Program
               ProtocolIT agent-e2e
                   本地协议桩 + HostAgent 全链路联调：同账号免密 / 跨账号设备码+密码票据 /
                   Ask 接受与拒绝 / Off / LAN 同账号 token，以及视频/剪贴板/文件/端口映射/输入/显示控制。
+
+              ProtocolIT autostart-e2e
+                  本地 ARQ 回环桩验证开机自启协议：新控制端等待桌面→恢复→SAS→切换、旧控制端无桌面 error 断开、
+                  新控制端连旧 Host 兼容（无 sas 能力）。
 
               ProtocolIT presence-check --relay host:port [--auth host:port] [--device ID] [--probe-timeout-ms 700]
                                         [--beacon-skew-seconds N] [--probe-skew-seconds N]

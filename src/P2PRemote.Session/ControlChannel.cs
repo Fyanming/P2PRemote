@@ -9,13 +9,54 @@ namespace P2PRemote.Session;
 public static class ControlMessageTypes
 {
     public const string Hello = "hello";
+    public const string ClientHello = "client_hello";
+    public const string DesktopState = "desktop_state";
     public const string StartVideo = "start_video";
     public const string RequestKeyFrame = "request_keyframe";
     public const string Bye = "bye";
     public const string Error = "error";
     public const string Input = "input";
+    public const string InputSas = "input.sas";
+    public const string InputSasResult = "input.sas.result";
     public const string DisplayRequest = "display.request";
     public const string DisplayResult = "display.result";
+}
+
+/// <summary>控制信道 desktop_state 载荷（可选扩展，旧客户端忽略）。</summary>
+public sealed class DesktopStateWire
+{
+    [JsonPropertyName("state")]
+    public string State { get; set; } = "no_desktop";
+
+    [JsonPropertyName("reason")]
+    public string? Reason { get; set; }
+
+    [JsonPropertyName("desktopKind")]
+    public string? DesktopKind { get; set; }
+
+    [JsonPropertyName("desktopName")]
+    public string? DesktopName { get; set; }
+
+    [JsonPropertyName("secureDesktop")]
+    public bool? SecureDesktop { get; set; }
+
+    [JsonPropertyName("captureSource")]
+    public string? CaptureSource { get; set; }
+
+    [JsonPropertyName("helperGeneration")]
+    public uint? HelperGeneration { get; set; }
+
+    [JsonPropertyName("inputAvailable")]
+    public bool? InputAvailable { get; set; }
+
+    [JsonPropertyName("clipboardAvailable")]
+    public bool? ClipboardAvailable { get; set; }
+
+    [JsonPropertyName("retryAfterMs")]
+    public int? RetryAfterMs { get; set; }
+
+    public bool IsActive => string.Equals(State, "active", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(State, "degraded", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class ControlMessage
@@ -79,11 +120,29 @@ public sealed class ControlMessage
 
     [JsonPropertyName("display")]
     public DisplayState? Display { get; set; }
+
+    /// <summary>能力位（client_hello / desktop_state / hello）。未知字符串忽略。</summary>
+    [JsonPropertyName("capabilities")]
+    public string[]? Capabilities { get; set; }
+
+    /// <summary>错误码（error / input.sas.result）：desktop_unavailable / approval_unavailable / sas_failed 等。</summary>
+    [JsonPropertyName("code")]
+    public string? Code { get; set; }
+
+    /// <summary>错误是否可重试（等待态专用；旧客户端忽略）。</summary>
+    [JsonPropertyName("retryable")]
+    public bool? Retryable { get; set; }
+
+    /// <summary>桌面状态（desktop_state 消息与 hello 扩展）。</summary>
+    [JsonPropertyName("desktopState")]
+    public DesktopStateWire? DesktopState { get; set; }
 }
 
 public sealed class ControlChannel
 {
     public const int ProtocolVersion = 1;
+    /// <summary>带 client_hello/desktop_state 扩展的协议版本（保持基础协议版本 1 兼容）。</summary>
+    public const int ExtendedProtocolVersion = 2;
     public const byte ChannelId = MuxChannelIds.Control;
 
     private static readonly JsonSerializerOptions JsonOptions = new()

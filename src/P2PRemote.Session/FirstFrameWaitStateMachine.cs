@@ -6,6 +6,8 @@ public enum FirstFrameWaitState
     Idle,
     Connecting,
     WaitingFirstFrame,
+    /// <summary>被控端明确上报无可用桌面/等待登录/切换中：不触发 8s/15s 超时，恢复后自动进入等待首帧。</summary>
+    WaitingForDesktop,
     /// <summary>已等待 ≥15s，超时面板显示中；底层连接继续运行，不取消任何任务。</summary>
     TimedOut,
     /// <summary>首帧已 Present，覆盖层 240ms 淡出中。</summary>
@@ -31,7 +33,11 @@ public sealed record FirstFrameWaitSnapshot(
     bool TimeoutAcknowledged,
     string? ErrorTitle,
     string? ErrorMessage,
-    string? ErrorHint)
+    string? ErrorHint,
+    string? DesktopState = null,
+    string? DesktopReason = null,
+    string? DesktopKind = null,
+    int? DesktopRetryAfterMs = null)
 {
     public static FirstFrameWaitSnapshot Idle { get; } = new(
         FirstFrameWaitState.Idle,
@@ -69,6 +75,10 @@ public sealed class FirstFrameWaitStateMachine
     private string? _errorHint;
     private long _lastSequence;
     private bool _started;
+    private string? _desktopState;
+    private string? _desktopReason;
+    private string? _desktopKind;
+    private int? _desktopRetryAfterMs;
 
     public FirstFrameWaitStateMachine(FirstFrameWaitOptions? options = null)
     {
@@ -85,15 +95,20 @@ public sealed class FirstFrameWaitStateMachine
 
     public bool TimeoutAcknowledged => _timeoutAcknowledged;
 
-    /// <summary>首帧前（等待覆盖层应显示）状态：Connecting / WaitingFirstFrame / TimedOut / Fading。</summary>
+    /// <summary>首帧前（等待覆盖层应显示）状态：Connecting / WaitingFirstFrame / WaitingForDesktop / TimedOut / Fading。</summary>
     public bool IsOverlayVisible => _state is FirstFrameWaitState.Connecting
         or FirstFrameWaitState.WaitingFirstFrame
+        or FirstFrameWaitState.WaitingForDesktop
         or FirstFrameWaitState.TimedOut
         or FirstFrameWaitState.Fading;
+
+    /// <summary>被控端明确报告等待用户登录/无可用桌面。</summary>
+    public bool IsWaitingForDesktop => _state == FirstFrameWaitState.WaitingForDesktop;
 
     /// <summary>首帧尚未到达（含 Fading 过渡态之前的等待/超时状态）。</summary>
     public bool IsWaitingForFirstFrame => _state is FirstFrameWaitState.Connecting
         or FirstFrameWaitState.WaitingFirstFrame
+        or FirstFrameWaitState.WaitingForDesktop
         or FirstFrameWaitState.TimedOut;
 
     public FirstFrameWaitSnapshot Snapshot => new(
@@ -107,7 +122,11 @@ public sealed class FirstFrameWaitStateMachine
         _timeoutAcknowledged,
         _errorTitle,
         _errorMessage,
-        _errorHint);
+        _errorHint,
+        _desktopState,
+        _desktopReason,
+        _desktopKind,
+        _desktopRetryAfterMs);
 
     /// <summary>开始新尝试：重置时钟、阶段、路径、慢网/超时确认与错误文案。</summary>
     public void Start(TimeSpan now, string? initialDetail = null)
@@ -124,6 +143,10 @@ public sealed class FirstFrameWaitStateMachine
         _errorTitle = null;
         _errorMessage = null;
         _errorHint = null;
+        _desktopState = null;
+        _desktopReason = null;
+        _desktopKind = null;
+        _desktopRetryAfterMs = null;
         _lastSequence = 0;
         _started = true;
     }
@@ -138,14 +161,14 @@ public sealed class FirstFrameWaitStateMachine
         {
             return;
         }
-        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
+        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.WaitingForDesktop or FirstFrameWaitState.TimedOut))
         {
             return;
         }
         _lastSequence = progress.Sequence;
 
         // 已确认路径（ARQ 已建立）或已进入 WaitingFirstFrame：忽略阶段/路径回退，避免闪烁。
-        if (_confirmedPath is not null || _state == FirstFrameWaitState.WaitingFirstFrame)
+        if (_confirmedPath is not null || _state is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.WaitingForDesktop)
         {
             return;
         }
@@ -164,7 +187,7 @@ public sealed class FirstFrameWaitStateMachine
     /// <summary>ARQ 已建立：确认路径并进入等待首帧；若当前已处于 TimedOut，保持超时面板但更新底层阶段/路径。</summary>
     public void TransportConnected(ConnectionPath path, bool sameAccount, string? authMode, TimeSpan now)
     {
-        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.TimedOut))
+        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.TimedOut or FirstFrameWaitState.WaitingForDesktop))
         {
             return;
         }
@@ -186,6 +209,7 @@ public sealed class FirstFrameWaitStateMachine
     public void HostHelloReceived(int? width, int? height, int? fps, string? encoder, bool? hardware, string? reason)
     {
         if (_state is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut
+            or FirstFrameWaitState.WaitingForDesktop
             && _stage == ConnectionStage.WaitingFirstFrame)
         {
             // 旧 Host 可能缺少编码器/分辨率字段：统一退化为安全文案，不影响超时/重试。
@@ -196,11 +220,17 @@ public sealed class FirstFrameWaitStateMachine
     /// <summary>UI 200ms 计时：更新真实已等待时间；锁存慢网；首次达到 15s 进入 TimedOut（不取消底层）。</summary>
     public void Tick(TimeSpan now)
     {
-        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
+        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
+            or FirstFrameWaitState.WaitingForDesktop or FirstFrameWaitState.TimedOut))
         {
             return;
         }
         UpdateElapsed(now);
+        if (_state == FirstFrameWaitState.WaitingForDesktop)
+        {
+            // 显式等待桌面（等待用户登录/无可用桌面/切换桌面）不触发慢网提示与首帧超时。
+            return;
+        }
         if (_elapsed >= _options.SlowThreshold)
         {
             _isSlow = true;
@@ -213,10 +243,61 @@ public sealed class FirstFrameWaitStateMachine
         }
     }
 
+    /// <summary>
+    /// 被控端上报 desktop_state 非 active：进入显式桌面等待态（不触发 8s 慢网/15s 超时）。
+    /// </summary>
+    public void DesktopWaiting(string state, string? reason, string? desktopKind, int? retryAfterMs, TimeSpan now, string? detail = null)
+    {
+        if (_state is FirstFrameWaitState.Idle or FirstFrameWaitState.Failed or FirstFrameWaitState.Cancelled)
+        {
+            return;
+        }
+        UpdateElapsed(now);
+        _isSlow = false;
+        _timeoutAcknowledged = false;
+        _state = FirstFrameWaitState.WaitingForDesktop;
+        _stage = ConnectionStage.WaitingFirstFrame;
+        _desktopState = state;
+        _desktopReason = reason;
+        _desktopKind = desktopKind;
+        _desktopRetryAfterMs = retryAfterMs;
+        if (!string.IsNullOrEmpty(detail))
+        {
+            _detail = detail;
+        }
+        else if (!string.IsNullOrEmpty(reason))
+        {
+            _detail = reason;
+        }
+    }
+
+    /// <summary>
+    /// 被控端上报 desktop_state=active：从 WaitingForDesktop 返回等待首帧（等待 hello/视频首帧）；
+    /// 旧 Host 忽略 desktop_state 时不会调用此方法，原状态机行为保持不变。
+    /// </summary>
+    public void DesktopActive(TimeSpan now)
+    {
+        UpdateElapsed(now);
+        _desktopState = "active";
+        _desktopReason = null;
+        if (_state == FirstFrameWaitState.WaitingForDesktop)
+        {
+            _state = FirstFrameWaitState.WaitingFirstFrame;
+            _stage = ConnectionStage.WaitingFirstFrame;
+            _detail = "被控端桌面已就绪，等待视频首帧…";
+            _isSlow = false;
+            _timeoutAcknowledged = false;
+            // 以桌面就绪时刻重新计时慢网/超时，避免锁屏等待时间把恢复后的首帧误判为超时。
+            _startedAt = now;
+            _elapsed = TimeSpan.Zero;
+        }
+    }
+
     /// <summary>首帧已成功解码且 D3D11 Present 成功：进入 240ms 淡出过渡态；重复/迟到事件忽略。</summary>
     public void FirstFramePresented(TimeSpan now)
     {
-        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut))
+        if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
+            or FirstFrameWaitState.WaitingForDesktop or FirstFrameWaitState.TimedOut))
         {
             return;
         }
@@ -260,7 +341,7 @@ public sealed class FirstFrameWaitStateMachine
     public void Fail(string title, string message, string hint)
     {
         if (_state is not (FirstFrameWaitState.Connecting or FirstFrameWaitState.WaitingFirstFrame
-            or FirstFrameWaitState.TimedOut or FirstFrameWaitState.Fading))
+            or FirstFrameWaitState.WaitingForDesktop or FirstFrameWaitState.TimedOut or FirstFrameWaitState.Fading))
         {
             return;
         }

@@ -19,7 +19,7 @@ public static class HostHeadlessRunner
             config.AccessPolicy = args.PolicyOverride.Trim().ToLowerInvariant();
         }
         HostLog log = new(args.ResolveLogPath(store.DirectoryPath));
-        using var hostLock = new NamedMutexLock(HostLockNames.ForHostConfig(store.FilePath));
+        using var hostLock = new CrossSessionHostLock(store.FilePath, P2PRemote.App.Autostart.LegacyTaskMigration.CurrentUserSid());
         if (!hostLock.Acquired)
         {
             log.Write($"[host] 另一个 P2PRemote 实例已占用配置 {store.FilePath}，不再重复监听；本进程退出");

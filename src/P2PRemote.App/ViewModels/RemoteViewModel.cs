@@ -121,6 +121,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private InputController? _inputController;
     private Task? _inputRunTask;
     private bool _isInputPaused;
+    private string[] _hostCapabilities = Array.Empty<string>();
+    private bool _sasBusy;
+    private DesktopStateWire? _hostDesktopState;
     private bool _sendShortcuts = true;
     private bool _isShortcutsOpen;
 
@@ -171,6 +174,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             CancelWaiting);
 
         ToggleControlCenterCommand = new RelayCommand(ToggleControlCenter);
+        SendSasCommand = new AsyncRelayCommand(SendSasAsync, () => CanSendSas);
         OpenSubmenuCommand = new RelayCommand(p =>
         {
             if (p is not string key)
@@ -286,6 +290,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     }
 
     public bool IsInputPaused => _isInputPaused;
+    public bool HasSasCapability => _hostCapabilities.Contains("sas", StringComparer.Ordinal);
+    public bool CanSendSas => HasSasCapability && IsConnected && !IsFailed && !IsViewOnly && !_sasBusy;
+    public string SasButtonTooltip => HasSasCapability
+        ? "发送 Ctrl+Alt+Del（由被控端 Session 0 服务调用 SendSAS）"
+        : "当前被控端不支持 Ctrl+Alt+Del（需启用开机自启服务）";
+    public string? HostDesktopStateText => _hostDesktopState?.State;
     public bool IsStreaming => _waitMachine?.State == FirstFrameWaitState.Streaming;
     public bool IsWaitActive => _waitMachine is { IsOverlayVisible: true };
     public bool IsTimedOut => _waitMachine?.State == FirstFrameWaitState.TimedOut;
@@ -350,6 +360,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public ObservableCollection<PortMappingRow> PortMappings { get; } = new();
 
     public RelayCommand ToggleControlCenterCommand { get; }
+    public AsyncRelayCommand SendSasCommand { get; }
     public RelayCommand OpenSubmenuCommand { get; }
     public RelayCommand CloseControlCenterCommand { get; }
     public RelayCommand TogglePinCommand { get; }
@@ -1310,6 +1321,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 helloTimeout: Timeout.InfiniteTimeSpan);
             _controller = controller;
             controller.HostHelloReceived += hello => OnUi(() => ApplyHostHello(capturedAttempt, hello));
+            controller.DesktopStateReceived += state => OnUi(() => ApplyHostDesktopState(capturedAttempt, state));
 
             _runTask = Task.Run(async () =>
             {
@@ -1380,7 +1392,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
-        if (_waitMachine.State is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut)
+        UpdateHostCapabilities();
+        if (hello.DesktopState is not null)
+        {
+            _hostDesktopState = hello.DesktopState;
+            if (hello.DesktopState.IsActive)
+            {
+                _waitMachine.DesktopActive(Now());
+            }
+            OnPropertyChanged(nameof(HostDesktopStateText));
+        }
+        if (_waitMachine.State is FirstFrameWaitState.WaitingFirstFrame or FirstFrameWaitState.TimedOut
+            or FirstFrameWaitState.WaitingForDesktop)
         {
             _waitMachine.HostHelloReceived(hello.Width, hello.Height, hello.Fps, hello.Encoder, hello.Hardware, hello.Reason);
             PublishWaitState(attemptId);
@@ -1390,6 +1413,105 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             HostEncoderText = $"{hello.Encoder}{(hello.Hardware == true ? " · 硬件" : " · 软件")}";
             string size = hello.Width is > 0 && hello.Height is > 0 ? $" · {hello.Width}×{hello.Height}" : string.Empty;
             Wait.SetHostInfo($"编码器：{HostEncoderText}{size}");
+        }
+        if (hello.DesktopState is { } ds)
+        {
+            HandleLog($"[ui] 收到被控端 hello：桌面状态={ds.State} 类型={ds.DesktopKind} 来源={ds.CaptureSource} 世代={ds.HelperGeneration}");
+        }
+    }
+
+    private void UpdateHostCapabilities()
+    {
+        string[] caps = _controller?.HostCapabilities ?? Array.Empty<string>();
+        if (caps.SequenceEqual(_hostCapabilities, StringComparer.Ordinal))
+        {
+            return;
+        }
+        _hostCapabilities = caps;
+        OnPropertyChanged(nameof(HasSasCapability));
+        OnPropertyChanged(nameof(CanSendSas));
+        OnPropertyChanged(nameof(SasButtonTooltip));
+        SendSasCommand.RaiseCanExecuteChanged();
+    }
+
+    private void ApplyHostDesktopState(int attemptId, DesktopStateWire state)
+    {
+        if (!IsAttemptCurrent(attemptId) || _waitMachine is null)
+        {
+            return;
+        }
+        UpdateHostCapabilities();
+        _hostDesktopState = state;
+        OnPropertyChanged(nameof(HostDesktopStateText));
+        if (state.IsActive)
+        {
+            AdvanceWaitState(attemptId, m => m.DesktopActive(Now()));
+            return;
+        }
+        string detail = state.State switch
+        {
+            "switching" => "被控端正在切换桌面/会话，画面稍后自动恢复…",
+            "waiting_for_login" => "等待被控端用户登录或桌面可用…",
+            "helper_unavailable" => "被控端桌面助手正在恢复，网络连接保持…",
+            _ => "被控端暂无可用桌面，等待恢复…",
+        };
+        HandleLog($"[ui] 被控端桌面状态：{state.State}（{state.Reason ?? "无原因"}）");
+        // 切换/无桌面时暂停输入、清空旧画面，不显示旧桌面或黑帧。
+        HasVideoFrame = false;
+        ShowVideoSurface = false;
+        if (!state.IsActive)
+        {
+            UpdateInputGate();
+        }
+        AdvanceWaitState(attemptId, m => m.DesktopWaiting(
+            state.State ?? "no_desktop",
+            state.Reason,
+            state.DesktopKind,
+            state.RetryAfterMs,
+            Now(),
+            detail));
+    }
+
+    private async Task SendSasAsync()
+    {
+        if (_sasBusy)
+        {
+            return;
+        }
+        RemoteSessionController? controller = _controller;
+        if (controller is null || !HasSasCapability)
+        {
+            _toast.Show(SasButtonTooltip, ToastKind.Warning, 3000);
+            return;
+        }
+        _sasBusy = true;
+        OnPropertyChanged(nameof(CanSendSas));
+        SendSasCommand.RaiseCanExecuteChanged();
+        try
+        {
+            ControlMessage result = await controller.SendSasAsync().ConfigureAwait(true);
+            if (result.Ok == true)
+            {
+                HandleLog("[ui] 已发送 Ctrl+Alt+Del（SendSAS）");
+                _toast.Show("已发送 Ctrl+Alt+Del", ToastKind.Success, 2200);
+            }
+            else
+            {
+                string error = result.ErrorText ?? "被控端拒绝/发送失败";
+                HandleLog($"[ui] Ctrl+Alt+Del 失败: {error}");
+                _toast.Show($"Ctrl+Alt+Del 失败：{error}", ToastKind.Error, 3600);
+            }
+        }
+        catch (Exception ex)
+        {
+            HandleLog($"[ui] Ctrl+Alt+Del 异常: {ex.Message}");
+            _toast.Show($"Ctrl+Alt+Del 失败：{ex.Message}", ToastKind.Error, 3600);
+        }
+        finally
+        {
+            _sasBusy = false;
+            OnPropertyChanged(nameof(CanSendSas));
+            SendSasCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -2054,6 +2176,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private void NotifyInputState()
     {
         OnPropertyChanged(nameof(IsInputPaused));
+        OnPropertyChanged(nameof(CanSendSas));
+        SendSasCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(CanPauseControl));
         OnPropertyChanged(nameof(CanSendInput));
         OnPropertyChanged(nameof(IsInputActive));
@@ -2172,6 +2296,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     private void NotifyConnectionFlags()
     {
+        OnPropertyChanged(nameof(HasSasCapability));
+        OnPropertyChanged(nameof(CanSendSas));
+        OnPropertyChanged(nameof(SasButtonTooltip));
+        SendSasCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(ShowFailedOverlay));
         OnPropertyChanged(nameof(ShowRenderError));
         OnPropertyChanged(nameof(ShowBackdrop));

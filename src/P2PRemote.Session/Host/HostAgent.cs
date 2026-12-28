@@ -19,6 +19,8 @@ public sealed class HostAgentOptions
     public HostConfig Config { get; init; } = new();
     public ServerEndpoints? Endpoints { get; init; }
     public IHostMediaFactory? Media { get; init; }
+    /// <summary>服务模式：桌面媒体由助手 IPC 提供；设置后不再使用本地 Media 抓屏/编码。</summary>
+    public IHostDesktopMediaProvider? DesktopMedia { get; init; }
     public Func<HostApprovalRequest, CancellationToken, Task<bool>>? ApprovalCallback { get; init; }
     public Func<ClipboardOffer, Task<bool>>? ClipboardApprovalCallback { get; init; }
     public IInputInjector? InputInjector { get; init; }
@@ -219,6 +221,8 @@ public sealed class HostAgent : IAsyncDisposable
                 IVideoEncoder? encoder = null;
                 IHostDisplayController? display = null;
                 IDisposable? ownedInjector = null;
+                IHostDesktopSession? desktopSession = null;
+                IHostDesktopMediaProvider? desktopMedia = _options.DesktopMedia;
                 try
                 {
                     string? pathFromLog = null;
@@ -261,11 +265,11 @@ public sealed class HostAgent : IAsyncDisposable
                     _log?.Invoke($"[host] 收到入站连接：路径={path} 认证={info.AuthMode} 同账号={info.SameAccount} 控制端={(string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知(WAN)" : info.ControllerDeviceId)} 对端={info.PeerEndPoint ?? "未知"}");
 
                     HostConfig sessionCfg = CurrentConfig;
-                    bool approved = await ApproveAsync(sessionCfg, info, listenerCts.Token).ConfigureAwait(false);
-                    if (!approved)
+                    ApprovalDecision approval = await ApproveAsync(sessionCfg, info, listenerCts.Token).ConfigureAwait(false);
+                    if (!approval.Approved)
                     {
-                        _log?.Invoke("[host] 已拒绝入站会话（策略 Off/Ask 拒绝或确认超时）");
-                        await SendErrorAsync(conn, "被控端拒绝连接").ConfigureAwait(false);
+                        _log?.Invoke($"[host] 已拒绝入站会话（策略 Off/Ask 拒绝或确认超时）{approval.Message ?? ""}");
+                        await SendErrorAsync(conn, approval.Message ?? "被控端拒绝连接", approval.ErrorCode, approval.Retryable).ConfigureAwait(false);
                         await conn.DisposeAsync().ConfigureAwait(false);
                         conn = null;
                         lock (_gate)
@@ -276,25 +280,39 @@ public sealed class HostAgent : IAsyncDisposable
                         continue;
                     }
 
-                    IHostMediaFactory media = _options.Media
-                        ?? throw new InvalidOperationException("未配置媒体工厂（Windows 需 WindowsHostMediaFactory）");
-                    capture = media.CreateCapture(BuildPipeline(sessionCfg, 0, 0), out string? captureFallback);
-                    _log?.Invoke($"[host] 抓屏源: {capture.Name} 格式={capture.Format}" + (captureFallback is null ? string.Empty : $"（DXGI 回退原因: {captureFallback}）"));
-                    encoder = media.CreateEncoder(BuildPipeline(sessionCfg, capture.Format.Width, capture.Format.Height), capture, _log);
-                    _log?.Invoke($"[host] 编码器: {encoder.Name} 硬件={encoder.IsHardware} 回退={encoder.FallbackReason ?? "无"}");
-                    display = sessionCfg.DisplayControlEnabled ? media.CreateDisplayController(capture) : null;
-                    IHostClipboardBridge? clipboardBridge = media.CreateClipboardBridge();
-                    IInputInjector? createdInjector = _options.InputInjector is null ? media.CreateInputInjector() : null;
-                    ownedInjector = createdInjector;
-                    IInputInjector injector = _options.InputInjector ?? createdInjector ?? new UnavailableInputInjector();
-                    _log?.Invoke($"[host] 输入注入: {injector.Name} 可用={injector.IsAvailable} 原因={injector.UnavailableReason ?? "无"}");
+                    IHostMediaFactory? media = _options.Media;
+                    IHostClipboardBridge? clipboardBridge;
+                    IInputInjector injector;
+                    if (desktopMedia is not null)
+                    {
+                        desktopSession = await desktopMedia.OpenSessionAsync(listenerCts.Token).ConfigureAwait(false);
+                        clipboardBridge = desktopSession.ClipboardBridge;
+                        injector = _options.InputInjector ?? desktopSession.InputInjector ?? new UnavailableInputInjector("助手未提供桌面输入代理");
+                        display = sessionCfg.DisplayControlEnabled ? desktopSession.DisplayControl : null;
+                        _log?.Invoke($"[host] 服务模式桌面媒体：状态={desktopSession.State.WireState} 抓屏={desktopSession.State.CaptureSource} 输入={injector.Name} 可用={injector.IsAvailable}");
+                    }
+                    else
+                    {
+                        media = _options.Media
+                            ?? throw new InvalidOperationException("未配置媒体工厂（Windows 需 WindowsHostMediaFactory）或服务桌面媒体提供者");
+                        capture = media.CreateCapture(BuildPipeline(sessionCfg, 0, 0), out string? captureFallback);
+                        _log?.Invoke($"[host] 抓屏源: {capture.Name} 格式={capture.Format}" + (captureFallback is null ? string.Empty : $"（DXGI 回退原因: {captureFallback}）"));
+                        encoder = media.CreateEncoder(BuildPipeline(sessionCfg, capture.Format.Width, capture.Format.Height), capture, _log);
+                        _log?.Invoke($"[host] 编码器: {encoder.Name} 硬件={encoder.IsHardware} 回退={encoder.FallbackReason ?? "无"}");
+                        display = sessionCfg.DisplayControlEnabled ? media.CreateDisplayController(capture) : null;
+                        clipboardBridge = media.CreateClipboardBridge();
+                        IInputInjector? createdInjector = _options.InputInjector is null ? media.CreateInputInjector() : null;
+                        ownedInjector = createdInjector;
+                        injector = _options.InputInjector ?? createdInjector ?? new UnavailableInputInjector();
+                        _log?.Invoke($"[host] 输入注入: {injector.Name} 可用={injector.IsAvailable} 原因={injector.UnavailableReason ?? "无"}");
+                    }
                     lock (_gate)
                     {
                         _clipboardAvailable = clipboardBridge is not null;
                         _inputAvailable = injector.IsAvailable;
                     }
 
-                    HostSessionOptions sessionOptions = BuildSessionOptions(sessionCfg, info, capture, encoder, display, clipboardBridge, injector, media);
+                    HostSessionOptions sessionOptions = BuildSessionOptions(sessionCfg, info, capture, encoder, display, clipboardBridge, injector, media, desktopMedia, desktopSession);
                     using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                     lock (_gate)
                     {
@@ -405,6 +423,17 @@ public sealed class HostAgent : IAsyncDisposable
                         }
                         ownedInjector = null;
                     }
+                    if (desktopSession is not null)
+                    {
+                        try
+                        {
+                            await desktopSession.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+                        desktopSession = null;
+                    }
                     PublishStatus();
                 }
             }
@@ -481,12 +510,14 @@ public sealed class HostAgent : IAsyncDisposable
     private HostSessionOptions BuildSessionOptions(
         HostConfig cfg,
         HostSessionInfo info,
-        IVideoCapture capture,
-        IVideoEncoder encoder,
+        IVideoCapture? capture,
+        IVideoEncoder? encoder,
         IHostDisplayController? display,
         IHostClipboardBridge? clipboardBridge,
         IInputInjector injector,
-        IHostMediaFactory media)
+        IHostMediaFactory? media,
+        IHostDesktopMediaProvider? desktopMedia,
+        IHostDesktopSession? desktopSession)
     {
         HostClipboardMode mode = cfg.ClipboardModeValue;
         ClipboardHostPolicy clipboardPolicy = mode switch
@@ -529,7 +560,12 @@ public sealed class HostAgent : IAsyncDisposable
             HostDeviceId = cfg.DeviceId,
             Capture = capture,
             Encoder = encoder,
-            EncoderFactory = format => media.CreateEncoder(BuildPipeline(cfg, format.Width, format.Height), capture, _log),
+            EncoderFactory = capture is not null && media is not null
+                ? format => media.CreateEncoder(BuildPipeline(cfg, format.Width, format.Height), capture, _log)
+                : null,
+            DesktopMedia = desktopMedia,
+            DesktopSession = desktopSession,
+            Pipeline = BuildPipeline(cfg, 0, 0),
             DisplayControl = display,
             SameAccount = info.SameAccount,
             ControllerDeviceId = string.IsNullOrEmpty(info.ControllerDeviceId) ? null : info.ControllerDeviceId,
@@ -646,22 +682,24 @@ public sealed class HostAgent : IAsyncDisposable
         }
     }
 
-    private async Task<bool> ApproveAsync(HostConfig cfg, HostSessionInfo info, CancellationToken ct)
+    private sealed record ApprovalDecision(bool Approved, string? ErrorCode = null, string? Message = null, bool Retryable = false);
+
+    private async Task<ApprovalDecision> ApproveAsync(HostConfig cfg, HostSessionInfo info, CancellationToken ct)
     {
         HostAccessPolicy policy = cfg.AccessPolicyValue;
         if (policy == HostAccessPolicy.Allow)
         {
-            return true;
+            return new ApprovalDecision(true);
         }
         if (policy == HostAccessPolicy.Off)
         {
-            return false;
+            return new ApprovalDecision(false, "policy_off", "被控端不接受连接（策略 Off）");
         }
         Func<HostApprovalRequest, CancellationToken, Task<bool>>? callback = _options.ApprovalCallback;
         if (callback is null)
         {
             _log?.Invoke("[host] Ask 策略需要本机确认，但当前无确认界面，已拒绝（不静默后台接受）");
-            return false;
+            return new ApprovalDecision(false, "approval_unavailable", "被控端当前无人确认（Ask 策略），已拒绝连接（无人值守请使用 Allow 策略）", false);
         }
         string controller = string.IsNullOrEmpty(info.ControllerDeviceId) ? "未知（WAN）" : info.ControllerDeviceId;
         var request = new HostApprovalRequest
@@ -680,21 +718,21 @@ public sealed class HostAgent : IAsyncDisposable
         {
             bool approved = await callback(request, timeoutCts.Token).ConfigureAwait(false);
             _log?.Invoke(approved ? "[host] 本机用户已接受入站会话" : "[host] 本机用户已拒绝入站会话");
-            return approved;
+            return new ApprovalDecision(approved, approved ? null : "approval_denied", approved ? null : "被控端拒绝连接");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             _log?.Invoke("[host] 等待本机确认超时，已拒绝入站会话");
-            return false;
+            return new ApprovalDecision(false, "approval_timeout", "被控端等待本机确认超时，已拒绝连接");
         }
         catch (Exception ex)
         {
             _log?.Invoke($"[host] 本机确认回调异常，已拒绝入站会话: {ex.Message}");
-            return false;
+            return new ApprovalDecision(false, "approval_failed", "被控端本机确认异常，已拒绝连接");
         }
     }
 
-    private static async Task SendErrorAsync(ArqConnection conn, string message)
+    private static async Task SendErrorAsync(ArqConnection conn, string message, string? code = null, bool retryable = false)
     {
         try
         {
@@ -704,6 +742,8 @@ public sealed class HostAgent : IAsyncDisposable
             {
                 Type = ControlMessageTypes.Error,
                 Message = message,
+                Code = code,
+                Retryable = retryable ? true : null,
             }, cts.Token).ConfigureAwait(false);
             await Task.Delay(200, cts.Token).ConfigureAwait(false);
         }

@@ -41,9 +41,10 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         WallpaperUri = wallpaperUri;
         ReducedMotion = reducedMotion ?? !SystemParameters.ClientAreaAnimation;
         ContinueWaitingCommand = new RelayCommand(continueWaiting, () => IsTimedOut && !IsRetrying);
-        RetryCommand = new AsyncRelayCommand(retry, () => IsTimedOut && !IsRetrying && (canRetry?.Invoke() ?? true));
+        RetryCommand = new AsyncRelayCommand(retry, () => (IsTimedOut || IsWaitingForDesktop) && !IsRetrying && (canRetry?.Invoke() ?? true));
         CancelCommand = new RelayCommand(cancel, () => State is FirstFrameWaitState.Connecting
             or FirstFrameWaitState.WaitingFirstFrame
+            or FirstFrameWaitState.WaitingForDesktop
             or FirstFrameWaitState.TimedOut);
         BeginLoadWallpaper(wallpaperUri);
     }
@@ -68,17 +69,55 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
     public FirstFrameWaitState State => _snapshot.State;
     public bool IsVisible => State is FirstFrameWaitState.Connecting
         or FirstFrameWaitState.WaitingFirstFrame
+        or FirstFrameWaitState.WaitingForDesktop
         or FirstFrameWaitState.TimedOut
         or FirstFrameWaitState.Fading;
     public bool IsFading => State == FirstFrameWaitState.Fading;
     public bool IsStreaming => State == FirstFrameWaitState.Streaming;
     public bool IsTimedOut => State == FirstFrameWaitState.TimedOut;
+    public bool IsWaitingForDesktop => State == FirstFrameWaitState.WaitingForDesktop;
 
     /// <summary>超时面板显示条件：TimedOut，或从 TimedOut 进入 Fading 时保持淡出前最后一帧内容。</summary>
     public bool ShowTimeoutPanel => State == FirstFrameWaitState.TimedOut
         || (State == FirstFrameWaitState.Fading && _fadeKeepsTimeoutPanel);
 
-    public bool ShowWaitingPanel => IsVisible && !ShowTimeoutPanel;
+    /// <summary>桌面等待面板：被控端明确上报等待用户登录/无可用桌面/切换中（不触发超时/慢网面板）。</summary>
+    public bool ShowDesktopWaitPanel => IsWaitingForDesktop;
+
+    public bool ShowWaitingPanel => IsVisible && !ShowTimeoutPanel && !ShowDesktopWaitPanel;
+
+    public string DesktopWaitTitle => string.Equals(_snapshot.DesktopState, "switching", StringComparison.OrdinalIgnoreCase)
+        ? "正在切换桌面…"
+        : "等待用户登录 / 无可用桌面";
+
+    public string DesktopWaitSubtitle
+    {
+        get
+        {
+            string? reason = _snapshot.DesktopReason;
+            if (!string.IsNullOrEmpty(reason))
+            {
+                return reason switch
+                {
+                    "no_active_console_session" => "被控端当前没有活动的控制台会话；用户登录后会自动显示真实桌面",
+                    "desktop_changed" => "被控端正在切换输入桌面（Default ↔ 登录界面），画面恢复后自动继续",
+                    "session_changed" => "被控端正在切换控制台会话，网络连接保持，稍后自动恢复画面",
+                    "helper_starting" => "被控端助手正在启动，就绪后自动显示画面",
+                    "open_input_desktop_failed" => "被控端当前无法打开输入桌面（可能处于无桌面会话）；将自动重试",
+                    _ => "被控端尚未提供可捕获的桌面；将自动重试，登录或桌面就绪后自动显示",
+                };
+            }
+            if (string.Equals(_snapshot.DesktopState, "switching", StringComparison.OrdinalIgnoreCase))
+            {
+                return "被控端正在切换桌面，网络连接保持，稍后自动恢复画面";
+            }
+            return "被控端尚未提供可捕获的桌面；登录或桌面就绪后将自动显示真实画面";
+        }
+    }
+
+    public string DesktopWaitDetail => _snapshot.DesktopKind is { Length: > 0 } kind && kind != "none"
+        ? $"桌面类型：{kind}（{(string.Equals(kind, "winlogon", StringComparison.OrdinalIgnoreCase) ? "登录/锁屏界面" : kind)})"
+        : "连接保持中，等待被控端桌面可用";
 
     /// <summary>慢网提示：Fading 期间保持淡出前最后一帧内容（不立即折叠，FFW-05）。</summary>
     public bool ShowSlowHint => State == FirstFrameWaitState.Fading
@@ -90,6 +129,7 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
     public string WindowTitle => State switch
     {
         FirstFrameWaitState.WaitingFirstFrame => $"等待首帧 · {DeviceNameText}",
+        FirstFrameWaitState.WaitingForDesktop => $"{DesktopWaitTitle} · {DeviceNameText}",
         FirstFrameWaitState.Fading => ShowTimeoutPanel ? $"等待首帧超时 · {DeviceNameText}" : $"等待首帧 · {DeviceNameText}",
         FirstFrameWaitState.TimedOut => $"等待首帧超时 · {DeviceNameText}",
         FirstFrameWaitState.Failed => $"连接失败 · {DeviceNameText}",
@@ -151,6 +191,9 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         bool slowChanged = previous.IsSlow != snapshot.IsSlow;
         bool ackChanged = previous.TimeoutAcknowledged != snapshot.TimeoutAcknowledged;
         bool detailChanged = previous.Detail != snapshot.Detail;
+        bool desktopChanged = previous.DesktopState != snapshot.DesktopState
+            || previous.DesktopReason != snapshot.DesktopReason
+            || previous.DesktopKind != snapshot.DesktopKind;
         // 耗时按秒格式化后再比较：200ms tick 不触发无意义的每 200ms 绑定通知（S6）。
         bool elapsedTextChanged = FormatElapsed(previous.Elapsed) != FormatElapsed(snapshot.Elapsed);
         if (stateChanged)
@@ -170,7 +213,7 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         _attemptId = attemptId;
         _snapshot = snapshot;
         if (!attemptChanged && !stateChanged && !stageChanged && !pathChanged
-            && !slowChanged && !ackChanged && !detailChanged && !elapsedTextChanged)
+            && !slowChanged && !ackChanged && !detailChanged && !elapsedTextChanged && !desktopChanged)
         {
             return;
         }
@@ -185,9 +228,14 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
             OnPropertyChanged(nameof(IsFading));
             OnPropertyChanged(nameof(IsStreaming));
             OnPropertyChanged(nameof(IsTimedOut));
+            OnPropertyChanged(nameof(IsWaitingForDesktop));
             OnPropertyChanged(nameof(ShowTimeoutPanel));
+            OnPropertyChanged(nameof(ShowDesktopWaitPanel));
             OnPropertyChanged(nameof(ShowWaitingPanel));
             OnPropertyChanged(nameof(WindowTitle));
+            OnPropertyChanged(nameof(DesktopWaitTitle));
+            OnPropertyChanged(nameof(DesktopWaitSubtitle));
+            OnPropertyChanged(nameof(DesktopWaitDetail));
             CancelCommand.RaiseCanExecuteChanged();
             ContinueWaitingCommand.RaiseCanExecuteChanged();
             RetryCommand.RaiseCanExecuteChanged();
@@ -200,10 +248,14 @@ public sealed class FirstFrameWaitViewModel : ObservableObject
         {
             OnPropertyChanged(nameof(StageText));
         }
-        if (stateChanged || stageChanged || pathChanged || ackChanged)
+        if (stateChanged || stageChanged || pathChanged || ackChanged || desktopChanged)
         {
             OnPropertyChanged(nameof(SlowHintTitle));
             OnPropertyChanged(nameof(SlowHintSubtitle));
+            OnPropertyChanged(nameof(DesktopWaitTitle));
+            OnPropertyChanged(nameof(DesktopWaitSubtitle));
+            OnPropertyChanged(nameof(DesktopWaitDetail));
+            OnPropertyChanged(nameof(WindowTitle));
         }
         if (detailChanged)
         {

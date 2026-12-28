@@ -269,7 +269,7 @@ public sealed class WindowsClipboardBridge : IHostClipboardBridge
 
     // ===== 本机剪贴板读写 =====
 
-    private static ClipboardPayload? TryReadLocalPayload()
+    internal static ClipboardPayload? TryReadLocalPayload()
     {
         return WithClipboardOpen(() =>
         {
@@ -298,7 +298,7 @@ public sealed class WindowsClipboardBridge : IHostClipboardBridge
         });
     }
 
-    private static bool ApplyToLocalClipboard(ClipboardPayload payload)
+    internal static bool ApplyToLocalClipboard(ClipboardPayload payload)
     {
         if (payload.Kind == ClipboardContentKind.Text)
         {

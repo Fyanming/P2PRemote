@@ -45,9 +45,13 @@ public sealed class SendInputInjector : IInputInjector
     private readonly bool _available;
     private readonly string? _unavailableReason;
     private readonly int _inputSize;
+    private readonly List<PressedKey> _pressedKeys = new();
+    private readonly HashSet<MouseButton> _pressedButtons = new();
     private int _lastX = int.MinValue;
     private int _lastY = int.MinValue;
     private int _disposed;
+
+    private readonly record struct PressedKey(ushort VirtualKey, ushort ScanCode, bool Extended);
 
     public SendInputInjector()
     {
@@ -144,6 +148,112 @@ public sealed class SendInputInjector : IInputInjector
         }
     }
 
+    /// <summary>
+    /// 释放本地记录的所有已按下按键/鼠标按钮（桌面切换/会话暂停/断线时避免卡键）。
+    /// 仅发送抬起事件，不记录按键内容/坐标。
+    /// </summary>
+    public void ReleasePressed()
+    {
+        lock (_gate)
+        {
+            if (_disposed != 0 || !_available)
+            {
+                _pressedKeys.Clear();
+                _pressedButtons.Clear();
+                return;
+            }
+            foreach (PressedKey key in _pressedKeys.ToArray())
+            {
+                var up = new InputEvent
+                {
+                    Type = InputEventType.KeyUp,
+                    Flags = key.Extended ? InputEventFlags.ExtendedKey : InputEventFlags.None,
+                    ScanCode = InputEvent.PackKey(key.ScanCode, key.VirtualKey),
+                };
+                TrySendRawKey(up);
+            }
+            foreach (MouseButton button in _pressedButtons.ToArray())
+            {
+                var up = new InputEvent
+                {
+                    Type = InputEventType.MouseButton,
+                    Button = (byte)button,
+                    Flags = 0,
+                    X = _lastX == int.MinValue ? 0 : _lastX,
+                    Y = _lastY == int.MinValue ? 0 : _lastY,
+                };
+                TrySendRawButton(up);
+            }
+            _pressedKeys.Clear();
+            _pressedButtons.Clear();
+        }
+    }
+
+    private void TrySendRawKey(InputEvent ev)
+    {
+        ushort scan = ev.ScanCode16;
+        ushort virtualKey = ev.VirtualKey;
+        bool useScanCode = scan != 0;
+        bool extended = ev.IsExtendedKey || InputKeyMap.IsExtendedVirtualKey(virtualKey);
+        uint flags = 0;
+        if (ev.Type == InputEventType.KeyUp)
+        {
+            flags |= KeyEventKeyUp;
+        }
+        if (useScanCode)
+        {
+            flags |= KeyEventScanCode;
+        }
+        if (extended)
+        {
+            flags |= KeyEventExtendedKey;
+        }
+        INPUT input = new()
+        {
+            Type = InputKeyboard,
+            Union = new InputUnion
+            {
+                Keyboard = new KeyboardInput
+                {
+                    VirtualKey = useScanCode ? (ushort)0 : virtualKey,
+                    ScanCode = useScanCode ? scan : (ushort)0,
+                    Flags = flags,
+                    Time = 0,
+                    ExtraInfo = IntPtr.Zero,
+                },
+            },
+        };
+        SendSingle(in input, out _);
+    }
+
+    private void TrySendRawButton(InputEvent ev)
+    {
+        uint flags;
+        uint mouseData = 0;
+        switch ((MouseButton)ev.Button)
+        {
+            case MouseButton.Left: flags = MouseEventLeftUp; break;
+            case MouseButton.Right: flags = MouseEventRightUp; break;
+            case MouseButton.Middle: flags = MouseEventMiddleUp; break;
+            case MouseButton.X1: flags = MouseEventXUp; mouseData = XButton1; break;
+            case MouseButton.X2: flags = MouseEventXUp; mouseData = XButton2; break;
+            default: return;
+        }
+        INPUT input = new()
+        {
+            Type = InputMouse,
+            Union = new InputUnion
+            {
+                Mouse = new MouseInput
+                {
+                    MouseData = mouseData,
+                    Flags = flags,
+                },
+            },
+        };
+        SendSingle(in input, out _);
+    }
+
     private bool InjectMouseMove(in InputEvent ev, out string? error)
     {
         INPUT input = new()
@@ -229,7 +339,19 @@ public sealed class SendInputInjector : IInputInjector
                 },
             },
         };
-        return SendSingle(in input, out error);
+        bool ok = SendSingle(in input, out error);
+        if (ok)
+        {
+            if (down)
+            {
+                _pressedButtons.Add((MouseButton)ev.Button);
+            }
+            else
+            {
+                _pressedButtons.Remove((MouseButton)ev.Button);
+            }
+        }
+        return ok;
     }
 
     private bool InjectMouseWheel(in InputEvent ev, out string? error)
@@ -292,7 +414,23 @@ public sealed class SendInputInjector : IInputInjector
                 },
             },
         };
-        return SendSingle(in input, out error);
+        bool ok = SendSingle(in input, out error);
+        if (ok)
+        {
+            var pressed = new PressedKey(virtualKey, scan, extended);
+            if (ev.Type == InputEventType.KeyDown)
+            {
+                if (!_pressedKeys.Contains(pressed))
+                {
+                    _pressedKeys.Add(pressed);
+                }
+            }
+            else
+            {
+                _pressedKeys.Remove(pressed);
+            }
+        }
+        return ok;
     }
 
     private bool SendSingle(in INPUT input, out string? error)

@@ -250,6 +250,71 @@
                         </Grid>
                     </StackPanel>
 
+                    <!-- ===== 等待用户登录 / 无可用桌面 / 切换桌面 ===== -->
+                    <StackPanel>
+                        <StackPanel.Style>
+                            <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Setter Property="Opacity" Value="0"/>
+                                <Style.Triggers>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding ShowDesktopWaitPanel}" Value="True"/>
+                                            <Condition Binding="{Binding ReducedMotion}" Value="False"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                        <MultiDataTrigger.EnterActions>
+                                            <BeginStoryboard>
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.16"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </MultiDataTrigger.EnterActions>
+                                    </MultiDataTrigger>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding ShowDesktopWaitPanel}" Value="True"/>
+                                            <Condition Binding="{Binding ReducedMotion}" Value="True"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                        <Setter Property="Opacity" Value="1"/>
+                                    </MultiDataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </StackPanel.Style>
+
+                        <Border Width="40" Height="40" CornerRadius="12" Background="{StaticResource Brush.Brand50}" HorizontalAlignment="Left">
+                            <Path Data="{StaticResource Icon.Monitor}" Width="20" Height="20" Stretch="Uniform" Stroke="{StaticResource Brush.Brand600}"
+                                  StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <TextBlock x:Name="DesktopWaitTitleText" Text="{Binding DesktopWaitTitle}" FontSize="18" FontWeight="Bold"
+                                   Foreground="{StaticResource Brush.Ink900}" Margin="0,12,0,0" TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Polite"/>
+                        <TextBlock Text="{Binding DesktopWaitSubtitle}" FontSize="12.5" Foreground="{StaticResource Brush.Text2}"
+                                   Margin="0,7,0,0" TextWrapping="Wrap" LineHeight="20"/>
+                        <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}"
+                                BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,12,0,0">
+                            <TextBlock Text="{Binding DesktopWaitDetail}" FontSize="11.5" Foreground="{StaticResource Brush.Text2}"
+                                       TextWrapping="Wrap"/>
+                        </Border>
+                        <TextBlock Text="连接保持中，不会触发首帧超时；桌面就绪后自动切换到真实画面。" FontSize="11.5"
+                                   Foreground="{StaticResource Brush.Text2}" Margin="0,10,0,0" TextWrapping="Wrap"/>
+                        <Grid Margin="0,16,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" Style="{StaticResource BtnSecondary}" Content="断开" Height="40"
+                                    Command="{Binding CancelCommand}" FocusVisualStyle="{StaticResource WaitFocusRing}"
+                                    AutomationProperties.Name="断开连接并返回设备列表"/>
+                            <Button Grid.Column="2" Style="{StaticResource BtnInk}" Content="重试连接" Height="40"
+                                    Command="{Binding RetryCommand}" FocusVisualStyle="{StaticResource WaitFocusRing}"
+                                    AutomationProperties.Name="断开并重试连接"/>
+                        </Grid>
+                    </StackPanel>
+
                     <!-- ===== 15s 超时面板（底层继续，不取消连接） ===== -->
                     <StackPanel>
                         <StackPanel.Style>

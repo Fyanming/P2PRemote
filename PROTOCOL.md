@@ -163,3 +163,78 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 信道 6 音频：保留编号。
 - 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
 - 被控端/控制端本地剪贴板桥均只处理内存内容；Host 日志只记录状态与计数，不记录按键内容、坐标明细或剪贴板内容。
+
+## 8. 控制信道（信道 0）扩展：开机自启 / 无登录桌面状态 / Ctrl+Alt+Del
+
+基础协议版本保持 `1`；新扩展均为可选 JSON 字段/消息，旧客户端/旧 Host 遵循未知字段忽略策略。**服务端（Auth/Punch/Relay）无需改动。**
+
+### 8.1 `client_hello`（控制端 → 被控端，可选前置）
+
+```json
+{"type":"client_hello","protocolVersion":2,"capabilities":["desktop_state","sas","waiting_desktop"]}
+```
+
+新控制端在 `start_video` 之前发送；旧 Host 默认忽略未知类型，后续 `start_video` 照常工作。
+
+### 8.2 `desktop_state`（被控端 → 控制端）
+
+```json
+{
+  "type":"desktop_state",
+  "desktopState":{
+    "state":"waiting_for_login",
+    "reason":"no_active_console_session",
+    "desktopKind":"none",
+    "desktopName":null,
+    "secureDesktop":false,
+    "captureSource":"none",
+    "helperGeneration":0,
+    "inputAvailable":false,
+    "clipboardAvailable":false,
+    "retryAfterMs":1000
+  },
+  "capabilities":["desktop_state","sas"]
+}
+```
+
+| state | 触发 | 帧 |
+|---|---|---|
+| `waiting_for_login` | 服务在线但无有效控制台会话/助手尚未启动 | 否 |
+| `no_desktop` | 助手 DXGI/GDI 双路径失败或无可用输入桌面 | 否 |
+| `helper_unavailable` | 助手崩溃/重启冷却/版本不匹配 | 否 |
+| `switching` | 输入桌面切换（Default↔Winlogon/UAC）或控制台会话切换中 | 否（丢弃旧世代帧） |
+| `active` | 助手就绪、真实桌面可捕获（锁屏/登录界面为 `desktopKind=winlogon, secureDesktop=true`） | 是 |
+| `degraded`（可选） | 抓屏可用但输入/剪贴板受限 | 是 |
+
+- 新控制端：等待态不触发 8s/15s 首帧超时，保持连接；桌面恢复后自动收到 `hello` + 关键帧进入正常远控。
+- 旧控制端（不发送 `client_hello`）：无桌面时收到 `{"type":"error","code":"desktop_unavailable","message":"等待用户登录 / 无可用桌面","retryable":true}` 后断开，不显示黑屏。
+- 流媒体中切换：服务发送 `desktop_state=switching`，暂停发送旧帧；恢复后发送新 `hello`（新编码器/分辨率/助手世代）与关键帧。
+
+### 8.3 `hello` 扩展
+
+保留原字段（`protocolVersion/role/width/height/fps/codec/hardware/encoder/reason/display`），追加可选：
+
+```json
+{
+  "desktopState":{"state":"active","desktopKind":"default","secureDesktop":false,"captureSource":"dxgi","helperGeneration":3},
+  "capabilities":["desktop_state","sas","dxgi","gdi"]
+}
+```
+
+仅当助手就绪、真实桌面可用时发送；分辨率/编码器变化或桌面/助手重启后发送新的 `hello`。
+
+### 8.4 `input.sas` / `input.sas.result`（Ctrl+Alt+Del）
+
+- 控制端 → 服务：`{"type":"input.sas","requestId":"17"}`。
+- 服务校验（会话已建立、控制模式、输入未禁用、限频 1 次/秒且 10 次/分钟）后仅在 Session 0 LocalSystem 服务调用 `sas.dll!SendSAS(false)`；
+- 回执：`{"type":"input.sas.result","requestId":"17","ok":true}` 或 `{"type":"input.sas.result","requestId":"17","ok":false,"error":"..."}`。
+- 仅当 `hello.capabilities` / `desktop_state.capabilities` 含 `sas` 时控制端启用按钮；本地兼容模式（未启用开机自启服务）不声明 `sas`、不伪造成功。
+
+### 8.5 错误扩展与能力位
+
+- `error` 增加可选 `code` / `retryable`（如 `desktop_unavailable`、`approval_unavailable`、`policy_off`、`sas_failed`）。
+- 能力字符串：`desktop_state`、`sas`、`dxgi`、`gdi`、`waiting_desktop`；未知字符串忽略。
+
+### 8.6 服务 ↔ 桌面助手本地 IPC（非网络协议）
+
+Windows 服务与桌面助手之间的命名管道 `\\.\pipe\P2PRemote.Helper.<instanceHash>.<generation>`（仅 SYSTEM 可访问、`PIPE_REJECT_REMOTE_CLIENTS`、单实例）使用 36 字节小端帧头 + 负载（最大 16 MiB）：`magic="PPHI"(4) | version(2)=1 | type(2) | flags(2) | reserved(2)=0 | generation(4) | requestId(8) | sequence(8) | payloadLength(4)`。消息类型包含 `helper_hello/service_hello_ack/heartbeat/desktop_state/session_config/video_start/video_ready/video_stop/video_frame/video_keyframe/video_credit/input_event/input_release/display_request/display_result/clipboard_offer/clipboard_apply/clipboard_ack/status_snapshot/shutdown/error`；纯协议实现位于 `src/P2PRemote.Session/Host/HelperPipeProtocol.cs`，不传输设备密钥/密码/token/票据。

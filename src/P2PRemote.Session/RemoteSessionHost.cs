@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using P2PRemote.Session.Display;
+using P2PRemote.Session.Host;
 using P2PRemote.Session.Input;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -16,30 +17,57 @@ public sealed class RemoteSessionHostOptions
 
     /// <summary>会话结束时自动恢复临时显示模式并重新点亮显示器。</summary>
     public bool RestoreDisplayOnExit { get; init; } = true;
+
+    /// <summary>服务模式传给助手的视频管线参数；为空时使用 1920x1080@60 默认值。</summary>
+    public VideoPipelineOptions? Pipeline { get; init; }
 }
 
 /// <summary>
-/// 被控端会话：等待控制端 start_video 后，循环执行
-/// 采集 → 编码（硬编优先/软编回退）→ mux 信道 1 发送，并处理关键帧请求与显示控制请求（分辨率/缩放/显示器开关/虚拟屏）；
-/// 可选同时运行信道 2 输入注入会话（需要提供 <see cref="IInputInjector"/>）。
+/// 被控端会话：等待控制端 start_video/client_hello 后，循环
+/// 采集/编码（本地）或转发助手已编码帧（服务）→ mux 信道 1 发送，并处理关键帧请求、显示控制与 Ctrl+Alt+Del；
+/// 支持 desktop_state 等待/切换状态：新控制端保持连接等待桌面恢复，旧控制端在无桌面时收到明确 error 后断开（不黑屏）。
 /// </summary>
 public sealed class RemoteSessionHost : IAsyncDisposable
 {
     private readonly ArqConnection _connection;
-    private readonly IVideoCapture _capture;
-    private readonly object _encoderLock = new();
-    private IVideoEncoder _encoder;
     private readonly VideoFrameChannel _video;
     private readonly ControlChannel _control;
     private readonly Action<string>? _log;
     private readonly RemoteSessionHostOptions _options;
+    private readonly IHostDesktopMediaProvider _provider;
+    private readonly IHostDesktopSession _desktopSession;
+    private readonly bool _supportsDesktopState;
+    private readonly bool _localMode;
+    private readonly IHostDisplayController? _displayControl;
+    private readonly IInputInjector? _inputInjector;
+    private readonly InputHostOptions? _inputOptions;
+    private readonly SemaphoreSlim _stateGate = new(1, 1);
+    private readonly SemaphoreSlim _orchestratorSignal = new(0, int.MaxValue);
+    private readonly object _sasGate = new();
+    private readonly List<long> _sasTimes = new();
+
+    private InputHostSession? _inputHost;
+    private CancellationTokenSource? _runCts;
+    private IHostVideoSession? _videoSession;
+    private CancellationTokenSource? _streamCts;
+    private Task? _streamTask;
+    private Task? _orchestratorTask;
+    private HostDesktopState _desktopState;
+    private string _lastSentDesktopKey = string.Empty;
+    private bool _clientHelloReceived;
+    private string[] _clientCapabilities = Array.Empty<string>();
+    private bool _startVideoRequested;
+    private bool _helloSent;
+    private bool _oldClientErrorSent;
     private bool _temporaryDisplayApplied;
     private bool _monitorOffApplied;
     private bool _scaleApplied;
-    private readonly IInputInjector? _inputInjector;
-    private readonly InputHostOptions? _inputOptions;
-    private InputHostSession? _inputHost;
+    private long _framesCaptured;
+    private long _framesEncoded;
+    private long _keyFrames;
+    private long _encodedBytes;
 
+    /// <summary>本地兼容构造：保留既有调用方式（采集+编码器）。</summary>
     public RemoteSessionHost(
         ArqConnection connection,
         IVideoCapture capture,
@@ -48,24 +76,74 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         RemoteSessionHostOptions? options = null,
         IInputInjector? inputInjector = null,
         InputHostOptions? inputOptions = null)
+        : this(
+            connection,
+            CreateLocalAdapter(capture, encoder, options, log),
+            null,
+            options?.DisplayControl,
+            log,
+            options,
+            inputInjector,
+            inputOptions)
+    {
+    }
+
+    private static IHostDesktopMediaProvider CreateLocalAdapter(
+        IVideoCapture capture,
+        IVideoEncoder encoder,
+        RemoteSessionHostOptions? options,
+        Action<string>? log)
+    {
+        return new LocalDesktopMediaAdapter(capture, encoder, options?.EncoderFactory, null, log);
+    }
+
+    /// <summary>服务模式构造：桌面能力由 IHostDesktopMediaProvider（助手 IPC）提供。</summary>
+    public RemoteSessionHost(
+        ArqConnection connection,
+        IHostDesktopMediaProvider provider,
+        IHostDesktopSession desktopSession,
+        Action<string>? log = null,
+        RemoteSessionHostOptions? options = null,
+        IInputInjector? inputInjector = null,
+        InputHostOptions? inputOptions = null)
+        : this(connection, provider, desktopSession, null, log, options, inputInjector, inputOptions)
+    {
+    }
+
+    private RemoteSessionHost(
+        ArqConnection connection,
+        IHostDesktopMediaProvider provider,
+        IHostDesktopSession? desktopSessionOverride,
+        IHostDisplayController? displayControlOverride,
+        Action<string>? log,
+        RemoteSessionHostOptions? options,
+        IInputInjector? inputInjector,
+        InputHostOptions? inputOptions)
     {
         _connection = connection;
-        _capture = capture;
-        _encoder = encoder;
+        _provider = provider;
         _video = new VideoFrameChannel(connection);
         _control = new ControlChannel(connection);
         _log = log;
         _options = options ?? new RemoteSessionHostOptions();
-        _inputInjector = inputInjector;
+        _localMode = provider is LocalDesktopMediaAdapter;
+        _desktopSession = desktopSessionOverride ?? (IHostDesktopSession)provider;
+        _displayControl = displayControlOverride ?? _desktopSession.DisplayControl;
+        _inputInjector = inputInjector ?? _desktopSession.InputInjector;
         _inputOptions = inputOptions;
+        _desktopState = provider.CurrentState;
+        _supportsDesktopState = provider.Capabilities.Contains(HostCapabilities.DesktopState, StringComparer.Ordinal);
     }
 
     /// <summary>信道 2 输入注入会话（仅在构造时提供注入器后可用）。</summary>
     public InputHostSession? InputHost => _inputHost;
 
+    public HostDesktopState CurrentDesktopState => _desktopState;
+
     public async Task<HostSessionStats> RunAsync(CancellationToken ct)
     {
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _runCts = runCts;
         var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task? inputTask = null;
         if (_inputInjector is not null)
@@ -73,38 +151,45 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             _inputHost = new InputHostSession(_connection, _inputInjector, _inputOptions, _log);
             inputTask = Task.Run(() => _inputHost.RunAsync(runCts.Token), CancellationToken.None);
         }
+
+        _provider.DesktopStateChanged += OnProviderDesktopStateChanged;
         Task controlTask = Task.Run(() => ControlLoopAsync(startedTcs, runCts), CancellationToken.None);
+        _orchestratorTask = Task.Run(() => OrchestratorLoopAsync(runCts.Token), CancellationToken.None);
         var sw = Stopwatch.StartNew();
 
         try
         {
-            var hello = new ControlMessage
+            if (!_supportsDesktopState)
             {
-                Type = ControlMessageTypes.Hello,
-                ProtocolVersion = ControlChannel.ProtocolVersion,
-                Role = "host",
-                Width = _capture.Format.Width,
-                Height = _capture.Format.Height,
-                Fps = _capture.Format.FrameRate,
-                Codec = _encoder.Codec.ToString(),
-                Hardware = _encoder.IsHardware,
-                Encoder = _encoder.Name,
-                Reason = _encoder.FallbackReason,
-            };
-            if (_options.DisplayControl is not null)
-            {
+                // 本地兼容模式保持既有顺序：先发送 hello，再等待控制端 start_video。
                 try
                 {
-                    using var stateCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
-                    stateCts.CancelAfter(TimeSpan.FromSeconds(1.5));
-                    hello.Display = await _options.DisplayControl.GetStateAsync(stateCts.Token).ConfigureAwait(false);
+                    await _stateGate.WaitAsync(runCts.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await StartVideoSessionLockedAsync(runCts.Token).ConfigureAwait(false);
+                        await SendHelloLockedAsync(runCts.Token).ConfigureAwait(false);
+                        _helloSent = true;
+                    }
+                    finally
+                    {
+                        _stateGate.Release();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (ConnectionClosedException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
-                    _log?.Invoke($"[host] 读取初始显示状态失败: {ex.Message}");
+                    _log?.Invoke($"[host] 初始化视频会话/发送 hello 失败: {ex.Message}");
+                    throw;
                 }
             }
-            await _control.SendAsync(hello, runCts.Token).ConfigureAwait(false);
 
             using (var startTimeout = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token))
             {
@@ -119,101 +204,433 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 }
             }
 
-            int captured = 0, encoded = 0, keyFrames = 0;
-            long encodedBytes = 0;
-            double frameIntervalTicks = Stopwatch.Frequency / (double)Math.Max(1, _capture.Format.FrameRate);
-            int encoderWidth = _capture.Format.Width;
-            int encoderHeight = _capture.Format.Height;
-
-            while (!runCts.IsCancellationRequested)
+            try
             {
-                // 以帧起始时间为基准节流：抓屏阻塞时间计入帧预算，避免“抓屏超时 + 额外 sleep”叠加掉帧。
-                long frameStartTicks = Stopwatch.GetTimestamp();
-                RawVideoFrame? raw;
+                await Task.Delay(Timeout.Infinite, runCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            runCts.Cancel();
+            await StopStreamLoopAsync().ConfigureAwait(false);
+            await StopVideoSessionAsync().ConfigureAwait(false);
+            await AwaitTaskQuietAsync(controlTask).ConfigureAwait(false);
+            await AwaitTaskQuietAsync(_orchestratorTask).ConfigureAwait(false);
+            if (inputTask is not null)
+            {
+                await AwaitTaskQuietAsync(inputTask).ConfigureAwait(false);
+            }
+
+            await RestoreDisplayAsync().ConfigureAwait(false);
+
+            double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
+            if (Interlocked.Read(ref _framesEncoded) == 0 && controlTask.IsFaulted)
+            {
+                throw new TransportException("控制信道异常结束", controlTask.Exception!);
+            }
+            IVideoSessionMetadata metadata = CaptureMetadata();
+            return new HostSessionStats
+            {
+                FramesCaptured = (int)Interlocked.Read(ref _framesCaptured),
+                FramesEncoded = (int)Interlocked.Read(ref _framesEncoded),
+                KeyFrames = (int)Interlocked.Read(ref _keyFrames),
+                EncodedBytes = Interlocked.Read(ref _encodedBytes),
+                ElapsedSeconds = elapsed,
+                Fps = Interlocked.Read(ref _framesEncoded) / elapsed,
+                BitrateMbps = Interlocked.Read(ref _encodedBytes) * 8.0 / elapsed / 1_000_000.0,
+                Encoder = metadata.EncoderName,
+                HardwareEncoder = metadata.IsHardware,
+                FallbackReason = metadata.FallbackReason,
+            };
+        }
+        catch
+        {
+            runCts.Cancel();
+            await StopStreamLoopAsync().ConfigureAwait(false);
+            await StopVideoSessionAsync().ConfigureAwait(false);
+            await AwaitTaskQuietAsync(controlTask).ConfigureAwait(false);
+            await AwaitTaskQuietAsync(_orchestratorTask).ConfigureAwait(false);
+            if (inputTask is not null)
+            {
+                await AwaitTaskQuietAsync(inputTask).ConfigureAwait(false);
+            }
+            await RestoreDisplayAsync().ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            _provider.DesktopStateChanged -= OnProviderDesktopStateChanged;
+            _runCts = null;
+            _orchestratorSignal.Dispose();
+        }
+    }
+
+    private sealed record IVideoSessionMetadata(string EncoderName, bool IsHardware, string? FallbackReason);
+
+    private IVideoSessionMetadata CaptureMetadata()
+    {
+        IHostVideoSession? session = _videoSession;
+        if (session is not null)
+        {
+            return new IVideoSessionMetadata(session.EncoderName, session.IsHardware, session.FallbackReason);
+        }
+        return _localFallbackMetadata ?? new IVideoSessionMetadata("未初始化", false, null);
+    }
+
+    private IVideoSessionMetadata? _localFallbackMetadata;
+
+    private void OnProviderDesktopStateChanged(HostDesktopState state)
+    {
+        _desktopState = state;
+        try
+        {
+            if (_runCts is { IsCancellationRequested: false })
+            {
+                _orchestratorSignal.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+    }
+
+    private void SignalOrchestrator()
+    {
+        try
+        {
+            if (_runCts is { IsCancellationRequested: false })
+            {
+                _orchestratorSignal.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+    }
+
+    private async Task OrchestratorLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
                 try
                 {
-                    raw = await _capture.CaptureAsync(runCts.Token).ConfigureAwait(false);
+                    await _orchestratorSignal.WaitAsync(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
-                if (raw is null)
+                try
                 {
-                    continue;
+                    await ReconcileDesktopStateAsync(ct).ConfigureAwait(false);
                 }
-                captured++;
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ConnectionClosedException)
+                {
+                    CancelRun();
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke($"[host] 桌面状态协调异常: {ex.Message}");
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
 
-                if (_options.EncoderFactory is not null && (raw.Width != encoderWidth || raw.Height != encoderHeight))
+    private async Task ReconcileDesktopStateAsync(CancellationToken ct)
+    {
+        if (!_supportsDesktopState)
+        {
+            return;
+        }
+        await _stateGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            HostDesktopState state = _provider.CurrentState;
+            _desktopState = state;
+            bool active = state.IsActive;
+            bool newClient = _clientHelloReceived;
+
+            if (!_startVideoRequested)
+            {
+                if (newClient && !active)
+                {
+                    await SendDesktopStateIfChangedLockedAsync(state, ct, force: false).ConfigureAwait(false);
+                }
+                return;
+            }
+
+            if (active)
+            {
+                if (_videoSession is null)
                 {
                     try
                     {
-                        IVideoEncoder replacement = _options.EncoderFactory(new VideoFormat(raw.Width, raw.Height, _capture.Format.FrameRate));
-                        IVideoEncoder? previous;
-                        lock (_encoderLock)
-                        {
-                            previous = _encoder;
-                            _encoder = replacement;
-                        }
-                        encoderWidth = raw.Width;
-                        encoderHeight = raw.Height;
-                        _log?.Invoke($"[host] 显示分辨率变化为 {raw.Width}x{raw.Height}，已重建编码器 {replacement.Name}（硬件={replacement.IsHardware}）");
-                        if (previous is not null)
-                        {
-                            try
-                            {
-                                await previous.DisposeAsync().ConfigureAwait(false);
-                            }
-                            catch
-                            {
-                            }
-                        }
+                        await StartVideoSessionLockedAsync(ct).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
-                        _log?.Invoke($"[host] 分辨率变化后重建编码器失败: {ex.Message}");
+                        _log?.Invoke($"[host] 启动助手视频会话失败: {ex.Message}");
+                        HostDesktopState failed = HostDesktopState.NoDesktop("video_start_failed", state.HelperGeneration);
+                        _desktopState = failed;
+                        if (newClient)
+                        {
+                            await SendDesktopStateIfChangedLockedAsync(failed, ct, force: true).ConfigureAwait(false);
+                        }
+                        else if (!_oldClientErrorSent)
+                        {
+                            _oldClientErrorSent = true;
+                            await SendErrorAndCancelAsync("desktop_unavailable", "等待用户登录 / 无可用桌面", retryable: true, ct).ConfigureAwait(false);
+                        }
+                        return;
                     }
                 }
-
-                IReadOnlyList<EncodedVideoFrame> frames;
-                IVideoEncoder currentEncoder;
-                lock (_encoderLock)
+                if (!_helloSent)
                 {
-                    currentEncoder = _encoder;
+                    await SendDesktopStateIfChangedLockedAsync(state, ct, force: true).ConfigureAwait(false);
+                    await SendHelloLockedAsync(ct).ConfigureAwait(false);
+                    _helloSent = true;
+                    if (_inputHost is not null)
+                    {
+                        _inputHost.Paused = false;
+                    }
+                    StartStreamLoop(ct);
                 }
+            }
+            else
+            {
+                if (_helloSent)
+                {
+                    _helloSent = false;
+                    await StopStreamLoopAsync().ConfigureAwait(false);
+                    await StopVideoSessionAsync().ConfigureAwait(false);
+                    if (_inputHost is not null)
+                    {
+                        _inputHost.Paused = true;
+                    }
+                    SafeRequestInputRelease();
+                    if (!newClient)
+                    {
+                        await SendErrorAndCancelAsync("desktop_unavailable", "被控端桌面暂不可用（正在切换或等待用户登录）", retryable: true, ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                if (newClient)
+                {
+                    await SendDesktopStateIfChangedLockedAsync(state, ct, force: false).ConfigureAwait(false);
+                    if (_inputHost is not null)
+                    {
+                        _inputHost.Paused = true;
+                    }
+                }
+                else if (!_oldClientErrorSent)
+                {
+                    _oldClientErrorSent = true;
+                    await SendErrorAndCancelAsync("desktop_unavailable", "等待用户登录 / 无可用桌面", retryable: true, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            _stateGate.Release();
+        }
+    }
+
+    private void SafeRequestInputRelease()
+    {
+        try
+        {
+            _ = _provider.RequestInputReleaseAsync().ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+        catch
+        {
+        }
+    }
+
+    private VideoPipelineOptions EffectivePipeline() => _options.Pipeline ?? new VideoPipelineOptions
+    {
+        Width = 1920,
+        Height = 1080,
+        FrameRate = 60,
+        BitRate = 20_000_000,
+        KeyFrameInterval = 120,
+        PreferHardwareEncode = true,
+        PreferHardwareDecode = true,
+    };
+
+    private async Task StartVideoSessionLockedAsync(CancellationToken ct)
+    {
+        if (_videoSession is not null)
+        {
+            return;
+        }
+        IHostVideoSession session = await _desktopSession.StartVideoAsync(EffectivePipeline(), ct).ConfigureAwait(false);
+        _videoSession = session;
+        _localFallbackMetadata = new IVideoSessionMetadata(session.EncoderName, session.IsHardware, session.FallbackReason);
+        _log?.Invoke($"[host] 视频会话就绪: 编码器={session.EncoderName} 硬件={session.IsHardware} 回退={session.FallbackReason ?? "无"} 抓屏={session.CaptureSource} 格式={session.Format}");
+    }
+
+    private async Task StopVideoSessionAsync()
+    {
+        IHostVideoSession? session = _videoSession;
+        _videoSession = null;
+        if (session is not null)
+        {
+            try
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await _desktopSession.StopVideoAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+    }
+
+    private void StartStreamLoop(CancellationToken runToken)
+    {
+        if (_streamTask is not null && !_streamTask.IsCompleted)
+        {
+            return;
+        }
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
+        _streamCts = cts;
+        _streamTask = Task.Run(() => StreamLoopAsync(cts.Token), CancellationToken.None);
+    }
+
+    private async Task StopStreamLoopAsync()
+    {
+        CancellationTokenSource? cts = _streamCts;
+        Task? task = _streamTask;
+        _streamCts = null;
+        _streamTask = null;
+        try
+        {
+            cts?.Cancel();
+        }
+        catch
+        {
+        }
+        if (task is not null)
+        {
+            try
+            {
+                await task.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        cts?.Dispose();
+    }
+
+    private async Task StreamLoopAsync(CancellationToken ct)
+    {
+        double frameIntervalTicks = Stopwatch.Frequency / (double)Math.Max(1, _videoSession?.Format.FrameRate ?? 60);
+        while (!ct.IsCancellationRequested)
+        {
+            long frameStartTicks = Stopwatch.GetTimestamp();
+            IHostVideoSession? session = _videoSession;
+            if (session is null)
+            {
                 try
                 {
-                    frames = await currentEncoder.EncodeAsync(raw, runCts.Token).ConfigureAwait(false);
+                    await Task.Delay(20, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
-
-                foreach (var frame in frames)
+                continue;
+            }
+            EncodedVideoFrame? frame;
+            try
+            {
+                frame = await session.ReadFrameAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ConnectionClosedException)
+            {
+                CancelRun();
+                break;
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 读取视频帧失败: {ex.Message}");
+                try
                 {
-                    try
-                    {
-                        await _video.SendAsync(frame, runCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        goto Done;
-                    }
-                    catch (ConnectionClosedException)
-                    {
-                        goto Done;
-                    }
-                    encoded++;
-                    if (frame.IsKeyFrame)
-                    {
-                        keyFrames++;
-                    }
-                    encodedBytes += frame.WireSize;
+                    await Task.Delay(50, ct).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                continue;
+            }
+            if (frame is null)
+            {
+                continue;
+            }
+            Interlocked.Increment(ref _framesCaptured);
+            try
+            {
+                await _video.SendAsync(frame, ct).ConfigureAwait(false);
+                await session.FrameSentAsync(frame, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ConnectionClosedException)
+            {
+                CancelRun();
+                break;
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 发送视频帧失败: {ex.Message}");
+                continue;
+            }
+            Interlocked.Increment(ref _framesEncoded);
+            if (frame.IsKeyFrame)
+            {
+                Interlocked.Increment(ref _keyFrames);
+            }
+            Interlocked.Add(ref _encodedBytes, frame.WireSize);
 
-                // 按采集帧率节流，避免高刷新率桌面（如 120Hz）下无限制超频编码拖垮链路。
-                // 用短等待 + 末尾自旋逼近目标时刻，避免 Windows 定时器粒度导致 60fps 掉到 ~55fps。
+            // 服务模式下帧率由助手/管道节流；本地模式保持按采集帧率节流。
+            if (_localMode)
+            {
                 long targetTicks = frameStartTicks + (long)frameIntervalTicks;
                 try
                 {
@@ -227,7 +644,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                         double remainMs = remainTicks * 1000.0 / Stopwatch.Frequency;
                         if (remainMs > 2.0)
                         {
-                            await Task.Delay(1, runCts.Token).ConfigureAwait(false);
+                            await Task.Delay(1, ct).ConfigureAwait(false);
                         }
                         else
                         {
@@ -240,80 +657,23 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     break;
                 }
             }
-        Done:
-            runCts.Cancel();
-            try
-            {
-                await controlTask.ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-            if (inputTask is not null)
-            {
-                try
-                {
-                    await inputTask.ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-            }
+        }
+    }
 
-            await RestoreDisplayAsync().ConfigureAwait(false);
-
-            double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
-            if (encoded == 0 && controlTask.IsFaulted)
-            {
-                throw new TransportException("控制信道异常结束", controlTask.Exception!);
-            }
-            IVideoEncoder finalEncoder;
-            lock (_encoderLock)
-            {
-                finalEncoder = _encoder;
-            }
-            return new HostSessionStats
-            {
-                FramesCaptured = captured,
-                FramesEncoded = encoded,
-                KeyFrames = keyFrames,
-                EncodedBytes = encodedBytes,
-                ElapsedSeconds = elapsed,
-                Fps = encoded / elapsed,
-                BitrateMbps = encodedBytes * 8.0 / elapsed / 1_000_000.0,
-                Encoder = finalEncoder.Name,
-                HardwareEncoder = finalEncoder.IsHardware,
-                FallbackReason = finalEncoder.FallbackReason,
-            };
+    private void CancelRun()
+    {
+        try
+        {
+            _runCts?.Cancel();
         }
         catch
         {
-            runCts.Cancel();
-            try
-            {
-                await controlTask.ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-            if (inputTask is not null)
-            {
-                try
-                {
-                    await inputTask.ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-            }
-            await RestoreDisplayAsync().ConfigureAwait(false);
-            throw;
         }
     }
 
     private async Task RestoreDisplayAsync()
     {
-        if (_options.DisplayControl is null || !_options.RestoreDisplayOnExit)
+        if (_displayControl is null || !_options.RestoreDisplayOnExit)
         {
             return;
         }
@@ -324,12 +684,12 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            var restored = await _options.DisplayControl.RestoreAsync(cts.Token).ConfigureAwait(false);
+            var restored = await _displayControl.RestoreAsync(cts.Token).ConfigureAwait(false);
             _temporaryDisplayApplied = false;
             _scaleApplied = false;
             if (_monitorOffApplied)
             {
-                await _options.DisplayControl.SetMonitorOffAsync(false, cts.Token).ConfigureAwait(false);
+                await _displayControl.SetMonitorOffAsync(false, cts.Token).ConfigureAwait(false);
                 _monitorOffApplied = false;
             }
             _log?.Invoke(restored.Ok
@@ -366,8 +726,24 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
                 switch (msg.Type)
                 {
+                    case ControlMessageTypes.ClientHello:
+                        _clientHelloReceived = true;
+                        _clientCapabilities = msg.Capabilities ?? Array.Empty<string>();
+                        _log?.Invoke($"[host] 收到 client_hello：protocolVersion={msg.ProtocolVersion} capabilities=[{string.Join(',', _clientCapabilities)}]");
+                        SignalOrchestrator();
+                        break;
                     case ControlMessageTypes.StartVideo:
+                        _startVideoRequested = true;
                         startedTcs.TrySetResult();
+                        if (!_supportsDesktopState)
+                        {
+                            // 本地兼容模式：hello 已在会话开始发送，收到 start_video 即开始转发编码帧。
+                            StartStreamLoop(runCts.Token);
+                        }
+                        else
+                        {
+                            SignalOrchestrator();
+                        }
                         break;
                     case ControlMessageTypes.RequestKeyFrame:
                         _log?.Invoke("[host] 控制端请求关键帧");
@@ -375,6 +751,9 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                         break;
                     case ControlMessageTypes.DisplayRequest:
                         await HandleDisplayRequestAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
+                    case ControlMessageTypes.InputSas:
+                        await HandleInputSasAsync(msg, runCts.Token).ConfigureAwait(false);
                         break;
                     case ControlMessageTypes.Bye:
                         _log?.Invoke("[host] 控制端结束会话");
@@ -391,14 +770,201 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         catch (OperationCanceledException)
         {
         }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"[host] 控制循环异常: {ex.Message}");
+            runCts.Cancel();
+        }
     }
 
     private void RequestKeyFrameSafe()
     {
-        lock (_encoderLock)
+        IHostVideoSession? session = _videoSession;
+        if (session is null)
         {
-            _encoder.RequestKeyFrame();
+            return;
         }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await session.RequestKeyFrameAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    private async Task HandleInputSasAsync(ControlMessage msg, CancellationToken ct)
+    {
+        bool ok = false;
+        string? error = null;
+        if (!_provider.Capabilities.Contains(HostCapabilities.Sas, StringComparer.Ordinal))
+        {
+            error = "当前被控端不支持 Ctrl+Alt+Del（未启用开机自启服务）";
+        }
+        else if (_inputOptions?.Enabled == false)
+        {
+            error = "被控端输入注入已禁用";
+        }
+        else if (!AllowSasRequest())
+        {
+            error = "Ctrl+Alt+Del 请求过于频繁（限频 1 次/秒、10 次/分钟）";
+        }
+        else
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3));
+                SasResult result = await _provider.SendSasAsync(timeout.Token).ConfigureAwait(false);
+                ok = result.Ok;
+                error = result.Ok ? null : (result.Error ?? "SendSAS 调用失败");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                error = $"SendSAS 异常: {ex.Message}";
+            }
+        }
+        _log?.Invoke($"[host] Ctrl+Alt+Del 请求 id={msg.RequestId ?? "-"} ok={ok} error={(error is null ? "无" : "已拒绝/失败")}");
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.InputSasResult,
+                RequestId = msg.RequestId,
+                Ok = ok,
+                ErrorText = error,
+                Code = ok ? null : "sas_failed",
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ConnectionClosedException)
+        {
+        }
+    }
+
+    private bool AllowSasRequest()
+    {
+        long now = Environment.TickCount64;
+        lock (_sasGate)
+        {
+            if (_sasTimes.Count > 0 && now - _sasTimes[^1] < 1000)
+            {
+                return false;
+            }
+            _sasTimes.RemoveAll(t => now - t >= 60_000);
+            if (_sasTimes.Count >= 10)
+            {
+                return false;
+            }
+            _sasTimes.Add(now);
+            return true;
+        }
+    }
+
+    private async Task SendDesktopStateIfChangedLockedAsync(HostDesktopState state, CancellationToken ct, bool force)
+    {
+        DesktopStateWire wire = state.ToWire();
+        string key = $"{wire.State}|{wire.Reason}|{wire.DesktopKind}|{wire.DesktopName}|{wire.SecureDesktop}|{wire.CaptureSource}|{wire.HelperGeneration}|{wire.InputAvailable}|{wire.ClipboardAvailable}";
+        if (!force && string.Equals(key, _lastSentDesktopKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _lastSentDesktopKey = key;
+        try
+        {
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.DesktopState,
+                DesktopState = wire,
+                Capabilities = _provider.Capabilities,
+            }, ct).ConfigureAwait(false);
+            _log?.Invoke($"[host] 上报 desktop_state={wire.State} reason={wire.Reason ?? "无"} desktopKind={wire.DesktopKind} secure={wire.SecureDesktop} source={wire.CaptureSource} gen={wire.HelperGeneration}");
+        }
+        catch (ConnectionClosedException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+    }
+
+    private async Task SendHelloLockedAsync(CancellationToken ct)
+    {
+        IHostVideoSession? session = _videoSession;
+        if (session is null)
+        {
+            throw new InvalidOperationException("视频会话尚未就绪");
+        }
+        VideoFormat format = session.Format;
+        HostDesktopState state = _desktopState.IsActive ? _desktopState : session.DesktopState;
+        var hello = new ControlMessage
+        {
+            Type = ControlMessageTypes.Hello,
+            ProtocolVersion = _supportsDesktopState ? ControlChannel.ExtendedProtocolVersion : ControlChannel.ProtocolVersion,
+            Role = "host",
+            Width = format.Width,
+            Height = format.Height,
+            Fps = format.FrameRate,
+            Codec = session.Codec,
+            Hardware = session.IsHardware,
+            Encoder = session.EncoderName,
+            Reason = session.FallbackReason,
+            DesktopState = state.ToWire(),
+            Capabilities = _provider.Capabilities,
+        };
+        if (_displayControl is not null)
+        {
+            try
+            {
+                using var stateCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                stateCts.CancelAfter(TimeSpan.FromSeconds(1.5));
+                hello.Display = await _displayControl.GetStateAsync(stateCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 读取初始显示状态失败: {ex.Message}");
+            }
+        }
+        await _control.SendAsync(hello, ct).ConfigureAwait(false);
+    }
+
+    private async Task SendErrorAndCancelAsync(string code, string message, bool retryable, CancellationToken ct)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(1.5));
+            await _control.SendAsync(new ControlMessage
+            {
+                Type = ControlMessageTypes.Error,
+                Code = code,
+                Message = message,
+                Retryable = retryable,
+            }, cts.Token).ConfigureAwait(false);
+            await Task.Delay(200, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ConnectionClosedException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+        CancelRun();
     }
 
     private async Task HandleDisplayRequestAsync(ControlMessage msg, CancellationToken ct)
@@ -410,7 +976,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             Action = msg.Action,
             Ok = false,
         };
-        if (_options.DisplayControl is null)
+        if (_displayControl is null)
         {
             result.ErrorText = "被控端未启用显示控制";
             await TrySendDisplayResultAsync(result, ct).ConfigureAwait(false);
@@ -422,10 +988,10 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             switch (msg.Action)
             {
                 case DisplayActions.GetState:
-                    op = new DisplayOperationResult(true, null, await _options.DisplayControl.GetStateAsync(ct).ConfigureAwait(false));
+                    op = new DisplayOperationResult(true, null, await _displayControl.GetStateAsync(ct).ConfigureAwait(false));
                     break;
                 case DisplayActions.SetMode:
-                    op = await _options.DisplayControl.SetModeAsync(msg.Width ?? 0, msg.Height ?? 0, msg.RefreshHz, ct).ConfigureAwait(false);
+                    op = await _displayControl.SetModeAsync(msg.Width ?? 0, msg.Height ?? 0, msg.RefreshHz, ct).ConfigureAwait(false);
                     if (op.Ok)
                     {
                         _temporaryDisplayApplied = true;
@@ -434,7 +1000,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     }
                     break;
                 case DisplayActions.SetScale:
-                    op = await _options.DisplayControl.SetScaleAsync(msg.ScalePercent ?? 100, ct).ConfigureAwait(false);
+                    op = await _displayControl.SetScaleAsync(msg.ScalePercent ?? 100, ct).ConfigureAwait(false);
                     if (op.Ok)
                     {
                         _scaleApplied = true;
@@ -442,7 +1008,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     }
                     break;
                 case DisplayActions.Restore:
-                    op = await _options.DisplayControl.RestoreAsync(ct).ConfigureAwait(false);
+                    op = await _displayControl.RestoreAsync(ct).ConfigureAwait(false);
                     if (op.Ok)
                     {
                         _temporaryDisplayApplied = false;
@@ -452,20 +1018,20 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     break;
                 case DisplayActions.MonitorOff:
                     bool off = msg.MonitorOff ?? msg.Enabled ?? false;
-                    op = await _options.DisplayControl.SetMonitorOffAsync(off, ct).ConfigureAwait(false);
+                    op = await _displayControl.SetMonitorOffAsync(off, ct).ConfigureAwait(false);
                     if (op.Ok)
                     {
                         _monitorOffApplied = off;
-                        _log?.Invoke(off ? "[host] 已关闭被控端显示器（DXGI 抓屏保持）" : "[host] 已重新点亮被控端显示器");
+                        _log?.Invoke(off ? "[host] 已关闭被控端显示器（抓屏保持）" : "[host] 已重新点亮被控端显示器");
                     }
                     break;
                 case DisplayActions.VirtualDisplay:
                     bool enabled = msg.Enabled ?? false;
-                    op = await _options.DisplayControl.SetVirtualDisplayAsync(enabled, ct).ConfigureAwait(false);
+                    op = await _displayControl.SetVirtualDisplayAsync(enabled, ct).ConfigureAwait(false);
                     _log?.Invoke($"[host] 虚拟屏请求 enabled={enabled} ok={op.Ok} error={op.Error ?? "无"}");
                     break;
                 default:
-                    op = new DisplayOperationResult(false, $"未知显示控制动作: {msg.Action}", await _options.DisplayControl.GetStateAsync(ct).ConfigureAwait(false));
+                    op = new DisplayOperationResult(false, $"未知显示控制动作: {msg.Action}", await _displayControl.GetStateAsync(ct).ConfigureAwait(false));
                     break;
             }
             result.Ok = op.Ok;
@@ -494,6 +1060,21 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         {
         }
         catch (ConnectionClosedException)
+        {
+        }
+    }
+
+    private static async Task AwaitTaskQuietAsync(Task? task)
+    {
+        if (task is null)
+        {
+            return;
+        }
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch
         {
         }
     }
