@@ -2,7 +2,7 @@
 
 服务端为纯 Node.js 标准库实现、零第三方依赖。两台 Windows 服务器分工：
 
-- **8.163.29.60（中继服务器）**：AuthServer（注册/登录/设备/跨账号密码授权）+ RelayServer（UDP 中继兜底）
+- **8.163.29.60（中继服务器）**：AuthServer（注册/登录/设备/跨账号密码授权）+ RelayServer（UDP 中继兜底）+ UpdateServer（独立 HTTPS 更新清单/下载，`C:\p2p-update\`，详见 [update/README.md](update/README.md)）
 - **47.114.87.165（打洞服务器）**：PunchServer（UDP 打洞协调）
 
 协议细节见 [PROTOCOL.md](PROTOCOL.md)。仓库中不包含任何密码、令牌、私钥或真实 frp 配置。
@@ -24,12 +24,21 @@ server/
 │   └── watchdog/
 │       ├── frp-watchdog.ps1          中继主机巡检与自愈（Auth/Relay/frp 隧道）
 │       └── install-relay-hardening.ps1  计划任务加固 + 安装巡检任务（幂等）
-└── punch/
-    ├── punch-server.js               PunchServer 源码（含 connect 票据校验/限速）
-    ├── start-punch.bat               计划任务 P2P-PunchServer 启动脚本
-    └── watchdog/
-        ├── punch-watchdog.ps1        打洞主机巡检与自愈（UDP 3478）
-        └── install-punch-hardening.ps1  计划任务加固 + 安装巡检任务（幂等）
+├── punch/
+│   ├── punch-server.js               PunchServer 源码（含 connect 票据校验/限速）
+│   ├── start-punch.bat               计划任务 P2P-PunchServer 启动脚本
+│   └── watchdog/
+│       ├── punch-watchdog.ps1        打洞主机巡检与自愈（UDP 3478）
+│       └── install-punch-hardening.ps1  计划任务加固 + 安装巡检任务（幂等）
+└── update/                           独立 HTTPS 更新清单服务（详见 update/README.md）
+    ├── update-server.js              manifest/health/download + Ed25519 签名 + 热加载
+    ├── update-config.example.json    配置示例（stable/beta、灰度/强制/白名单）
+    ├── start-update.bat              计划任务 P2P-UpdateServer 启动脚本
+    ├── deploy-update.ps1             可重复部署（备份/语法检查/切换/任务/防火墙/ACL）
+    ├── watchdog/                     update-watchdog.ps1 + install-update-hardening.ps1
+    ├── frp/                          10443 隧道追加示例与脚本（待用户创建隧道后应用）
+    ├── tools/                        generate-trust.js / verify-response.js / validate-config.js
+    └── DEPLOY_REPORT_2026-12-28.md   部署与验证报告
 ```
 
 两台服务器上的运行时文件、数据与真实配置**不随仓库分发**：
@@ -37,6 +46,7 @@ server/
 | 主机 | 服务器目录 | 运行时文件（不入库） |
 |---|---|---|
 | 8.163.29.60 | `C:\p2p-relay\` | `data.json`（账号/设备/密码哈希/票据摘要）、`conf1.toml`（真实 frp 配置，含令牌）、`logs\`、`backup\` |
+| 8.163.29.60 | `C:\p2p-update\` | `update-config.json`、`keys\`（TLS/Ed25519 私钥，ACL 仅 SYSTEM/Administrators）、`packages\`、`logs\`、`backup\`、`stage\` |
 | 47.114.87.165 | `C:\p2p-punch\` | `logs\`、`backup\` |
 
 ## 2. 端口、映射与防火墙
@@ -46,13 +56,14 @@ server/
 | AuthServer | 8.163.29.60 | TCP 10163 | 0.0.0.0:8080 | HTTP JSON API；经 frp TCP 10163 → 127.0.0.1:8080 |
 | RelayServer | 8.163.29.60 | UDP 63187 | 0.0.0.0:3479 | 中继兜底；经 frp UDP 63187 → 127.0.0.1:3479 |
 | SSH（中继） | 8.163.29.60 | TCP 22266 | 127.0.0.1:22 | 经 frp TCP 映射 |
+| UpdateServer | 8.163.29.60 | TCP 10443（**待发布**） | 0.0.0.0:10443 | 独立 HTTPS 清单/下载；本机 127.0.0.1:10443 已就绪，公网 10443 需用户新增 frp TCP 隧道或放行端口映射（见 update/README.md 第 6 节） |
 | PunchServer | 47.114.87.165 | UDP 3478 | 0.0.0.0:3478 | 直连，无 frp |
 | SSH（打洞） | 47.114.87.165 | TCP 22 | 22 | 直连 |
 
-- Windows 防火墙入站规则：中继主机 `P2P-Auth`、`P2P-Relay`；打洞主机 `P2P-Punch`（均 Allow + Enabled）。
-- 云安全组已放行上述端口，**变更前不要改动云安全组**。
+- Windows 防火墙入站规则：中继主机 `P2P-Auth`、`P2P-Relay`、`P2P-Update`；打洞主机 `P2P-Punch`（均 Allow + Enabled）。
+- 云安全组/公网映射：既有 10163/63187/22266 已放行；UpdateServer 公网 10443 尚未发布（需用户新增 frp TCP 隧道或放行端口映射，见 [update/README.md](update/README.md) 第 6 节），**变更前不要改动云安全组**。
 - frp 服务名：`frpmgr_6e73acdbedc1054aaf63e94897ec04ac`（FRP Manager 服务，进程 `frpmgr.exe`）。
-- frp 客户端配置位于中继服务器 `C:\p2p-relay\conf1.toml`（仓库仅提供脱敏示例 `relay/frp/conf1.example.toml`）。映射关系：SSH 22266→22、Auth 10163→8080、Relay 63187→3479；frps 为 `8.163.29.60:1210`。
+- frp 客户端配置位于中继服务器 `C:\p2p-relay\conf1.toml`（仓库仅提供脱敏示例 `relay/frp/conf1.example.toml`）。映射关系：SSH 22266→22、Auth 10163→8080、Relay 63187→3479；frps 为 `8.163.29.60:1210`；Update 10443→127.0.0.1:10443 待用户在 frp 控制台新建隧道后追加（示例 `update/frp/conf-update-tunnel.example.toml`）。
 - 注意：经 frp 到达 AuthServer 的连接源地址均为 `127.0.0.1`，因此 AuthServer 的来源限速默认按该地址全局计数（详见 PROTOCOL.md 2.2）。
 
 ## 3. 服务端配置（环境变量）
@@ -156,6 +167,8 @@ PunchServer 同理：备份 `C:\p2p-punch\punch-server.js`，语法检查，切�
 | `P2P-AuthServer` | 8.163.29.60 | SYSTEM（ServiceAccount） | 开机启动 | `C:\p2p-relay\start-auth.bat` | ExecutionTimeLimit=PT0S，失败重启 999 次/1 分钟，IgnoreNew，StartWhenAvailable |
 | `P2P-RelayServer` | 8.163.29.60 | SYSTEM（ServiceAccount） | 开机启动 | `C:\p2p-relay\start-relay.bat` | 同上 |
 | `P2P-FrpWatchdog` | 8.163.29.60 | SYSTEM（Highest） | 每 2 分钟 | `powershell -File C:\p2p-relay\watchdog\frp-watchdog.ps1` | ExecutionTimeLimit=PT5M，IgnoreNew |
+| `P2P-UpdateServer` | 8.163.29.60 | SYSTEM（Highest） | 开机启动 | `C:\p2p-update\start-update.bat` | ExecutionTimeLimit=PT0S，失败重启 999 次/1 分钟，IgnoreNew，StartWhenAvailable |
+| `P2P-UpdateWatchdog` | 8.163.29.60 | SYSTEM（Highest） | 每 2 分钟 | `powershell -File C:\p2p-update\watchdog\update-watchdog.ps1` | ExecutionTimeLimit=PT5M，IgnoreNew |
 | `P2P-PunchServer` | 47.114.87.165 | SYSTEM（Highest） | 开机启动 | `C:\p2p-punch\start-punch.bat` | ExecutionTimeLimit=PT0S，失败重启 999 次/1 分钟，IgnoreNew，StartWhenAvailable |
 | `P2P-PunchWatchdog` | 47.114.87.165 | SYSTEM（Highest） | 每 2 分钟 | `powershell -File C:\p2p-punch\watchdog\punch-watchdog.ps1` | ExecutionTimeLimit=PT5M，IgnoreNew |
 | `UdpHolePunchServer` | 47.114.87.165 | SYSTEM | 开机启动 | 旧版服务脚本 | **已禁用**（防占用 UDP 3478，勿重新启用） |
