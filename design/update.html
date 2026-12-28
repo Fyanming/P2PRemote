@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>软件更新 · P2PRemote</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%233A7BFC'/%3E%3Cpath d='M16 6l9 5-7 4-2-9zm1 10l8-4-4 8-8 6 4-10z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/css/tokens.css">
+  <link rel="stylesheet" href="assets/css/app.css">
+  <link rel="stylesheet" href="assets/css/update.css">
+</head>
+<body class="page-app" data-page="update">
+  <div class="stage">
+    <div class="app-window">
+
+      <!-- 品牌区 -->
+      <div class="brand-cell">
+        <a class="brand" href="index.html" title="P2PRemote · 设计稿首页">
+          <svg class="brand__mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="bmA" x1="6" y1="2" x2="28" y2="16" gradientUnits="userSpaceOnUse"><stop stop-color="#8FD9FF"/><stop offset="1" stop-color="#3A7BFC"/></linearGradient>
+              <linearGradient id="bmB" x1="10" y1="16" x2="26" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#3A7BFC"/><stop offset="1" stop-color="#1451D8"/></linearGradient>
+            </defs>
+            <path d="M16.8 2.4 29.2 9.1 18.4 14.3 16.8 2.4Z" fill="url(#bmA)"/>
+            <path d="M16.8 2.4 18.4 14.3 7.2 20.6 16.8 2.4Z" fill="#6AA5FF"/>
+            <path d="M18.4 14.3 29.2 9.1 22.3 20.4 10.2 29.6 18.4 14.3Z" fill="url(#bmB)"/>
+          </svg>
+          <span class="brand__name">P2PRemote</span>
+          <span class="brand__tag">远程</span>
+        </a>
+      </div>
+
+      <!-- 窗口顶栏 -->
+      <header class="titlebar">
+        <div class="titlebar__left">
+          <span>偏好</span>
+          <span style="color:var(--line-3)">/</span>
+          <span style="color:var(--ink-800);font-weight:600">设置 · 软件更新</span>
+        </div>
+        <button class="icon-btn" type="button" aria-label="帮助" data-toast="帮助中心：软件更新（原型）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 2M12 17h.01"/></svg>
+        </button>
+        <button class="icon-btn" type="button" aria-label="通知" data-toast="没有新的通知">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8.5a6 6 0 0 0-12 0c0 6-2.5 7-2.5 7h17s-2.5-1-2.5-7ZM10 19.5a2.2 2.2 0 0 0 4 0"/></svg>
+        </button>
+        <button class="avatar-btn" type="button" aria-label="账号菜单">林</button>
+        <button class="icon-btn" type="button" aria-label="返回设备" data-toast="主菜单：设备管理 / 远程协助 / 设置 / 关于（原型）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <span class="titlebar__divider" aria-hidden="true"></span>
+        <button class="win-btn" type="button" aria-label="最小化"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 12h14"/></svg></button>
+        <button class="win-btn" type="button" aria-label="最大化"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg></button>
+        <button class="win-btn" type="button" aria-label="关闭"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </header>
+
+      <!-- 侧栏 -->
+      <aside class="sidebar" aria-label="设备与功能导航">
+        <div class="side-group">
+          <button class="side-heading" type="button" data-collapse aria-expanded="true">
+            <svg class="side-heading__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>
+            <span>我的设备</span>
+            <svg class="side-heading__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="side-list">
+            <a class="side-item" href="devices.html#company">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">公司电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">家里电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">工作室主机</span>
+            </a>
+            <a class="side-item is-offline" href="devices.html">
+              <span class="side-item__dot side-item__dot--off" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#AEB9C4"/><rect x="6" y="6" width="5" height="5" rx="1.2" fill="#fff"/><rect x="13" y="6" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="6" y="13" width="5" height="5" rx="1.2" fill="#fff" opacity=".88"/><rect x="13" y="13" width="5" height="5" rx="1.2" fill="#fff"/></svg>
+              <span class="side-item__label">书房电脑</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <span class="side-item__dot side-item__dot--off" aria-hidden="true"></span>
+              <svg class="side-item__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3" fill="#3A7BFC"/><circle cx="17" cy="7" r="3" fill="#3A7BFC" opacity=".86"/><circle cx="7" cy="17" r="3" fill="#3A7BFC" opacity=".86"/><circle cx="17" cy="17" r="3" fill="#3A7BFC"/></svg>
+              <span class="side-item__label">全部设备</span>
+              <span class="side-item__count">4</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="side-group">
+          <button class="side-heading" type="button" data-collapse aria-expanded="true">
+            <svg class="side-heading__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4M16 20h2a2 2 0 0 0 2-2v-4"/><path d="M9 12h6m-2.5-2.5L15 12l-2.5 2.5"/></svg>
+            <span>远程协助</span>
+            <svg class="side-heading__chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="side-list">
+            <a class="side-item" href="devices.html?assist=1">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><rect x="6" y="6" width="5.5" height="5.5" rx="1.3" fill="#fff"/><rect x="13" y="13" width="5.5" height="5.5" rx="1.3" fill="#fff"/><path d="M13 7.5h4M15 5.5l2 2-2 2M11 16.5H7M9 14.5l-2 2 2 2" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+              <span class="side-item__label">开始协助</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><path d="m12 6 1.9 3.9 4.3.6-3.1 3 .7 4.3L12 15.8 8.2 17.8l.7-4.3-3.1-3 4.3-.6L12 6Z" fill="#fff"/></svg>
+              <span class="side-item__label">收藏设备</span>
+            </a>
+            <a class="side-item" href="devices.html">
+              <svg class="side-assist-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="6" fill="#3A7BFC"/><circle cx="12" cy="12" r="6" fill="none" stroke="#fff" stroke-width="1.7"/><path d="M12 8.5V12l2.6 1.7" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span class="side-item__label">连接记录</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="sidebar__footer">
+          <div class="sidebar__sync">版本信息已同步 · 刚刚</div>
+          <a class="side-item is-active" href="settings.html" aria-current="page">
+            <svg class="side-assist-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:#3A7BFC"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+            <span class="side-item__label">设置</span>
+          </a>
+        </div>
+      </aside>
+
+      <!-- 内容面板 -->
+      <main class="content-panel">
+        <div class="content upd-content">
+
+          <div class="settings-head">
+            <div>
+              <h1>设置</h1>
+              <p>偏好会自动保存并同步到当前账号，下次远控自动生效。</p>
+            </div>
+            <div class="settings-head__actions">
+              <button class="btn btn--ghost btn--sm" type="button" data-toast="设置说明：软件更新只信任 HTTPS 清单；强制更新不可跳过">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 2M12 17h.01"/></svg>
+                设置说明
+              </button>
+            </div>
+          </div>
+
+          <div class="tabs" role="tablist" aria-label="设置分类">
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="display">显示与画质</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="security">远控与安全</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="shortcuts">快捷键</button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-demo-tab="about">关于</button>
+            <button class="tab is-active" type="button" role="tab" aria-selected="true" data-tab="update" aria-controls="panel-update">软件更新</button>
+          </div>
+
+          <div class="upd-grid" id="panel-update" role="tabpanel" aria-label="软件更新">
+            <div class="upd-col upd-col--main" id="upd-main" aria-live="polite"></div>
+            <aside class="upd-col upd-col--side" id="upd-side"></aside>
+          </div>
+
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 原型演示状态切换条（仅设计稿，非产品 UI） -->
+  <div class="proto-dock" id="proto-dock" role="group" aria-label="原型状态切换"></div>
+
+  <script src="assets/js/update.js"></script>
+</body>
+</html>
