@@ -3100,7 +3100,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
-        _isPeerUpdating = true;
+        bool localUpdating = _sessionPausedByUpdate || _isUpdatingLocal;
+        if (!localUpdating)
+        {
+            _isPeerUpdating = true;
+        }
         _silentReconnect = false;
         _peerRetryAfterMs = msg.RetryAfterMs ?? _peerRetryAfterMs;
         // 更新横幅与断线错误卡片严格互斥：进入更新态时清掉错误卡片状态。
@@ -3110,13 +3114,16 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         ErrorHint = string.Empty;
         string? version = msg.UpdateVersion ?? msg.Version;
         string state = (msg.UpdateState ?? string.Empty).ToLowerInvariant();
-        _updateBannerText = state switch
+        if (!localUpdating)
         {
-            "downloading" when msg.UpdateProgress is int progress =>
-                $"被控端正在更新{(string.IsNullOrEmpty(version) ? string.Empty : " " + version)} · {progress}%",
-            "applying" => $"被控端正在更新{(string.IsNullOrEmpty(version) ? string.Empty : " " + version)} · 正在重启…",
-            _ => "被控端正在更新，稍后自动重连…",
-        };
+            _updateBannerText = state switch
+            {
+                "downloading" when msg.UpdateProgress is int progress =>
+                    $"被控端正在更新{(string.IsNullOrEmpty(version) ? string.Empty : " " + version)} · {progress}%",
+                "applying" => $"被控端正在更新{(string.IsNullOrEmpty(version) ? string.Empty : " " + version)} · 正在重启…",
+                _ => "被控端正在更新，稍后自动重连…",
+            };
+        }
         IsChromeVisible = true;
         HandleLog($"[ui] 被控端通知正在更新 role={msg.UpdateRole ?? "host"} state={msg.UpdateState ?? "无"} version={version ?? "未知"} progress={msg.UpdateProgress?.ToString() ?? "无"} reason={msg.ByeReason ?? msg.Reason ?? "无"} retryAfterMs={msg.RetryAfterMs?.ToString() ?? "无"}");
         NotifyConnectionFlags();
@@ -3140,8 +3147,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         catch
         {
         }
-        _isPeerUpdating = true;
-        _updateBannerText = "被控端正在更新，已暂停远控会话…";
+        if (!(_sessionPausedByUpdate || _isUpdatingLocal))
+        {
+            _isPeerUpdating = true;
+            _updateBannerText = "被控端正在更新，已暂停远控会话…";
+        }
         IsChromeVisible = true;
         HandleLog($"[ui] 被控端请求暂停会话 reason={msg.Reason ?? "无"} resumeId={msg.ResumeId ?? "无"}");
         NotifyUpdatingChanged();
@@ -3155,7 +3165,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         _sessionPause?.SetPaused(false);
         _isPeerUpdating = false;
-        _updateBannerText = string.Empty;
+        if (!(_sessionPausedByUpdate || _isUpdatingLocal))
+        {
+            _updateBannerText = string.Empty;
+        }
         if (_clipboardSession is not null && _settings.Current.ClipboardSyncEnabled
             && ResolveClipboardPolicy() != ClipboardHostPolicy.Off)
         {

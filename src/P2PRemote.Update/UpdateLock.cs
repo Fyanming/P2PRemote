@@ -35,8 +35,9 @@ public sealed class UpdateInstallLock : IDisposable
         DateTime deadline = timeout is { } t && t > TimeSpan.Zero
             ? DateTime.UtcNow + t
             : DateTime.UtcNow;
-        string mutexName = "Global\\P2PRemote.Update." + Convert.ToHexString(
+        string lockHash = Convert.ToHexString(
             SHA256.HashData(Encoding.UTF8.GetBytes(target.ToLowerInvariant())))[..16];
+        string mutexName = "Global\\P2PRemote.Update." + lockHash;
         Exception? last = null;
         while (true)
         {
@@ -83,6 +84,20 @@ public sealed class UpdateInstallLock : IDisposable
                 }
                 return new UpdateInstallLock(lockPath, stream, mutex);
             }
+            catch (UnauthorizedAccessException ex) when (lockPath.StartsWith(dir, PathComparison))
+            {
+                // 安装目录不可写（如受保护目录）：回退到临时目录的同哈希锁文件；命名互斥仍生效，
+                // 受保护目录的更新由服务联动/UAC 流程负责，不应在此提前判失败。
+                last = ex;
+                try { stream?.Dispose(); } catch { }
+                try { mutex?.Dispose(); } catch { }
+                lockPath = Path.Combine(Path.GetTempPath(), $".p2p-update-{lockHash}.lock");
+                if (DateTime.UtcNow >= deadline)
+                {
+                    throw new UpdateLockException($"另一个实例正在更新或安装目录被占用：{ex.Message}", ex);
+                }
+                Thread.Sleep(150);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 last = ex;
@@ -110,6 +125,9 @@ public sealed class UpdateInstallLock : IDisposable
             return false;
         }
     }
+
+    private static StringComparison PathComparison =>
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     public void Dispose()
     {

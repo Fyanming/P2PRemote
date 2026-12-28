@@ -345,7 +345,11 @@ public sealed class UpdateCoordinator : IAsyncDisposable
         }
         try
         {
-            UpdateInstallPrecheck.Check(Path.GetFullPath(target), manifest.SizeBytes, _options.FreeSpaceProvider);
+            UpdateInstallPrecheck.Check(
+                Path.GetFullPath(target),
+                manifest.SizeBytes,
+                _options.FreeSpaceProvider,
+                checkWritable: _options.ServiceUpdater is null);
             if (_installLock is null)
             {
                 _installLock = UpdateInstallLock.Acquire(target);

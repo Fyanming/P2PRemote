@@ -196,7 +196,14 @@ public sealed class UpdateTrustConfig
             {
                 return false;
             }
-            if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
+            if ((errors & (SslPolicyErrors.RemoteCertificateNameMismatch
+                | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0)
+            {
+                return false;
+            }
+            // 证书链错误因自签固定允许，但仍必须校验证书在有效期内。
+            DateTime now = DateTime.UtcNow;
+            if (certificate.NotBefore.ToUniversalTime() > now || certificate.NotAfter.ToUniversalTime() < now)
             {
                 return false;
             }

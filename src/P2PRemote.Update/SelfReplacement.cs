@@ -320,6 +320,7 @@ public static class SelfReplaceEngine
                     if (!launched.HasExited)
                     {
                         launched.Kill();
+                        await launched.WaitForExitAsync(TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
                     }
                 }
                 catch

@@ -18,20 +18,24 @@ public static class UpdateInstallPrecheck
     public static void Check(
         string targetExe,
         long? packageSizeBytes,
-        Func<string, long>? freeSpaceProvider = null)
+        Func<string, long>? freeSpaceProvider = null,
+        bool checkWritable = true)
     {
         string target = Path.GetFullPath(targetExe);
         string dir = Path.GetDirectoryName(target) ?? throw new UpdatePrecheckException("install_dir_not_writable", "无法解析安装目录，安装目录不可写");
-        try
+        if (checkWritable)
         {
-            Directory.CreateDirectory(dir);
-            string probe = Path.Combine(dir, $".p2p-write-probe-{Guid.NewGuid():N}");
-            File.WriteAllBytes(probe, new byte[] { 1, 2, 3 });
-            File.Delete(probe);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        {
-            throw new UpdatePrecheckException("install_dir_not_writable", $"安装目录不可写：{dir}（{ex.Message}）");
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, $".p2p-write-probe-{Guid.NewGuid():N}");
+                File.WriteAllBytes(probe, new byte[] { 1, 2, 3 });
+                File.Delete(probe);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                throw new UpdatePrecheckException("install_dir_not_writable", $"安装目录不可写：{dir}（{ex.Message}）");
+            }
         }
         long required = (packageSizeBytes is > 0 ? packageSizeBytes.Value : 0) + ReserveBytes;
         long available;
