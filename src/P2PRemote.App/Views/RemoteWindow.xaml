@@ -366,16 +366,11 @@
             </Border>
         </Grid>
 
-        <!-- ===== 更新状态横幅（远控中更新：不呈现为断线报错；被控端更新时展示等待自动重连） ===== -->
-        <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,62,0,0" Panel.ZIndex="56"
-                Visibility="{Binding ShowUpdateBanner, Converter={StaticResource BoolToVis}}"
-                Background="#E60C1420" CornerRadius="18" Padding="16,8" BorderBrush="#40FFFFFF" BorderThickness="1">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse Width="8" Height="8" Fill="{StaticResource Brush.Brand400}" VerticalAlignment="Center"/>
-                <TextBlock Text="{Binding UpdateBannerText}" Foreground="White" FontSize="12.5" FontWeight="SemiBold"
-                           Margin="8,0,0,0" VerticalAlignment="Center"/>
-            </StackPanel>
-        </Border>
+        <!-- ===== 更新状态横幅（design/xaml/RemoteUpdateBanner.xaml；保留 Panel.ZIndex=56 与 Margin） ===== -->
+        <ContentControl Content="{Binding}"
+                        ContentTemplate="{StaticResource RemoteUpdateBannerTemplate}"
+                        Panel.ZIndex="56" HorizontalAlignment="Center" VerticalAlignment="Top"
+                        Margin="230,60,230,0" IsHitTestVisible="False" Focusable="False"/>
 
         <!-- 顶部 28px 唤出热区（仅工具栏隐藏时可命中，工具栏可见时不得遮挡顶栏按钮） -->
         <Border x:Name="TopHotspot" VerticalAlignment="Top" Height="28" Background="Transparent"

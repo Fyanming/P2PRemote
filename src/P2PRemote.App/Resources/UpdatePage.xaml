@@ -1,0 +1,894 @@
+<!--
+  P2PRemote · 设置 › 第 5 Tab「软件更新」XAML 落地片段（v1.1）
+  规范来源：design/UPDATE_DESIGN_SPEC.md §2；高保真原型：design/update.html
+
+  用法：
+    1. 将本 ResourceDictionary 合并到 App.xaml（务必位于 Tokens.xaml / Icons.xaml / Controls.xaml 之后）：
+         <ResourceDictionary Source="Resources/UpdatePage.xaml"/>
+    2. 把 SettingsView.xaml 中第 5 个 TabItem 的内容替换为：
+         <ContentControl Content="{Binding}" ContentTemplate="{StaticResource UpdateTabTemplate}"/>
+    3. 本模板复用 SettingsViewModel 现有属性；另需补充 2 个只读派生属性（仅 UI 适配，不改业务逻辑）：
+         public bool IsDownloadingUpdate => _update?.Phase == UpdatePhase.Downloading;
+         public bool IsVerifyingUpdate   => _update?.Phase == UpdatePhase.Verifying;
+       （可选，用于右侧「最低兼容版本」行）
+         public string UpdateMinCompatibleVersionText => _update?.Manifest?.MinCompatibleVersion ?? "—";
+    4. 本片段不修改任何 ViewModel / 协议 / 状态机逻辑；强制徽标、灰度提示、错误重试均消费现有绑定。
+-->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- 更新页局部 Token（与 tokens.css v1.1 新增变量同值；如已加入 Tokens.xaml 可删除重复定义） -->
+    <SolidColorBrush x:Key="Upd.TrackBrush" Color="#EAF0F5"/>
+    <SolidColorBrush x:Key="Upd.FillBrush" Color="#3A7BFC"/>
+    <SolidColorBrush x:Key="Upd.SoftNeutral" Color="#EDF2F6"/>
+    <SolidColorBrush x:Key="Upd.BrandBorder" Color="#263A7BFC"/>
+    <SolidColorBrush x:Key="Upd.WarnBorder" Color="#3DFFB200"/>
+    <SolidColorBrush x:Key="Upd.DangerBorder" Color="#4CE5484D"/>
+
+    <!-- 卡片：白底 / 1px Line / r14 / Shadow.Card -->
+    <Style x:Key="Upd.Card" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource Brush.BgCard}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Brush.Line}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="14"/>
+        <Setter Property="Effect" Value="{StaticResource Shadow.Card}"/>
+    </Style>
+
+    <!-- 徽标：高 22 / r6 / 11px SemiBold -->
+    <Style x:Key="Upd.Pill" TargetType="Border">
+        <Setter Property="Height" Value="22"/>
+        <Setter Property="CornerRadius" Value="6"/>
+        <Setter Property="Padding" Value="7,0"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Upd.PillText" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <!-- 更新页按钮尺寸：高 38 / r10 / 13px（状态机沿用 Controls.xaml 的 BtnInk / BtnSecondary） -->
+    <Style x:Key="Upd.Btn" TargetType="Button">
+        <Setter Property="Height" Value="38"/>
+        <Setter Property="Padding" Value="16,0"/>
+        <Setter Property="FontSize" Value="13"/>
+    </Style>
+
+    <!-- 进度条：8px 高 / 圆角 999；确定态由 ProgressBar 自动驱动 PART_Indicator，不确定态显示 30% 扫光 -->
+    <ControlTemplate x:Key="Upd.ProgressTemplate" TargetType="{x:Type ProgressBar}">
+        <Grid ClipToBounds="True" SnapsToDevicePixels="True">
+            <Border Background="{TemplateBinding Background}" CornerRadius="4"/>
+            <Border x:Name="PART_Track" Background="Transparent"/>
+            <Border x:Name="PART_Indicator" HorizontalAlignment="Left"
+                    Background="{TemplateBinding Foreground}" CornerRadius="4"/>
+            <Border x:Name="Sweep" Width="150" HorizontalAlignment="Left" Visibility="Collapsed"
+                    Background="{TemplateBinding Foreground}" CornerRadius="4" Opacity="0.95">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="SweepMove" X="-160"/>
+                </Border.RenderTransform>
+            </Border>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <Trigger Property="IsIndeterminate" Value="True">
+                <Setter TargetName="PART_Indicator" Property="Visibility" Value="Collapsed"/>
+                <Setter TargetName="Sweep" Property="Visibility" Value="Visible"/>
+                <Trigger.EnterActions>
+                    <BeginStoryboard>
+                        <Storyboard RepeatBehavior="Forever">
+                            <DoubleAnimation Storyboard.TargetName="SweepMove" Storyboard.TargetProperty="X"
+                                             From="-160" To="620" Duration="0:0:1.4"/>
+                        </Storyboard>
+                    </BeginStoryboard>
+                </Trigger.EnterActions>
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+    <Style x:Key="Upd.ProgressBar" TargetType="{x:Type ProgressBar}">
+        <Setter Property="Height" Value="8"/>
+        <Setter Property="Minimum" Value="0"/>
+        <Setter Property="Maximum" Value="100"/>
+        <Setter Property="Background" Value="{StaticResource Upd.TrackBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource Upd.FillBrush}"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Template" Value="{StaticResource Upd.ProgressTemplate}"/>
+    </Style>
+
+    <!-- 步骤圆点基础样式 -->
+    <Style x:Key="Upd.StepDot" TargetType="Border">
+        <Setter Property="Width" Value="20"/>
+        <Setter Property="Height" Value="20"/>
+        <Setter Property="CornerRadius" Value="10"/>
+        <Setter Property="Background" Value="{StaticResource Brush.White}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Brush.Line2}"/>
+        <Setter Property="BorderThickness" Value="1.5"/>
+        <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+    </Style>
+    <Style x:Key="Upd.StepLabel" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Upd.StepLine" TargetType="Border">
+        <Setter Property="Height" Value="2"/>
+        <Setter Property="CornerRadius" Value="1"/>
+        <Setter Property="Background" Value="{StaticResource Brush.Line}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Margin" Value="8,0"/>
+    </Style>
+    <Style x:Key="Upd.StepTick" TargetType="Path">
+        <Setter Property="Data" Value="{StaticResource Icon.Check}"/>
+        <Setter Property="Width" Value="10"/>
+        <Setter Property="Height" Value="10"/>
+        <Setter Property="Stretch" Value="Uniform"/>
+        <Setter Property="Stroke" Value="White"/>
+        <Setter Property="StrokeThickness" Value="2.4"/>
+        <Setter Property="StrokeStartLineCap" Value="Round"/>
+        <Setter Property="StrokeEndLineCap" Value="Round"/>
+        <Setter Property="StrokeLineJoin" Value="Round"/>
+        <Setter Property="HorizontalAlignment" Value="Center"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Visibility" Value="Collapsed"/>
+    </Style>
+
+    <!-- 旋转指示环（0.68s linear，reduced-motion 由系统性能设置外的退化为静态弧，状态文字始终可读） -->
+    <Style x:Key="Upd.SpinRing" TargetType="Ellipse">
+        <Setter Property="Width" Value="20"/>
+        <Setter Property="Height" Value="20"/>
+        <Setter Property="Stroke" Value="{StaticResource Brush.Brand500}"/>
+        <Setter Property="StrokeThickness" Value="2.5"/>
+        <Setter Property="StrokeDashArray" Value="10 8"/>
+        <Setter Property="StrokeStartLineCap" Value="Round"/>
+        <Setter Property="StrokeEndLineCap" Value="Round"/>
+        <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
+        <Setter Property="Visibility" Value="Collapsed"/>
+        <Setter Property="RenderTransform">
+            <Setter.Value>
+                <RotateTransform Angle="0"/>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <EventTrigger RoutedEvent="Loaded">
+                <BeginStoryboard>
+                    <Storyboard RepeatBehavior="Forever">
+                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                         From="0" To="360" Duration="0:0:0.68"/>
+                    </Storyboard>
+                </BeginStoryboard>
+            </EventTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- 信息行 -->
+    <Style x:Key="Upd.RowLabel" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Upd.RowValue" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{StaticResource Brush.Ink800}"/>
+        <Setter Property="HorizontalAlignment" Value="Right"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+    </Style>
+
+    <!-- ================================================================
+         Tab 5 内容模板：双栏 = 主列（状态卡 + 进度 + 更新说明） / 侧列（版本信息 + 须知）
+         ================================================================ -->
+    <DataTemplate x:Key="UpdateTabTemplate">
+        <Grid MaxWidth="1220" HorizontalAlignment="Stretch">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.56*"/>
+                <ColumnDefinition Width="16"/>
+                <ColumnDefinition Width="0.94*" MinWidth="300"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- ================= 左列 ================= -->
+            <StackPanel Grid.Column="0">
+
+                <!-- 主状态卡 -->
+                <Border x:Name="HeroCard" MinHeight="132" Padding="22,20,22,20">
+                    <Border.Style>
+                        <Style TargetType="Border" BasedOn="{StaticResource Upd.Card}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsForcedUpdate}" Value="True">
+                                    <Setter Property="BorderBrush" Value="{StaticResource Upd.WarnBorder}"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding HasUpdateError}" Value="True">
+                                    <Setter Property="BorderBrush" Value="{StaticResource Upd.DangerBorder}"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <StackPanel>
+                        <!-- 强制更新顶部 3px 琥珀强调条 -->
+                        <Border Height="3" CornerRadius="14,14,0,0" Margin="-22,-20,-22,0" Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                    <GradientStop Color="#FFB200" Offset="0"/>
+                                    <GradientStop Color="#FFD166" Offset="0.62"/>
+                                    <GradientStop Color="#40FFD166" Offset="1"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+
+                        <Grid Margin="0,14,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- 状态图标块 48×48 r14 -->
+                            <Border Grid.Column="0" Width="48" Height="48" CornerRadius="14" VerticalAlignment="Top">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="{StaticResource Brush.Brand50}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ShowUpdateUpToDate}" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource Brush.OnlineSoft}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding ShowUpdateSkippedCard}" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource Upd.SoftNeutral}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsForcedUpdate}" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource Brush.WarnSoft}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding HasUpdateError}" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource Brush.DangerSoft}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <Grid>
+                                    <!-- 检查中 / 安装中：旋转环 -->
+                                    <Ellipse>
+                                        <Ellipse.Style>
+                                            <Style TargetType="Ellipse" BasedOn="{StaticResource Upd.SpinRing}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsCheckingUpdate}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Ellipse.Style>
+                                    </Ellipse>
+                                    <!-- 下载中 -->
+                                    <Path Data="{StaticResource Icon.Download}" Width="22" Height="22" Stretch="Uniform"
+                                          Stroke="{StaticResource Brush.Brand600}" StrokeThickness="1.8"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Visibility="{Binding IsDownloadingUpdate, Converter={StaticResource BoolToVis}}"/>
+                                    <!-- 校验中 -->
+                                    <Path Data="{StaticResource Icon.Shield}" Width="22" Height="22" Stretch="Uniform"
+                                          Stroke="{StaticResource Brush.Brand600}" StrokeThickness="1.8"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Visibility="{Binding IsVerifyingUpdate, Converter={StaticResource BoolToVis}}"/>
+                                    <!-- 已是最新 / 已就绪 -->
+                                    <Path Data="{StaticResource Icon.Check}" Width="22" Height="22" Stretch="Uniform"
+                                          Stroke="{StaticResource Brush.Online600}" StrokeThickness="2"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding ShowUpdateUpToDate}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                    <!-- 已跳过 -->
+                                    <Path Data="{StaticResource Icon.Refresh}" Width="22" Height="22" Stretch="Uniform"
+                                          Stroke="{StaticResource Brush.Text3}" StrokeThickness="1.8"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Visibility="{Binding ShowUpdateSkippedCard, Converter={StaticResource BoolToVis}}"/>
+                                    <!-- 强制更新：锁（覆盖下载/就绪图标） -->
+                                    <Path Data="{StaticResource Icon.Lock}" Width="22" Height="22" Stretch="Uniform"
+                                          Stroke="{StaticResource Brush.WarnInk}" StrokeThickness="1.8"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}"/>
+                                    <!-- 失败：警告（最后绘制，覆盖其他图标） -->
+                                    <Path Data="{StaticResource Icon.Warn}" Width="22" Height="22" Stretch="Uniform"
+                                          Stroke="{StaticResource Brush.Danger}" StrokeThickness="1.8"
+                                          StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                          Visibility="{Binding HasUpdateError, Converter={StaticResource BoolToVis}}"/>
+                                </Grid>
+                            </Border>
+
+                            <!-- 标题 / 描述 / 徽标 -->
+                            <StackPanel Grid.Column="1" Margin="14,0,12,0">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                    <!-- 强制更新徽标 -->
+                                    <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.WarnSoft}"
+                                            BorderBrush="{StaticResource Upd.WarnBorder}" BorderThickness="1" Margin="0,0,6,0"
+                                            Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Path Data="{StaticResource Icon.Lock}" Width="11" Height="11" Stretch="Uniform" Stroke="{StaticResource Brush.WarnInk}" StrokeThickness="1.8" Margin="0,0,4,0"/>
+                                            <TextBlock Text="强制更新 · 不可跳过" Style="{StaticResource Upd.PillText}" Foreground="{StaticResource Brush.WarnInk}"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <!-- 已是最新徽标 -->
+                                    <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.OnlineSoft}" Margin="0,0,6,0"
+                                            Visibility="{Binding ShowUpdateUpToDate, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="已是最新" Style="{StaticResource Upd.PillText}" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
+                                    <!-- 灰度未命中徽标 -->
+                                    <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.BgSubtle}"
+                                            BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Margin="0,0,6,0"
+                                            Visibility="{Binding IsGrayMiss, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="灰度未命中" Style="{StaticResource Upd.PillText}" Foreground="{StaticResource Brush.Text2}"/>
+                                    </Border>
+                                    <!-- 可选更新徽标 -->
+                                    <Border Background="{StaticResource Brush.Brand50}"
+                                            BorderBrush="{StaticResource Upd.BrandBorder}" BorderThickness="1" Margin="0,0,6,0">
+                                        <Border.Style>
+                                            <Style TargetType="Border" BasedOn="{StaticResource Upd.Pill}">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <MultiDataTrigger>
+                                                        <MultiDataTrigger.Conditions>
+                                                            <Condition Binding="{Binding ShowUpdateAvailableCard}" Value="True"/>
+                                                            <Condition Binding="{Binding IsForcedUpdate}" Value="False"/>
+                                                            <Condition Binding="{Binding IsUpdateBusy}" Value="False"/>
+                                                            <Condition Binding="{Binding HasUpdateError}" Value="False"/>
+                                                        </MultiDataTrigger.Conditions>
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </MultiDataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <TextBlock Text="可选更新" Style="{StaticResource Upd.PillText}" Foreground="{StaticResource Brush.Brand600}"/>
+                                    </Border>
+                                </StackPanel>
+
+                                <TextBlock Text="{Binding UpdateStatusTitle}" FontSize="20" LineHeight="28"
+                                           FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"
+                                           TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                                <TextBlock Text="{Binding UpdateStatusDescription}" FontSize="12.5" LineHeight="20"
+                                           Foreground="{StaticResource Brush.Text2}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+                                <WrapPanel Margin="0,11,0,0">
+                                    <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.Brand50}" Margin="0,0,6,4">
+                                        <TextBlock Text="{Binding VersionText}" Style="{StaticResource Upd.PillText}"
+                                                   Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
+                                    </Border>
+                                    <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.BgSubtle}" Margin="0,0,6,4">
+                                        <TextBlock Text="{Binding UpdateChannelText, StringFormat=渠道 {0}}" Style="{StaticResource Upd.PillText}"
+                                                   Foreground="{StaticResource Brush.Text2}"/>
+                                    </Border>
+                                    <TextBlock Text="{Binding LastUpdateCheckText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}"
+                                               VerticalAlignment="Center" Margin="4,0,0,4"/>
+                                </WrapPanel>
+                            </StackPanel>
+
+                            <!-- 操作按钮（各状态互斥显示） -->
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,2,0,0">
+                                <!-- 检查中：墨黑 loading（不可点击） -->
+                                <Button Style="{StaticResource BtnInk}" Height="38" Padding="16,0"
+                                        IsEnabled="False" Visibility="{Binding IsCheckingUpdate, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Ellipse Width="14" Height="14" Stroke="White" StrokeThickness="2" StrokeDashArray="8 6"
+                                                 StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,7,0"
+                                                 RenderTransformOrigin="0.5,0.5">
+                                            <Ellipse.RenderTransform><RotateTransform Angle="0"/></Ellipse.RenderTransform>
+                                            <Ellipse.Triggers>
+                                                <EventTrigger RoutedEvent="Loaded">
+                                                    <BeginStoryboard>
+                                                        <Storyboard RepeatBehavior="Forever">
+                                                            <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                                             From="0" To="360" Duration="0:0:0.68"/>
+                                                        </Storyboard>
+                                                    </BeginStoryboard>
+                                                </EventTrigger>
+                                            </Ellipse.Triggers>
+                                        </Ellipse>
+                                        <TextBlock Text="检查中…" FontSize="13" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <!-- 立即更新（可选 / 已就绪 / 强制）：墨黑主按钮 -->
+                                <Button Content="立即更新" Command="{Binding InstallUpdateCommand}" Height="38" Padding="18,0" Margin="0,0,8,0">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource BtnInk}">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <MultiDataTrigger>
+                                                    <MultiDataTrigger.Conditions>
+                                                        <Condition Binding="{Binding ShowUpdateAvailableCard}" Value="True"/>
+                                                        <Condition Binding="{Binding IsUpdateBusy}" Value="False"/>
+                                                        <Condition Binding="{Binding HasUpdateError}" Value="False"/>
+                                                    </MultiDataTrigger.Conditions>
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </MultiDataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                </Button>
+
+                                <!-- 跳过本次（仅非强制且非出错时） -->
+                                <Button Content="跳过本次" Command="{Binding SkipUpdateCommand}" Height="38" Padding="14,0" Margin="0,0,6,0">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource BtnSecondary}">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <MultiDataTrigger>
+                                                    <MultiDataTrigger.Conditions>
+                                                        <Condition Binding="{Binding CanSkipUpdate}" Value="True"/>
+                                                        <Condition Binding="{Binding IsUpdateBusy}" Value="False"/>
+                                                        <Condition Binding="{Binding HasUpdateError}" Value="False"/>
+                                                    </MultiDataTrigger.Conditions>
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </MultiDataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                </Button>
+
+                                <!-- 失败重试：墨黑主按钮 -->
+                                <Button Style="{StaticResource BtnInk}" Command="{Binding RetryUpdateCommand}" Height="38" Padding="16,0"
+                                        Visibility="{Binding HasUpdateError, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource Icon.Refresh}" Width="14" Height="14" Stretch="Uniform"
+                                              Stroke="White" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,6,0"/>
+                                        <TextBlock Text="重试" FontSize="13" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <!-- 检查更新 / 重新检查（无可用更新、已最新、灰度未命中、已跳过、错误时兜底） -->
+                                <Button Command="{Binding CheckUpdateCommand}" Height="38" Padding="14,0">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource BtnSecondary}">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <MultiDataTrigger>
+                                                    <MultiDataTrigger.Conditions>
+                                                        <Condition Binding="{Binding ShowUpdateAvailableCard}" Value="False"/>
+                                                        <Condition Binding="{Binding IsUpdateBusy}" Value="False"/>
+                                                        <Condition Binding="{Binding HasUpdateError}" Value="False"/>
+                                                    </MultiDataTrigger.Conditions>
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </MultiDataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Path Data="{StaticResource Icon.Refresh}" Width="14" Height="14" Stretch="Uniform"
+                                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                              StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,6,0"/>
+                                        <TextBlock Text="检查更新" FontSize="13" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- 灰度未命中说明（中性，不制造焦虑） -->
+                        <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1"
+                                CornerRadius="9" Padding="10,8" Margin="0,14,0,0"
+                                Visibility="{Binding IsGrayMiss, Converter={StaticResource BoolToVis}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Icon.Info}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Text3}" StrokeThickness="1.7" VerticalAlignment="Top" Margin="0,2,8,0"/>
+                                <TextBlock FontSize="11.5" LineHeight="17" Foreground="{StaticResource Brush.Text2}" TextWrapping="Wrap"
+                                           Text="本次未命中服务端灰度发布范围；灰度属于正常的渐进发布策略，当前版本已是最新可用版本，后续扩大灰度后再次检查即可获取。"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 强制更新说明（琥珀，仅强制） -->
+                        <Border Background="{StaticResource Brush.WarnSoft}" BorderBrush="{StaticResource Upd.WarnBorder}" BorderThickness="1"
+                                CornerRadius="9" Padding="10,8" Margin="0,14,0,0"
+                                Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Icon.Lock}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.WarnInk}" StrokeThickness="1.8" VerticalAlignment="Top" Margin="0,1,8,0"/>
+                                <TextBlock FontSize="11.5" LineHeight="17" Foreground="{StaticResource Brush.WarnInk}" TextWrapping="Wrap"
+                                           Text="强制更新不可跳过；安装时会自动暂停远控会话并在完成后重连。"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 失败安全提示（红色） -->
+                        <Border Background="{StaticResource Brush.DangerSoft}" BorderBrush="{StaticResource Upd.DangerBorder}" BorderThickness="1"
+                                CornerRadius="9" Padding="10,8" Margin="0,14,0,0"
+                                Visibility="{Binding HasUpdateError, Converter={StaticResource BoolToVis}}">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Icon.Shield}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Danger}" StrokeThickness="1.8" VerticalAlignment="Top" Margin="0,1,8,0"/>
+                                <TextBlock FontSize="11.5" LineHeight="17" Foreground="{StaticResource Brush.Danger600}" TextWrapping="Wrap"
+                                           Text="当前版本未被替换，可安全重试；哈希或大小校验失败时会自动丢弃不可信更新包。"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 就绪提示（非强制） -->
+                        <Border Background="{StaticResource Brush.Brand50}" BorderBrush="{StaticResource Upd.BrandBorder}" BorderThickness="1"
+                                CornerRadius="9" Padding="10,8" Margin="0,14,0,0">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Icon.Info}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" VerticalAlignment="Top" Margin="0,2,8,0"/>
+                                <TextBlock FontSize="11.5" LineHeight="17" Foreground="{StaticResource Brush.Text2}" TextWrapping="Wrap"
+                                           Text="更新包已校验通过并暂存；安装时会暂停远控会话，完成后自动重连。"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 进度区：下载 / 校验 / 安装 -->
+                        <StackPanel Margin="0,18,0,0">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsUpdateDownloading}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+
+                            <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,0,0,14"/>
+
+                            <!-- 步骤条：下载 → 校验 → 安装 -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Step 1 下载 -->
+                                <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                    <Border>
+                                        <Border.Style>
+                                            <Style TargetType="Border" BasedOn="{StaticResource Upd.StepDot}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsDownloadingUpdate}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand50}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsVerifyingUpdate}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand500}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand500}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand500}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <Grid>
+                                            <TextBlock Text="1" FontSize="10.5" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsVerifyingUpdate}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                            <Path>
+                                                <Path.Style>
+                                                    <Style TargetType="Path" BasedOn="{StaticResource Upd.StepTick}">
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsVerifyingUpdate}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Path.Style>
+                                            </Path>
+                                        </Grid>
+                                    </Border>
+                                    <TextBlock Text="下载" Style="{StaticResource Upd.StepLabel}" Margin="7,0,0,0"/>
+                                </StackPanel>
+                                <Border Grid.Column="1" Style="{StaticResource Upd.StepLine}"/>
+
+                                <!-- Step 2 校验 -->
+                                <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                    <Border>
+                                        <Border.Style>
+                                            <Style TargetType="Border" BasedOn="{StaticResource Upd.StepDot}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsVerifyingUpdate}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand50}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand500}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand500}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <Grid>
+                                            <TextBlock Text="2" FontSize="10.5" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource Brush.Text3}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                            <Path>
+                                                <Path.Style>
+                                                    <Style TargetType="Path" BasedOn="{StaticResource Upd.StepTick}">
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsUpdateDownloadedReady}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                                            <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Path.Style>
+                                            </Path>
+                                        </Grid>
+                                    </Border>
+                                    <TextBlock Text="校验" Style="{StaticResource Upd.StepLabel}" Margin="7,0,0,0"/>
+                                </StackPanel>
+                                <Border Grid.Column="3" Style="{StaticResource Upd.StepLine}"/>
+
+                                <!-- Step 3 安装 -->
+                                <StackPanel Grid.Column="4" Orientation="Horizontal">
+                                    <Border>
+                                        <Border.Style>
+                                            <Style TargetType="Border" BasedOn="{StaticResource Upd.StepDot}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                                        <Setter Property="Background" Value="{StaticResource Brush.Brand50}"/>
+                                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand500}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <TextBlock Text="3" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <TextBlock Text="安装" Style="{StaticResource Upd.StepLabel}" Margin="7,0,0,0"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- 进度数值 / 状态文案 -->
+                            <Grid Margin="0,14,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <!-- 下载中：百分比 -->
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center"
+                                            Visibility="{Binding IsDownloadingUpdate, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="{Binding UpdateProgress, StringFormat={}{0:F0}}" FontFamily="{StaticResource Font.Mono}"
+                                               FontSize="28" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                                    <TextBlock Text="%" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Bottom" Margin="3,0,0,5"/>
+                                </StackPanel>
+                                <!-- 校验中 / 安装中：状态文案（状态文字始终可读，不依赖动效） -->
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsVerifyingUpdate}" Value="True">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
+                                    <TextBlock Text="{Binding UpdateProgressText}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand700}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock Grid.Column="1" Text="{Binding UpdateProgressText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}"
+                                           HorizontalAlignment="Right" VerticalAlignment="Center"
+                                           Visibility="{Binding IsDownloadingUpdate, Converter={StaticResource BoolToVis}}"/>
+                            </Grid>
+
+                            <!-- 8px 进度条：下载为确定态，校验 / 安装为不确定态 -->
+                            <ProgressBar Margin="0,10,0,0" Value="{Binding UpdateProgress, Mode=OneWay}">
+                                <ProgressBar.Style>
+                                    <Style TargetType="ProgressBar" BasedOn="{StaticResource Upd.ProgressBar}">
+                                        <Setter Property="IsIndeterminate" Value="False"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsVerifyingUpdate}" Value="True">
+                                                <Setter Property="IsIndeterminate" Value="True"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsInstallingUpdate}" Value="True">
+                                                <Setter Property="IsIndeterminate" Value="True"/>
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </ProgressBar.Style>
+                            </ProgressBar>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- 检查中骨架（仅 Checking） -->
+                <Border Style="{StaticResource Upd.Card}" Padding="20,18" Margin="0,12,0,0"
+                        Visibility="{Binding IsCheckingUpdate, Converter={StaticResource BoolToVis}}">
+                    <StackPanel>
+                        <Border Height="14" Width="140" CornerRadius="7" Background="#EEF4F8" HorizontalAlignment="Left"/>
+                        <Border Height="12" CornerRadius="6" Background="#EEF4F8" Margin="0,12,0,0"/>
+                        <Border Height="12" CornerRadius="6" Background="#F3F7FA" Margin="0,8,0,0" Width="420" HorizontalAlignment="Left"/>
+                        <Border Height="12" CornerRadius="6" Background="#F3F7FA" Margin="0,8,0,0" Width="320" HorizontalAlignment="Left"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- 更新说明 -->
+                <Border Padding="18,16,18,18" Margin="0,12,0,0">
+                    <Border.Style>
+                        <Style TargetType="Border" BasedOn="{StaticResource Upd.Card}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <MultiDataTrigger>
+                                    <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding ShowUpdateAvailableCard}" Value="True"/>
+                                        <Condition Binding="{Binding IsInstallingUpdate}" Value="False"/>
+                                    </MultiDataTrigger.Conditions>
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </MultiDataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <StackPanel>
+                        <Grid Margin="0,0,0,12">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="{StaticResource Icon.History}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="0,0,7,0"/>
+                                <TextBlock Text="更新说明" FontSize="14" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.Brand50}" BorderBrush="{StaticResource Upd.BrandBorder}" BorderThickness="1" Margin="8,0,0,0">
+                                    <TextBlock Text="{Binding AvailableVersionText}" Style="{StaticResource Upd.PillText}" Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
+                                </Border>
+                            </StackPanel>
+                            <Border Style="{StaticResource Upd.Pill}" Background="{StaticResource Brush.WarnSoft}" HorizontalAlignment="Right"
+                                    Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="强制更新 · 安全更新" Style="{StaticResource Upd.PillText}" Foreground="{StaticResource Brush.WarnInk}"/>
+                            </Border>
+                        </Grid>
+                        <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="10" Padding="14,12">
+                            <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <TextBlock Text="{Binding ReleaseNotesText}" FontSize="12.5" LineHeight="20" Foreground="{StaticResource Brush.Text2}" TextWrapping="Wrap"/>
+                            </ScrollViewer>
+                        </Border>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <Path Data="{StaticResource Icon.Lock}" Width="13" Height="13" Stretch="Uniform" Stroke="{StaticResource Brush.Text4}" StrokeThickness="1.7" Margin="0,1,6,0"/>
+                            <TextBlock FontSize="11" Foreground="{StaticResource Brush.Text3}" TextWrapping="Wrap"
+                                       Text="更新说明来自已签名的 HTTPS 清单，按纯文本展示，不执行原始 HTML；校验失败不会替换当前版本。"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- ================= 侧列 ================= -->
+            <StackPanel Grid.Column="2">
+
+                <!-- 版本信息卡 -->
+                <Border Style="{StaticResource Upd.Card}" Padding="16,16,18,18">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Width="38" Height="38" CornerRadius="11" Background="{StaticResource Brush.LogoGradient}">
+                                <Path Data="{StaticResource Icon.Logo}" Fill="White" Width="19" Height="19" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="10,0,8,0" VerticalAlignment="Center">
+                                <TextBlock Text="P2PRemote 客户端" FontSize="13.5" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                                <TextBlock Text="Windows x64 · .NET 10 自包含" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <Border Grid.Column="2" Height="26" CornerRadius="8" Padding="9,0" Background="{StaticResource Brush.Brand50}" BorderBrush="{StaticResource Upd.BrandBorder}" BorderThickness="1" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding VersionText}" FontFamily="{StaticResource Font.Mono}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}" VerticalAlignment="Center"/>
+                            </Border>
+                        </Grid>
+
+                        <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,14,0,0"/>
+
+                        <Grid Margin="0,6,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="32"/><RowDefinition Height="32"/><RowDefinition Height="32"/>
+                                <RowDefinition Height="32"/><RowDefinition Height="Auto"/><RowDefinition Height="32"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="当前版本" Style="{StaticResource Upd.RowLabel}"/>
+                            <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding VersionText}" Style="{StaticResource Upd.RowValue}" Foreground="{StaticResource Brush.Brand600}" FontFamily="{StaticResource Font.Mono}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="更新渠道" Style="{StaticResource Upd.RowLabel}"/>
+                            <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding UpdateChannelText}" Style="{StaticResource Upd.RowValue}"/>
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="上次检查" Style="{StaticResource Upd.RowLabel}"/>
+                            <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding LastUpdateCheckText}" Style="{StaticResource Upd.RowValue}"/>
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="更新服务" Style="{StaticResource Upd.RowLabel}"/>
+                            <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding UpdateManifestBaseText}" Style="{StaticResource Upd.RowValue}" FontFamily="{StaticResource Font.Mono}" FontSize="11"/>
+                            <!-- 强制更新附加信息 -->
+                            <TextBlock Grid.Row="4" Grid.Column="0" Text="更新类型" Style="{StaticResource Upd.RowLabel}"
+                                       Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}"/>
+                            <TextBlock Grid.Row="4" Grid.Column="1" Text="强制更新 · 不可跳过" Style="{StaticResource Upd.RowValue}"
+                                       Foreground="{StaticResource Brush.WarnInk}"
+                                       Visibility="{Binding IsForcedUpdate, Converter={StaticResource BoolToVis}}"/>
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="平台" Style="{StaticResource Upd.RowLabel}"/>
+                            <TextBlock Grid.Row="5" Grid.Column="1" Text="win-x64" Style="{StaticResource Upd.RowValue}"/>
+                        </Grid>
+
+                        <Border Background="{StaticResource Brush.Brand50}" BorderBrush="{StaticResource Upd.BrandBorder}" BorderThickness="1" CornerRadius="9" Padding="10,8" Margin="0,10,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource Icon.Shield}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" VerticalAlignment="Top" Margin="0,1,8,0"/>
+                                <TextBlock FontSize="11" LineHeight="17" Foreground="#47649C" TextWrapping="Wrap"
+                                           Text="仅信任 HTTPS 清单与 HTTPS 下载地址；下载完成校验 SHA-256 与文件大小，校验失败不会替换当前版本。"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- 更新前须知 -->
+                <Border Style="{StaticResource Upd.Card}" Padding="16,16,18,18" Margin="0,12,0,0">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,10">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="{StaticResource Icon.Shield}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" Margin="0,0,7,0"/>
+                                <TextBlock Text="更新前须知" FontSize="14" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                            </StackPanel>
+                            <TextBlock Text="本地校验 · 自动回滚" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <Grid Margin="0,2,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Width="26" Height="26" CornerRadius="8" Background="{StaticResource Brush.BgSubtle}" VerticalAlignment="Top">
+                                <Path Data="{StaticResource Icon.Monitor}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Text2}" StrokeThickness="1.7" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="10,0,0,0">
+                                <TextBlock Text="远控不中断" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink800}"/>
+                                <TextBlock Text="安装时自动暂停远控会话，重启完成后自动重连。" FontSize="11" LineHeight="16.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Grid>
+                        <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,4,0,8"/>
+                        <Grid Margin="0,2,0,8">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Width="26" Height="26" CornerRadius="8" Background="{StaticResource Brush.BgSubtle}" VerticalAlignment="Top">
+                                <Path Data="{StaticResource Icon.Shield}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Text2}" StrokeThickness="1.7" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="10,0,0,0">
+                                <TextBlock Text="校验后安装" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink800}"/>
+                                <TextBlock Text="校验 SHA-256 与文件大小，不一致不会执行或替换。" FontSize="11" LineHeight="16.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Grid>
+                        <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,4,0,8"/>
+                        <Grid Margin="0,2,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <Border Width="26" Height="26" CornerRadius="8" Background="{StaticResource Brush.BgSubtle}" VerticalAlignment="Top">
+                                <Path Data="{StaticResource Icon.Refresh}" Width="14" Height="14" Stretch="Uniform" Stroke="{StaticResource Brush.Text2}" StrokeThickness="1.7" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Grid.Column="1" Margin="10,0,0,0">
+                                <TextBlock Text="失败可回滚" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink800}"/>
+                                <TextBlock Text="新版本健康检查失败会自动恢复上一版本并提示重试。" FontSize="11" LineHeight="16.5" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </DataTemplate>
+</ResourceDictionary>

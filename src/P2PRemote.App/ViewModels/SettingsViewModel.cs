@@ -628,14 +628,16 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public string VersionLineText => $"{VersionText} · Windows x64";
 
     // ===== 软件更新页（真实状态来自 UpdateCoordinator，不伪造） =====
-    public string UpdateChannelText => _update?.Channel ?? UpdateConfiguration.DefaultChannel;
-    public string UpdateManifestBaseText => _update?.ManifestBaseUri.ToString() ?? UpdateConfiguration.DefaultManifestBaseUrl;
+    public string UpdateChannelText => _update?.Channel ?? "—";
+    public string UpdateManifestBaseText => _update?.ManifestBaseUri.ToString() ?? "—";
     public string LastUpdateCheckText => _update?.LastCheckedAt is { } t
         ? $"上次检查：{t.LocalDateTime:yyyy-MM-dd HH:mm}"
         : "尚未检查更新";
     public bool UpdateServiceAvailable => _update is not null;
     public bool IsCheckingUpdate => _update?.Phase == UpdatePhase.Checking;
     public bool IsUpdateDownloading => _update?.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying;
+    public bool IsDownloadingUpdate => _update?.Phase == UpdatePhase.Downloading;
+    public bool IsVerifyingUpdate => _update?.Phase == UpdatePhase.Verifying;
     public bool IsInstallingUpdate => _update?.Phase == UpdatePhase.Installing;
     public bool IsUpdateBusy => _update?.IsBusy == true;
     public bool HasAvailableUpdate => _update is { HasAvailableUpdate: true };
@@ -668,8 +670,11 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         null or UpdatePhase.Idle => "尚未检查更新",
         UpdatePhase.Checking => "正在检查更新…",
         UpdatePhase.UpToDate => "已是最新版本",
-        UpdatePhase.Available => $"发现新版本 v{_update?.Manifest?.Version}",
-        UpdatePhase.Downloading or UpdatePhase.Verifying => $"正在下载 v{_update?.Manifest?.Version}",
+        UpdatePhase.Available => IsForcedUpdate
+            ? $"需要更新到 v{_update?.Manifest?.Version}"
+            : $"发现新版本 v{_update?.Manifest?.Version}",
+        UpdatePhase.Downloading => $"正在下载 v{_update?.Manifest?.Version}",
+        UpdatePhase.Verifying => $"正在校验 v{_update?.Manifest?.Version}",
         UpdatePhase.Ready => IsForcedUpdate ? "强制更新已就绪" : "更新已就绪",
         UpdatePhase.Installing => "正在更新…",
         UpdatePhase.Failed => "更新失败",
@@ -681,8 +686,9 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         null or UpdatePhase.Idle => "点击「检查更新」从更新服务获取版本信息。",
         UpdatePhase.Checking => "正在向更新服务查询当前渠道的版本清单…",
         UpdatePhase.UpToDate => IsGrayMiss
-            ? $"当前版本 {VersionText} 已是最新版本（未命中灰度，本次没有可用更新）。"
+            ? $"当前版本 {VersionText} 已是当前渠道最新可用版本。"
             : $"当前版本 {VersionText} 已是最新版本，无需更新。",
+        UpdatePhase.Available when IsForcedUpdate => FormatForcedUpdateDescription(),
         UpdatePhase.Available => $"新版本 v{_update?.Manifest?.Version} 可用，大小 {FormatUpdateSize(_update?.Manifest?.SizeBytes)}。",
         UpdatePhase.Downloading => "更新包下载完成后会自动进行 SHA-256 校验。",
         UpdatePhase.Verifying => "正在校验更新包完整性，校验通过后才会安装；失败不会替换当前版本。",
@@ -702,6 +708,26 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         }
         double mb = bytes.Value / 1024.0 / 1024.0;
         return mb >= 1 ? $"{mb:F1} MB" : $"{bytes.Value / 1024.0:F0} KB";
+    }
+
+    private string FormatForcedUpdateDescription()
+    {
+        UpdateManifest? manifest = _update?.Manifest;
+        if (manifest is null)
+        {
+            return string.Empty;
+        }
+        string size = FormatUpdateSize(manifest.SizeBytes);
+        if (!string.IsNullOrWhiteSpace(manifest.MinCompatibleVersion)
+            && UpdateVersionUtil.Compare(VersionText.TrimStart('v', 'V'), manifest.MinCompatibleVersion) < 0)
+        {
+            return $"当前版本 {VersionText} 低于最低兼容版本 v{manifest.MinCompatibleVersion}，需更新到 v{manifest.Version}（{size}）后继续使用。";
+        }
+        if (string.Equals(manifest.ForcedReason, "release_mandatory", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"v{manifest.Version} 包含安全修复，属于强制更新（{size}），需更新后继续使用。";
+        }
+        return $"新版本 v{manifest.Version} 为强制更新（{size}），不可跳过，需更新后继续使用。";
     }
     public string KernelText => "ARQ 可靠 UDP · 混流信道";
     public string PipelineText => "DXGI Desktop Duplication → NV12 → H.264（硬编优先 / 软编回退）";
@@ -864,6 +890,8 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(LastUpdateCheckText));
         OnPropertyChanged(nameof(IsCheckingUpdate));
         OnPropertyChanged(nameof(IsUpdateDownloading));
+        OnPropertyChanged(nameof(IsDownloadingUpdate));
+        OnPropertyChanged(nameof(IsVerifyingUpdate));
         OnPropertyChanged(nameof(IsInstallingUpdate));
         OnPropertyChanged(nameof(IsUpdateBusy));
         OnPropertyChanged(nameof(HasAvailableUpdate));

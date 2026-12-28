@@ -9,6 +9,8 @@
                 <ResourceDictionary Source="Resources/Tokens.xaml"/>
                 <ResourceDictionary Source="Resources/Icons.xaml"/>
                 <ResourceDictionary Source="Resources/Controls.xaml"/>
+                <ResourceDictionary Source="Resources/UpdatePage.xaml"/>
+                <ResourceDictionary Source="Resources/RemoteUpdateBanner.xaml"/>
             </ResourceDictionary.MergedDictionaries>
 
             <local:BoolToVisibilityConverter x:Key="BoolToVis"/>
