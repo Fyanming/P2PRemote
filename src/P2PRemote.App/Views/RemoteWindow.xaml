@@ -806,7 +806,7 @@
                                     Visibility="{Binding ShowClipboardIsolated, Converter={StaticResource BoolToVis}}">
                                 <TextBlock Text="登录/安全桌面下剪贴板隔离，暂不可用" FontSize="11" Foreground="#9A6B00" TextWrapping="Wrap"/>
                             </Border>
-                            <TextBlock Style="{StaticResource SubNote}" Text="隐私屏 / 锁定被控端键鼠仍待控制信道接入（TODO）；剪贴板同步经信道 3 真实传输，受设置页主机策略 Off/Ask/Allow 约束。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="隐私屏（尽力而为策略，完整效果需 IddCx 虚拟屏）与锁定被控端键鼠（带看门狗）已接控制信道；剪贴板同步经信道 3 真实传输，受设置页主机策略 Off/Ask/Allow 约束。"/>
                         </StackPanel>
 
                         <!-- 外设 -->
@@ -919,9 +919,6 @@
                                 <Path Data="{StaticResource Icon.Tools}" Width="18" Height="18" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             </Border>
                             <TextBlock Text="{Binding PlaceholderTitle}" FontSize="17" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="10,0,0,0" VerticalAlignment="Center"/>
-                            <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="6" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                                <TextBlock Text="TODO 占位" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/>
-                            </Border>
                         </StackPanel>
                         <Button Style="{StaticResource IconButtonSmall}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding ClosePlaceholderCommand}">
                             <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>

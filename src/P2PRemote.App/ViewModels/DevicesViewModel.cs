@@ -402,7 +402,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
     public bool HasConnectPasswordError => !string.IsNullOrEmpty(ConnectPasswordError);
     public bool HasConnectGeneralError => !string.IsNullOrEmpty(ConnectGeneralError);
 
-    // ===== 占位弹层（TODO） =====
+    // ===== 工具弹层（远程命令行已接信道 4） =====
     public bool IsTerminalOpen
     {
         get => _isTerminalOpen;

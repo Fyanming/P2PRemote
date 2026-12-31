@@ -126,8 +126,8 @@ public sealed class DeviceModel : ObservableObject
     }
 
     /// <summary>
-    /// TODO(壁纸服务)：设计基线要求卡片背景 = 被控端当前桌面壁纸（由被控端上报 1600x900 JPEG，服务端 /wallpaper/{deviceId}）。
-    /// 服务端尚未提供壁纸接口，这里按设备码映射到仓库内置演示壁纸占位；开关关闭或未映射时返回 null 由界面回退品牌渐变。
+    /// TODO(壁纸服务)：设计基线要求卡片背景 = 被控端当前桌面壁纸（由被控端上报 1600x900 JPEG）。服务端 /wallpaper/{deviceId} 接口已实现（见 server/auth §2.5），
+    /// 客户端上报/拉取接线待后续任务；当前按设备码映射到仓库内置演示壁纸占位，开关关闭或未映射时返回 null 由界面回退品牌渐变。
     /// </summary>
     public void ApplyWallpaper(bool enabled, bool useLocalOnly = false)
     {

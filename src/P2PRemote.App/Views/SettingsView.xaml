@@ -439,7 +439,7 @@
                                         <Path Data="{StaticResource Icon.Shield}" Width="17" Height="17" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                         <TextBlock Text="远控体验" Style="{StaticResource CardTitle}" Margin="8,0,0,0"/>
                                         <Border Style="{StaticResource SmallBadge}" Background="{StaticResource Brush.OnlineSoft}" Margin="10,0,0,0">
-                                            <TextBlock Text="文件传输 / 剪贴板 / 端口映射已接线；虚拟屏等仍为 TODO" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                            <TextBlock Text="文件传输 / 剪贴板 / 端口映射 / 远程命令行 / 音频已接线；虚拟屏（IddCx）规划中" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
                                         </Border>
                                     </StackPanel>
 
