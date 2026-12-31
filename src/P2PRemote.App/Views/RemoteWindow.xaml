@@ -744,44 +744,48 @@
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=sound}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="声音" Style="{StaticResource SubTitle}"/>
-                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
+                                <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="信道 6" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                </Border>
                             </StackPanel>
                             <TextBlock Text="被控端输出" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
                                     <TextBlock Text="声音传输" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                    <TextBlock Text="把被控端系统声音实时传到本机" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="把被控端系统声音实时传到本机（WASAPI 采集，48kHz/16bit，约 20ms 分帧）" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding SoundEnabled, Mode=TwoWay}"/>
                             </Grid>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
                                     <TextBlock Text="被控端静音" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                    <TextBlock Text="仅在被控端本地静音，不影响本机收听" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="仅在被控端本地静音，不影响本机收听；会话结束自动还原" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding HostMuted, Mode=TwoWay}"/>
                             </Grid>
-                            <TextBlock Style="{StaticResource SubNote}" Text="音频采集 / 回传协议尚未接入（TODO），开关不会改变实际声音状态。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="音频经 ARQ 信道 6 传输（PCM 数据 0x10 / 采集状态 0x11 / 音量元数据 0x12）；需被控端开启「允许音频采集」。"/>
                         </StackPanel>
 
                         <!-- 安全 -->
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=security}">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock Text="安全" Style="{StaticResource SubTitle}"/>
-                                <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
+                                <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="尽力而为" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/>
+                                </Border>
                             </StackPanel>
                             <TextBlock Text="本次会话" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
                                     <TextBlock Text="隐私屏" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                    <TextBlock Text="被控端屏幕黑屏，本地人员看不到操作" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="尽力而为：锁定被控端工作站或关闭显示器；远端画面会受影响，且无法远程自动解锁" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding PrivacyScreen, Mode=TwoWay}"/>
                             </Grid>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
                                     <TextBlock Text="锁定被控端键鼠" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                    <TextBlock Text="忽略被控端本地键盘与鼠标输入" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="忽略被控端本地键盘与鼠标输入；需被控端设置允许，心跳中断/会话结束自动释放" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding LockHostInput, Mode=TwoWay}"/>
                             </Grid>
@@ -834,7 +838,7 @@
                                 </UniformGrid>
                             </Border>
                             <Button Style="{StaticResource BtnSecondary}" Height="34" Content="快捷键说明" Margin="0,12,0,0" Command="{Binding ConfigureShortcutsCommand}"/>
-                            <TextBlock Style="{StaticResource SubNote}" Text="控制模式下点击画面即可捕获键鼠，经 ARQ 信道 2 注入被控端；仅观看或暂停控制时闸门关闭并释放所有按下的键鼠。鼠标模式（本地/远程/触控）仍为占位 TODO。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="控制模式下点击画面即可捕获键鼠，经 ARQ 信道 2 注入被控端；仅观看或暂停控制时闸门关闭并释放所有按下的键鼠。鼠标模式：远程=事件直接注入；本地=暂停注入并释放按键；触控=单指触摸映射（按下/拖动/抬起→左键，悬停与滚轮不注入）。"/>
                         </StackPanel>
 
                         <!-- 工具 -->

@@ -11,6 +11,7 @@ using P2PRemote.App.Models;
 using P2PRemote.App.Services;
 using P2PRemote.Media.Windows;
 using P2PRemote.Session;
+using P2PRemote.Session.Audio;
 using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Display;
@@ -165,6 +166,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private DesktopStateWire? _hostDesktopState;
     private bool _sendShortcuts = true;
     private bool _isShortcutsOpen;
+    private int _mouseModeIndex;
+    private readonly TouchPointerMapper _touchMapper = new();
+
+    // 音频（信道 6）/ 静音 / 键鼠锁 / 隐私屏（信道 0 信令）
+    private AudioClientSession? _audioClient;
+    private Task? _audioRunTask;
+    private WasapiAudioPlayer? _audioPlayer;
+    private bool _soundEnabled;
+    private bool _hostMuted;
+    private bool _privacyScreenOn;
+    private bool _lockHostInputOn;
+    private bool _featureToggleBusy;
 
     private int _resolutionIndex;
     private int _scaleIndex;
@@ -390,6 +403,18 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     public bool IsInputPaused => _isInputPaused;
     public bool HasSasCapability => _hostCapabilities.Contains("sas", StringComparer.Ordinal);
+
+    /// <summary>被控端是否声明音频采集能力（hello capabilities 含 audio）。</summary>
+    public bool HasAudioCapability => _hostCapabilities.Contains(P2PRemote.Session.Host.HostCapabilities.Audio, StringComparer.Ordinal);
+
+    /// <summary>被控端是否声明静音控制能力（hello capabilities 含 mute）。</summary>
+    public bool HasMuteCapability => _hostCapabilities.Contains(P2PRemote.Session.Host.HostCapabilities.Mute, StringComparer.Ordinal);
+
+    /// <summary>被控端是否声明键鼠锁能力（hello capabilities 含 input_lock）。</summary>
+    public bool HasInputLockCapability => _hostCapabilities.Contains(P2PRemote.Session.Host.HostCapabilities.InputLock, StringComparer.Ordinal);
+
+    /// <summary>被控端是否声明隐私屏能力（尽力而为；完整隐私屏需 IddCx，规划中）。</summary>
+    public bool HasPrivacyScreenCapability => _hostCapabilities.Contains(P2PRemote.Session.Host.HostCapabilities.PrivacyScreen, StringComparer.Ordinal);
     public bool IsDesktopActive => IsConnected && !IsFailed && _hostDesktopState?.IsActive == true;
     public bool IsSecureDesktop => IsDesktopActive && _hostDesktopState?.SecureDesktop == true;
     public bool IsLoginDesktop => IsDesktopActive
@@ -1500,53 +1525,287 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     public bool SoundEnabled
     {
-        get => false;
+        get => _soundEnabled;
         set
+        {
+            if (value == _soundEnabled || _featureToggleBusy)
+            {
+                OnPropertyChanged();
+                return;
+            }
+            _ = SetSoundEnabledAsync(value);
+        }
+    }
+
+    private async Task SetSoundEnabledAsync(bool value)
+    {
+        RemoteSessionController? controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            OnPropertyChanged(nameof(SoundEnabled));
+            _toast.Show("连接建立后可开启声音传输", ToastKind.Info, 2400);
+            return;
+        }
+        if (!HasAudioCapability)
+        {
+            OnPropertyChanged(nameof(SoundEnabled));
+            _toast.Show("被控端不支持音频回传（需被控端开启「允许音频采集」且为 Windows）", ToastKind.Warning, 3600);
+            return;
+        }
+        _featureToggleBusy = true;
+        try
         {
             if (value)
             {
-                _toast.Show("声音传输：被控端音频采集与回传尚未接入（TODO）", ToastKind.Info, 2800);
+                _audioClient ??= new AudioClientSession(_connection!, log: HandleLog);
+                _audioRunTask ??= Task.Run(() => _audioClient.RunAsync(_cts!.Token), CancellationToken.None);
+                ControlMessage result = await controller.SendAudioRequestAsync(true).ConfigureAwait(true);
+                if (result.Ok == true)
+                {
+                    _audioPlayer ??= new WasapiAudioPlayer(_audioClient.Buffer, HandleLog);
+                    try
+                    {
+                        await _audioPlayer.StartAsync().ConfigureAwait(true);
+                        _soundEnabled = true;
+                        _toast.Show("声音传输已开启（被控端系统声音经信道 6 回传）", ToastKind.Success, 2600);
+                    }
+                    catch (Exception ex)
+                    {
+                        _soundEnabled = false;
+                        _toast.Show($"本机播放设备启动失败: {ex.Message}", ToastKind.Warning, 3600);
+                    }
+                }
+                else
+                {
+                    _soundEnabled = false;
+                    _toast.Show($"被控端无法开启音频采集：{result.ErrorText ?? "未知原因"}", ToastKind.Warning, 4200);
+                }
             }
-            OnPropertyChanged();
+            else
+            {
+                try
+                {
+                    await controller.SendAudioRequestAsync(false).ConfigureAwait(true);
+                }
+                catch (Exception ex)
+                {
+                    HandleLog($"[ui] 关闭音频采集请求失败: {ex.Message}");
+                }
+                if (_audioPlayer is not null)
+                {
+                    try
+                    {
+                        await _audioPlayer.StopAsync().ConfigureAwait(true);
+                    }
+                    catch
+                    {
+                    }
+                }
+                _soundEnabled = false;
+                _toast.Show("声音传输已关闭", ToastKind.Info, 2200);
+            }
+        }
+        catch (TimeoutException)
+        {
+            _soundEnabled = value ? _soundEnabled : false;
+            _toast.Show("被控端音频请求超时（10s）", ToastKind.Warning, 3200);
+        }
+        catch (Exception ex)
+        {
+            _soundEnabled = false;
+            _toast.Show($"声音传输请求失败: {ex.Message}", ToastKind.Warning, 3200);
+        }
+        finally
+        {
+            _featureToggleBusy = false;
+            OnPropertyChanged(nameof(SoundEnabled));
         }
     }
 
     public bool HostMuted
     {
-        get => false;
+        get => _hostMuted;
         set
         {
-            if (value)
+            if (value == _hostMuted || _featureToggleBusy)
             {
-                _toast.Show("被控端静音：控制信令尚未接入（TODO）", ToastKind.Info, 2600);
+                OnPropertyChanged();
+                return;
             }
-            OnPropertyChanged();
+            _ = SetHostMutedAsync(value);
+        }
+    }
+
+    private async Task SetHostMutedAsync(bool value)
+    {
+        RemoteSessionController? controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            OnPropertyChanged(nameof(HostMuted));
+            _toast.Show("连接建立后可请求被控端静音", ToastKind.Info, 2400);
+            return;
+        }
+        if (!HasMuteCapability)
+        {
+            OnPropertyChanged(nameof(HostMuted));
+            _toast.Show("被控端不支持静音控制（需被控端允许「远程静音」）", ToastKind.Warning, 3400);
+            return;
+        }
+        _featureToggleBusy = true;
+        try
+        {
+            ControlMessage result = await controller.SendHostMuteAsync(value).ConfigureAwait(true);
+            if (result.Ok == true)
+            {
+                _hostMuted = result.Muted ?? value;
+                _toast.Show(_hostMuted ? "被控端已静音（会话结束自动还原）" : "被控端已取消静音", ToastKind.Success, 2600);
+            }
+            else
+            {
+                OnPropertyChanged(nameof(HostMuted));
+                _toast.Show($"被控端静音失败: {result.ErrorText ?? "未知原因"}", ToastKind.Warning, 3800);
+            }
+        }
+        catch (TimeoutException)
+        {
+            OnPropertyChanged(nameof(HostMuted));
+            _toast.Show("被控端静音请求超时（10s）", ToastKind.Warning, 3200);
+        }
+        catch (Exception ex)
+        {
+            OnPropertyChanged(nameof(HostMuted));
+            _toast.Show($"被控端静音请求失败: {ex.Message}", ToastKind.Warning, 3200);
+        }
+        finally
+        {
+            _featureToggleBusy = false;
+            OnPropertyChanged(nameof(HostMuted));
         }
     }
 
     public bool PrivacyScreen
     {
-        get => false;
+        get => _privacyScreenOn;
         set
         {
-            if (value)
+            if (value == _privacyScreenOn || _featureToggleBusy)
             {
-                _toast.Show("隐私屏：需被控端配合黑屏输出，尚未接入（TODO）", ToastKind.Info, 2800);
+                OnPropertyChanged();
+                return;
             }
-            OnPropertyChanged();
+            _ = SetPrivacyScreenAsync(value);
+        }
+    }
+
+    private async Task SetPrivacyScreenAsync(bool value)
+    {
+        RemoteSessionController? controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            OnPropertyChanged(nameof(PrivacyScreen));
+            _toast.Show("连接建立后可请求隐私屏", ToastKind.Info, 2400);
+            return;
+        }
+        if (!HasPrivacyScreenCapability)
+        {
+            OnPropertyChanged(nameof(PrivacyScreen));
+            _toast.Show("被控端未允许隐私屏（需被控端设置开启；完整隐私屏需 IddCx 虚拟屏驱动支持，规划中）", ToastKind.Warning, 4200);
+            return;
+        }
+        _featureToggleBusy = true;
+        try
+        {
+            ControlMessage result = await controller.SendPrivacyScreenAsync(value).ConfigureAwait(true);
+            if (result.Ok == true)
+            {
+                _privacyScreenOn = value;
+                _toast.Show(value
+                    ? $"隐私屏已开启（{result.Mode ?? "尽力而为"}）：{result.Warning ?? "远端画面会受影响"}"
+                    : "隐私屏已关闭", ToastKind.Info, 4200);
+            }
+            else
+            {
+                OnPropertyChanged(nameof(PrivacyScreen));
+                _toast.Show($"隐私屏请求失败: {result.ErrorText ?? "未知原因"}", ToastKind.Warning, 4200);
+            }
+        }
+        catch (TimeoutException)
+        {
+            OnPropertyChanged(nameof(PrivacyScreen));
+            _toast.Show("隐私屏请求超时（10s）", ToastKind.Warning, 3200);
+        }
+        catch (Exception ex)
+        {
+            OnPropertyChanged(nameof(PrivacyScreen));
+            _toast.Show($"隐私屏请求失败: {ex.Message}", ToastKind.Warning, 3200);
+        }
+        finally
+        {
+            _featureToggleBusy = false;
+            OnPropertyChanged(nameof(PrivacyScreen));
         }
     }
 
     public bool LockHostInput
     {
-        get => false;
+        get => _lockHostInputOn;
         set
         {
-            if (value)
+            if (value == _lockHostInputOn || _featureToggleBusy)
             {
-                _toast.Show("锁定被控端键鼠：输入控制信令尚未接入（TODO）", ToastKind.Info, 2800);
+                OnPropertyChanged();
+                return;
             }
-            OnPropertyChanged();
+            _ = SetLockHostInputAsync(value);
+        }
+    }
+
+    private async Task SetLockHostInputAsync(bool value)
+    {
+        RemoteSessionController? controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            OnPropertyChanged(nameof(LockHostInput));
+            _toast.Show("连接建立后可请求锁定被控端键鼠", ToastKind.Info, 2400);
+            return;
+        }
+        if (!HasInputLockCapability)
+        {
+            OnPropertyChanged(nameof(LockHostInput));
+            _toast.Show("被控端未允许锁定键鼠（安全敏感，需被控端设置显式开启）", ToastKind.Warning, 4200);
+            return;
+        }
+        _featureToggleBusy = true;
+        try
+        {
+            ControlMessage result = await controller.SendHostLockAsync(value).ConfigureAwait(true);
+            if (result.Ok == true)
+            {
+                _lockHostInputOn = value;
+                _toast.Show(value
+                    ? "已锁定被控端键鼠（心跳中断/会话结束将自动释放）"
+                    : "已解锁被控端键鼠", ToastKind.Success, 3000);
+            }
+            else
+            {
+                OnPropertyChanged(nameof(LockHostInput));
+                _toast.Show($"锁定被控端键鼠失败: {result.ErrorText ?? "未知原因"}", ToastKind.Warning, 4200);
+            }
+        }
+        catch (TimeoutException)
+        {
+            OnPropertyChanged(nameof(LockHostInput));
+            _toast.Show("键鼠锁请求超时（10s）；被控端看门狗将自行释放", ToastKind.Warning, 3800);
+        }
+        catch (Exception ex)
+        {
+            OnPropertyChanged(nameof(LockHostInput));
+            _toast.Show($"键鼠锁请求失败: {ex.Message}", ToastKind.Warning, 3200);
+        }
+        finally
+        {
+            _featureToggleBusy = false;
+            OnPropertyChanged(nameof(LockHostInput));
         }
     }
 
@@ -1612,15 +1871,27 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         set => SetProperty(ref _isShortcutsOpen, value);
     }
 
+    /// <summary>鼠标模式：0=远程（事件直接注入）/ 1=本地（暂停注入并释放按键）/ 2=触控（单指触摸映射）。</summary>
     public int MouseModeIndex
     {
-        get => 0;
+        get => _mouseModeIndex;
         set
         {
-            if (value != 0)
+            int mode = Math.Clamp(value, 0, 2);
+            if (mode == _mouseModeIndex)
             {
-                _toast.Show("鼠标模式：输入注入链路尚未接入（TODO）", ToastKind.Info, 2600);
+                OnPropertyChanged();
+                return;
             }
+            // 触控指针按下中切换模式：补发左键抬起，防止被控端卡住左键
+            InputEvent? touchRelease = _touchMapper.Release();
+            if (touchRelease is not null)
+            {
+                _inputController?.SendMouseButton(MouseButton.Left, down: false, touchRelease.Value.X, touchRelease.Value.Y);
+            }
+            _mouseModeIndex = mode;
+            UpdateInputGate();
+            HandleLog($"[ui] 鼠标模式切换: {mode switch { 0 => "远程", 1 => "本地", _ => "触控" }}");
             OnPropertyChanged();
         }
     }
@@ -1844,6 +2115,16 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             };
             controller.SessionPauseReceived += msg => OnUi(() => OnHostPausedByPeer(capturedAttempt, msg));
             controller.SessionResumed += msg => OnUi(() => OnHostResumed(capturedAttempt));
+            controller.HostLockStateReceived += msg => OnUi(() =>
+            {
+                // 被控端看门狗/会话收尾强制释放键鼠锁：复位 UI 开关并提示
+                if (_lockHostInputOn)
+                {
+                    _lockHostInputOn = false;
+                    OnPropertyChanged(nameof(LockHostInput));
+                    _toast.Show($"被控端键鼠锁已由被控端释放（{msg.Reason ?? msg.Code ?? "未知原因"}）", ToastKind.Warning, 4200);
+                }
+            });
             controller.ErrorReceived += msg =>
             {
                 if (msg.Updating == true)
@@ -2005,6 +2286,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private void NotifyDesktopDerived()
     {
         OnPropertyChanged(nameof(HasSasCapability));
+        OnPropertyChanged(nameof(HasAudioCapability));
+        OnPropertyChanged(nameof(HasMuteCapability));
+        OnPropertyChanged(nameof(HasInputLockCapability));
+        OnPropertyChanged(nameof(HasPrivacyScreenCapability));
         OnPropertyChanged(nameof(IsDesktopActive));
         OnPropertyChanged(nameof(IsSecureDesktop));
         OnPropertyChanged(nameof(IsLoginDesktop));
@@ -2402,6 +2687,19 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _displayStateSynced = false;
         OnPropertyChanged(nameof(MonitorOffOn));
         OnPropertyChanged(nameof(VirtualDisplayOn));
+        // 音频/静音/隐私屏/键鼠锁：会话切换时复位为关闭（被控端侧还原由 host 会话收尾负责）
+        _soundEnabled = false;
+        _hostMuted = false;
+        _privacyScreenOn = false;
+        _lockHostInputOn = false;
+        _featureToggleBusy = false;
+        _mouseModeIndex = 0;
+        _touchMapper.Release();
+        OnPropertyChanged(nameof(SoundEnabled));
+        OnPropertyChanged(nameof(HostMuted));
+        OnPropertyChanged(nameof(PrivacyScreen));
+        OnPropertyChanged(nameof(LockHostInput));
+        OnPropertyChanged(nameof(MouseModeIndex));
         IsPlaceholderOpen = false;
         IsShortcutsOpen = false;
         IsControlCenterOpen = false;
@@ -3040,9 +3338,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         if (controller is not null)
         {
             // 首帧门控：只有首帧已 Present、覆盖层淡出完成进入 Streaming 后才启用输入注入；更新期间暂停且释放按键。
+            // 鼠标模式=本地 时暂停注入（已按下的键鼠自动释放），触控模式保持注入但事件经触控映射。
             controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly && HasVideoFrame && IsStreaming
                 && !IsUpdating && !_sessionPausedByUpdate);
-            controller.SetPaused(_isInputPaused || IsUpdating || _sessionPausedByUpdate);
+            controller.SetPaused(_isInputPaused || IsUpdating || _sessionPausedByUpdate || _mouseModeIndex == 1);
         }
         NotifyInputState();
     }
@@ -3070,6 +3369,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
+        if (_mouseModeIndex == 2)
+        {
+            InputEvent? mapped = _touchMapper.MapMove(normalizedX, normalizedY);
+            if (mapped is not null)
+            {
+                _inputController?.SendMouseMove(mapped.Value.X, mapped.Value.Y);
+            }
+            return;
+        }
         _inputController?.SendMouseMove(normalizedX, normalizedY);
     }
 
@@ -3079,6 +3387,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             return;
         }
+        if (_mouseModeIndex == 2)
+        {
+            InputEvent? mapped = _touchMapper.MapButton(button, down, normalizedX, normalizedY);
+            if (mapped is not null)
+            {
+                _inputController?.SendMouseButton(MouseButton.Left, mapped.Value.IsButtonDown, mapped.Value.X, mapped.Value.Y);
+            }
+            return;
+        }
         _inputController?.SendMouseButton(button, down, normalizedX, normalizedY);
     }
 
@@ -3086,6 +3403,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         if (!CanSendInput)
         {
+            return;
+        }
+        if (_mouseModeIndex == 2)
+        {
+            // 触控模式无滚轮语义（WM_POINTER 风格映射），丢弃
             return;
         }
         _inputController?.SendMouseWheel(delta, normalizedX, normalizedY);
@@ -3842,6 +4164,41 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
         _clipboardSync = null;
         _clipboardSyncEnabled = false;
+        // 音频（信道 6）：停止播放与接收循环（audio.request 停止由被控端会话收尾兜底）
+        WasapiAudioPlayer? audioPlayer = _audioPlayer;
+        _audioPlayer = null;
+        if (audioPlayer is not null)
+        {
+            try
+            {
+                await audioPlayer.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        if (_audioRunTask is not null)
+        {
+            try
+            {
+                await _audioRunTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        _audioRunTask = null;
+        try
+        {
+            if (_audioClient is not null)
+            {
+                await _audioClient.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+        }
+        _audioClient = null;
         OnUi(() =>
         {
             OnPropertyChanged(nameof(ClipboardSync));

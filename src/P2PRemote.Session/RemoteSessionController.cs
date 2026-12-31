@@ -27,12 +27,23 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly object _pendingGate = new();
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingSas = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingRequests = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pauseAcks = new(StringComparer.Ordinal);
     private CancellationTokenSource? _runCts;
     private Task? _controlLoopTask;
+    private CancellationTokenSource? _lockHeartbeatCts;
     private long _lastKeyFrameRequestMs;
     private long _requestSeq;
     private volatile bool _acceptFrames = true;
+
+    /// <summary>host.lock 心跳间隔（锁定激活期间发送 host.lock(heartbeat) 刷新被控端看门狗）。</summary>
+    public TimeSpan LockHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>收到被控端 host.lock.state（看门狗强制释放/会话还原）时触发。</summary>
+    public event Action<ControlMessage>? HostLockStateReceived;
+
+    /// <summary>被控端键鼠锁是否处于激活状态（控制端视角）。</summary>
+    public bool HostInputLockActive { get; private set; }
 
     /// <param name="helloTimeout">
     /// 等待被控端 hello 的超时；null 保持默认 15 秒（CLI/probe 兼容）。
@@ -307,6 +318,9 @@ public sealed class RemoteSessionController : IAsyncDisposable
             }
             FailPendingDisplay(new ConnectionClosedException("会话已结束"));
             FailPendingSas(new ConnectionClosedException("会话已结束"));
+            FailPendingRequests(new ConnectionClosedException("会话已结束"));
+            StopLockHeartbeat();
+            HostInputLockActive = false;
             _controlLoopTask = null;
             _runCts = null;
         }
@@ -492,6 +506,147 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
     public Task<ControlMessage> QueryDisplayStateAsync(CancellationToken ct = default) =>
         SendDisplayRequestAsync(DisplayActions.GetState, ct: ct);
+
+    /// <summary>通用请求/回执：display.request 之外的 audio.request/host.mute/host.lock/privacy.screen（10s 超时）。</summary>
+    private async Task<ControlMessage> SendFeatureRequestAsync(ControlMessage request, CancellationToken ct)
+    {
+        if (_runCts is null)
+        {
+            throw new InvalidOperationException("会话尚未开始或已结束");
+        }
+        string requestId = Interlocked.Increment(ref _requestSeq).ToString();
+        request.RequestId = requestId;
+        var tcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pendingGate)
+        {
+            _pendingRequests[requestId] = tcs;
+        }
+        try
+        {
+            await _control.SendAsync(request, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            lock (_pendingGate)
+            {
+                _pendingRequests.Remove(requestId);
+            }
+            throw;
+        }
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"等待被控端回执超时（{request.Type}）");
+        }
+        finally
+        {
+            lock (_pendingGate)
+            {
+                _pendingRequests.Remove(requestId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 请求被控端启动/停止音频采集回传（audio.request → audio.result）。
+    /// 成功后 PCM 帧经信道 6 到达（AudioClientSession）。
+    /// </summary>
+    public Task<ControlMessage> SendAudioRequestAsync(bool enabled, CancellationToken ct = default) =>
+        SendFeatureRequestAsync(new ControlMessage { Type = ControlMessageTypes.AudioRequest, Enabled = enabled }, ct);
+
+    /// <summary>请求被控端主输出静音/取消静音（host.mute → host.mute.result，回执携带实际状态）。</summary>
+    public Task<ControlMessage> SendHostMuteAsync(bool muted, CancellationToken ct = default) =>
+        SendFeatureRequestAsync(new ControlMessage { Type = ControlMessageTypes.HostMute, Muted = muted }, ct);
+
+    /// <summary>
+    /// 请求锁定/解锁被控端键鼠（host.lock → host.lock.result）。
+    /// 锁定成功后控制端自动周期发送心跳；心跳中断（断连/崩溃）时被控端看门狗超时强制释放。
+    /// </summary>
+    public async Task<ControlMessage> SendHostLockAsync(bool enabled, CancellationToken ct = default)
+    {
+        ControlMessage result = await SendFeatureRequestAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.HostLock,
+            Enabled = enabled,
+            Reason = enabled ? "controller_lock" : "controller_unlock",
+        }, ct).ConfigureAwait(false);
+        if (result.Ok == true)
+        {
+            HostInputLockActive = enabled;
+            if (enabled)
+            {
+                StartLockHeartbeat();
+            }
+            else
+            {
+                StopLockHeartbeat();
+            }
+        }
+        return result;
+    }
+
+    /// <summary>请求隐私屏开关（privacy.screen → privacy.screen.result）。本轮为尽力而为策略（mode/warning 如实上报）。</summary>
+    public Task<ControlMessage> SendPrivacyScreenAsync(bool enabled, CancellationToken ct = default) =>
+        SendFeatureRequestAsync(new ControlMessage { Type = ControlMessageTypes.PrivacyScreen, Enabled = enabled }, ct);
+
+    private void StartLockHeartbeat()
+    {
+        lock (_pendingGate)
+        {
+            if (_lockHeartbeatCts is not null)
+            {
+                return;
+            }
+            _lockHeartbeatCts = new CancellationTokenSource();
+            CancellationToken token = _lockHeartbeatCts.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!token.IsCancellationRequested)
+                    {
+                        await Task.Delay(LockHeartbeatInterval, token).ConfigureAwait(false);
+                        await _control.SendAsync(new ControlMessage
+                        {
+                            Type = ControlMessageTypes.HostLock,
+                            Enabled = true,
+                            Action = "heartbeat",
+                        }, token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception)
+                {
+                    // 断连后由被控端看门狗兜底释放；不再重试。
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    private void StopLockHeartbeat()
+    {
+        CancellationTokenSource? cts;
+        lock (_pendingGate)
+        {
+            cts = _lockHeartbeatCts;
+            _lockHeartbeatCts = null;
+        }
+        try
+        {
+            cts?.Cancel();
+            cts?.Dispose();
+        }
+        catch
+        {
+        }
+    }
 
     /// <summary>
     /// 请求被控端暂停会话（session.pause → 等待 session.paused）。只暂停视频/输入/剪贴板/文件/端口映射，
@@ -733,6 +888,30 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     sasTcs?.TrySetResult(msg);
                     continue;
                 }
+                if (msg.RequestId is not null
+                    && (msg.Type == ControlMessageTypes.AudioResult
+                        || msg.Type == ControlMessageTypes.HostMuteResult
+                        || msg.Type == ControlMessageTypes.HostLockResult
+                        || msg.Type == ControlMessageTypes.PrivacyScreenResult))
+                {
+                    TaskCompletionSource<ControlMessage>? reqTcs = null;
+                    lock (_pendingGate)
+                    {
+                        if (_pendingRequests.Remove(msg.RequestId, out reqTcs))
+                        {
+                        }
+                    }
+                    reqTcs?.TrySetResult(msg);
+                    continue;
+                }
+                if (msg.Type == ControlMessageTypes.HostLockState)
+                {
+                    HostInputLockActive = false;
+                    StopLockHeartbeat();
+                    _log?.Invoke($"[controller] 被控端键鼠锁状态变化 reason={msg.Reason ?? "无"} code={msg.Code ?? "无"}");
+                    InvokeSafe(HostLockStateReceived, msg);
+                    continue;
+                }
                 if (msg.Type == ControlMessageTypes.DesktopState && msg.DesktopState is not null)
                 {
                     UpdateDesktopState(msg.DesktopState, msg.Capabilities);
@@ -852,6 +1031,21 @@ public sealed class RemoteSessionController : IAsyncDisposable
         {
             FailPendingDisplay(new ConnectionClosedException("控制信道已关闭"));
             FailPendingSas(new ConnectionClosedException("控制信道已关闭"));
+            FailPendingRequests(new ConnectionClosedException("控制信道已关闭"));
+        }
+    }
+
+    private void FailPendingRequests(Exception error)
+    {
+        List<TaskCompletionSource<ControlMessage>> pending;
+        lock (_pendingGate)
+        {
+            pending = _pendingRequests.Values.ToList();
+            _pendingRequests.Clear();
+        }
+        foreach (var tcs in pending)
+        {
+            tcs.TrySetException(error);
         }
     }
 

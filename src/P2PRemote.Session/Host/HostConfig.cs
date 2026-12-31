@@ -129,6 +129,30 @@ public sealed class HostConfig
     [JsonPropertyName("input_injection_enabled")]
     public bool InputInjectionEnabled { get; set; } = true;
 
+    /// <summary>是否允许音频采集回传（信道 6 WASAPI loopback，默认开启）。</summary>
+    [JsonPropertyName("audio_capture_enabled")]
+    public bool AudioCaptureEnabled { get; set; } = true;
+
+    /// <summary>是否允许控制端请求被控端主输出静音（host.mute，默认开启；会话结束按 restore_host_audio_on_exit 还原）。</summary>
+    [JsonPropertyName("allow_host_mute")]
+    public bool AllowHostMute { get; set; } = true;
+
+    /// <summary>会话结束是否还原被控端静音状态（默认还原；false 时保持控制端设置的静音）。</summary>
+    [JsonPropertyName("restore_host_audio_on_exit")]
+    public bool RestoreHostAudioOnExit { get; set; } = true;
+
+    /// <summary>是否允许控制端锁定被控端键鼠（host.lock，默认关闭——安全敏感功能，需被控端显式允许）。</summary>
+    [JsonPropertyName("allow_input_lock")]
+    public bool AllowInputLock { get; set; }
+
+    /// <summary>是否允许隐私屏请求（privacy.screen，默认关闭；完整隐私屏需 IddCx 虚拟屏驱动支持，规划中）。</summary>
+    [JsonPropertyName("allow_privacy_screen")]
+    public bool AllowPrivacyScreen { get; set; }
+
+    /// <summary>隐私屏尽力而为策略：lock（锁定工作站，默认）/ monitor_off（关闭显示器，本地输入会重新点亮）。</summary>
+    [JsonPropertyName("privacy_screen_mode")]
+    public string PrivacyScreenMode { get; set; } = "lock";
+
     [JsonPropertyName("file_transfer_enabled")]
     public bool FileTransferEnabled { get; set; } = true;
 
@@ -369,6 +393,9 @@ public sealed class HostConfigStore
         config.LanExtraDiscovery ??= new List<string>();
         config.Fps = Math.Clamp(config.Fps <= 0 ? 60 : config.Fps, 1, 240);
         config.BitRate = config.BitRate <= 0 ? 20_000_000 : config.BitRate;
+        config.PrivacyScreenMode = string.IsNullOrWhiteSpace(config.PrivacyScreenMode)
+            ? "lock"
+            : (config.PrivacyScreenMode.Trim().ToLowerInvariant() == "monitor_off" ? "monitor_off" : "lock");
     }
 }
 

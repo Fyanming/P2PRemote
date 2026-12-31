@@ -108,6 +108,14 @@ internal static class Program
         await Run("UI 支撑：快捷键模型解析/冲突检测", UiSupportTests.TestShortcutGesture);
         await Run("UI 支撑：设备元数据本地持久化", UiSupportTests.TestDeviceLocalStore);
         await Run("UI 支撑：扩展 API 客户端（契约/鉴权/离线降级标记）", UiSupportTests.TestApiClient);
+        await Run("信道 6 音频帧编解码（0x10/0x11/0x12 与非法帧拒绝）", ControlAudioTests.TestAudioWireFraming);
+        await Run("JitterBuffer 防抖启动/上限丢帧/欠载统计", ControlAudioTests.TestJitterBuffer);
+        await Run("信道 6 音频回传端到端（假采集源分帧/状态帧/音量元数据/停止语义）", ControlAudioTests.TestAudioHostClientLoopback);
+        await Run("音频/静音/键鼠锁/隐私屏信令状态机（含看门狗强制释放与会话结束还原）", ControlAudioTests.TestControlSignalingStateMachines);
+        await Run("音频/静音/键鼠锁/隐私屏策略关闭明确拒绝（不伪造成功）", ControlAudioTests.TestControlSignalingPolicyDisabled);
+        await Run("键鼠锁控制器看门狗（心跳刷新保持/超时强制释放）", ControlAudioTests.TestHostInputLockControllerWatchdog);
+        await Run("鼠标模式触控映射（按下/拖动/抬起→左键，悬停与滚轮丢弃）", ControlAudioTests.TestMouseModeTouchMapping);
+        await Run("HostConfig 音频/静音/键鼠锁/隐私屏策略默认值与归一化", ControlAudioTests.TestHostConfigFeaturePolicies);
 
         Console.WriteLine();
         if (_failed == 0)

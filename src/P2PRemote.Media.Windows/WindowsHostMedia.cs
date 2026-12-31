@@ -62,6 +62,30 @@ public sealed class WindowsHostMediaFactory : IHostMediaFactory
         // Win32 SendInput 注入器（仅交互式桌面会话可用；Session 0 自动拒绝并在状态/日志中说明原因）。
         return new SendInputInjector();
     }
+
+    /// <summary>WASAPI loopback 采集源（48kHz/16bit，约 20ms/帧）；无默认输出设备时 IsAvailable=false。</summary>
+    public P2PRemote.Session.Audio.IAudioCaptureSource? CreateAudioCaptureSource()
+    {
+        return new WasapiLoopbackCapture(frameDurationMs: 20, log: _log);
+    }
+
+    /// <summary>IAudioEndpointVolume 静音控制（主输出）。</summary>
+    public P2PRemote.Session.Audio.IHostAudioControl? CreateAudioControl()
+    {
+        return new WindowsAudioEndpointControl();
+    }
+
+    /// <summary>低级键鼠钩子锁原语（看门狗由 Session 层 HostInputLockController 负责）。</summary>
+    public P2PRemote.Session.Audio.IHostInputLockPrimitive? CreateInputLockPrimitive()
+    {
+        return new LowLevelInputHookLock();
+    }
+
+    /// <summary>隐私屏 hook 点（尽力而为：lock/monitor_off；完整隐私屏需 IddCx，规划中）。</summary>
+    public P2PRemote.Session.Audio.IHostPrivacyScreen? CreatePrivacyScreen()
+    {
+        return new WindowsPrivacyScreen();
+    }
 }
 
 /// <summary>

@@ -26,6 +26,17 @@ public static class ControlMessageTypes
     public const string SessionPaused = "session.paused";
     public const string SessionResume = "session.resume";
     public const string SessionUpdating = "session.updating";
+
+    // 音频（信道 6 启停信令）/ 被控端静音 / 键鼠锁定 / 隐私屏（信道 0 控制信令）
+    public const string AudioRequest = "audio.request";
+    public const string AudioResult = "audio.result";
+    public const string HostMute = "host.mute";
+    public const string HostMuteResult = "host.mute.result";
+    public const string HostLock = "host.lock";
+    public const string HostLockResult = "host.lock.result";
+    public const string HostLockState = "host.lock.state";
+    public const string PrivacyScreen = "privacy.screen";
+    public const string PrivacyScreenResult = "privacy.screen.result";
 }
 
 /// <summary>控制信道 desktop_state 载荷（可选扩展，旧客户端忽略）。</summary>
@@ -199,6 +210,18 @@ public sealed class ControlMessage
     /// <summary>session.paused 是否接受暂停。</summary>
     [JsonPropertyName("accepted")]
     public bool? Accepted { get; set; }
+
+    /// <summary>被控端静音状态（host.mute 请求与回执；null 表示不改变/未知）。</summary>
+    [JsonPropertyName("muted")]
+    public bool? Muted { get; set; }
+
+    /// <summary>执行模式说明（privacy.screen：lock / monitor_off / iddcx）。</summary>
+    [JsonPropertyName("mode")]
+    public string? Mode { get; set; }
+
+    /// <summary>尽力而为策略的如实提示（privacy.screen：远端画面会受影响的说明）。</summary>
+    [JsonPropertyName("warning")]
+    public string? Warning { get; set; }
 }
 
 public sealed class ControlChannel
