@@ -33,6 +33,25 @@ public sealed class HostSessionOptions
     public PortMappingHostOptions? PortMapping { get; init; }
     public IInputInjector? InputInjector { get; init; }
     public InputHostOptions? Input { get; init; }
+
+    /// <summary>音频采集源（WASAPI loopback）；null = 策略关闭/平台不支持（拒绝 audio.request）。</summary>
+    public P2PRemote.Session.Audio.IAudioCaptureSource? AudioCaptureSource { get; init; }
+
+    /// <summary>音频元数据分帧选项；null = 默认 20ms/帧。</summary>
+    public P2PRemote.Session.Audio.AudioHostOptions? AudioOptions { get; init; }
+
+    /// <summary>被控端音频端点控制（静音）；null = 策略关闭/平台不支持（拒绝 host.mute）。</summary>
+    public P2PRemote.Session.Audio.IHostAudioControl? AudioControl { get; init; }
+
+    /// <summary>会话结束自动还原静音。</summary>
+    public bool RestoreAudioOnExit { get; init; } = true;
+
+    /// <summary>键鼠锁控制器（含看门狗）；null = 策略关闭/平台不支持（拒绝 host.lock）。</summary>
+    public P2PRemote.Session.Audio.HostInputLockController? InputLock { get; init; }
+
+    /// <summary>隐私屏 hook 点；null = 策略关闭/平台不支持（拒绝 privacy.screen）。</summary>
+    public P2PRemote.Session.Audio.IHostPrivacyScreen? PrivacyScreen { get; init; }
+
     public Action<string>? Log { get; init; }
     public string? AppVersion { get; init; }
 }
@@ -122,6 +141,12 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 Pipeline = _options.Pipeline,
                 PauseState = pauseState,
                 Version = _options.AppVersion,
+                AudioCaptureSource = _options.AudioCaptureSource,
+                AudioOptions = _options.AudioOptions,
+                AudioControl = _options.AudioControl,
+                RestoreAudioOnExit = _options.RestoreAudioOnExit,
+                InputLock = _options.InputLock,
+                PrivacyScreen = _options.PrivacyScreen,
             };
             RemoteSessionHost remoteHost;
             IInputInjector? injector = _options.InputInjector;
@@ -239,6 +264,17 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 try
                 {
                     await localProvider.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            if (_options.InputLock is not null)
+            {
+                // 键鼠锁控制器终结：内部强制释放钩子（防把被控端键鼠锁死）
+                try
+                {
+                    _options.InputLock.Dispose();
                 }
                 catch
                 {

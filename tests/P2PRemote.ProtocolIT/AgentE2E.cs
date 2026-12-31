@@ -570,6 +570,14 @@ internal static class AgentE2E
         public IHostClipboardBridge? CreateClipboardBridge() => new FakeClipboardBridge(HostClipboardText);
 
         public IInputInjector? CreateInputInjector() => _injector;
+
+        public P2PRemote.Session.Audio.IAudioCaptureSource? CreateAudioCaptureSource() => null;
+
+        public P2PRemote.Session.Audio.IHostAudioControl? CreateAudioControl() => null;
+
+        public P2PRemote.Session.Audio.IHostInputLockPrimitive? CreateInputLockPrimitive() => null;
+
+        public P2PRemote.Session.Audio.IHostPrivacyScreen? CreatePrivacyScreen() => null;
     }
 
     private sealed class FakeDisplayController : IHostDisplayController

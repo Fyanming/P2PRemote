@@ -22,6 +22,10 @@ public static class HostCapabilities
     public const string Dxgi = "dxgi";
     public const string Gdi = "gdi";
     public const string WaitingDesktop = "waiting_desktop";
+    public const string Audio = "audio";
+    public const string Mute = "mute";
+    public const string InputLock = "input_lock";
+    public const string PrivacyScreen = "privacy_screen";
 
     public static readonly string[] ClientHello = { DesktopState, Sas, WaitingDesktop };
 }

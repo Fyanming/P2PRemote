@@ -929,6 +929,15 @@ public sealed class HostAgent : IAsyncDisposable
                 Enabled = cfg.InputInjectionEnabled,
                 MaxEventsPerSecond = 4000,
             },
+            AudioCaptureSource = cfg.AudioCaptureEnabled ? media?.CreateAudioCaptureSource() : null,
+            AudioControl = cfg.AllowHostMute ? media?.CreateAudioControl() : null,
+            RestoreAudioOnExit = cfg.RestoreHostAudioOnExit,
+            InputLock = cfg.AllowInputLock && media?.CreateInputLockPrimitive() is { } inputLockPrimitive
+                ? new P2PRemote.Session.Audio.HostInputLockController(inputLockPrimitive, _log)
+                : null,
+            PrivacyScreen = cfg.AllowPrivacyScreen
+                ? new P2PRemote.Session.Audio.ConfiguredPrivacyScreen(media?.CreatePrivacyScreen(), cfg.PrivacyScreenMode)
+                : null,
             Log = _log,
             AppVersion = _options.AppVersion,
         };

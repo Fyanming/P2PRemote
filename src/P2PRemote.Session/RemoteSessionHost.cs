@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using P2PRemote.Session.Audio;
 using P2PRemote.Session.Diagnostics;
 using P2PRemote.Session.Display;
 using P2PRemote.Session.Host;
@@ -30,6 +31,24 @@ public sealed class RemoteSessionHostOptions
 
     /// <summary>最低兼容版本（写入 hello 可选字段）。</summary>
     public string? MinVersion { get; init; }
+
+    /// <summary>音频采集源（WASAPI loopback）；为空时声明无音频能力并拒绝 audio.request（策略禁用/平台不支持）。</summary>
+    public IAudioCaptureSource? AudioCaptureSource { get; init; }
+
+    /// <summary>音频元数据分帧选项；为空使用默认 20ms/帧。</summary>
+    public AudioHostOptions? AudioOptions { get; init; }
+
+    /// <summary>被控端音频端点控制（IAudioEndpointVolume 静音）；为空时拒绝 host.mute。</summary>
+    public IHostAudioControl? AudioControl { get; init; }
+
+    /// <summary>会话结束自动还原静音（host.mute 开启时记录原状态并在结束时恢复；不还原则保持静音）。</summary>
+    public bool RestoreAudioOnExit { get; init; } = true;
+
+    /// <summary>键鼠锁控制器（低级钩子 + 看门狗）；为空时拒绝 host.lock（策略禁用/平台不支持）。</summary>
+    public HostInputLockController? InputLock { get; init; }
+
+    /// <summary>隐私屏 hook 点；为空时拒绝 privacy.screen。本轮为尽力而为策略（完整隐私屏需 IddCx，规划中）。</summary>
+    public IHostPrivacyScreen? PrivacyScreen { get; init; }
 }
 
 /// <summary>
@@ -67,6 +86,12 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private CancellationTokenSource? _streamCts;
     private Task? _streamTask;
     private Task? _orchestratorTask;
+    private AudioHostSession? _audioSession;
+    private Task? _audioTask;
+    private CancellationTokenSource? _audioSessionCts;
+    private bool? _originalMute;
+    private bool _mutedByController;
+    private bool _privacyScreenApplied;
     private HostDesktopState _desktopState;
     private string _lastSentDesktopKey = string.Empty;
     private bool _clientHelloReceived;
@@ -153,6 +178,20 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         _desktopState = provider.CurrentState;
         _supportsDesktopState = provider.Capabilities.Contains(HostCapabilities.DesktopState, StringComparer.Ordinal);
         _pauseState.Changed += _ => UpdateInputPaused();
+        // 键鼠锁看门狗强制释放（心跳超时）时同步本地状态并通知控制端（host.lock.state）
+        if (_options.InputLock is not null)
+        {
+            _options.InputLock.ReleasedByWatchdog += reason =>
+            {
+                _ = Task.Run(() => TrySendControlAsync(new ControlMessage
+                {
+                    Type = ControlMessageTypes.HostLockState,
+                    Reason = reason,
+                    Code = "watchdog_release",
+                    Enabled = false,
+                }, _runCts?.Token ?? CancellationToken.None));
+            };
+        }
     }
 
     /// <summary>信道 2 输入注入会话（仅在构造时提供注入器后可用）。</summary>
@@ -248,6 +287,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             }
 
             await RestoreDisplayAsync().ConfigureAwait(false);
+            await CleanupFeatureModulesAsync().ConfigureAwait(false);
 
             double elapsed = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
             if (Interlocked.Read(ref _framesEncoded) == 0 && controlTask.IsFaulted)
@@ -290,6 +330,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 await AwaitTaskQuietAsync(inputTask).ConfigureAwait(false);
             }
             await RestoreDisplayAsync().ConfigureAwait(false);
+            await CleanupFeatureModulesAsync().ConfigureAwait(false);
             throw;
         }
         finally
@@ -893,6 +934,18 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     case ControlMessageTypes.SessionUpdating:
                         _log?.Invoke($"[host] 控制端通知正在更新 version={msg.Version ?? "未知"}");
                         break;
+                    case ControlMessageTypes.AudioRequest:
+                        await HandleAudioRequestAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
+                    case ControlMessageTypes.HostMute:
+                        await HandleHostMuteAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
+                    case ControlMessageTypes.HostLock:
+                        await HandleHostLockAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
+                    case ControlMessageTypes.PrivacyScreen:
+                        await HandlePrivacyScreenAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
                     case ControlMessageTypes.Bye:
                         _log?.Invoke($"[host] 控制端结束会话 reason={msg.Reason ?? "无"}");
                         runCts.Cancel();
@@ -933,6 +986,301 @@ public sealed class RemoteSessionHost : IAsyncDisposable
             {
             }
         });
+    }
+
+    // ===== 音频（信道 6）/ 静音 / 键鼠锁 / 隐私屏 控制信令处理 =====
+
+    private async Task HandleAudioRequestAsync(ControlMessage msg, CancellationToken ct)
+    {
+        bool enabled = msg.Enabled ?? false;
+        var result = new ControlMessage
+        {
+            Type = ControlMessageTypes.AudioResult,
+            RequestId = msg.RequestId,
+            Enabled = enabled,
+            Ok = false,
+        };
+        IAudioCaptureSource? source = _options.AudioCaptureSource;
+        if (source is null)
+        {
+            result.ErrorText = "被控端未启用音频采集（策略关闭或平台不支持）";
+        }
+        else if (enabled)
+        {
+            if (_audioSession is not null && _audioSession.Running)
+            {
+                result.Ok = true; // 幂等：重复启动请求视为成功
+            }
+            else
+            {
+                await StopAudioSessionAsync().ConfigureAwait(false);
+                var session = new AudioHostSession(_connection, source, _options.AudioOptions, _log);
+                var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(_runCts?.Token ?? ct);
+                bool started;
+                try
+                {
+                    started = await session.StartAsync(sessionCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    result.ErrorText = $"启动音频采集失败: {ex.Message}";
+                    await session.DisposeAsync().ConfigureAwait(false);
+                    sessionCts.Dispose();
+                    session = null;
+                    started = false;
+                }
+                if (started && session is not null)
+                {
+                    _audioSession = session;
+                    _audioSessionCts = sessionCts;
+                    _audioTask = Task.Run(() => session.SendLoopAsync(sessionCts.Token), CancellationToken.None);
+                    result.Ok = true;
+                    _log?.Invoke("[host] 音频采集已启动（信道 6，48kHz/16bit/20ms 分帧）");
+                }
+                else if (session is not null)
+                {
+                    await session.DisposeAsync().ConfigureAwait(false);
+                    sessionCts.Dispose();
+                    result.ErrorText ??= "启动音频采集失败（详见被控端日志）";
+                }
+            }
+        }
+        else
+        {
+            await StopAudioSessionAsync().ConfigureAwait(false);
+            result.Ok = true;
+            _log?.Invoke("[host] 音频采集已停止");
+        }
+        await TrySendControlAsync(result, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleHostMuteAsync(ControlMessage msg, CancellationToken ct)
+    {
+        bool muted = msg.Muted ?? false;
+        var result = new ControlMessage
+        {
+            Type = ControlMessageTypes.HostMuteResult,
+            RequestId = msg.RequestId,
+            Muted = muted,
+            Ok = false,
+        };
+        IHostAudioControl? control = _options.AudioControl;
+        if (control is null)
+        {
+            result.ErrorText = "被控端未启用静音控制（策略关闭或平台不支持）";
+        }
+        else
+        {
+            try
+            {
+                if (muted && !_mutedByController)
+                {
+                    // 记录会话前原状态用于结束时还原（可经 RestoreAudioOnExit=false 配置为不还原）
+                    AudioMuteResult before = await control.GetMuteAsync(ct).ConfigureAwait(false);
+                    _originalMute = before.Ok ? before.Muted : null;
+                }
+                AudioMuteResult set = await control.SetMuteAsync(muted, ct).ConfigureAwait(false);
+                result.Ok = set.Ok;
+                result.Muted = set.Muted;
+                result.ErrorText = set.Error;
+                if (set.Ok)
+                {
+                    _mutedByController = muted;
+                    _log?.Invoke($"[host] 被控端主输出静音={set.Muted}（会话结束{(_options.RestoreAudioOnExit ? "还原" : "不还原，保持当前状态")}）");
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                result.ErrorText = $"设置静音失败: {ex.Message}";
+            }
+        }
+        await TrySendControlAsync(result, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleHostLockAsync(ControlMessage msg, CancellationToken ct)
+    {
+        bool heartbeat = string.Equals(msg.Action, "heartbeat", StringComparison.Ordinal);
+        HostInputLockController? controller = _options.InputLock;
+        if (heartbeat)
+        {
+            // 心跳只刷新看门狗，不回执（避免信道 0 流量放大）
+            if (controller is not null && controller.IsLocked)
+            {
+                controller.NotifyHeartbeat();
+            }
+            return;
+        }
+        bool enabled = msg.Enabled ?? false;
+        var result = new ControlMessage
+        {
+            Type = ControlMessageTypes.HostLockResult,
+            RequestId = msg.RequestId,
+            Enabled = enabled,
+            Ok = false,
+        };
+        if (controller is null)
+        {
+            result.ErrorText = "被控端未允许锁定键鼠（需在被控端设置中开启「允许远程锁定键鼠」）";
+        }
+        else
+        {
+            InputLockResult op = enabled ? controller.Lock() : controller.Unlock(msg.Reason);
+            result.Ok = op.Ok;
+            result.ErrorText = op.Error;
+        }
+        await TrySendControlAsync(result, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandlePrivacyScreenAsync(ControlMessage msg, CancellationToken ct)
+    {
+        bool enabled = msg.Enabled ?? false;
+        var result = new ControlMessage
+        {
+            Type = ControlMessageTypes.PrivacyScreenResult,
+            RequestId = msg.RequestId,
+            Enabled = enabled,
+            Ok = false,
+        };
+        IHostPrivacyScreen? privacy = _options.PrivacyScreen;
+        if (privacy is null)
+        {
+            result.ErrorText = "被控端未允许隐私屏（需在被控端设置中开启，且完整隐私屏需 IddCx 虚拟屏驱动支持，规划中）";
+        }
+        else
+        {
+            try
+            {
+                PrivacyScreenResult op = await privacy.ApplyAsync(enabled, null, ct).ConfigureAwait(false);
+                result.Ok = op.Ok;
+                result.Mode = op.Mode;
+                result.Warning = op.Warning;
+                result.ErrorText = op.Error;
+                if (op.Ok)
+                {
+                    _privacyScreenApplied = enabled;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                result.ErrorText = $"隐私屏操作失败: {ex.Message}";
+            }
+        }
+        await TrySendControlAsync(result, ct).ConfigureAwait(false);
+    }
+
+    private async Task StopAudioSessionAsync()
+    {
+        AudioHostSession? session = _audioSession;
+        CancellationTokenSource? sessionCts = _audioSessionCts;
+        Task? audioTask = _audioTask;
+        _audioSession = null;
+        _audioSessionCts = null;
+        _audioTask = null;
+        if (session is not null)
+        {
+            try
+            {
+                await session.StopAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        try
+        {
+            sessionCts?.Cancel();
+        }
+        catch
+        {
+        }
+        if (audioTask is not null)
+        {
+            try
+            {
+                await audioTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        if (session is not null)
+        {
+            try
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        if (sessionCts is not null)
+        {
+            try
+            {
+                sessionCts.Dispose();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// 会话结束统一还原：停音频、还原静音、解锁键鼠、尽力关闭隐私屏。
+    /// 断连/崩溃/取消均必须执行，防止把被控端锁死在静音/锁定/黑屏状态。
+    /// </summary>
+    private async Task CleanupFeatureModulesAsync()
+    {
+        try
+        {
+            await StopAudioSessionAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        if (_mutedByController && _options.AudioControl is not null && _options.RestoreAudioOnExit)
+        {
+            try
+            {
+                using var muteCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                bool restore = _originalMute ?? false;
+                await _options.AudioControl.SetMuteAsync(restore, muteCts.Token).ConfigureAwait(false);
+                _log?.Invoke($"[host] 会话结束已还原被控端静音状态={restore}");
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 还原被控端静音状态失败: {ex.Message}");
+            }
+        }
+        _mutedByController = false;
+        _originalMute = null;
+        HostInputLockController? inputLock = _options.InputLock;
+        if (inputLock is not null && inputLock.IsLocked)
+        {
+            inputLock.Unlock("session_ended");
+        }
+        if (_privacyScreenApplied && _options.PrivacyScreen is not null)
+        {
+            try
+            {
+                using var privacyCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _options.PrivacyScreen.ApplyAsync(false, null, privacyCts.Token).ConfigureAwait(false);
+                _log?.Invoke("[host] 会话结束已尽力还原隐私屏（显示器重新点亮；锁定工作站无法远程自动解锁）");
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"[host] 还原隐私屏失败: {ex.Message}");
+            }
+        }
+        _privacyScreenApplied = false;
     }
 
     private async Task HandleInputSasAsync(ControlMessage msg, CancellationToken ct)
@@ -1023,6 +1371,22 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         if (!caps.Contains(ControlChannel.UpdateCapability, StringComparer.Ordinal))
         {
             caps.Add(ControlChannel.UpdateCapability);
+        }
+        if (_options.AudioCaptureSource is not null && !caps.Contains(HostCapabilities.Audio, StringComparer.Ordinal))
+        {
+            caps.Add("audio");
+        }
+        if (_options.AudioControl is not null && !caps.Contains(HostCapabilities.Mute, StringComparer.Ordinal))
+        {
+            caps.Add("mute");
+        }
+        if (_options.InputLock is not null && !caps.Contains(HostCapabilities.InputLock, StringComparer.Ordinal))
+        {
+            caps.Add("input_lock");
+        }
+        if (_options.PrivacyScreen is not null && !caps.Contains(HostCapabilities.PrivacyScreen, StringComparer.Ordinal))
+        {
+            caps.Add("privacy_screen");
         }
         return caps.ToArray();
     }
@@ -1432,6 +1796,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         try
         {
             RestoreDisplayAsync().GetAwaiter().GetResult();
+            CleanupFeatureModulesAsync().GetAwaiter().GetResult();
         }
         catch
         {

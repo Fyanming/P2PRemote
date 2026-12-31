@@ -91,4 +91,16 @@ public interface IHostMediaFactory
     IHostDisplayController? CreateDisplayController(IVideoCapture capture);
     IHostClipboardBridge? CreateClipboardBridge();
     IInputInjector? CreateInputInjector();
+
+    /// <summary>音频采集源（WASAPI loopback）；返回 null 表示平台不支持。</summary>
+    P2PRemote.Session.Audio.IAudioCaptureSource? CreateAudioCaptureSource();
+
+    /// <summary>被控端音频端点控制（IAudioEndpointVolume 静音）；返回 null 表示平台不支持。</summary>
+    P2PRemote.Session.Audio.IHostAudioControl? CreateAudioControl();
+
+    /// <summary>键鼠锁原语（低级钩子）；返回 null 表示平台不支持。控制器（看门狗）由 HostAgent 包装创建。</summary>
+    P2PRemote.Session.Audio.IHostInputLockPrimitive? CreateInputLockPrimitive();
+
+    /// <summary>隐私屏 hook 点（本轮尽力而为策略）；返回 null 表示平台不支持。</summary>
+    P2PRemote.Session.Audio.IHostPrivacyScreen? CreatePrivacyScreen();
 }
