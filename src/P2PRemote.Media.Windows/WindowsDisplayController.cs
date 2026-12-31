@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using P2PRemote.Session.Display;
+using P2PRemote.Video;
 using Vortice.DXGI;
 using P2PRemote.Media.Windows.Desktop;
 
@@ -116,25 +117,31 @@ public sealed record DisplayModeCandidate(int Width, int Height, int RefreshHz);
 /// Windows 被控端显示控制：
 /// - 分辨率：EnumDisplaySettingsEx 枚举，ChangeDisplaySettingsEx(CDS_FULLSCREEN) 临时应用（不写注册表），
 ///   保存原模式并在会话结束/恢复请求时重新应用原模式，不改永久显示设置；
+/// - 屏幕缩放：写 HKCU WindowMetrics AppliedDPI + WM_SETTINGCHANGE 广播（DisplayConfig 无公开 DPI 写入 API，
+///   待实机验证；可能需注销生效），原值记入恢复日志，会话结束/RestoreAsync 还原；
 /// - 显示器开关：WM_SYSCOMMAND/SC_MONITORPOWER 关闭物理输出（不改变显示拓扑，DXGI 抓屏继续）；
 /// - 虚拟屏：检测现有 IddCx/虚拟显示适配器输出（不伪造创建/安装驱动）；
-/// - 缩放：设计规范确定缩放仅影响控制端本机显示比例，被控端不修改系统 DPI。
+/// - 多屏：EnumDisplayMonitors + DXGI 输出上报列表；关联 DXGI 采集器时支持切换采集目标输出。
 /// </summary>
 public sealed class WindowsDisplayController : IHostDisplayController
 {
     private readonly object _gate = new();
     private readonly string _journalPath;
     private readonly Action<string>? _log;
+    private readonly IVideoCapture? _capture;
     private NativeDisplay.DevMode? _originalMode;
     private string? _originalDeviceName;
     private bool _modeApplied;
     private bool _monitorOffApplied;
+    private bool _scaleApplied;
+    private int _originalScaleDpi;
     private string? _captureSource;
 
-    public WindowsDisplayController(string? captureSource = null, string? journalPath = null, Action<string>? log = null)
+    public WindowsDisplayController(string? captureSource = null, string? journalPath = null, Action<string>? log = null, IVideoCapture? capture = null)
     {
         DpiAwareness.EnsurePerMonitorAware();
         _captureSource = captureSource;
+        _capture = capture;
         _journalPath = string.IsNullOrWhiteSpace(journalPath) ? DisplayRestoreJournal.DefaultPath : journalPath;
         _log = log;
         // 助手重启/上次异常退出遗留的临时显示/关屏状态先恢复，再进入正常抓屏。
@@ -241,50 +248,131 @@ public sealed class WindowsDisplayController : IHostDisplayController
 
     public Task<DisplayOperationResult> SetScaleAsync(int scalePercent, CancellationToken ct = default)
     {
-        // 设计规范（DESIGN_SPEC / design-system.html）：缩放仅影响控制端本机显示比例，立即生效；
-        // 被控端不修改系统 DPI（避免永久/用户级显示设置变更）。此处明确回执未在被控端应用，不伪造成功。
-        DisplayState state = BuildState();
-        return Task.FromResult(new DisplayOperationResult(
-            false,
-            $"缩放由控制端本机应用（当前被控端系统缩放 {state.ScalePercent}%）；按设计规范不修改被控端 DPI",
-            state));
+        // 被控端屏幕缩放（Windows 显示 DPI 档位 100/125/150%…）：
+        // DisplayConfig API 无公开 per-monitor DPI 写入接口（DISPLAYCONFIG_SCALING 是显示模式缩放，非 DPI），
+        // 按降级方案写 HKCU WindowMetrics AppliedDPI + WM_SETTINGCHANGE 广播；
+        // 已运行进程/当前桌面会话可能需注销生效（限制已在 UI/PROTOCOL.md 说明，待实机验证）。
+        // 原值记录在内存与恢复日志，会话结束/RestoreAsync 还原（RemoteSessionHostOptions.RestoreScaleOnExit 可配置）。
+        lock (_gate)
+        {
+            if (!DpiScaling.IsValidScalePercent(scalePercent))
+            {
+                return Task.FromResult(new DisplayOperationResult(
+                    false,
+                    $"缩放档位无效（支持 {DpiScaling.MinScalePercent}-{DpiScaling.MaxScalePercent}%）",
+                    BuildState()));
+            }
+            int requestedDpi = DpiScaling.PercentToDpi(scalePercent);
+            int readback = DpiScaling.ReadPrimaryScalePercent();
+            if (readback > 0 && readback == scalePercent && !_scaleApplied)
+            {
+                // 当前已是目标档位：无需修改，直接回执（回读即实际值）。
+                return Task.FromResult(new DisplayOperationResult(true, null, BuildState(scaleSource: DpiScaling.ScaleSourceEffective)));
+            }
+            if (!DpiScaling.TryApplyScaleDpi(requestedDpi, out int? previousDpi))
+            {
+                return Task.FromResult(new DisplayOperationResult(
+                    false,
+                    "写入被控端屏幕缩放失败（HKCU WindowMetrics AppliedDPI 不可写）",
+                    BuildState()));
+            }
+            if (!_scaleApplied)
+            {
+                _originalScaleDpi = previousDpi ?? DpiScaling.PercentToDpi(readback > 0 ? readback : 100);
+                _scaleApplied = true;
+            }
+            SaveJournalLocked();
+            string note = $"已写入缩放 {scalePercent}%（AppliedDPI={requestedDpi}）；Windows 限制：当前会话可能需注销后完全生效";
+            int effective = DpiScaling.ReadPrimaryScalePercent();
+            DisplayState state = BuildState(scaleSource: DpiScaling.ScaleSourceRegistry);
+            if (effective > 0)
+            {
+                state.ScalePercent = effective;
+            }
+            return Task.FromResult(new DisplayOperationResult(true, note, state));
+        }
+    }
+
+    /// <summary>仅恢复临时分辨率（不改缩放）。</summary>
+    public Task<DisplayOperationResult> RestoreModeAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult(RestoreModeLocked());
+        }
+    }
+
+    /// <summary>仅还原被控端屏幕缩放。</summary>
+    public Task<DisplayOperationResult> RestoreScaleAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult(RestoreScaleLocked());
+        }
+    }
+
+    private DisplayOperationResult RestoreModeLocked()
+    {
+        if (!_modeApplied || _originalMode is null)
+        {
+            return new DisplayOperationResult(true, null, BuildState());
+        }
+        NativeDisplay.DevMode original = _originalMode.Value;
+        string? deviceName = _originalDeviceName;
+        int code = NativeDisplay.ChangeDisplaySettingsExW(
+            deviceName,
+            ref original,
+            IntPtr.Zero,
+            NativeDisplay.CdsFullscreen,
+            IntPtr.Zero);
+        if (code != 0)
+        {
+            return new DisplayOperationResult(
+                false,
+                $"恢复原分辨率失败: {NativeDisplay.ChangeResultName(code)}",
+                BuildState());
+        }
+        bool verified = TryGetCurrentMode(out NativeDisplay.DevMode current) &&
+                        current.DmPelsWidth == original.DmPelsWidth &&
+                        current.DmPelsHeight == original.DmPelsHeight;
+        if (verified)
+        {
+            _modeApplied = false;
+            _originalMode = null;
+            UpdateJournalLocked();
+        }
+        return new DisplayOperationResult(
+            verified,
+            verified ? null : "恢复原分辨率后校验不一致",
+            BuildState());
+    }
+
+    private DisplayOperationResult RestoreScaleLocked()
+    {
+        if (!_scaleApplied || _originalScaleDpi <= 0)
+        {
+            return new DisplayOperationResult(true, null, BuildState());
+        }
+        if (!DpiScaling.TryApplyScaleDpi(_originalScaleDpi, out _))
+        {
+            return new DisplayOperationResult(false, "还原被控端屏幕缩放失败（AppliedDPI 不可写）", BuildState());
+        }
+        _scaleApplied = false;
+        _originalScaleDpi = 0;
+        UpdateJournalLocked();
+        return new DisplayOperationResult(true, null, BuildState());
     }
 
     public Task<DisplayOperationResult> RestoreAsync(CancellationToken ct = default)
     {
         lock (_gate)
         {
-            if (!_modeApplied || _originalMode is null)
-            {
-                return Task.FromResult(new DisplayOperationResult(true, null, BuildState()));
-            }
-            NativeDisplay.DevMode original = _originalMode.Value;
-            string? deviceName = _originalDeviceName;
-            int code = NativeDisplay.ChangeDisplaySettingsExW(
-                deviceName,
-                ref original,
-                IntPtr.Zero,
-                NativeDisplay.CdsFullscreen,
-                IntPtr.Zero);
-            if (code != 0)
-            {
-                return Task.FromResult(new DisplayOperationResult(
-                    false,
-                    $"恢复原分辨率失败: {NativeDisplay.ChangeResultName(code)}",
-                    BuildState()));
-            }
-            bool verified = TryGetCurrentMode(out NativeDisplay.DevMode current) &&
-                            current.DmPelsWidth == original.DmPelsWidth &&
-                            current.DmPelsHeight == original.DmPelsHeight;
-            if (verified)
-            {
-                _modeApplied = false;
-                _originalMode = null;
-                UpdateJournalLocked();
-            }
+            DisplayOperationResult mode = RestoreModeLocked();
+            DisplayOperationResult scale = RestoreScaleLocked();
+            bool ok = mode.Ok && scale.Ok;
             return Task.FromResult(new DisplayOperationResult(
-                verified,
-                verified ? null : "恢复原分辨率后校验不一致",
+                ok,
+                ok ? null : string.Join("；", new[] { mode.Error, scale.Error }.Where(e => !string.IsNullOrEmpty(e))),
                 BuildState()));
         }
     }
@@ -344,9 +432,126 @@ public sealed class WindowsDisplayController : IHostDisplayController
         }
     }
 
+    public Task<IReadOnlyList<DisplayMonitor>> ListMonitorsAsync(CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult(BuildMonitorList());
+        }
+    }
+
+    public async Task<DisplayOperationResult> SwitchMonitorAsync(int monitorIndex, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (_capture is not DxgiDesktopCapture dxgi)
+            {
+                string reason = _capture is null
+                    ? "显示控制器未关联采集器"
+                    : $"当前采集源 {_capture.Name} 非 DXGI Desktop Duplication，不支持按显示器切换采集目标";
+                return new DisplayOperationResult(false, reason, BuildState());
+            }
+            var monitors = BuildMonitorList();
+            DisplayMonitor? target = monitors.FirstOrDefault(m => m.Index == monitorIndex);
+            if (target is null)
+            {
+                return new DisplayOperationResult(
+                    false,
+                    $"未找到显示器 #{monitorIndex}（被控端共上报 {monitors.Count} 块）",
+                    BuildState());
+            }
+            if (!target.Active)
+            {
+                return new DisplayOperationResult(false, $"显示器 {target.DeviceName} 未连接桌面，无法采集", BuildState());
+            }
+            if (target.IsCurrentCaptureTarget)
+            {
+                return new DisplayOperationResult(true, null, BuildState());
+            }
+        }
+        bool ok = await Task.Run(() => _capture is DxgiDesktopCapture dx && dx.SwitchOutput(monitorIndex), ct).ConfigureAwait(false);
+        DisplayOperationResult result = ok
+            ? new DisplayOperationResult(true, null, BuildState())
+            : new DisplayOperationResult(
+                false,
+                _capture is DxgiDesktopCapture d ? d.SwitchFailure ?? "切换采集输出失败（已回退主显示器）" : "采集器不支持切换",
+                BuildState());
+        return result;
+    }
+
+    /// <summary>枚举被控端显示器：EnumDisplayMonitors（DPI/主屏/设备名）+ DXGI 输出（全局序号与采集目标判定）。</summary>
+    private IReadOnlyList<DisplayMonitor> BuildMonitorList()
+    {
+        var result = new List<DisplayMonitor>();
+        int primaryHz = 0;
+        try
+        {
+            if (TryGetCurrentMode(out NativeDisplay.DevMode mode))
+            {
+                primaryHz = (int)mode.DmDisplayFrequency;
+            }
+        }
+        catch
+        {
+        }
+        try
+        {
+            var dxgiOutputs = DxgiOutputEnumerator.EnumerateAll();
+            var scalesByDevice = DpiScaling.EnumerateMonitorScales()
+                .GroupBy(s => s.DeviceName, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First().ScalePercent, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < dxgiOutputs.Count; i++)
+            {
+                var output = dxgiOutputs[i];
+                int current = CurrentEffectiveOutputIndex();
+                result.Add(new DisplayMonitor
+                {
+                    Index = i,
+                    DeviceName = output.DeviceName,
+                    FriendlyName = output.ToString(),
+                    IsPrimary = output.IsPrimaryCandidate,
+                    Active = output.AttachedToDesktop,
+                    IsCurrentCaptureTarget = _capture is DxgiDesktopCapture && current >= 0
+                        ? current == i
+                        : output.IsPrimaryCandidate,
+                    Width = output.Width,
+                    Height = output.Height,
+                    RefreshHz = output.IsPrimaryCandidate ? primaryHz : 0,
+                    ScalePercent = scalesByDevice.TryGetValue(output.DeviceName, out int percent) ? percent : 0,
+                });
+            }
+        }
+        catch
+        {
+        }
+        // DXGI 不可用时退化到 Win32 枚举（序号仅为列表顺序，切换采集仍不支持）。
+        if (result.Count == 0)
+        {
+            int index = 0;
+            foreach (var scale in DpiScaling.EnumerateMonitorScales())
+            {
+                result.Add(new DisplayMonitor
+                {
+                    Index = index,
+                    DeviceName = scale.DeviceName,
+                    IsPrimary = index == 0,
+                    Active = true,
+                    ScalePercent = scale.ScalePercent,
+                });
+                index++;
+            }
+        }
+        return result;
+    }
+
+    private int CurrentEffectiveOutputIndex()
+    {
+        return _capture is DxgiDesktopCapture dx ? dx.CurrentOutputIndex : -1;
+    }
+
     private void SaveJournalLocked()
     {
-        if (!_modeApplied && !_monitorOffApplied)
+        if (!_modeApplied && !_monitorOffApplied && !_scaleApplied)
         {
             UpdateJournalLocked();
             return;
@@ -377,12 +582,13 @@ public sealed class WindowsDisplayController : IHostDisplayController
             RefreshHz = hz,
             DeviceName = deviceName,
             MonitorOff = _monitorOffApplied,
+            ScaleDpi = _scaleApplied ? Math.Max(0, _originalScaleDpi) : 0,
         });
     }
 
     private void UpdateJournalLocked()
     {
-        if (!_modeApplied && !_monitorOffApplied)
+        if (!_modeApplied && !_monitorOffApplied && !_scaleApplied)
         {
             DisplayRestoreJournal.Delete(_journalPath);
             return;
@@ -390,7 +596,7 @@ public sealed class WindowsDisplayController : IHostDisplayController
         SaveJournalLocked();
     }
 
-    private DisplayState BuildState(VirtualDisplaySummary? virtualSummary = null)
+    private DisplayState BuildState(VirtualDisplaySummary? virtualSummary = null, string? scaleSource = null)
     {
         virtualSummary ??= VirtualDisplayDetector.GetSummary();
         var state = new DisplayState
@@ -402,6 +608,7 @@ public sealed class WindowsDisplayController : IHostDisplayController
             VirtualDisplayReason = virtualSummary.Reason,
             VirtualDisplayName = virtualSummary.ActiveOutput?.ToString() ?? virtualSummary.AdapterNames,
             ScalePercent = GetSystemScalePercent(),
+            ScaleSource = scaleSource,
             CaptureSource = _captureSource,
         };
         if (TryGetCurrentMode(out NativeDisplay.DevMode mode))
@@ -518,13 +725,17 @@ public sealed class WindowsDisplayController : IHostDisplayController
         {
             if (_modeApplied)
             {
-                RestoreAsync().GetAwaiter().GetResult();
+                RestoreModeAsync().GetAwaiter().GetResult();
+            }
+            if (_scaleApplied)
+            {
+                RestoreScaleAsync().GetAwaiter().GetResult();
             }
             if (_monitorOffApplied)
             {
                 SetMonitorOffAsync(false).GetAwaiter().GetResult();
             }
-            if (!_modeApplied && !_monitorOffApplied)
+            if (!_modeApplied && !_monitorOffApplied && !_scaleApplied)
             {
                 DisplayRestoreJournal.Delete(_journalPath);
             }

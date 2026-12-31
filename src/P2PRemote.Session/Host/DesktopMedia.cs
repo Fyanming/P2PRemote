@@ -234,8 +234,8 @@ public sealed class LocalDesktopMediaAdapter : IHostDesktopMediaProvider, IHostD
     }
 }
 
-/// <summary>本地模式视频会话：封装原采集→编码管线（含分辨率变化重建编码器）。</summary>
-internal sealed class LocalHostVideoSession : IHostVideoSession
+/// <summary>本地模式视频会话：封装原采集→编码管线（含分辨率变化/帧率重协商重建编码器）。</summary>
+internal sealed class LocalHostVideoSession : IHostVideoSession, IVideoSessionRenegotiation
 {
     private readonly IVideoCapture _capture;
     private readonly Func<VideoFormat, IVideoEncoder>? _encoderFactory;
@@ -245,6 +245,7 @@ internal sealed class LocalHostVideoSession : IHostVideoSession
     private IVideoEncoder _encoder;
     private int _encoderWidth;
     private int _encoderHeight;
+    private int? _pendingFps;
     private int _disposed;
 
     public LocalHostVideoSession(
@@ -342,7 +343,48 @@ internal sealed class LocalHostVideoSession : IHostVideoSession
             }
 
             bool rebuild = false;
-            IVideoEncoder? previous = null;
+            List<IVideoEncoder> retired = new();
+            // 帧率重新协商：下一帧前按新帧率重建编码器（工厂必需）。
+            int? desiredFps = null;
+            lock (_gate)
+            {
+                if (_pendingFps is int pending && pending != _capture.Format.FrameRate)
+                {
+                    desiredFps = pending;
+                    if (_encoderFactory is null)
+                    {
+                        _pendingFps = null;
+                        desiredFps = null;
+                    }
+                }
+                else
+                {
+                    _pendingFps = null;
+                }
+            }
+            if (desiredFps is int rebuildFps && _encoderFactory is not null)
+            {
+                try
+                {
+                    IVideoEncoder replacement = _encoderFactory(new VideoFormat(raw.Width, raw.Height, rebuildFps));
+                    lock (_gate)
+                    {
+                        retired.Add(_encoder);
+                        _encoder = replacement;
+                        _pendingFps = null;
+                    }
+                    _log?.Invoke($"[host] 帧率重新协商为 {rebuildFps} fps，已重建编码器 {replacement.Name}（硬件={replacement.IsHardware}）");
+                    rebuild = true;
+                }
+                catch (Exception ex)
+                {
+                    lock (_gate)
+                    {
+                        _pendingFps = null;
+                    }
+                    _log?.Invoke($"[host] 帧率重配后重建编码器失败，保持原编码器: {ex.Message}");
+                }
+            }
             if (_encoderFactory is not null && (raw.Width != _encoderWidth || raw.Height != _encoderHeight))
             {
                 try
@@ -350,7 +392,7 @@ internal sealed class LocalHostVideoSession : IHostVideoSession
                     IVideoEncoder replacement = _encoderFactory(new VideoFormat(raw.Width, raw.Height, _capture.Format.FrameRate));
                     lock (_gate)
                     {
-                        previous = _encoder;
+                        retired.Add(_encoder);
                         _encoder = replacement;
                         _encoderWidth = raw.Width;
                         _encoderHeight = raw.Height;
@@ -363,14 +405,17 @@ internal sealed class LocalHostVideoSession : IHostVideoSession
                     _log?.Invoke($"[host] 分辨率变化后重建编码器失败: {ex.Message}");
                 }
             }
-            if (rebuild && previous is not null)
+            if (rebuild)
             {
-                try
+                foreach (IVideoEncoder oldEncoder in retired)
                 {
-                    await previous.DisposeAsync().ConfigureAwait(false);
-                }
-                catch
-                {
+                    try
+                    {
+                        await oldEncoder.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
                 }
             }
 
@@ -404,6 +449,65 @@ internal sealed class LocalHostVideoSession : IHostVideoSession
             _encoder.RequestKeyFrame();
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 编码参数重新协商（video.renegotiate）：码率经 ICodecAPI 即时热重配（回读为准）；
+    /// 帧率不支持流中修改，加入待重建队列，ReadFrameAsync 在下一帧前按新帧率重建编码器生效。
+    /// 失败时返回 Ok=false 且不改变任何参数（回退保持原值）。
+    /// </summary>
+    public async Task<VideoRenegotiateResult> RenegotiateAsync(VideoRenegotiateRequest request, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        int? appliedFps = null;
+        int? appliedBitrateKbps = null;
+        string? error = null;
+        IVideoEncoder current;
+        lock (_gate)
+        {
+            current = _encoder;
+        }
+
+        if (request.BitrateKbps is int kb && kb > 0)
+        {
+            if (current is IVideoEncoderHotReconfig hot && hot.TrySetBitRate(kb * 1000, out int appliedBps))
+            {
+                appliedBitrateKbps = Math.Max(1, appliedBps / 1000);
+            }
+            else
+            {
+                error = "当前编码器不支持码率热重配，已保持原码率";
+            }
+        }
+
+        if (error is null && request.Fps is int fps)
+        {
+            if (fps is < 1 or > 240)
+            {
+                error = $"帧率无效（{fps}，支持 1-240）";
+            }
+            else
+            {
+                lock (_gate)
+                {
+                    _pendingFps = fps;
+                }
+                appliedFps = fps;
+            }
+        }
+
+        if (error is not null)
+        {
+            return new VideoRenegotiateResult(false, error, appliedFps, appliedBitrateKbps);
+        }
+        try
+        {
+            await RequestKeyFrameAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        return new VideoRenegotiateResult(true, null, appliedFps, appliedBitrateKbps);
     }
 
     public Task FrameSentAsync(EncodedVideoFrame frame, CancellationToken ct = default) => Task.CompletedTask;

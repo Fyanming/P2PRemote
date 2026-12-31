@@ -879,6 +879,14 @@ public sealed class WindowsDesktopMediaService : IAsyncDisposable
                 case DisplayActions.VirtualDisplay:
                     op = await _display.SetVirtualDisplayAsync(request.Enabled ?? false, ct).ConfigureAwait(false);
                     break;
+                case DisplayActions.ListMonitors:
+                    var monitors = await _display.ListMonitorsAsync(ct).ConfigureAwait(false);
+                    result.Monitors = monitors.ToArray();
+                    op = new DisplayOperationResult(true, null, await _display.GetStateAsync(ct).ConfigureAwait(false));
+                    break;
+                case DisplayActions.SetMonitor:
+                    op = await _display.SwitchMonitorAsync(request.MonitorIndex ?? -1, ct).ConfigureAwait(false);
+                    break;
                 default:
                     op = new DisplayOperationResult(false, $"未知显示控制动作: {request.Action}", await _display.GetStateAsync(ct).ConfigureAwait(false));
                     break;

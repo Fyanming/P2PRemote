@@ -89,6 +89,10 @@ public sealed class HostConfig
     [JsonPropertyName("clipboard_policy")]
     public string ClipboardPolicy { get; set; } = "auto";
 
+    /// <summary>会话结束是否还原被控端屏幕缩放（DPI 档位）；默认还原，防止远控改乱被控端显示。</summary>
+    [JsonPropertyName("restore_display_scaling")]
+    public bool RestoreDisplayScaling { get; set; } = true;
+
     [JsonPropertyName("clipboard_allow_sensitive")]
     public bool ClipboardAllowSensitive { get; set; }
 

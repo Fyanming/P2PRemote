@@ -621,30 +621,31 @@
                     <Grid>
                         <!-- 显示屏 -->
                         <StackPanel Visibility="{Binding ActiveSubmenu, Converter={StaticResource StringEqualsToVis}, ConverterParameter=display}">
-                            <TextBlock Text="显示屏" Style="{StaticResource SubTitle}"/>
-                            <TextBlock Text="多屏独立输出" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,3,0,8"/>
-                            <RadioButton Style="{StaticResource SubDisplayRadio}" GroupName="RemoteDisplay"
-                                         IsChecked="{Binding SelectedDisplayIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}">
-                                <StackPanel>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="显示屏 1" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                        <Border Background="{StaticResource Brush.Brand50}" CornerRadius="4" Padding="5,1" Margin="6,0,0,0">
-                                            <TextBlock Text="主屏" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}"/>
-                                        </Border>
-                                    </StackPanel>
-                                    <TextBlock Text="{Binding DisplaySummary}" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
-                                </StackPanel>
-                            </RadioButton>
-                            <RadioButton Style="{StaticResource SubDisplayRadio}" GroupName="RemoteDisplay" IsEnabled="False"
-                                         IsChecked="{Binding SelectedDisplayIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}">
-                                <StackPanel>
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="虚拟屏 1" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink800}"/>
-                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
-                                    </StackPanel>
-                                    <TextBlock Text="需被控端虚拟显示驱动（IDD）支持" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
-                                </StackPanel>
-                            </RadioButton>
+                            <Grid>
+                                <TextBlock Text="显示屏" Style="{StaticResource SubTitle}"/>
+                                <TextBlock Text="{Binding MonitorsSummary}" FontSize="11" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                            <ItemsControl ItemsSource="{Binding Monitors}" Margin="0,0,0,8">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <RadioButton Style="{StaticResource SubDisplayRadio}" GroupName="RemoteDisplay"
+                                                     IsChecked="{Binding IsSelected, Mode=TwoWay}">
+                                            <StackPanel>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="{Binding Title}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
+                                                    <Border Background="{StaticResource Brush.Brand50}" CornerRadius="4" Padding="5,1" Margin="6,0,0,0"
+                                                            Visibility="{Binding IsCurrentCaptureTarget, Converter={StaticResource BoolToVis}}">
+                                                        <TextBlock Text="当前画面" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}"/>
+                                                    </Border>
+                                                </StackPanel>
+                                                <TextBlock Text="{Binding Summary}" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                        </RadioButton>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <TextBlock Text="切换后画面由被控端新显示器采集，分辨率/缩放状态随之变化；切换失败自动回退。" FontSize="10.5" Foreground="{StaticResource Brush.Text4}" Margin="0,0,0,8" TextWrapping="Wrap"
+                                       Visibility="{Binding MonitorsLoaded, Converter={StaticResource BoolToVis}}"/>
                             <Grid Style="{StaticResource SubRowGrid}">
                                 <StackPanel Margin="0,0,52,0">
                                     <StackPanel Orientation="Horizontal">
@@ -659,9 +660,8 @@
                                 <StackPanel Margin="0,0,52,0">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="关闭被控显示器" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                                     </StackPanel>
-                                    <TextBlock Text="仅关闭物理屏幕，远控画面与虚拟屏持续输出" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="仅关闭物理屏幕，远控画面与虚拟屏持续输出；点亮自动恢复" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding MonitorOffOn, Mode=TwoWay}"/>
                             </Grid>
@@ -686,12 +686,12 @@
                             </UniformGrid>
 
                             <Grid Margin="0,10,0,0">
-                                <TextBlock Text="缩放" Style="{StaticResource SubLabel}" Margin="0"/>
+                                <TextBlock Text="被控端屏幕缩放" Style="{StaticResource SubLabel}" Margin="0"/>
                                 <TextBlock Text="{Binding ScaleHeaderText}" FontSize="11" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                             </Grid>
                             <Border Background="{StaticResource Brush.SegmentTrack}" CornerRadius="10" Padding="3" Margin="0,6,0,0">
-                                <UniformGrid Columns="5">
-                                    <RadioButton Style="{StaticResource SegmentRadio}" GroupName="RemoteScale" Content="适应" Height="28" Padding="4,0"
+                                <UniformGrid Columns="4">
+                                    <RadioButton Style="{StaticResource SegmentRadio}" GroupName="RemoteScale" Content="适应窗口" Height="28" Padding="4,0"
                                                  IsChecked="{Binding ScaleIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
                                     <RadioButton Style="{StaticResource SegmentRadio}" GroupName="RemoteScale" Content="100%" Height="28" Padding="4,0"
                                                  IsChecked="{Binding ScaleIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
@@ -699,10 +699,9 @@
                                                  IsChecked="{Binding ScaleIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
                                     <RadioButton Style="{StaticResource SegmentRadio}" GroupName="RemoteScale" Content="150%" Height="28" Padding="4,0"
                                                  IsChecked="{Binding ScaleIndex, Converter={StaticResource NumberEquals}, ConverterParameter=3, Mode=TwoWay}"/>
-                                    <RadioButton Style="{StaticResource SegmentRadio}" GroupName="RemoteScale" Content="200%" Height="28" Padding="4,0"
-                                                 IsChecked="{Binding ScaleIndex, Converter={StaticResource NumberEquals}, ConverterParameter=4, Mode=TwoWay}"/>
                                 </UniformGrid>
                             </Border>
+                            <TextBlock Style="{StaticResource SubNote}" Text="适应窗口 = 本机渲染适应（不改被控端）；100–150% = 调整被控端屏幕 DPI 缩放档位，会话结束默认还原。Windows 限制：被控端已运行程序可能需注销后完全生效。"/>
 
                             <Grid Margin="0,10,0,0">
                                 <TextBlock Text="帧率" Style="{StaticResource SubLabel}" Margin="0"/>
@@ -737,7 +736,7 @@
                                         Command="{Binding ConfigureShortcutsCommand}" Visibility="Collapsed"/>
                                 <TextBlock Text="本次会话生效" FontSize="10.5" Foreground="{StaticResource Brush.Text4}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                             </Grid>
-                            <TextBlock Style="{StaticResource SubNote}" Text="分辨率 / 帧率 / 画质的码流重新协商待控制信道接入（TODO），当前仅记录本会话偏好并更新顶部信息。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="分辨率/帧率/画质变更实时发送到被控端：分辨率走临时显示模式（断开自动还原），帧率/码率经编码器重新协商，下一关键帧生效，失败自动回退并提示。"/>
                         </StackPanel>
 
                         <!-- 声音 -->
@@ -875,7 +874,7 @@
                                     <TextBlock Text="Ctrl+Alt+S" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                 </Grid>
                             </Button>
-                            <TextBlock Style="{StaticResource SubNote}" Text="远程命令行（信道 4）与截屏尚未接入（TODO）；文件传输（信道 5）与端口映射（信道 7）真实走 ARQ 信道。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="截屏保存当前解码帧为 PNG（Ctrl+Alt+S，真实帧缓冲导出）；远程命令行（信道 4）尚未接入；文件传输（信道 5）与端口映射（信道 7）真实走 ARQ 信道。"/>
                         </StackPanel>
 
                         <!-- 更多 -->

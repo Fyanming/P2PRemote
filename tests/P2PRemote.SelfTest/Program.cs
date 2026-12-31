@@ -58,6 +58,8 @@ internal static class Program
         await Run("LAN 被拒/忙/公钥不一致/策略 Off 不回退", TestLanRejections);
         await Run("LAN 发现缓存 10 分钟", TestLanCacheTtl);
         await Run("控制信道显示控制请求/回执/临时模式恢复", TestDisplayControlSession);
+        await Run("控制信道编码参数重新协商（帧率/码率/截屏快照）", TestVideoRenegotiateSession);
+        await Run("控制信道缩放/协商/多屏消息 ARQ 分帧完整性", TestDisplayProtocolFraming);
         await Run("首帧等待状态机（8s/15s/继续等待/失败/竞态）", FirstFrameWaitTests.TestStateMachine);
         await Run("首帧等待状态机边界/竞态/防重触发（补充）", FirstFrameWaitTests.TestEdgesAndRaces);
         await Run("输入事件协议序列化与边界校验", InputTests.TestInputEventValidation);
@@ -1246,6 +1248,9 @@ internal static class Program
         public int RestoreCalls;
         public int ModeCalls;
         public int MonitorOffCalls;
+        public int ScaleCalls;
+        public int SwitchCalls;
+        public int CurrentCaptureMonitorIndex;
 
         public Task<DisplayState> GetStateAsync(CancellationToken ct = default)
         {
@@ -1276,7 +1281,52 @@ internal static class Program
         {
             lock (_gate)
             {
-                return Task.FromResult(new DisplayOperationResult(false, "缩放由控制端本机应用", Clone(State)));
+                if (scalePercent is < 100 or > 300)
+                {
+                    return Task.FromResult(new DisplayOperationResult(false, $"缩放档位无效（{scalePercent}）", Clone(State)));
+                }
+                State.ScalePercent = scalePercent;
+                State.ScaleSource = "fake_readback";
+                ScaleCalls++;
+                return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
+            }
+        }
+
+        public Task<IReadOnlyList<DisplayMonitor>> ListMonitorsAsync(CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                IReadOnlyList<DisplayMonitor> monitors = new[]
+                {
+                    new DisplayMonitor
+                    {
+                        Index = 0, DeviceName = "\\\\.\\DISPLAY1", FriendlyName = "Fake Monitor 0",
+                        IsPrimary = true, Active = true, IsCurrentCaptureTarget = CurrentCaptureMonitorIndex == 0,
+                        Width = 320, Height = 180, RefreshHz = 60, ScalePercent = State.ScalePercent,
+                    },
+                    new DisplayMonitor
+                    {
+                        Index = 1, DeviceName = "\\\\.\\DISPLAY2", FriendlyName = "Fake Monitor 1",
+                        IsPrimary = false, Active = true, IsCurrentCaptureTarget = CurrentCaptureMonitorIndex == 1,
+                        Width = 256, Height = 144, RefreshHz = 60, ScalePercent = 100,
+                    },
+                };
+                return Task.FromResult(monitors);
+            }
+        }
+
+        public Task<DisplayOperationResult> SwitchMonitorAsync(int monitorIndex, CancellationToken ct = default)
+        {
+            lock (_gate)
+            {
+                if (monitorIndex is not (0 or 1))
+                {
+                    return Task.FromResult(new DisplayOperationResult(false, $"未找到显示器 #{monitorIndex}", Clone(State)));
+                }
+                CurrentCaptureMonitorIndex = monitorIndex;
+                SwitchCalls++;
+                State.DisplayName = monitorIndex == 0 ? "\\\\.\\DISPLAY1" : "\\\\.\\DISPLAY2";
+                return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
             }
         }
 
@@ -1289,6 +1339,8 @@ internal static class Program
                 State.RefreshHz = 60;
                 State.ModeTemporary = false;
                 State.MonitorOff = false;
+                State.ScalePercent = 100;
+                State.ScaleSource = null;
                 RestoreCalls++;
                 return Task.FromResult(new DisplayOperationResult(true, null, Clone(State)));
             }
@@ -1332,6 +1384,7 @@ internal static class Program
             Height = s.Height,
             RefreshHz = s.RefreshHz,
             ScalePercent = s.ScalePercent,
+            ScaleSource = s.ScaleSource,
             MonitorOff = s.MonitorOff,
             VirtualDisplayActive = s.VirtualDisplayActive,
             VirtualDisplaySupported = s.VirtualDisplaySupported,
@@ -1403,15 +1456,171 @@ internal static class Program
         Assert(virtualResult.Ok == true && virtualResult.Display!.VirtualDisplayActive, "虚拟屏回执失败");
 
         var scaleResult = await controller.SetDisplayScaleAsync(150, cts.Token);
-        Assert(scaleResult.Ok == false && (scaleResult.ErrorText ?? string.Empty).Contains("控制端", StringComparison.Ordinal), "缩放应明确回执由控制端本机应用");
+        Assert(scaleResult.Ok == true, $"被控端屏幕缩放应成功应用并回执: {scaleResult.ErrorText}");
+        Assert(scaleResult.Display is not null && scaleResult.Display.ScalePercent == 150, "缩放回执应携带被控端回读值 150%");
+        Assert(display.ScaleCalls == 1 && display.State.ScalePercent == 150, "被控端未实际应用缩放");
+
+        // 多屏列表与切换（display.request/list_monitors + set_monitor）。
+        var monitorsResult = await controller.ListHostMonitorsAsync(cts.Token);
+        Assert(monitorsResult.Ok == true && monitorsResult.Monitors is { Length: 2 }, "被控端应上报 2 块显示器");
+        Assert(monitorsResult.Monitors![0].IsPrimary && monitorsResult.Monitors[1].DeviceName == "\\\\.\\DISPLAY2", "显示器列表内容错误");
+        var switchResult = await controller.SetHostMonitorAsync(1, cts.Token);
+        Assert(switchResult.Ok == true && display.SwitchCalls == 1 && display.CurrentCaptureMonitorIndex == 1, "切换采集显示器回执失败");
+        var badSwitch = await controller.SetHostMonitorAsync(9, cts.Token);
+        Assert(badSwitch.Ok == false && (badSwitch.ErrorText ?? string.Empty).Contains("未找到", StringComparison.Ordinal), "未知显示器应返回明确失败");
 
         // 会话结束：被控端应自动恢复临时显示模式。
         cts.Cancel();
         try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
         try { await hostTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
         Assert(display.RestoreCalls >= 1, "会话结束未调用显示恢复");
-        Assert(!display.State.ModeTemporary && display.State.Width == 320 && display.State.Height == 180 && !display.State.MonitorOff,
-            $"会话结束显示状态未恢复: {display.State.Width}x{display.State.Height} temp={display.State.ModeTemporary} off={display.State.MonitorOff}");
+        Assert(!display.State.ModeTemporary && display.State.Width == 320 && display.State.Height == 180 && !display.State.MonitorOff && display.State.ScalePercent == 100,
+            $"会话结束显示状态未恢复: {display.State.Width}x{display.State.Height} temp={display.State.ModeTemporary} off={display.State.MonitorOff} scale={display.State.ScalePercent}");
+    }
+
+    /// <summary>video.renegotiate 端到端：帧率经下一帧重建编码器生效、码率热重配回读、非法档位失败回退。</summary>
+    private static async Task TestVideoRenegotiateSession()
+    {
+        CreatePipelineOptions(out VideoPipelineOptions options);
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var hostConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var controllerConn = await acceptTask;
+
+        await using var source = new SyntheticVideoSource(options);
+        await using var encoder = new SyntheticVideoEncoder(options);
+        await using var decoder = new SyntheticVideoDecoder();
+        var renderer = new NullVideoRenderer();
+        var hostLogs = new List<string>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var host = new RemoteSessionHost(hostConn, source, encoder, msg =>
+        {
+            lock (hostLogs)
+            {
+                hostLogs.Add(msg);
+            }
+        }, new RemoteSessionHostOptions
+        {
+            // 提供编码器工厂：帧率重新协商走下一帧重建编码器路径。
+            EncoderFactory = format => new SyntheticVideoEncoder(format is { Width: > 0, Height: > 0 }
+                ? new VideoPipelineOptions { Width = format.Width, Height = format.Height, FrameRate = format.FrameRate, BitRate = 2_000_000, KeyFrameInterval = 30 }
+                : new VideoPipelineOptions()),
+        });
+        var controller = new RemoteSessionController(controllerConn, decoder, renderer);
+        var controllerTask = Task.Run(() => controller.RunAsync(cts.Token));
+        await Task.Delay(50);
+        var hostTask = Task.Run(() => host.RunAsync(cts.Token));
+
+        var sw = Stopwatch.StartNew();
+        while (controller.HostHello is null && sw.ElapsedMilliseconds < 5000)
+        {
+            await Task.Delay(20);
+        }
+        Assert(controller.HostHello is not null, "未收到被控端 hello");
+
+        // 码率热重配：成功并回读实际生效值。
+        var bitrateResult = await controller.SendVideoRenegotiateAsync(bitrateKbps: 1500, ct: cts.Token);
+        Assert(bitrateResult.Ok == true, $"码率热重配失败: {bitrateResult.ErrorText}");
+        Assert(bitrateResult.AppliedBitrateKbps is int ab && ab == 1500, $"码率回读不一致: {bitrateResult.AppliedBitrateKbps}");
+
+        // 帧率重新协商：下一帧前重建编码器生效，回执携带目标 fps。
+        var fpsResult = await controller.SendVideoRenegotiateAsync(fps: 30, ct: cts.Token);
+        Assert(fpsResult.Ok == true, $"帧率协商失败: {fpsResult.ErrorText}");
+        Assert(fpsResult.AppliedFps == 30, $"帧率回执错误: {fpsResult.AppliedFps}");
+        sw.Restart();
+        string? fpsLog = null;
+        while (sw.ElapsedMilliseconds < 5000)
+        {
+            lock (hostLogs)
+            {
+                fpsLog = hostLogs.FirstOrDefault(l => l.Contains("帧率重新协商为 30", StringComparison.Ordinal));
+            }
+            if (fpsLog is not null)
+            {
+                break;
+            }
+            await Task.Delay(20);
+        }
+        Assert(fpsLog is not null, "被控端未按新帧率重建编码器（无日志）");
+
+        // 非法帧率：被控端拒绝且不改变参数。
+        var badFps = await controller.SendVideoRenegotiateAsync(fps: 500, ct: cts.Token);
+        Assert(badFps.Ok == false && (badFps.ErrorText ?? string.Empty).Contains("帧率无效", StringComparison.Ordinal), "非法帧率应返回明确失败");
+
+        // 截屏快照：流建立后取一帧解码 NV12 快照（尺寸与 hello 一致）。
+        sw.Restart();
+        VideoFrameSnapshot? snapshot = null;
+        while (snapshot is null && sw.ElapsedMilliseconds < 8000)
+        {
+            snapshot = await controller.CaptureLatestFrameAsync(TimeSpan.FromMilliseconds(500), cts.Token);
+        }
+        Assert(snapshot is not null, "截屏快照未在流内取得");
+        Assert(snapshot!.Width == 320 && snapshot.Height == 180 && snapshot.Nv12.Length == 320 * 180 * 3 / 2,
+            $"截屏快照尺寸/负载错误: {snapshot.Width}x{snapshot.Height} len={snapshot.Nv12.Length}");
+
+        cts.Cancel();
+        try { await controllerTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+        try { await hostTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
+    }
+
+    /// <summary>控制信道新消息经 ARQ 分帧/重组后字段无损（缩放请求、协商请求、多屏列表回执）。</summary>
+    private static async Task TestDisplayProtocolFraming()
+    {
+        await using var serverLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var clientLink = new UdpDatagramLink(new IPEndPoint(IPAddress.Loopback, 0), (IPEndPoint)serverLink.LocalEndPoint!);
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await using var hostConn = await ArqConnection.ConnectAsync(clientLink);
+        await using var controllerConn = await acceptTask;
+        var hostControl = new ControlChannel(hostConn);
+        var clientControl = new ControlChannel(controllerConn);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await hostControl.SendAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.DisplayRequest,
+            RequestId = "42",
+            Action = DisplayActions.SetScale,
+            ScalePercent = 125,
+        }, cts.Token);
+        await hostControl.SendAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.VideoRenegotiate,
+            RequestId = "43",
+            TargetFps = 30,
+            BitrateKbps = 8000,
+        }, cts.Token);
+        await hostControl.SendAsync(new ControlMessage
+        {
+            Type = ControlMessageTypes.DisplayResult,
+            RequestId = "44",
+            Action = DisplayActions.ListMonitors,
+            Ok = true,
+            Monitors = new[]
+            {
+                new DisplayMonitor { Index = 0, DeviceName = "\\\\.\\DISPLAY1", IsPrimary = true, Active = true, Width = 2560, Height = 1600, RefreshHz = 60, ScalePercent = 150 },
+                new DisplayMonitor { Index = 1, DeviceName = "\\\\.\\DISPLAY2", Active = true, ScalePercent = 100 },
+            },
+        }, cts.Token);
+
+        ControlMessage? scaleMsg = await clientControl.ReceiveAsync(cts.Token);
+        ControlMessage? renegotiateMsg = await clientControl.ReceiveAsync(cts.Token);
+        ControlMessage? monitorsMsg = await clientControl.ReceiveAsync(cts.Token);
+        Assert(scaleMsg is not null
+            && scaleMsg.Type == ControlMessageTypes.DisplayRequest
+            && scaleMsg.Action == DisplayActions.SetScale
+            && scaleMsg.ScalePercent == 125
+            && scaleMsg.RequestId == "42", "缩放请求经 ARQ 分帧后字段损坏");
+        Assert(renegotiateMsg is not null
+            && renegotiateMsg.Type == ControlMessageTypes.VideoRenegotiate
+            && renegotiateMsg.TargetFps == 30
+            && renegotiateMsg.BitrateKbps == 8000, "协商请求经 ARQ 分帧后字段损坏");
+        Assert(monitorsMsg is not null
+            && monitorsMsg.Type == ControlMessageTypes.DisplayResult
+            && monitorsMsg.Monitors is { Length: 2 }, "多屏列表回执经 ARQ 分帧后丢失");
+        Assert(monitorsMsg.Monitors![0].ScalePercent == 150
+            && monitorsMsg.Monitors[0].IsPrimary
+            && monitorsMsg.Monitors[1].DeviceName == "\\\\.\\DISPLAY2", "多屏列表字段损坏");
     }
 
     private static async Task TestRelayPresence()

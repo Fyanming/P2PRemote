@@ -27,6 +27,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
     private readonly object _pendingGate = new();
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingDisplay = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingSas = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pendingRenegotiate = new(StringComparer.Ordinal);
     private readonly Dictionary<string, TaskCompletionSource<ControlMessage>> _pauseAcks = new(StringComparer.Ordinal);
     private CancellationTokenSource? _runCts;
     private Task? _controlLoopTask;
@@ -67,6 +68,9 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
     /// <summary>收到 bye（含 reason/code/retryAfterMs）时触发。</summary>
     public event Action<ControlMessage>? ByeReceived;
+
+    /// <summary>收到被控端 video.renegotiate.result（编码参数热重配回执）时触发。</summary>
+    public event Action<ControlMessage>? VideoRenegotiateResultReceived;
 
     /// <summary>会话建立后收到 error（扩展 code/updating 字段）时触发。</summary>
     public event Action<ControlMessage>? ErrorReceived;
@@ -274,6 +278,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     long renderStart = Stopwatch.GetTimestamp();
                     _renderer.Render(decodedFrame);
                     renderMsTotal += Stopwatch.GetElapsedTime(renderStart).TotalMilliseconds;
+                    TryPublishFrameSnapshot(decodedFrame);
                     decodedFrame.Dispose();
                     rendered++;
                     if (!firstFrameLogged)
@@ -307,6 +312,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
             }
             FailPendingDisplay(new ConnectionClosedException("会话已结束"));
             FailPendingSas(new ConnectionClosedException("会话已结束"));
+            FailPendingRenegotiate(new ConnectionClosedException("会话已结束"));
             _controlLoopTask = null;
             _runCts = null;
         }
@@ -351,6 +357,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
         int? scalePercent = null,
         bool? enabled = null,
         bool? monitorOff = null,
+        int? monitorIndex = null,
         CancellationToken ct = default)
     {
         if (_runCts is null)
@@ -379,6 +386,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     ScalePercent = scalePercent,
                     Enabled = enabled,
                     MonitorOff = monitorOff,
+                    MonitorIndex = monitorIndex,
                 }, ct).ConfigureAwait(false);
             }
             catch
@@ -492,6 +500,78 @@ public sealed class RemoteSessionController : IAsyncDisposable
 
     public Task<ControlMessage> QueryDisplayStateAsync(CancellationToken ct = default) =>
         SendDisplayRequestAsync(DisplayActions.GetState, ct: ct);
+
+    /// <summary>请求被控端上报显示器列表（display.request/list_monitors → display.result.monitors）。</summary>
+    public Task<ControlMessage> ListHostMonitorsAsync(CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.ListMonitors, ct: ct);
+
+    /// <summary>请求被控端切换采集目标显示器（display.request/set_monitor）。</summary>
+    public Task<ControlMessage> SetHostMonitorAsync(int monitorIndex, CancellationToken ct = default) =>
+        SendDisplayRequestAsync(DisplayActions.SetMonitor, monitorIndex: monitorIndex, ct: ct);
+
+    /// <summary>
+    /// 发送编码参数重新协商（video.renegotiate）：被控端热重配编码器（帧率/码率）并在下一关键帧生效；
+    /// 失败时被控端保持原参数并返回错误。分辨率档位走 <see cref="SetDisplayModeAsync"/>（临时显示模式）。
+    /// </summary>
+    public async Task<ControlMessage> SendVideoRenegotiateAsync(
+        int? fps = null,
+        int? bitrateKbps = null,
+        CancellationToken ct = default)
+    {
+        if (_runCts is null)
+        {
+            throw new InvalidOperationException("会话尚未开始或已结束");
+        }
+        await _displayGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string requestId = Interlocked.Increment(ref _requestSeq).ToString();
+            var tcs = new TaskCompletionSource<ControlMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_pendingGate)
+            {
+                _pendingRenegotiate[requestId] = tcs;
+            }
+            try
+            {
+                await _control.SendAsync(new ControlMessage
+                {
+                    Type = ControlMessageTypes.VideoRenegotiate,
+                    RequestId = requestId,
+                    TargetFps = fps,
+                    BitrateKbps = bitrateKbps,
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (_pendingGate)
+                {
+                    _pendingRenegotiate.Remove(requestId);
+                }
+                throw;
+            }
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("等待被控端编码参数协商回执超时");
+            }
+            finally
+            {
+                lock (_pendingGate)
+                {
+                    _pendingRenegotiate.Remove(requestId);
+                }
+            }
+        }
+        finally
+        {
+            _displayGate.Release();
+        }
+    }
 
     /// <summary>
     /// 请求被控端暂停会话（session.pause → 等待 session.paused）。只暂停视频/输入/剪贴板/文件/端口映射，
@@ -733,6 +813,17 @@ public sealed class RemoteSessionController : IAsyncDisposable
                     sasTcs?.TrySetResult(msg);
                     continue;
                 }
+                if (msg.Type == ControlMessageTypes.VideoRenegotiateResult && msg.RequestId is not null)
+                {
+                    TaskCompletionSource<ControlMessage>? renTcs = null;
+                    lock (_pendingGate)
+                    {
+                        _pendingRenegotiate.Remove(msg.RequestId, out renTcs);
+                    }
+                    renTcs?.TrySetResult(msg);
+                    InvokeSafe(VideoRenegotiateResultReceived, msg);
+                    continue;
+                }
                 if (msg.Type == ControlMessageTypes.DesktopState && msg.DesktopState is not null)
                 {
                     UpdateDesktopState(msg.DesktopState, msg.Capabilities);
@@ -852,6 +943,7 @@ public sealed class RemoteSessionController : IAsyncDisposable
         {
             FailPendingDisplay(new ConnectionClosedException("控制信道已关闭"));
             FailPendingSas(new ConnectionClosedException("控制信道已关闭"));
+            FailPendingRenegotiate(new ConnectionClosedException("控制信道已关闭"));
         }
     }
 
@@ -917,6 +1009,20 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
     }
 
+    private void FailPendingRenegotiate(Exception error)
+    {
+        List<TaskCompletionSource<ControlMessage>> pending;
+        lock (_pendingGate)
+        {
+            pending = _pendingRenegotiate.Values.ToList();
+            _pendingRenegotiate.Clear();
+        }
+        foreach (var tcs in pending)
+        {
+            tcs.TrySetException(error);
+        }
+    }
+
     private void InvokeSafe(Action<ControlMessage>? handler, ControlMessage msg)
     {
         if (handler is null)
@@ -966,4 +1072,78 @@ public sealed class RemoteSessionController : IAsyncDisposable
         _sasGate.Dispose();
         return ValueTask.CompletedTask;
     }
+
+    // ===== 截屏：保留最新解码帧快照（NV12 系统内存复制，仅内存处理，不落盘） =====
+
+    private readonly object _snapshotGate = new();
+    private TaskCompletionSource<VideoFrameSnapshot>? _snapshotTcs;
+
+    /// <summary>请求下一帧解码完成后的画面快照（渲染成功后复制 NV12；超时/会话结束返回 null）。用于截屏保存 PNG。</summary>
+    public async Task<VideoFrameSnapshot?> CaptureLatestFrameAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        var tcs = new TaskCompletionSource<VideoFrameSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_snapshotGate)
+        {
+            if (_snapshotTcs is not null)
+            {
+                return null; // 已有待取快照请求，避免并发截屏重复排队
+            }
+            _snapshotTcs = tcs;
+        }
+        try
+        {
+            return await tcs.Task.WaitAsync(timeout, ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        finally
+        {
+            lock (_snapshotGate)
+            {
+                if (_snapshotTcs == tcs)
+                {
+                    _snapshotTcs = null;
+                }
+            }
+        }
+    }
+
+    private void TryPublishFrameSnapshot(DecodedVideoFrame frame)
+    {
+        TaskCompletionSource<VideoFrameSnapshot>? tcs;
+        lock (_snapshotGate)
+        {
+            tcs = _snapshotTcs;
+            _snapshotTcs = null;
+        }
+        if (tcs is null || frame.Nv12.Length == 0)
+        {
+            return;
+        }
+        try
+        {
+            tcs.TrySetResult(new VideoFrameSnapshot(
+                frame.Width, frame.Height, frame.Sequence, frame.PtsUs,
+                frame.Nv12.ToArray(), frame.YStride, frame.UvStride));
+        }
+        catch
+        {
+        }
+    }
 }
+
+/// <summary>解码完成、渲染成功后复制的 NV12 帧快照（截屏 PNG 用；YStride/UvStride 为行跨度）。</summary>
+public sealed record VideoFrameSnapshot(
+    int Width,
+    int Height,
+    uint Sequence,
+    long PtsUs,
+    byte[] Nv12,
+    int YStride,
+    int UvStride);

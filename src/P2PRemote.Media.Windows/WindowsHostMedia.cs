@@ -49,7 +49,8 @@ public sealed class WindowsHostMediaFactory : IHostMediaFactory
 
     public IHostDisplayController? CreateDisplayController(IVideoCapture capture)
     {
-        return new WindowsDisplayController(capture.Name);
+        // 关联采集器：支持按显示器切换 DXGI 采集目标（GDI 回退时如实报不支持）。
+        return new WindowsDisplayController(capture.Name, capture: capture);
     }
 
     public IHostClipboardBridge? CreateClipboardBridge()

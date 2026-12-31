@@ -10,7 +10,7 @@ namespace P2PRemote.Media.Windows;
 /// 严格规避编码器踩坑：先设输出类型再设输入类型；异步 MFT 用专用线程阻塞 GetEvent；
 /// 事件计数缓存；ProcessOutput 对提供样本的 MFT 传 pSample=NULL；输出统一 Annex-B。
 /// </summary>
-public sealed class MftH264Encoder : IVideoEncoder
+public sealed class MftH264Encoder : IVideoEncoder, IVideoEncoderHotReconfig
 {
     private readonly VideoPipelineOptions _options;
     private readonly Action<string>? _log;
@@ -51,6 +51,18 @@ public sealed class MftH264Encoder : IVideoEncoder
     public string? FallbackReason => _fallbackReason;
 
     public void RequestKeyFrame() => _forceKeyFrame = true;
+
+    /// <summary>热重配码率（ICodecAPI 即时生效；调用方应避免与 EncodeAsync 并发，Host 侧经会话串行化）。</summary>
+    public bool TrySetBitRate(int bitsPerSecond, out int appliedBitsPerSecond)
+    {
+        MftEncoderCore? core = _core;
+        if (core is null)
+        {
+            appliedBitsPerSecond = 0;
+            return false;
+        }
+        return core.TrySetBitRate(bitsPerSecond, out appliedBitsPerSecond);
+    }
 
     public ValueTask<IReadOnlyList<EncodedVideoFrame>> EncodeAsync(RawVideoFrame frame, CancellationToken ct)
     {
@@ -135,6 +147,40 @@ internal sealed class MftEncoderCore : IDisposable
 
     public bool IsHardware => _hardware;
     public string Name => _name;
+
+    /// <summary>热重配平均码率：ICodecAPI 设置 + 回读校验（流中生效，硬件/软件 MFT 支持度不同，失败返回 false 保持原参数）。</summary>
+    public bool TrySetBitRate(int bitsPerSecond, out int appliedBitsPerSecond)
+    {
+        appliedBitsPerSecond = 0;
+        if (_disposed != 0 || _session is null || bitsPerSecond <= 0)
+        {
+            return false;
+        }
+        IntPtr ptr = _session.Transform.NativePointer;
+        uint target = (uint)Math.Clamp(bitsPerSecond, 100_000, 500_000_000);
+        if (!CodecApi.TrySetUInt32(ptr, CodecApi.CommonMeanBitRate, target, out string? err))
+        {
+            _log?.Invoke($"[encoder] 热重配码率失败: {err}");
+            return false;
+        }
+        if (CodecApi.TryGetUInt32(ptr, CodecApi.CommonMeanBitRate, out uint readBack, out _))
+        {
+            appliedBitsPerSecond = (int)readBack;
+        }
+        else
+        {
+            appliedBitsPerSecond = (int)target;
+        }
+        _log?.Invoke($"[encoder] 热重配码率成功 target={target} bps 回读={appliedBitsPerSecond} bps");
+        return true;
+    }
+
+    /// <summary>热重配帧率：多数 MFT 不支持流中修改（返回 false，由上层按下一帧重建编码器）。</summary>
+    public bool TrySetFrameRate(int fps, out int appliedFps)
+    {
+        appliedFps = 0;
+        return false;
+    }
 
     private readonly bool _preferDxgiInput;
 

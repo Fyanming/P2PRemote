@@ -21,6 +21,10 @@ public static class ControlMessageTypes
     public const string DisplayRequest = "display.request";
     public const string DisplayResult = "display.result";
 
+    // 编码参数重新协商（信道 0）：控制端改帧率/码率 → 被控端热重配编码器，下一关键帧生效；失败回退并报错。
+    public const string VideoRenegotiate = "video.renegotiate";
+    public const string VideoRenegotiateResult = "video.renegotiate.result";
+
     // 会话暂停/恢复/更新（复用信道 0，不新增 mux 信道）
     public const string SessionPause = "session.pause";
     public const string SessionPaused = "session.paused";
@@ -117,6 +121,30 @@ public sealed class ControlMessage
 
     [JsonPropertyName("monitorOff")]
     public bool? MonitorOff { get; set; }
+
+    /// <summary>display.request(set_monitor) 目标显示器序号（list_monitors 顺序）。</summary>
+    [JsonPropertyName("monitorIndex")]
+    public int? MonitorIndex { get; set; }
+
+    /// <summary>display.result(list_monitors) 被控端显示器列表。</summary>
+    [JsonPropertyName("monitors")]
+    public DisplayMonitor[]? Monitors { get; set; }
+
+    /// <summary>video.renegotiate 请求码率（kbps）；0/缺省表示保持当前码率。</summary>
+    [JsonPropertyName("bitrateKbps")]
+    public int? BitrateKbps { get; set; }
+
+    /// <summary>video.renegotiate.result 实际生效的码率（kbps，被控端回读）。</summary>
+    [JsonPropertyName("appliedBitrateKbps")]
+    public int? AppliedBitrateKbps { get; set; }
+
+    /// <summary>video.renegotiate(result) 目标/生效帧率；缺省表示保持当前帧率。</summary>
+    [JsonPropertyName("targetFps")]
+    public int? TargetFps { get; set; }
+
+    /// <summary>video.renegotiate.result 实际生效的帧率。</summary>
+    [JsonPropertyName("appliedFps")]
+    public int? AppliedFps { get; set; }
 
     [JsonPropertyName("ok")]
     public bool? Ok { get; set; }

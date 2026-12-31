@@ -15,6 +15,9 @@ public sealed class HostSessionOptions
     public IVideoEncoder? Encoder { get; init; }
     public Func<VideoFormat, IVideoEncoder>? EncoderFactory { get; init; }
     public IHostDisplayController? DisplayControl { get; init; }
+
+    /// <summary>会话结束是否还原被控端屏幕缩放（DPI 档位）；默认还原（HostConfig restore_display_scaling）。</summary>
+    public bool RestoreScaleOnExit { get; init; } = true;
     /// <summary>服务模式：桌面上游提供者（IPC 助手）；非空时忽略 Capture/Encoder。</summary>
     public IHostDesktopMediaProvider? DesktopMedia { get; init; }
     public IHostDesktopSession? DesktopSession { get; init; }
@@ -119,6 +122,7 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 DisplayControl = _options.DisplayControl,
                 EncoderFactory = _options.EncoderFactory,
                 RestoreDisplayOnExit = true,
+                RestoreScaleOnExit = _options.RestoreScaleOnExit,
                 Pipeline = _options.Pipeline,
                 PauseState = pauseState,
                 Version = _options.AppVersion,

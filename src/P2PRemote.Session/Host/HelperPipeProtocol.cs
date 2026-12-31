@@ -351,6 +351,8 @@ public sealed class DisplayRequestPayload
     public int? ScalePercent { get; set; }
     public bool? Enabled { get; set; }
     public bool? MonitorOff { get; set; }
+    /// <summary>set_monitor 目标显示器序号（list_monitors 顺序）。</summary>
+    public int? MonitorIndex { get; set; }
 }
 
 public sealed class DisplayResultPayload
@@ -359,6 +361,8 @@ public sealed class DisplayResultPayload
     public bool Ok { get; set; }
     public string? Error { get; set; }
     public DisplayState? Display { get; set; }
+    /// <summary>list_monitors 回执：被控端显示器列表。</summary>
+    public DisplayMonitor[]? Monitors { get; set; }
 }
 
 public sealed class ClipboardAckPayload

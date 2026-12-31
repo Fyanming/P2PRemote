@@ -12,6 +12,8 @@ public sealed class DisplayRestoreRecord
     [JsonPropertyName("refreshHz")] public int RefreshHz { get; set; }
     [JsonPropertyName("deviceName")] public string? DeviceName { get; set; }
     [JsonPropertyName("monitorOff")] public bool MonitorOff { get; set; }
+    /// <summary>被控端屏幕缩放临时修改前 AppliedDPI 原值（0=未修改缩放；仅 WindowMetrics 注册表路径，注销后生效限制见 DpiScaling）。</summary>
+    [JsonPropertyName("scaleDpi")] public int ScaleDpi { get; set; }
     [JsonPropertyName("writtenAtUtc")] public DateTimeOffset WrittenAtUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
@@ -101,6 +103,15 @@ public static class DisplayRestoreJournal
                 {
                     return null;
                 }
+                if (record.ScaleDpi is < 0 or > 480)
+                {
+                    return null;
+                }
+                if (record.Width == 0 && record.Height == 0)
+                {
+                    // 仅缩放记录：允许（restore 缩放无需分辨率）。
+                    return record;
+                }
                 if (record.Width is < 320 or > 16384 || record.Height is < 200 or > 16384
                     || record.RefreshHz is < 1 or > 1000 || record.Width <= 0 || record.Height <= 0)
                 {
@@ -143,6 +154,13 @@ public static class DisplayRestoreJournal
         if (record.MonitorOff)
         {
             TryMonitorPowerOn();
+        }
+        if (record.ScaleDpi > 0)
+        {
+            bool scaleRestored = DpiScaling.TryApplyScaleDpi(record.ScaleDpi, out _);
+            log?.Invoke(scaleRestored
+                ? $"[display] 已按恢复日志还原被控端屏幕缩放 AppliedDPI={record.ScaleDpi}（{DpiScaling.DpiToPercent(record.ScaleDpi)}%）"
+                : $"[display] 还原被控端屏幕缩放失败 AppliedDPI={record.ScaleDpi}");
         }
         if (ok)
         {

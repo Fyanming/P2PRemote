@@ -908,6 +908,7 @@ public sealed class HostAgent : IAsyncDisposable
             DesktopSession = desktopSession,
             Pipeline = BuildPipeline(cfg, 0, 0),
             DisplayControl = display,
+            RestoreScaleOnExit = cfg.RestoreDisplayScaling,
             SameAccount = info.SameAccount,
             ControllerDeviceId = string.IsNullOrEmpty(info.ControllerDeviceId) ? null : info.ControllerDeviceId,
             ControllerName = info.ControllerName,
