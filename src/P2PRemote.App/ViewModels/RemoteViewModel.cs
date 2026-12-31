@@ -268,7 +268,30 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         DeletePortMappingCommand = new AsyncRelayCommand(p => DeletePortMappingAsync(p as PortMappingRow));
         ClosePortMapCommand = new RelayCommand(() => IsPortMapOpen = false);
 
+        // 全局热键触发（设置页录制 + RegisterHotKey 注册）：映射到已实现的会话内动作。
+        GlobalHotkeyManager.Triggered += OnGlobalHotkeyTriggered;
+
         NotifyDerived();
+    }
+
+    private void OnGlobalHotkeyTriggered(string action)
+    {
+        OnUi(() =>
+        {
+            if (!IsConnected)
+            {
+                return;
+            }
+            switch (action)
+            {
+                case "全屏 / 退出全屏":
+                    ToggleFullscreen();
+                    break;
+                case "显示 / 隐藏控制中心":
+                    ToggleControlCenter();
+                    break;
+            }
+        });
     }
 
     public Action? RequestClose { get; set; }
@@ -2473,6 +2496,10 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 ("host_encoder", HostEncoderText));
             _waitMachine.FirstFramePresented(Now());
             PublishWaitState(attemptId);
+            if (_request.OpenFileTransferOnConnect)
+            {
+                _ = OpenFileTransferAsync();
+            }
         });
     }
 
@@ -4276,6 +4303,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             return;
         }
         _disposed = true;
+        GlobalHotkeyManager.Triggered -= OnGlobalHotkeyTriggered;
         ResetRecoverySuccessChip();
         CancelPeerReconnect();
         try

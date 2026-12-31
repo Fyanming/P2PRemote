@@ -38,6 +38,20 @@ public sealed class AppSettings
 
     // 自动更新偏好单独存放于 update/preferences.json（见 UpdatePreferencesStore），不写入本设置文件。
 
+    // 远控快捷键（动作 → 组合键字符串，如 "全屏 / 退出全屏" → "Ctrl+Alt+F"）
+    public Dictionary<string, string> ShortcutKeys { get; set; } = DefaultShortcutKeys();
+
+    public static Dictionary<string, string> DefaultShortcutKeys() => new(StringComparer.Ordinal)
+    {
+        ["全屏 / 退出全屏"] = "Ctrl+Alt+F",
+        ["显示 / 隐藏控制中心"] = "Ctrl+Alt+C",
+        ["切换显示屏"] = "Ctrl+Alt+Right",
+        ["创建 / 切换虚拟屏"] = "Ctrl+Alt+V",
+        ["锁定被控端键鼠"] = "Ctrl+Alt+L",
+        ["静音 / 取消静音"] = "Ctrl+Alt+M",
+        ["截取远程屏幕"] = "Ctrl+Alt+S",
+    };
+
     // 主窗口尺寸/位置记忆（缺失时使用紧凑默认尺寸并居中）
     public WindowPlacement Window { get; set; } = new();
 

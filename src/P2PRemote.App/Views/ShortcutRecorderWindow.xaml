@@ -1,0 +1,47 @@
+<Window x:Class="P2PRemote.App.Views.ShortcutRecorderWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="录制快捷键" Width="420" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize" ShowInTaskbar="False"
+        WindowStyle="ToolWindow" Background="White"
+        FontFamily="{StaticResource Font.Sans}"
+        TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
+        PreviewKeyDown="OnPreviewKeyDown">
+    <StackPanel Margin="20,18">
+        <TextBlock Text="{Binding ActionName}" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+        <TextBlock Text="按下新的组合键（需包含 Ctrl / Alt / Win 修饰键）；按 Esc 取消录制。" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+
+        <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="10" Height="52" Margin="0,14,0,0">
+            <Grid>
+                <TextBlock Text="等待输入…" FontSize="13" Foreground="{StaticResource Brush.Text4}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Visibility="{Binding HasGesture, Converter={StaticResource InvBoolToVis}}"/>
+                <ItemsControl ItemsSource="{Binding GestureKeys}" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="{StaticResource Brush.KeycapBg}" BorderBrush="#333A7BFC" BorderThickness="1" CornerRadius="6" Height="23" Padding="7,0" Margin="0,0,4,0">
+                                <TextBlock Text="{Binding}" FontFamily="{StaticResource Font.Mono}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Brush.Brand600}" VerticalAlignment="Center"/>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </Grid>
+        </Border>
+
+        <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="10" Padding="12,10" Margin="0,12,0,0"
+                Visibility="{Binding HasConflict, Converter={StaticResource BoolToVis}}">
+            <TextBlock Text="{Binding ConflictText}" FontSize="12" Foreground="{StaticResource Brush.WarnInk}" TextWrapping="Wrap"/>
+        </Border>
+        <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="10" Padding="12,10" Margin="0,12,0,0"
+                Visibility="{Binding HasInvalidHint, Converter={StaticResource BoolToVis}}">
+            <TextBlock Text="{Binding InvalidHint}" FontSize="12" Foreground="{StaticResource Brush.Online600}" TextWrapping="Wrap"/>
+        </Border>
+
+        <Grid Margin="0,16,0,0">
+            <Button Style="{StaticResource LinkButton}" Content="恢复默认快捷键" HorizontalAlignment="Left" Command="{Binding ResetDefaultCommand}" FontWeight="Normal" FontSize="12"/>
+            <Button Style="{StaticResource BtnSecondary}" Content="取消（Esc）" HorizontalAlignment="Right" Height="34" Padding="16,0" Command="{Binding CancelCommand}"/>
+        </Grid>
+    </StackPanel>
+</Window>

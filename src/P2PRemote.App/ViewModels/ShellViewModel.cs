@@ -4,6 +4,7 @@ using P2PRemote.App.Host;
 using P2PRemote.App.Infrastructure;
 using P2PRemote.App.Models;
 using P2PRemote.App.Services;
+using P2PRemote.App.Views;
 using P2PRemote.Session.Auth;
 
 namespace P2PRemote.App.ViewModels;
@@ -58,8 +59,14 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
             ShowDevices();
             DevicesPage.OpenConnectDialog();
         });
-        FavoritesCommand = new RelayCommand(() => toast.Show("收藏设备需服务端支持（TODO）", ToastKind.Info));
-        HistoryCommand = new RelayCommand(() => toast.Show("连接记录需服务端/本地日志支持（TODO）", ToastKind.Info));
+        FavoritesCommand = new RelayCommand(() =>
+        {
+            ShowDevices();
+            int next = DevicesPage.FilterMode == 3 ? 0 : 3;
+            DevicesPage.FilterMode = next;
+            toast.Show(next == 3 ? "已筛选收藏设备（再次点击恢复全部）" : "已显示全部设备", ToastKind.Info, 2200);
+        });
+        HistoryCommand = new RelayCommand(ShowHistory);
         RefreshCommand = new AsyncRelayCommand(async () =>
         {
             ShowDevices();
@@ -67,7 +74,7 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
         });
         ToggleAccountMenuCommand = new RelayCommand(() => IsAccountMenuOpen = !IsAccountMenuOpen);
         CloseAccountMenuCommand = new RelayCommand(() => IsAccountMenuOpen = false);
-        NotificationsCommand = new RelayCommand(() => toast.Show("通知中心尚未接入（TODO）", ToastKind.Info));
+        NotificationsCommand = new AsyncRelayCommand(ShowNotificationsAsync);
         LogoutCommand = new RelayCommand(() =>
         {
             IsAccountMenuOpen = false;
@@ -120,9 +127,9 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
     public RelayCommand FavoritesCommand { get; }
     public RelayCommand HistoryCommand { get; }
     public AsyncRelayCommand RefreshCommand { get; }
+    public AsyncRelayCommand NotificationsCommand { get; }
     public RelayCommand ToggleAccountMenuCommand { get; }
     public RelayCommand CloseAccountMenuCommand { get; }
-    public RelayCommand NotificationsCommand { get; }
     public RelayCommand LogoutCommand { get; }
     public RelayCommand OpenAccountSecurityCommand { get; }
     public RelayCommand OpenAccountDevicesCommand { get; }
@@ -281,6 +288,170 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
         {
             CurrentPage = SettingsPage;
             IsAccountMenuOpen = false;
+        }
+    }
+
+    // ===== 历史 / 通知（服务端优先，离线降级本地） =====
+
+    private static string FormatHistoryTime(long unixMs)
+    {
+        if (unixMs <= 0)
+        {
+            return string.Empty;
+        }
+        var t = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime();
+        return t.Date == DateTimeOffset.Now.Date ? t.ToString("HH:mm") : t.ToString("MM-dd HH:mm");
+    }
+
+    private static string HistoryActionText(string action) => action switch
+    {
+        "connect" => "发起远控",
+        "assist-connect" => "设备码协助",
+        "file-transfer" => "文件传输",
+        _ => action,
+    };
+
+    private void ShowHistory()
+    {
+        ShowDevices();
+        var localEntries = DevicesPage.GetLocalHistory(100)
+            .Select(h => new ListDialogRow
+            {
+                Title = DevicesPage.ResolveDeviceName(h.DeviceId),
+                Detail = $"{HistoryActionText(h.Action)} · {DeviceModel.FormatDeviceCode(h.DeviceId)}",
+                TimeText = FormatHistoryTime(h.TimestampUnixMs),
+            })
+            .ToList();
+        var vm = new ListDialogViewModel("连接记录")
+        {
+            SourceText = localEntries.Count > 0 ? "本机" : string.Empty,
+            FooterText = "连接历史保存在本机 %LocalAppData%\\P2PRemote\\devices.json；服务端不可达时以本地记录为准。",
+        };
+        foreach (var row in localEntries)
+        {
+            vm.Rows.Add(row);
+        }
+        if (localEntries.Count == 0)
+        {
+            vm.FooterText = "暂无连接记录：发起远控或设备码协助后此处会显示最近 100 条记录。";
+        }
+        var window = new ListDialogWindow(vm);
+        window.Show();
+        _ = MergeServerHistoryAsync(vm);
+    }
+
+    private async Task MergeServerHistoryAsync(ListDialogViewModel vm)
+    {
+        string token = Session.Token;
+        if (string.IsNullOrEmpty(token))
+        {
+            return;
+        }
+        try
+        {
+            var api = new ApiClient();
+            var result = await api.GetHistoryAsync(token).ConfigureAwait(true);
+            if (!result.Ok || result.Items.Count == 0)
+            {
+                return;
+            }
+            var seen = new HashSet<string>(
+                vm.Rows.Select(r => r.Title + "|" + r.TimeText),
+                StringComparer.Ordinal);
+            foreach (var item in result.Items)
+            {
+                string title = DevicesPage.ResolveDeviceName(item.DeviceId);
+                string time = FormatHistoryTime(item.TimestampUnixMs);
+                if (seen.Add(title + "|" + time))
+                {
+                    vm.Rows.Add(new ListDialogRow
+                    {
+                        Title = title,
+                        Detail = $"{HistoryActionText(item.Action)} · {DeviceModel.FormatDeviceCode(item.DeviceId)}",
+                        TimeText = time,
+                    });
+                }
+            }
+            vm.SourceText = "服务端 + 本机";
+        }
+        catch
+        {
+            // 服务端历史合并失败时保留本地记录展示。
+        }
+    }
+
+    private async Task ShowNotificationsAsync()
+    {
+        string token = Session.Token;
+        var vm = new ListDialogViewModel("通知中心")
+        {
+            FooterText = "通知来自服务端 GET /api/notifications；点击「全部已读」上报已读状态。",
+        };
+        var window = new ListDialogWindow(vm);
+        window.Show();
+        if (string.IsNullOrEmpty(token))
+        {
+            vm.SourceText = "离线";
+            vm.FooterText = "尚未登录或会话失效，无法获取通知。";
+            return;
+        }
+        try
+        {
+            var api = new ApiClient();
+            var result = await api.GetNotificationsAsync(token).ConfigureAwait(true);
+            if (result.Offline)
+            {
+                vm.SourceText = "离线";
+                vm.FooterText = "服务端不可达，暂时无法获取通知；恢复联网后请重试。";
+                return;
+            }
+            if (!result.Ok)
+            {
+                vm.SourceText = "服务端";
+                vm.FooterText = $"获取通知失败：{result.Error}";
+                return;
+            }
+            vm.SourceText = "服务端";
+            vm.FooterText = result.Items.Count == 0 ? "暂无通知。" : vm.FooterText;
+            foreach (var item in result.Items)
+            {
+                vm.Rows.Add(new ListDialogRow
+                {
+                    Title = string.IsNullOrEmpty(item.Title) ? "系统通知" : item.Title,
+                    Detail = item.Body,
+                    TimeText = FormatHistoryTime(item.TimestampUnixMs),
+                    Unread = !item.Read,
+                });
+            }
+            if (result.Items.Any(i => !i.Read))
+            {
+                vm.FooterButtonText = "全部已读";
+                vm.FooterAction = () => _ = MarkNotificationsReadAsync(api, token, result.Items.Where(i => !i.Read).Select(i => i.Id).ToList(), vm);
+            }
+        }
+        catch (Exception ex)
+        {
+            vm.SourceText = "离线";
+            vm.FooterText = $"获取通知失败：{ex.Message}";
+        }
+    }
+
+    private static async Task MarkNotificationsReadAsync(ApiClient api, string token, IReadOnlyList<string> ids, ListDialogViewModel vm)
+    {
+        try
+        {
+            var result = await api.MarkNotificationsReadAsync(token, ids).ConfigureAwait(true);
+            if (result.Ok)
+            {
+                vm.SourceText = "服务端 · 已全部标记已读";
+            }
+            else
+            {
+                vm.SourceText = result.Offline ? "离线" : "服务端";
+            }
+        }
+        catch
+        {
         }
     }
 

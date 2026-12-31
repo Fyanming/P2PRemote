@@ -102,6 +102,9 @@ internal static class Program
         await Run("v0.2.5 UDP 独占绑定冲突与错误码", LanV025Tests.TestExclusiveBindConflict);
         await Run("v0.2.5 ARQ/Relay/Ask 超时错误码区分", LanV025Tests.TestTimeoutAndHostErrorMapping);
         await Run("v0.2.5 GUI 滚动文本日志与脱敏", LanV025Tests.TestRollingTextLog);
+        await Run("UI 支撑：快捷键模型解析/冲突检测", UiSupportTests.TestShortcutGesture);
+        await Run("UI 支撑：设备元数据本地持久化", UiSupportTests.TestDeviceLocalStore);
+        await Run("UI 支撑：扩展 API 客户端（契约/鉴权/离线降级标记）", UiSupportTests.TestApiClient);
 
         Console.WriteLine();
         if (_failed == 0)
