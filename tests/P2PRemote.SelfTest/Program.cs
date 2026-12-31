@@ -118,6 +118,9 @@ internal static class Program
         await Run("键鼠锁控制器看门狗（心跳刷新保持/超时强制释放）", ControlAudioTests.TestHostInputLockControllerWatchdog);
         await Run("鼠标模式触控映射（按下/拖动/抬起→左键，悬停与滚轮丢弃）", ControlAudioTests.TestMouseModeTouchMapping);
         await Run("HostConfig 音频/静音/键鼠锁/隐私屏策略默认值与归一化", ControlAudioTests.TestHostConfigFeaturePolicies);
+        await Run("RustDeskIdd 协议常量（IOCTL/GUID/能力位与 C 参考实现一致）", RustDeskIddTests.TestProtocolConstants);
+        await Run("RustDeskIdd PlugIn 负载（24 字节布局/容器 GUID/状态错误码）", RustDeskIddTests.TestPlugInPayload);
+        await Run("RustDeskIdd PlugOut/模式列表负载（8+12n 字节/空模式拒绝）", RustDeskIddTests.TestPlugOutAndModesPayload);
 
         Console.WriteLine();
         if (_failed == 0)

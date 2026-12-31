@@ -1619,7 +1619,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 }
                 else
                 {
-                    _toast.Show($"虚拟屏不可用：{result.ErrorText ?? "被控端未安装可用的 IddCx/虚拟显示输出"}", ToastKind.Warning, 4200);
+                    _toast.Show($"虚拟屏不可用：{result.ErrorText ?? "被控端无法创建虚拟屏（未安装 RustDeskIddDriver 或驱动加载失败）"}", ToastKind.Warning, 4200);
                 }
             });
         }
@@ -1819,7 +1819,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         if (!HasPrivacyScreenCapability)
         {
             OnPropertyChanged(nameof(PrivacyScreen));
-            _toast.Show("被控端未允许隐私屏（需被控端设置开启；完整隐私屏需 IddCx 虚拟屏驱动支持，规划中）", ToastKind.Warning, 4200);
+            _toast.Show("被控端未允许隐私屏（需被控端设置开启）；虚拟屏驱动（RustDeskIddDriver）已内置，可在显示屏子菜单创建虚拟屏", ToastKind.Warning, 4200);
             return;
         }
         _featureToggleBusy = true;

@@ -157,7 +157,6 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 权限校验失败、系统拒绝或 `SendInput` 返回失败时返回错误（仅含 Win32 错误码/消息），由主机计数并限频记录。
 - 控制端 WPF 在原生视频子窗口上捕获鼠标/键盘/滚轮并映射为归一化坐标；控制/观看切换、暂停控制、焦点丢失释放与快捷键说明已接线。
 
-<<<<<<< HEAD
 ## 6. 远程命令行协议（信道 4）
 
 实现：`P2PRemote.Session.Shell`（`ShellHost`、`ShellClient`、`ShellWire`、`ShellLimits`/`ShellModels`）。
@@ -195,42 +194,6 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 5. 策略（对齐剪贴板 Off/Ask/Allow）：`shell_policy = auto（默认，同账号 Allow / 跨账号 Ask）/ off / ask / allow`；`Ask` 需被控端本机确认回调，无回调拒绝（`approval_required`）；`Off` 不创建进程。仅已建立的 ARQ 会话内可用，无独立鉴权面。
 6. 隐私：日志只记录状态/计数/退出码，不记录命令内容、输出内容与路径明细。
 
-## 7. 预留/未实现
-
-- 信道 6 音频：保留编号。
-- 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 4 远程命令行、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
-=======
-## 6. 音频协议（信道 6）
-
-实现：`P2PRemote.Session.Audio`（`AudioWire`、`AudioChannel`、`AudioHostSession`、`AudioClientSession`、`JitterBuffer`）与 `P2PRemote.Media.Windows.WasapiLoopbackCapture`（采集）/ `WasapiAudioPlayer`（控制端播放）。
-
-### 6.1 帧格式
-
-公共头 4 字节：`magic(2)='AU' | version(1)=1 | type(1)`。
-
-| type | 名称 | 负载 |
-|---|---|---|
-| 0x10 | PCM 数据 | `codec(1)=1(PCM s16le) + channels(1) + sampleRate(u16 LE) + sampleFrames(u16 LE) + pcm(≤64KiB)` |
-| 0x11 | 采集状态 | `state(1:1=started/2=stopped/3=error) + reasonLen(u16 LE) + reason(UTF8 可选，≤255)` |
-| 0x12 | 音量元数据 | `muted(1:0=否/1=是/255=未知) + levelPercent(1:0..100 峰值电平)` |
-
-### 6.2 采集与播放
-
-- 被控端 WASAPI loopback 采集默认输出设备系统声音，重采样为 **48kHz / 16bit / 交错 PCM**，按约 **20ms/帧**（默认 960 采样帧/3840 字节）分帧发送（`AudioHostOptions.FrameDurationMs`）。
-- 启停由信道 0 `audio.request` 信令驱动（见 8.7）；启动成功先发 0x11 started，采集异常发 0x11 error（会话不中断），停止发 0x11 stopped。
-- 0x12 音量元数据默认每 500ms 发送一次（峰值电平；静音状态未知置 255）。
-- 控制端 `AudioClientSession` 解析帧，PCM 入 `JitterBuffer`（目标缓冲 3 帧/60ms，上限 16 帧，超限丢最旧帧；ARQ 已保证有序，不重排），`WasapiAudioPlayer` 从缓冲取帧写入本机 WASAPI 渲染端点（欠载写静音，丢帧容忍）。
-- 能力声明：hello `capabilities` 含 `audio`。被控端配置 `audio_capture_enabled`（默认 true）。
-- Windows 行为（WASAPI COM P/Invoke）**待实机验证**；Linux 交叉构建仅编译（`net10.0-windows` 工程隔离）。
-
-## 7. 预留/未实现
-
-- 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
-<<<<<<< HEAD
-- IddCx 虚拟屏驱动未实现：隐私屏当前为尽力而为策略（见 8.7 privacy.screen），壁纸服务未接入。
-=======
-- 信道 6 音频：保留编号。
-
 ## 7. 显示控制扩展（信道 0 display.request / display.result）
 
 在既有 `display.request {requestId, action, ...}` → `display.result {requestId, action, ok, error, display}` 基础上新增动作与字段（旧对端忽略未知 action/字段）。`display` 为被控端 `DisplayState`（含 `width/height/refreshHz/scalePercent/monitorOff/modeTemporary/displayName/captureSource`，缩放回执另带 `scaleSource`）。
@@ -253,17 +216,56 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 控制端 → 被控端：`{"type":"video.renegotiate","requestId":"n","targetFps":30,"bitrateKbps":8000}`；字段缺省/0 表示保持该项。
 - 被控端：码率经编码器 ICodecAPI 即时热重配（回读值为准）；帧率不支持流中修改，加入待重建队列，在下一帧前按新帧率重建编码器生效。成功后请求关键帧。
 - 回执：`{"type":"video.renegotiate.result","requestId":"n","ok":true,"appliedFps":30,"appliedBitrateKbps":1500}`；失败 `ok=false` + `error`（保持原参数回退，不伪造成功）。服务/助手模式（编码在助手进程内）暂不支持，回执失败。
-- 分辨率档位变更仍走 `set_mode`（临时显示模式，见 §8.2 相关 hello 重发流程）；被控端不支持请求的分辨率时回执失败并列出可用模式（日志）。
->>>>>>> feat/ws-display
-- 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
->>>>>>> feat/ws-control
+- 分辨率档位变更仍走 `set_mode`（临时显示模式，见 §10.2 相关 hello 重发流程）；被控端不支持请求的分辨率时回执失败并列出可用模式（日志）。
+
+### 7.4 `virtual_display`：虚拟屏（内置 RustDeskIddDriver）
+
+- 控制端 → 被控端：`{"type":"display.request","requestId":"n","action":"virtual_display","enabled":true}`；回执 `display.virtualDisplayActive/virtualDisplaySupported/virtualDisplayReason/virtualDisplayName` 如实上报。
+- 被控端实现（`RustDeskIddVirtualDisplay`）：经**内置 RustDeskIddDriver**（MS-PL 许可，源自 rustdesk-org/RustDeskIddDriver 微软签名 Release，随主程序分发于 `IddDriver/RustDeskIddDriver/`）执行：
+  1. `SwDeviceCreate` 创建软件设备（硬件 ID `RustDeskIddDriver`，句柄生命周期绑定本实例——会话结束/Dispose 即移除设备并自动拔出显示器）；
+  2. SetupAPI 枚举驱动控制接口（GUID `781EF630-72B2-11d2-B852-00C04EAF5272`）并打开；
+  3. `IOCTL_CHANGER_IDD_PLUG_IN`（连接器 0，内置 EDID：0=DELL S2719DGF / 1=Lenovo Y27fA）插入虚拟显示器，`IOCTL_CHANGER_IDD_UPDATE_MONITOR_MODE` 可更新模式列表，`IOCTL_CHANGER_IDD_PLUG_OUT` 拔出；
+  4. 轮询 EnumDisplayDevices/DXGI 确认虚拟输出实际附着桌面后才回执 `ok=true`（不伪造成功）。
+- 驱动未安装：被控端具备管理员权限时首次创建自动安装（`UpdateDriverForPlugAndPlayDevices`，INSTALLFLAG_FORCE，`rebootRequired` 如实上报）；无权限时回执失败并给出 `pnputil /add-driver <inf> /install` 安装提示。
+- 还原边界：仅移除本次会话创建的虚拟屏；被控端外部既有虚拟输出（如 GameViewer 等第三方虚拟屏）**不代为移除**。
+- 限制：驱动安装可能需要重启；Windows 实机安装/即插即拔/采集切换待验证。
+
+## 8. 音频协议（信道 6）
+
+实现：`P2PRemote.Session.Audio`（`AudioWire`、`AudioChannel`、`AudioHostSession`、`AudioClientSession`、`JitterBuffer`）与 `P2PRemote.Media.Windows.WasapiLoopbackCapture`（采集）/ `WasapiAudioPlayer`（控制端播放）。
+
+### 8.1 帧格式
+
+公共头 4 字节：`magic(2)='AU' | version(1)=1 | type(1)`。
+
+| type | 名称 | 负载 |
+|---|---|---|
+| 0x10 | PCM 数据 | `codec(1)=1(PCM s16le) + channels(1) + sampleRate(u16 LE) + sampleFrames(u16 LE) + pcm(≤64KiB)` |
+| 0x11 | 采集状态 | `state(1:1=started/2=stopped/3=error) + reasonLen(u16 LE) + reason(UTF8 可选，≤255)` |
+| 0x12 | 音量元数据 | `muted(1:0=否/1=是/255=未知) + levelPercent(1:0..100 峰值电平)` |
+
+### 8.2 采集与播放
+
+- 被控端 WASAPI loopback 采集默认输出设备系统声音，重采样为 **48kHz / 16bit / 交错 PCM**，按约 **20ms/帧**（默认 960 采样帧/3840 字节）分帧发送（`AudioHostOptions.FrameDurationMs`）。
+- 启停由信道 0 `audio.request` 信令驱动（见 10.7）；启动成功先发 0x11 started，采集异常发 0x11 error（会话不中断），停止发 0x11 stopped。
+- 0x12 音量元数据默认每 500ms 发送一次（峰值电平；静音状态未知置 255）。
+- 控制端 `AudioClientSession` 解析帧，PCM 入 `JitterBuffer`（目标缓冲 3 帧/60ms，上限 16 帧，超限丢最旧帧；ARQ 已保证有序，不重排），`WasapiAudioPlayer` 从缓冲取帧写入本机 WASAPI 渲染端点（欠载写静音，丢帧容忍）。
+- 能力声明：hello `capabilities` 含 `audio`。被控端配置 `audio_capture_enabled`（默认 true）。
+- Windows 行为（WASAPI COM P/Invoke）**待实机验证**；Linux 交叉构建仅编译（`net10.0-windows` 工程隔离）。
+
+## 9. 预留/未实现
+
+- 信道 0–7 已全部实装（0 控制 / 1 视频 / 2 输入 / 3 剪贴板 / 4 终端 / 5 文件 / 6 音频 / 7 端口映射）。
+- 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 4 远程命令行、信道 5 文件传输、信道 6 音频、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
+- 虚拟屏：内置 RustDeskIddDriver 已集成（见 7.4），Windows 实机安装/即插即拔待验证；隐私屏仍为尽力而为策略（见 10.7 privacy.screen）。
+- 壁纸：服务端接口已实现并部署（`POST /api/device/{id}/wallpaper` 等，见 `server/PROTOCOL.md` §2.5）；客户端设备卡片壁纸上传/展示接线待做。
 - 被控端/控制端本地剪贴板桥均只处理内存内容；Host 日志只记录状态与计数，不记录按键内容、坐标明细或剪贴板内容。
 
-## 8. 控制信道（信道 0）扩展：开机自启 / 无登录桌面状态 / Ctrl+Alt+Del
+## 10. 控制信道（信道 0）扩展：开机自启 / 无登录桌面状态 / Ctrl+Alt+Del
 
 基础协议版本保持 `1`；新扩展均为可选 JSON 字段/消息，旧客户端/旧 Host 遵循未知字段忽略策略。**服务端（Auth/Punch/Relay）无需改动。**
 
-### 8.1 `client_hello`（控制端 → 被控端，可选前置）
+### 10.1 `client_hello`（控制端 → 被控端，可选前置）
 
 ```json
 {"type":"client_hello","protocolVersion":2,"capabilities":["desktop_state","sas","waiting_desktop"]}
@@ -271,7 +273,7 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 
 新控制端在 `start_video` 之前发送；旧 Host 默认忽略未知类型，后续 `start_video` 照常工作。
 
-### 8.2 `desktop_state`（被控端 → 控制端）
+### 10.2 `desktop_state`（被控端 → 控制端）
 
 ```json
 {
@@ -305,7 +307,7 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 旧控制端（不发送 `client_hello`）：无桌面时收到 `{"type":"error","code":"desktop_unavailable","message":"等待用户登录 / 无可用桌面","retryable":true}` 后断开，不显示黑屏。
 - 流媒体中切换：服务发送 `desktop_state=switching`，暂停发送旧帧；恢复后发送新 `hello`（新编码器/分辨率/助手世代）与关键帧。
 
-### 8.3 `hello` 扩展
+### 10.3 `hello` 扩展
 
 保留原字段（`protocolVersion/role/width/height/fps/codec/hardware/encoder/reason/display`），追加可选：
 
@@ -318,34 +320,34 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 
 仅当助手就绪、真实桌面可用时发送；分辨率/编码器变化或桌面/助手重启后发送新的 `hello`。
 
-### 8.4 `input.sas` / `input.sas.result`（Ctrl+Alt+Del）
+### 10.4 `input.sas` / `input.sas.result`（Ctrl+Alt+Del）
 
 - 控制端 → 服务：`{"type":"input.sas","requestId":"17"}`。
 - 服务校验（会话已建立、控制模式、输入未禁用、限频 1 次/秒且 10 次/分钟）后仅在 Session 0 LocalSystem 服务调用 `sas.dll!SendSAS(false)`；
 - 回执：`{"type":"input.sas.result","requestId":"17","ok":true}` 或 `{"type":"input.sas.result","requestId":"17","ok":false,"error":"..."}`。
 - 仅当 `hello.capabilities` / `desktop_state.capabilities` 含 `sas` 时控制端启用按钮；本地兼容模式（未启用开机自启服务）不声明 `sas`、不伪造成功。
 
-### 8.5 错误扩展与能力位
+### 10.5 错误扩展与能力位
 
 - `error` 增加可选 `code` / `retryable`（如 `desktop_unavailable`、`approval_unavailable`、`policy_off`、`sas_failed`）。
 - 能力字符串：`desktop_state`、`sas`、`dxgi`、`gdi`、`waiting_desktop`；未知字符串忽略。
 
-### 8.6 服务 ↔ 桌面助手本地 IPC（非网络协议）
+### 10.6 服务 ↔ 桌面助手本地 IPC（非网络协议）
 
 Windows 服务与桌面助手之间的命名管道 `\\.\pipe\P2PRemote.Helper.<instanceHash>.<generation>`（仅 SYSTEM 可访问、`PIPE_REJECT_REMOTE_CLIENTS`、单实例）使用 36 字节小端帧头 + 负载（最大 16 MiB）：`magic="PPHI"(4) | version(2)=1 | type(2) | flags(2) | reserved(2)=0 | generation(4) | requestId(8) | sequence(8) | payloadLength(4)`。消息类型包含 `helper_hello/service_hello_ack/heartbeat/desktop_state/session_config/video_start/video_ready/video_stop/video_frame/video_keyframe/video_credit/input_event/input_release/display_request/display_result/clipboard_offer/clipboard_apply/clipboard_ack/status_snapshot/shutdown/error`；纯协议实现位于 `src/P2PRemote.Session/Host/HelperPipeProtocol.cs`，不传输设备密钥/密码/token/票据。
 
-### 8.7 音频/静音/键鼠锁/隐私屏控制信令（信道 0 扩展）
+### 10.7 音频/静音/键鼠锁/隐私屏控制信令（信道 0 扩展）
 
 均为可选 JSON 消息（请求带 `requestId`，旧对端忽略未知类型）。能力位：`audio`、`mute`、`input_lock`、`privacy_screen`（未知字符串忽略；旧 Host 不声明，控制端不启用对应 UI）。
 
-- **audio.request / audio.result**：控制端请求启动/停止音频采集回传（`{"type":"audio.request","enabled":true}` → `{"type":"audio.result","requestId":"..","enabled":true,"ok":true}` 或 `ok:false,error:"..."`）。实际 PCM 经信道 6（见第 6 节）。
+- **audio.request / audio.result**：控制端请求启动/停止音频采集回传（`{"type":"audio.request","enabled":true}` → `{"type":"audio.result","requestId":"..","enabled":true,"ok":true}` 或 `ok:false,error:"..."`）。实际 PCM 经信道 6（见第 8 节）。
 - **host.mute / host.mute.result**：控制端请求被控端主输出静音（IAudioEndpointVolume SetMute，含回读确认）：`{"type":"host.mute","muted":true}` → `{"type":"host.mute.result","requestId":"..","muted":true,"ok":true}`。被控端在首次静音前记录原状态，会话结束按 `restore_host_audio_on_exit`（默认 true）还原；配置 `allow_host_mute`（默认 true）。
 - **host.lock / host.lock.result / host.lock.state**：控制端请求锁定被控端键鼠（`{"type":"host.lock","enabled":true}` → `host.lock.result`）。锁定成功后控制端每 15s 发送心跳 `{"type":"host.lock","enabled":true,"action":"heartbeat"}`（无回执）；被控端 `HostInputLockController` 实现：
   - 拦截实现：WH_KEYBOARD_LL / WH_MOUSE_LL 低级钩子（需交互式桌面/UI 访问权限；Ctrl+Alt+Del 等系统热键无法拦截，Windows 安全边界）；
   - **看门狗**：心跳中断超过 60s（断连/控制端崩溃）或会话结束（bye/断线/取消/Dispose）时强制释放钩子，并发送 `{"type":"host.lock.state","reason":"heartbeat_timeout|session_ended","code":"watchdog_release","enabled":false}` 通知控制端复位 UI；
   - 安全策略：`allow_input_lock` 默认 **false**（需被控端设置显式允许）；未声明 `input_lock` 能力时控制端拒绝启用。
-- **privacy.screen / privacy.screen.result**：控制端请求隐私屏开关：`{"type":"privacy.screen","enabled":true}` → `{"type":"privacy.screen.result","requestId":"..","ok":true,"mode":"lock|monitor_off","warning":"..."}`。本轮无 IddCx 虚拟屏驱动（规划中），被控端执行尽力而为策略并**如实上报**：
+- **privacy.screen / privacy.screen.result**：控制端请求隐私屏开关：`{"type":"privacy.screen","enabled":true}` → `{"type":"privacy.screen.result","requestId":"..","ok":true,"mode":"lock|monitor_off","warning":"..."}`。被控端执行尽力而为策略并**如实上报**（虚拟屏见 7.4，可配合 `set_monitor` 将采集切到虚拟屏实现"本地黑屏远端可见"的隐私增强，端到端组合待实机验证）：
   - `mode=lock`（默认，`privacy_screen_mode` 配置）：LockWorkStation 锁定工作站；远端画面切换到锁屏/登录界面（desktop_state=switching）；**无法远程自动解锁**（warning 明确提示）；
   - `mode=monitor_off`：SC_MONITORPOWER 关闭显示器（抓屏保持；本地输入会重新点亮）；关闭隐私屏时尽力重新点亮；
-  - 配置 `allow_privacy_screen` 默认 false；未声明能力时控制端提示"完整隐私屏需 IddCx 虚拟屏驱动支持（规划中）"，不伪造黑屏效果。
+  - 配置 `allow_privacy_screen` 默认 false；未声明能力时控制端提示"需被控端设置开启"，不伪造黑屏效果。
 - 断连/会话结束统一还原（`RemoteSessionHost.CleanupFeatureModulesAsync`）：停音频、还原静音、强制解锁键鼠、尽力还原隐私屏——防止把被控端锁死。

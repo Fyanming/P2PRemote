@@ -120,7 +120,8 @@ public sealed record DisplayModeCandidate(int Width, int Height, int RefreshHz);
 /// - 屏幕缩放：写 HKCU WindowMetrics AppliedDPI + WM_SETTINGCHANGE 广播（DisplayConfig 无公开 DPI 写入 API，
 ///   待实机验证；可能需注销生效），原值记入恢复日志，会话结束/RestoreAsync 还原；
 /// - 显示器开关：WM_SYSCOMMAND/SC_MONITORPOWER 关闭物理输出（不改变显示拓扑，DXGI 抓屏继续）；
-/// - 虚拟屏：检测现有 IddCx/虚拟显示适配器输出（不伪造创建/安装驱动）；
+/// - 虚拟屏：经内置 RustDeskIddDriver（MS-PL，微软签名 Release）创建/拔出虚拟显示器——软件设备创建、
+///   IOCTL 即插即拔；驱动未装且具备管理员权限时自动安装；会话结束/RestoreAsync 自动移除本会话创建的虚拟屏；
 /// - 多屏：EnumDisplayMonitors + DXGI 输出上报列表；关联 DXGI 采集器时支持切换采集目标输出。
 /// </summary>
 public sealed class WindowsDisplayController : IHostDisplayController
@@ -136,6 +137,8 @@ public sealed class WindowsDisplayController : IHostDisplayController
     private bool _scaleApplied;
     private int _originalScaleDpi;
     private string? _captureSource;
+    /// <summary>本会话经 RustDeskIddDriver 创建的虚拟屏（会话结束/还原时自动移除）。</summary>
+    private RustDeskIddVirtualDisplay? _iddVirtualDisplay;
 
     public WindowsDisplayController(string? captureSource = null, string? journalPath = null, Action<string>? log = null, IVideoCapture? capture = null)
     {
@@ -367,6 +370,18 @@ public sealed class WindowsDisplayController : IHostDisplayController
     {
         lock (_gate)
         {
+            // 本会话创建的虚拟屏一并移除（RustDeskIddDriver 软件设备生命周期绑定本实例）
+            if (_iddVirtualDisplay is not null)
+            {
+                try
+                {
+                    _iddVirtualDisplay.Dispose();
+                }
+                catch
+                {
+                }
+                _iddVirtualDisplay = null;
+            }
             DisplayOperationResult mode = RestoreModeLocked();
             DisplayOperationResult scale = RestoreScaleLocked();
             bool ok = mode.Ok && scale.Ok;
@@ -406,30 +421,110 @@ public sealed class WindowsDisplayController : IHostDisplayController
 
     public Task<DisplayOperationResult> SetVirtualDisplayAsync(bool enabled, CancellationToken ct = default)
     {
+        // 驱动 IOCTL/软件设备创建耗时可达数秒，放线程池执行避免阻塞调用方
+        return Task.Run(() => SetVirtualDisplayLocked(enabled), ct);
+    }
+
+    private DisplayOperationResult SetVirtualDisplayLocked(bool enabled)
+    {
         lock (_gate)
         {
             VirtualDisplaySummary summary = VirtualDisplayDetector.GetSummary();
-            DisplayState state = BuildState(summary);
             if (enabled)
             {
                 if (summary.ActiveOutput is not null)
                 {
-                    return Task.FromResult(new DisplayOperationResult(true, null, state));
+                    return new DisplayOperationResult(true, null, BuildState(summary));
                 }
-                string error = summary.Supported
-                    ? $"检测到虚拟显示适配器（{summary.AdapterNames}）但当前无活动输出；创建/启用新虚拟屏需要 IddCx 驱动控制接口（未实现，明确阻塞点，不伪称已创建）"
-                    : "未检测到 IddCx/虚拟显示适配器；虚拟屏需要签名 IddCx 驱动与管理员安装（当前环境为明确阻塞点，不伪称已创建）";
-                return Task.FromResult(new DisplayOperationResult(false, error, state));
+                if (_iddVirtualDisplay is null)
+                {
+                    try
+                    {
+                        _iddVirtualDisplay = RustDeskIddVirtualDisplay.Attach();
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke($"虚拟屏：软件设备创建失败 {ex.Message}");
+                        return new DisplayOperationResult(false, $"虚拟屏创建失败：{ex.Message}；{BuildDriverHintLocked()}", BuildState(summary));
+                    }
+                }
+                if (!_iddVirtualDisplay.PlugIn(connectorIndex: 0))
+                {
+                    string error = _iddVirtualDisplay.LastError ?? "未知错误";
+                    _iddVirtualDisplay.Dispose();
+                    _iddVirtualDisplay = null;
+                    _log?.Invoke($"虚拟屏：PlugIn 失败 {error}");
+                    return new DisplayOperationResult(false, $"虚拟显示器插入失败：{error}", BuildState(summary));
+                }
+                // 等待虚拟输出附着桌面（EnumDisplayDevices/DXGI 就绪）
+                for (int i = 0; i < 15; i++)
+                {
+                    Thread.Sleep(200);
+                    VirtualDisplaySummary check = VirtualDisplayDetector.GetSummary();
+                    if (check.ActiveOutput is not null)
+                    {
+                        _log?.Invoke($"虚拟屏：已创建并附着桌面（{check.ActiveOutput}）");
+                        return new DisplayOperationResult(true, null, BuildState(check));
+                    }
+                }
+                return new DisplayOperationResult(
+                    false,
+                    _iddVirtualDisplay.LastError ?? "虚拟显示器已插入但 3 秒内未出现活动虚拟输出",
+                    BuildState(summary));
+            }
+
+            // 禁用：仅移除本次会话创建的虚拟屏；外部既有虚拟输出不代为移除
+            if (_iddVirtualDisplay is not null)
+            {
+                bool plugOk = _iddVirtualDisplay.PlugOut(connectorIndex: 0);
+                string? error = _iddVirtualDisplay.LastError;
+                _iddVirtualDisplay.Dispose();
+                _iddVirtualDisplay = null;
+                for (int i = 0; i < 10; i++)
+                {
+                    Thread.Sleep(200);
+                    if (VirtualDisplayDetector.GetSummary().ActiveOutput is null)
+                    {
+                        break;
+                    }
+                }
+                _log?.Invoke(plugOk ? "虚拟屏：已拔出" : $"虚拟屏：PlugOut 失败 {error}");
+                return new DisplayOperationResult(plugOk, plugOk ? null : error, BuildState());
             }
             if (summary.ActiveOutput is not null)
             {
-                return Task.FromResult(new DisplayOperationResult(
+                return new DisplayOperationResult(
                     false,
-                    "当前存在活动的虚拟显示输出；禁用会移除被控端可用显示并中断采集，未执行（需 IddCx 驱动控制接口）",
-                    state));
+                    "当前活动的虚拟显示输出非本次会话创建，不代为移除（避免破坏被控端既有显示）",
+                    BuildState(summary));
             }
-            return Task.FromResult(new DisplayOperationResult(true, null, state));
+            return new DisplayOperationResult(true, null, BuildState(summary));
         }
+    }
+
+    private string BuildDriverHintLocked()
+    {
+        if (RustDeskIddVirtualDisplay.IsControlInterfacePresent())
+        {
+            return "驱动控制接口存在但设备创建失败，请检查被控端设备管理器/事件查看器";
+        }
+        string? inf = RustDeskIddVirtualDisplay.GetBundledDriverInfPath();
+        if (inf is null)
+        {
+            return "被控端未随程序分发 RustDeskIddDriver（IddDriver/RustDeskIddDriver/RustDeskIddDriver.inf 缺失）";
+        }
+        if (RustDeskIddVirtualDisplay.IsProcessElevated())
+        {
+            // 已具备管理员权限：直接安装驱动后由上层重试
+            bool installed = RustDeskIddVirtualDisplay.InstallDriver(inf, out bool rebootRequired, out string? installError);
+            if (installed)
+            {
+                _log?.Invoke($"虚拟屏：RustDeskIddDriver 安装成功 rebootRequired={rebootRequired}");
+                return "RustDeskIddDriver 已安装，请再次请求虚拟屏";
+            }
+            return $"RustDeskIddDriver 安装失败：{installError}";
+        }
+        return $"被控端未安装 RustDeskIddDriver：请以管理员身份运行被控端（将自动安装），或用管理员终端执行 pnputil /add-driver \"{inf}\" /install";
     }
 
     public Task<IReadOnlyList<DisplayMonitor>> ListMonitorsAsync(CancellationToken ct = default)
@@ -723,6 +818,11 @@ public sealed class WindowsDisplayController : IHostDisplayController
     {
         try
         {
+            if (_iddVirtualDisplay is not null)
+            {
+                _iddVirtualDisplay.Dispose();
+                _iddVirtualDisplay = null;
+            }
             if (_modeApplied)
             {
                 RestoreModeAsync().GetAwaiter().GetResult();

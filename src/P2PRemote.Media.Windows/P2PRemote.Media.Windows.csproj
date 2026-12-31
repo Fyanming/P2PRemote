@@ -16,4 +16,20 @@
     <PackageReference Include="Vortice.DXGI" Version="3.9.0" />
     <PackageReference Include="Vortice.MediaFoundation" Version="3.9.0" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- RustDeskIddDriver（MS-PL，rustdesk-org/RustDeskIddDriver build_github_ci_sign_off 微软签名 Release）：
+         虚拟显示器驱动随主程序分发，供虚拟屏/隐私屏功能在被控端安装使用 -->
+    <Content Include="IddDriver\RustDeskIddDriver\RustDeskIddDriver.inf">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="IddDriver\RustDeskIddDriver\RustDeskIddDriver.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="IddDriver\RustDeskIddDriver\rustdeskidddriver.cat">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="IddDriver\RustDeskIddDriver\README.md">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>

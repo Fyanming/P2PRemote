@@ -35,7 +35,8 @@ public sealed class VirtualDisplaySummary
 
 /// <summary>
 /// 检测系统已安装的虚拟显示适配器/输出（EnumDisplayDevices + DXGI 输出）。
-/// 仅做识别与状态上报，不安装或伪造 IddCx 驱动；创建/启用新虚拟屏需要驱动专用控制接口（当前明确为阻塞点）。
+/// 识别与状态上报；创建/启用新虚拟屏的能力由内置 RustDeskIddDriver（见 RustDeskIddVirtualDisplay）
+/// 经驱动控制接口（设备接口 GUID 781EF630-…）提供，此处通过 ControlInterfacePresent 如实上报可用性。
 /// </summary>
 public static class VirtualDisplayDetector
 {
@@ -155,18 +156,23 @@ public static class VirtualDisplayDetector
         // 活动虚拟输出：DXGI 输出属于虚拟适配器；若 DXGI 适配器名未被识别但显示设备被标记为虚拟且附着桌面，
         // 仅作为已安装虚拟适配器证据（不伪造活动输出），因此这里只认 DXGI 输出。
         VirtualDisplayOutputInfo? active = outputs.FirstOrDefault(o => o.IsVirtual && o.Attached && o.Width > 0 && o.Height > 0);
+        bool controlPresent = RustDeskIddVirtualDisplay.IsControlInterfacePresent();
         string? reason;
         if (active is not null)
         {
             reason = null;
         }
+        else if (controlPresent)
+        {
+            reason = "RustDeskIddDriver 控制接口就绪，可通过虚拟屏开关创建虚拟显示器";
+        }
         else if (virtualAdapters.Count > 0)
         {
-            reason = "检测到虚拟显示适配器但当前无活动的 DXGI 虚拟输出；创建/启用新虚拟屏需要 IddCx 驱动专用控制接口（未实现，明确阻塞点）";
+            reason = $"检测到虚拟显示适配器（{string.Join("; ", virtualAdapters)}）但当前无活动输出，且非 RustDeskIddDriver 可控适配器";
         }
         else
         {
-            reason = "未检测到 IddCx/虚拟显示适配器（明确阻塞点：需 WDK 构建 + 签名驱动 + 管理员安装，安装可能需重启）";
+            reason = "未安装虚拟显示驱动：RustDeskIddDriver 随被控端程序分发（IddDriver/RustDeskIddDriver），管理员权限下首次创建虚拟屏时自动安装";
         }
         return new VirtualDisplaySummary
         {

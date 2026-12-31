@@ -650,9 +650,8 @@
                                 <StackPanel Margin="0,0,52,0">
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="虚拟屏" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}"/>
-                                        <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
                                     </StackPanel>
-                                    <TextBlock Text="新建一块独立屏幕，被控端物理屏幕不受影响" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
+                                    <TextBlock Text="由被控端内置 RustDeskIddDriver 创建独立屏幕（未装驱动且管理员权限下自动安装），物理屏幕不受影响" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <ToggleButton Style="{StaticResource ToggleSwitchSmall}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding VirtualDisplayOn, Mode=TwoWay}"/>
                             </Grid>
@@ -806,7 +805,7 @@
                                     Visibility="{Binding ShowClipboardIsolated, Converter={StaticResource BoolToVis}}">
                                 <TextBlock Text="登录/安全桌面下剪贴板隔离，暂不可用" FontSize="11" Foreground="#9A6B00" TextWrapping="Wrap"/>
                             </Border>
-                            <TextBlock Style="{StaticResource SubNote}" Text="隐私屏（尽力而为策略，完整效果需 IddCx 虚拟屏）与锁定被控端键鼠（带看门狗）已接控制信道；剪贴板同步经信道 3 真实传输，受设置页主机策略 Off/Ask/Allow 约束。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="隐私屏（尽力而为策略）、虚拟屏（内置 RustDeskIddDriver，自动安装）与锁定被控端键鼠（带看门狗）已接控制信道；剪贴板同步经信道 3 真实传输，受设置页主机策略 Off/Ask/Allow 约束。"/>
                         </StackPanel>
 
                         <!-- 外设 -->
