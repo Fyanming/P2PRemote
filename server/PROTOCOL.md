@@ -205,6 +205,14 @@
 | `authorize_fail` | `device_id, requester_device_id, source, reason, failures?, locked?` | 密码错误/未设密码/未知设备/锁定中/来源限速；`reason` 取 `bad_password`、`no_password`、`unknown_device`、`locked`、`rate_limited` |
 | `ticket_verify_ok` | `device_id, requester_device_id` | 票据校验通过并销毁 |
 | `ticket_verify_fail` | `device_id, requester_device_id?, reason` | `not_found`、`expired`、`target_mismatch`、`requester_mismatch` |
+| `device_renamed` | `device_id, owner` | 设备重命名成功 |
+| `device_removed` | `device_id, owner, source` | 设备移除（连同壁纸文件、未用票据一并清理） |
+| `wallpaper_uploaded` | `device_id, owner, size` | 壁纸上传统度 |
+| `password_reset_request` | `account, source` | 密码重置申请（账号存在，令牌已签发） |
+| `password_reset_request_unknown_account` | `account, source` | 重置申请但账号不存在（响应仍为 `{ok,resetTokenSent:false}`） |
+| `password_reset_request_rate_limited` | `account, source` | 重置申请触发账号/IP 限速 |
+| `password_reset_confirm_fail` | `account, source, reason, locked?` | 确认失败：`not_found`、`account_mismatch`、`expired` |
+| `password_reset_ok` | `account, source` | 密码重置成功（旧登录 token 全部吊销） |
 
 ### 2.4 AuthServer 数据存储
 
@@ -213,11 +221,63 @@
 ```text
 users[username]        = { salt, hash, created }                 # 账号密码 scrypt
 tokens[token]          = { user, expire }                        # 账号 token（30 天）
-devices[device_id]     = { secret, owner, created, password? }   # password={salt,hash,updated}
+devices[device_id]     = { secret, owner, created, password?, name?, favorite?, wallpaper? }
+                       # wallpaper={size,updated}；壁纸文件本体在 wallpapers/<device_id>.jpg（不入库）
 connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expires }
+history[user]          = [{ device_id, action, ts }]             # 连接历史，最新在前，默认保留 500 条
+notifications[user]    = [{ id, title, body, ts, read }]         # 通知，最新在前，默认保留 200 条
+resets[sha256(token)]  = { user, created, expires }              # 密码重置令牌（只存摘要，10 分钟、单次有效）
 ```
 
-旧版本服务端读取同一 `data.json` 时会忽略新增的 `password` / `connectTickets` 字段，数据向后兼容。
+旧版本服务端读取同一 `data.json` 时会忽略新增的 `password` / `connectTickets` / `history` / `notifications` / `resets` 字段，数据向后兼容。
+
+### 2.5 扩展 API（2026-12-31：设备管理/历史/通知/密码重置/壁纸）
+
+与客户端 Agent 共同遵守的契约；除注明"公开读"外均需 `Authorization: Bearer <token>`。失败响应统一 `{ok:false, code:"<错误码>", error:"<中文说明>"}`，错误码见各条目；429 附 `retry_after`（秒）与 `Retry-After` 头。
+
+#### POST /api/device/{deviceId}/rename
+- body `{name}`：字符串，去首尾空白后 1–32 个 Unicode 码点。
+- 成功 `{ok:true, device_id, name}`；错误 `INVALID_DEVICE_ID`(400，deviceId 非 9 位数字)、`DEVICE_NOT_FOUND`(404)、`DEVICE_NOT_OWNED`(403)、`INVALID_BODY`(400，name 非字符串)、`INVALID_NAME`(400)。
+- 同步反映在 `GET /api/device` 列表（新增 `name/favorite/has_wallpaper` 字段，向后兼容）。
+
+#### POST /api/device/{deviceId}/remove
+- 无 body。删除设备、其壁纸文件与未用连接票据。成功 `{ok:true}`；错误同上。
+
+#### POST /api/device/{deviceId}/favorite
+- body `{on:bool}`。成功 `{ok:true, device_id, favorite}`；错误 `INVALID_BODY`(400)。
+
+#### GET /api/device/favorites
+- 返回 `{ok:true, devices:[{device_id,name,created,has_wallpaper}]}`（仅本人收藏设备）。
+
+#### POST /api/device/history
+- body `{deviceId, action, ts?}`；`action ∈ connect|disconnect|fail`；`ts` 为毫秒时间戳数字，缺省取服务器时间。
+- 按账号存储，最新在前，默认保留 500 条（`P2P_HISTORY_MAX`）。错误 `INVALID_DEVICE_ID`、`INVALID_ACTION`、`INVALID_TS`。
+
+#### GET /api/device/history?limit=50
+- `limit` 1–200（缺省 50），返回 `{ok:true, items:[{device_id,action,ts}], total}`（倒序）。
+
+#### GET /api/notifications
+- 返回 `{ok:true, items:[{id,title,body,ts,read}], unread}`（倒序）。通知由服务端事件产生（壁纸更新、密码重置申请/成功等）。
+
+#### POST /api/notifications/read
+- body `{ids:[string]}`（≤500）。返回 `{ok:true, updated:<本次标记条数>}`。
+
+#### POST /api/account/password-reset-request
+- body `{account}`。账号存在且未限速：签发 32 字节随机令牌，**只存 SHA-256 摘要**（10 分钟有效、同一账号仅保留最新一张），经投递通道发出（见下方红线），并产生通知。返回恒为 `{ok:true, resetTokenSent:<账号是否存在>}`（`resetTokenSent:false` 会暴露账号是否存在；如需防枚举可在网关层统一改写为 true）。
+- 限速：每账号 5 次/小时（`P2P_RESET_REQ_MAX_ACCOUNT`）+ 每来源 IP 20 次/小时（`P2P_RESET_REQ_MAX_IP`），超限 `RATE_LIMITED`(429)。错误 `INVALID_ACCOUNT`(400)。
+
+#### POST /api/account/password-reset-confirm
+- body `{account, token, newPassword}`（6–128 位）。令牌单次使用：确认成功即销毁并清理同账号其他令牌、重设 scrypt、**吊销该账号全部登录 token**。
+- 失败（令牌无效/过期/账号不匹配）计失败次数，5 次/小时（`P2P_RESET_FAIL_MAX`）触发锁定 15 分钟（`P2P_RESET_FAIL_LOCK_MS`）返回 `LOCKED`(429)；确认尝试限每账号 10 次/小时（`P2P_RESET_CONFIRM_MAX`）。错误 `INVALID_ACCOUNT`、`INVALID_BODY`、`INVALID_PASSWORD`(400)、`RESET_TOKEN_INVALID`(400)、`RATE_LIMITED`/`LOCKED`(429)。
+
+#### POST /api/device/{deviceId}/wallpaper
+- Content-Type 必须为 `image/jpeg`，body 为 JPEG 原始字节：≤300KB（`P2P_WALLPAPER_MAX_BYTES`），魔数校验（SOI/EOI），SOF 宽高 >8192 拒绝（建议 1600x900）。覆盖同一设备壁纸不受配额限制；新设备受每账号 20 张配额（`P2P_WALLPAPER_PER_ACCOUNT`）。每账号上传限 30 次/分钟。
+- 成功 `{ok:true, device_id, size}`；错误 `DEVICE_NOT_FOUND`/`DEVICE_NOT_OWNED`、`RATE_LIMITED`(429)、`WALLPAPER_QUOTA`(403)、`NOT_JPEG`(400)、`BODY_TOO_LARGE`(413)、`IMAGE_TOO_LARGE`(400)。文件落盘 `wallpapers/<device_id>.jpg`（原子写入）。
+
+#### GET /wallpaper/{deviceId}（公开读，无需鉴权）
+- 静态返回 `image/jpeg`，`Cache-Control: public, max-age=600`；不存在 404（`NOT_FOUND`）。deviceId 严格 9 位数字，无路径穿越面。
+
+> ⚠️ **红线（生产启用前必须处理）**：当前环境无邮件/短信服务，密码重置令牌经 `deliverResetToken()`（auth-server.js 中唯一投递注入点）写入 `logs/reset-delivery.log` 并打印到服务端控制台——任何能读取服务器日志的人都可以重置任意账号密码。生产启用这两个 reset 接口前，必须将 `deliverResetToken()` 替换为真实邮件/短信服务，否则必须在网关层关闭这两个接口。
 
 ## 3. PunchServer：UDP JSON 协议（47.114.87.165:3478）
 

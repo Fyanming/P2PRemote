@@ -23,6 +23,23 @@ const AUTHORIZE_RATE_WINDOW_MS = 60 * 1000;
 const AUTHORIZE_RATE_MAX = Number(process.env.P2P_AUTHORIZE_RATE_MAX || 120); // 每来源每分钟授权请求上限
 const DUMMY_SALT = '00000000000000000000000000000000';
 
+// ---------- 扩展 API 配置（2026-12-31：设备管理/历史/通知/密码重置/壁纸） ----------
+const WALLPAPER_DIR = process.env.P2P_WALLPAPER_DIR || path.join(__dirname, 'wallpapers');
+const WALLPAPER_MAX_BYTES = Number(process.env.P2P_WALLPAPER_MAX_BYTES || 300 * 1024); // 单张壁纸 300KB 上限
+const WALLPAPER_PER_ACCOUNT = Number(process.env.P2P_WALLPAPER_PER_ACCOUNT || 20); // 每账号壁纸配额
+const HISTORY_MAX_PER_USER = Number(process.env.P2P_HISTORY_MAX || 500); // 每账号连接历史保留条数
+const NOTIF_MAX_PER_USER = Number(process.env.P2P_NOTIF_MAX || 200); // 每账号通知保留条数
+const NAME_MAX_CODEPOINTS = 32; // 设备名称最大字符数（按 Unicode 码点计）
+const RESET_TTL_MS = Number(process.env.P2P_RESET_TTL_MS || 10 * 60 * 1000); // 重置令牌 10 分钟有效
+const RESET_REQ_MAX_ACCOUNT = Number(process.env.P2P_RESET_REQ_MAX_ACCOUNT || 5); // 每账号每小时申请次数
+const RESET_REQ_MAX_IP = Number(process.env.P2P_RESET_REQ_MAX_IP || 20); // 每来源每小时申请次数
+const RESET_CONFIRM_MAX = Number(process.env.P2P_RESET_CONFIRM_MAX || 10); // 每账号每小时确认尝试上限
+const RESET_RATE_WINDOW_MS = 60 * 60 * 1000;
+const RESET_FAIL_MAX = Number(process.env.P2P_RESET_FAIL_MAX || 5); // 确认失败次数阈值
+const RESET_FAIL_LOCK_MS = Number(process.env.P2P_RESET_FAIL_LOCK_MS || 15 * 60 * 1000); // 确认失败锁定时长
+const RESET_DELIVERY_FILE = process.env.P2P_RESET_DELIVERY_LOG || path.join(__dirname, 'logs', 'reset-delivery.log');
+const HISTORY_ACTIONS = ['connect', 'disconnect', 'fail'];
+
 // ---------- 存储层 ----------
 let db = { users: {}, tokens: {}, devices: {} }; // users: name->{salt,hash,created}; tokens: token->{user,expire}; devices: id->{secret,owner,created,password?}
 try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) {}
@@ -30,6 +47,9 @@ db.users = db.users || {};
 db.tokens = db.tokens || {};
 db.devices = db.devices || {};
 db.connectTickets = db.connectTickets || {}; // sha256(ticket)->{device_id,requester_device_id,created,expires}
+db.history = db.history || {};        // user -> [{device_id,action,ts}]（最新在前）
+db.notifications = db.notifications || {}; // user -> [{id,title,body,ts,read}]
+db.resets = db.resets || {};          // sha256(resetToken) -> {user,created,expires}（令牌本身不落明文）
 
 function saveDb() {
   const tmp = DATA_FILE + '.tmp';
@@ -116,6 +136,137 @@ function audit(event, fields) {
   } catch (e) {}
 }
 
+// ---------- 扩展：通用限速 / 通知 / 密码重置 / 壁纸工具 ----------
+const rateBuckets = new Map(); // 通用限速桶：key -> [ts]
+const resetFailures = new Map(); // 'reset-fail:'+account -> {failures:[ts], lockedUntil}
+
+function rateLimit(key, max, windowMs, now) {
+  const t = now || Date.now();
+  let arr = rateBuckets.get(key) || [];
+  arr = arr.filter(x => x > t - windowMs);
+  if (arr.length >= max) {
+    rateBuckets.set(key, arr);
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((arr[0] + windowMs - t) / 1000)) };
+  }
+  arr.push(t);
+  rateBuckets.set(key, arr);
+  return { ok: true, retryAfter: 0 };
+}
+
+function validDeviceId(id) {
+  // 设备 ID 固定 9 位数字（见 /api/device 生成逻辑），同时天然阻断路径穿越
+  return /^[0-9]{9}$/.test(String(id));
+}
+
+function codepointLen(s) { return [...String(s)].length; }
+
+function isJpeg(buf) {
+  return buf && buf.length >= 4 &&
+    buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF &&
+    buf[buf.length - 2] === 0xFF && buf[buf.length - 1] === 0xD9;
+}
+
+// 扫描 JPEG SOF 标记取宽高（仅用于拒绝超大尺寸，不完整解码）
+function parseJpegSize(buf) {
+  try {
+    let pos = 2;
+    while (pos + 4 <= buf.length) {
+      if (buf[pos] !== 0xFF) return null;
+      const marker = buf[pos + 1];
+      if (marker === 0xD8 || marker === 0x01 || marker === 0xFF) { pos += 2; continue; }
+      const len = buf.readUInt16BE(pos + 2);
+      if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+        return { height: buf.readUInt16BE(pos + 5), width: buf.readUInt16BE(pos + 7) };
+      }
+      if (len < 2) return null;
+      pos += 2 + len;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0, tooLarge = false, done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    req.on('data', c => {
+      if (tooLarge) return; // 继续排空，等待路由回 413
+      size += c.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        req.resume(); // 排空剩余请求体，保证客户端能收到 413 响应
+        finish({ ok: false, tooLarge: true, buf: null });
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => finish({ ok: !tooLarge, tooLarge, buf: tooLarge ? null : Buffer.concat(chunks) }));
+    req.on('error', () => finish({ ok: false, tooLarge, buf: null }));
+  });
+}
+
+function ownedDevice(user, deviceId) {
+  const d = db.devices[deviceId];
+  return (d && d.owner === user) ? d : null;
+}
+
+function countWallpapers(user) {
+  let n = 0;
+  for (const d of Object.values(db.devices)) if (d.owner === user && d.wallpaper) n++;
+  return n;
+}
+
+function deleteWallpaperFile(deviceId) {
+  try { fs.unlinkSync(path.join(WALLPAPER_DIR, deviceId + '.jpg')); } catch (e) {}
+}
+
+function pushNotification(user, title, body) {
+  const arr = db.notifications[user] || (db.notifications[user] = []);
+  arr.unshift({ id: crypto.randomUUID(), title: String(title), body: String(body), ts: Date.now(), read: false });
+  if (arr.length > NOTIF_MAX_PER_USER) arr.length = NOTIF_MAX_PER_USER;
+}
+
+// ---------- 密码重置令牌投递通道（transport 注入点） ----------
+// ⚠️ 安全红线（生产启用前必须处理）：
+// 当前环境没有邮件/短信服务。deliverResetToken 是唯一的投递注入点，默认实现把重置
+// 令牌写入 logs/reset-delivery.log 并打印到服务端控制台——任何能读取服务器日志的
+// 人都可以借此重置任意账号的密码。生产启用密码重置前，必须把本函数替换为真实
+// 邮件/短信服务（SMTP/网关），否则必须在网关层关闭这两个 reset 接口。
+async function deliverResetToken(account, token, source) {
+  try {
+    fs.mkdirSync(path.dirname(RESET_DELIVERY_FILE), { recursive: true });
+    fs.appendFileSync(RESET_DELIVERY_FILE, JSON.stringify({
+      time: new Date().toISOString(), account, token, source,
+      note: 'DEV-ONLY：生产启用前必须接入邮件/短信服务'
+    }) + '\n');
+  } catch (e) {}
+  console.log(`[PasswordReset] DEV-ONLY 生产启用前必须接入邮件/短信服务 account=${account} token=${token}`);
+}
+
+// ---------- 扩展：密码重置失败锁定 ----------
+function getResetLock(account, now) {
+  const g = resetFailures.get('reset-fail:' + account);
+  if (!g) return 0;
+  if (g.lockedUntil && g.lockedUntil > now) return Math.ceil((g.lockedUntil - now) / 1000);
+  if (g.lockedUntil && g.lockedUntil <= now) { resetFailures.delete('reset-fail:' + account); return 0; }
+  return 0;
+}
+
+function recordResetFailure(account, now) {
+  const key = 'reset-fail:' + account;
+  let g = resetFailures.get(key);
+  if (!g) { g = { failures: [], lockedUntil: 0 }; resetFailures.set(key, g); }
+  g.failures = g.failures.filter(t => t > now - RESET_RATE_WINDOW_MS);
+  g.failures.push(now);
+  if (g.failures.length >= RESET_FAIL_MAX) {
+    g.lockedUntil = now + RESET_FAIL_LOCK_MS;
+    return { locked: true, retryAfter: Math.ceil(RESET_FAIL_LOCK_MS / 1000) };
+  }
+  return { locked: false, retryAfter: 0 };
+}
+
 // ---------- 限速与失败锁定 ----------
 function checkAuthorizeRate(source, now) {
   const winStart = now - AUTHORIZE_RATE_WINDOW_MS;
@@ -185,17 +336,30 @@ setInterval(() => {
   if (changed) saveDb();
 }, 3600 * 1000);
 
-// 定期清理过期票据与内存状态
+// 定期清理过期票据、重置令牌与内存状态
 setInterval(() => {
   const now = Date.now();
   if (pruneTickets(now)) saveDb();
+  let resetsChanged = false;
+  for (const [k, t] of Object.entries(db.resets)) {
+    if (now > t.expires) { delete db.resets[k]; resetsChanged = true; }
+  }
+  if (resetsChanged) saveDb();
   for (const [source, arr] of authorizeRate) {
     const kept = arr.filter(t => t > now - AUTHORIZE_RATE_WINDOW_MS);
     if (kept.length) authorizeRate.set(source, kept); else authorizeRate.delete(source);
   }
+  for (const [key, arr] of rateBuckets) {
+    const kept = arr.filter(t => t > now - RESET_RATE_WINDOW_MS);
+    if (kept.length) rateBuckets.set(key, kept); else rateBuckets.delete(key);
+  }
   for (const [deviceId, g] of passwordFailures) {
     const active = (g.lockedUntil && g.lockedUntil > now) || g.failures.some(t => t > now - FAILURE_WINDOW_MS);
     if (!active) passwordFailures.delete(deviceId);
+  }
+  for (const [key, g] of resetFailures) {
+    const active = (g.lockedUntil && g.lockedUntil > now) || g.failures.some(t => t > now - RESET_RATE_WINDOW_MS);
+    if (!active) resetFailures.delete(key);
   }
 }, 60 * 1000);
 
@@ -235,7 +399,7 @@ const server = http.createServer(async (req, res) => {
       // 顺便返回该用户名下已有的设备列表
       const devices = Object.entries(db.devices)
         .filter(([, d]) => d.owner === String(body.username))
-        .map(([id, d]) => ({ device_id: id, created: d.created }));
+        .map(([id, d]) => ({ device_id: id, created: d.created, name: d.name, favorite: !!d.favorite, has_wallpaper: !!d.wallpaper }));
       return json(res, 200, { ok: true, token, devices });
     }
 
@@ -261,7 +425,7 @@ const server = http.createServer(async (req, res) => {
       if (!user) return json(res, 401, { ok: false, error: 'token 无效或过期' });
       const devices = Object.entries(db.devices)
         .filter(([, d]) => d.owner === user)
-        .map(([id, d]) => ({ device_id: id, created: d.created }));
+        .map(([id, d]) => ({ device_id: id, created: d.created, name: d.name, favorite: !!d.favorite, has_wallpaper: !!d.wallpaper }));
       return json(res, 200, { ok: true, devices });
     }
 
@@ -400,6 +564,257 @@ const server = http.createServer(async (req, res) => {
       if (!user) return json(res, 401, { ok: false, error: 'token 无效或过期' });
       return json(res, 200, { ok: true, user });
     }
+
+    // ========== 扩展 API（2026-12-31：设备管理 / 历史 / 通知 / 密码重置 / 壁纸） ==========
+    // 形如 /api/device/{deviceId}/{rename|remove|favorite|wallpaper}
+    const mDev = url.match(/^\/api\/device\/([^/]+)\/(rename|remove|favorite|wallpaper)$/);
+    if (mDev) {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const [, rawId, action] = mDev;
+      if (!validDeviceId(rawId))
+        return json(res, 400, { ok: false, code: 'INVALID_DEVICE_ID', error: 'deviceId 格式无效' });
+      const deviceId = rawId;
+      const d = db.devices[deviceId];
+
+      if (action === 'rename' && req.method === 'POST') {
+        if (!d) return json(res, 404, { ok: false, code: 'DEVICE_NOT_FOUND', error: '设备不存在' });
+        if (d.owner !== user) return json(res, 403, { ok: false, code: 'DEVICE_NOT_OWNED', error: '设备不属于当前账号' });
+        const body = await readBody(req);
+        if (!body || typeof body.name !== 'string')
+          return json(res, 400, { ok: false, code: 'INVALID_BODY', error: '需要 name 字符串字段' });
+        const name = body.name.trim();
+        const n = codepointLen(name);
+        if (n < 1 || n > NAME_MAX_CODEPOINTS)
+          return json(res, 400, { ok: false, code: 'INVALID_NAME', error: `设备名称需 1-${NAME_MAX_CODEPOINTS} 个字符` });
+        d.name = name;
+        saveDb();
+        audit('device_renamed', { device_id: deviceId, owner: user });
+        return json(res, 200, { ok: true, device_id: deviceId, name });
+      }
+
+      if (action === 'remove' && req.method === 'POST') {
+        if (!d) return json(res, 404, { ok: false, code: 'DEVICE_NOT_FOUND', error: '设备不存在' });
+        if (d.owner !== user) return json(res, 403, { ok: false, code: 'DEVICE_NOT_OWNED', error: '设备不属于当前账号' });
+        delete db.devices[deviceId];
+        revokeTicketsForDevice(deviceId);
+        deleteWallpaperFile(deviceId);
+        saveDb();
+        audit('device_removed', { device_id: deviceId, owner: user, source: clientSource(req) });
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === 'favorite' && req.method === 'POST') {
+        if (!d) return json(res, 404, { ok: false, code: 'DEVICE_NOT_FOUND', error: '设备不存在' });
+        if (d.owner !== user) return json(res, 403, { ok: false, code: 'DEVICE_NOT_OWNED', error: '设备不属于当前账号' });
+        const body = await readBody(req);
+        if (!body || typeof body.on !== 'boolean')
+          return json(res, 400, { ok: false, code: 'INVALID_BODY', error: '需要 on 布尔字段' });
+        d.favorite = body.on;
+        saveDb();
+        return json(res, 200, { ok: true, device_id: deviceId, favorite: d.favorite });
+      }
+
+      if (action === 'wallpaper' && req.method === 'POST') {
+        if (!d) return json(res, 404, { ok: false, code: 'DEVICE_NOT_FOUND', error: '设备不存在' });
+        if (d.owner !== user) return json(res, 403, { ok: false, code: 'DEVICE_NOT_OWNED', error: '设备不属于当前账号' });
+        const rl = rateLimit('wallpaper:' + user, 30, 60 * 1000);
+        if (!rl.ok)
+          return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '请求过于频繁，请稍后再试', retry_after: rl.retryAfter }, { 'Retry-After': String(rl.retryAfter) });
+        if (!d.wallpaper && countWallpapers(user) >= WALLPAPER_PER_ACCOUNT)
+          return json(res, 403, { ok: false, code: 'WALLPAPER_QUOTA', error: `每账号最多 ${WALLPAPER_PER_ACCOUNT} 张壁纸` });
+        const ct = String(req.headers['content-type'] || '');
+        if (!ct.toLowerCase().startsWith('image/jpeg'))
+          return json(res, 400, { ok: false, code: 'NOT_JPEG', error: '壁纸必须为 image/jpeg' });
+        const r = await readRawBody(req, WALLPAPER_MAX_BYTES);
+        if (r.tooLarge)
+          return json(res, 413, { ok: false, code: 'BODY_TOO_LARGE', error: `壁纸不能超过 ${Math.floor(WALLPAPER_MAX_BYTES / 1024)}KB` });
+        if (!r.ok || !isJpeg(r.buf))
+          return json(res, 400, { ok: false, code: 'NOT_JPEG', error: '壁纸内容不是有效的 JPEG' });
+        const dims = parseJpegSize(r.buf);
+        if (dims && (dims.width > 8192 || dims.height > 8192))
+          return json(res, 400, { ok: false, code: 'IMAGE_TOO_LARGE', error: '壁纸尺寸过大（建议 1600x900，上限 8192）' });
+        fs.mkdirSync(WALLPAPER_DIR, { recursive: true });
+        const target = path.join(WALLPAPER_DIR, deviceId + '.jpg');
+        const tmp = target + '.tmp';
+        fs.writeFileSync(tmp, r.buf);
+        fs.renameSync(tmp, target);
+        d.wallpaper = { size: r.buf.length, updated: Date.now() };
+        saveDb();
+        pushNotification(user, '壁纸已更新', `设备 ${deviceId} 的壁纸已更新`);
+        saveDb();
+        audit('wallpaper_uploaded', { device_id: deviceId, owner: user, size: r.buf.length });
+        return json(res, 200, { ok: true, device_id: deviceId, size: r.buf.length });
+      }
+
+      return json(res, 404, { ok: false, code: 'NOT_FOUND', error: '未知接口' });
+    }
+
+    // 壁纸静态访问（公开读；deviceId 严格 9 位数字，无路径穿越风险）
+    const mWp = url.match(/^\/wallpaper\/([^/]+)$/);
+    if (mWp && req.method === 'GET') {
+      const id = mWp[1];
+      if (!validDeviceId(id))
+        return json(res, 400, { ok: false, code: 'INVALID_DEVICE_ID', error: 'deviceId 格式无效' });
+      try {
+        const buf = fs.readFileSync(path.join(WALLPAPER_DIR, id + '.jpg'));
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=600' });
+        return res.end(buf);
+      } catch (e) {
+        return json(res, 404, { ok: false, code: 'NOT_FOUND', error: '壁纸不存在' });
+      }
+    }
+
+    // 收藏设备列表
+    if (req.method === 'GET' && url === '/api/device/favorites') {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const devices = Object.entries(db.devices)
+        .filter(([, d]) => d.owner === user && d.favorite)
+        .map(([id, d]) => ({ device_id: id, name: d.name, created: d.created, has_wallpaper: !!d.wallpaper }));
+      return json(res, 200, { ok: true, devices });
+    }
+
+    // 记录连接历史
+    if (req.method === 'POST' && url === '/api/device/history') {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const body = await readBody(req);
+      if (!body || !validDeviceId(body.deviceId))
+        return json(res, 400, { ok: false, code: 'INVALID_DEVICE_ID', error: 'deviceId 格式无效' });
+      if (!HISTORY_ACTIONS.includes(body.action))
+        return json(res, 400, { ok: false, code: 'INVALID_ACTION', error: 'action 只能是 connect/disconnect/fail' });
+      let ts = body.ts === undefined || body.ts === null ? Date.now() : Number(body.ts);
+      if (!Number.isFinite(ts))
+        return json(res, 400, { ok: false, code: 'INVALID_TS', error: 'ts 必须是毫秒时间戳数字' });
+      const arr = db.history[user] || (db.history[user] = []);
+      arr.unshift({ device_id: String(body.deviceId), action: String(body.action), ts: Math.floor(ts) });
+      if (arr.length > HISTORY_MAX_PER_USER) arr.length = HISTORY_MAX_PER_USER;
+      saveDb();
+      return json(res, 200, { ok: true });
+    }
+
+    // 查询连接历史（按账号倒序，limit 分页）
+    if (req.method === 'GET' && url === '/api/device/history') {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const query = new URL(req.url, 'http://localhost').searchParams;
+      let limit = Number(query.get('limit') || 50);
+      if (!Number.isFinite(limit)) limit = 50;
+      limit = Math.max(1, Math.min(200, Math.floor(limit)));
+      const all = db.history[user] || [];
+      return json(res, 200, { ok: true, items: all.slice(0, limit), total: all.length });
+    }
+
+    // 通知列表
+    if (req.method === 'GET' && url === '/api/notifications') {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const items = db.notifications[user] || [];
+      return json(res, 200, { ok: true, items, unread: items.filter(n => !n.read).length });
+    }
+
+    // 标记通知已读
+    if (req.method === 'POST' && url === '/api/notifications/read') {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const body = await readBody(req);
+      if (!body || !Array.isArray(body.ids) || body.ids.some(x => typeof x !== 'string') || body.ids.length > 500)
+        return json(res, 400, { ok: false, code: 'INVALID_BODY', error: '需要 ids 字符串数组（≤500）' });
+      const set = new Set(body.ids);
+      let updated = 0;
+      for (const n of db.notifications[user] || []) {
+        if (set.has(n.id) && !n.read) { n.read = true; updated++; }
+      }
+      if (updated) saveDb();
+      return json(res, 200, { ok: true, updated });
+    }
+
+    // 申请密码重置（限速：账号+来源 IP 双维度；令牌只存 SHA-256 摘要）
+    if (req.method === 'POST' && url === '/api/account/password-reset-request') {
+      const now = Date.now();
+      const source = clientSource(req);
+      const body = await readBody(req);
+      const account = body && typeof body.account === 'string' ? body.account : '';
+      if (!/^[a-zA-Z0-9_\-]{3,32}$/.test(account))
+        return json(res, 400, { ok: false, code: 'INVALID_ACCOUNT', error: '账号格式无效' });
+      const byAccount = rateLimit('reset-req:acct:' + account, RESET_REQ_MAX_ACCOUNT, RESET_RATE_WINDOW_MS, now);
+      const byIp = rateLimit('reset-req:ip:' + source, RESET_REQ_MAX_IP, RESET_RATE_WINDOW_MS, now);
+      if (!byAccount.ok || !byIp.ok) {
+        const retryAfter = Math.max(byAccount.retryAfter, byIp.retryAfter);
+        audit('password_reset_request_rate_limited', { account, source });
+        return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '请求过于频繁，请稍后再试', retry_after: retryAfter }, { 'Retry-After': String(retryAfter) });
+      }
+      const exists = !!db.users[account];
+      if (exists) {
+        const token = crypto.randomBytes(32).toString('hex');
+        const key = sha256Hex(token);
+        // 同一账号只保留最新一张重置令牌，防止堆积
+        for (const [k, t] of Object.entries(db.resets)) {
+          if (t.user === account) delete db.resets[k];
+        }
+        db.resets[key] = { user: account, created: now, expires: now + RESET_TTL_MS };
+        saveDb();
+        // ⚠️ 当前为开发投递通道（服务端日志输出令牌），生产启用前必须接入邮件/短信服务
+        await deliverResetToken(account, token, source);
+        pushNotification(account, '密码重置申请', '收到密码重置申请，如非本人操作请及时检查账号安全。');
+        saveDb();
+        audit('password_reset_request', { account, source });
+      } else {
+        audit('password_reset_request_unknown_account', { account, source });
+      }
+      // resetTokenSent 仅在账号存在时为 true（便于客户端提示；如需防枚举可在网关统一改写）
+      return json(res, 200, { ok: true, resetTokenSent: exists });
+    }
+
+    // 确认密码重置（令牌单次有效、10 分钟过期、失败次数限制+锁定）
+    if (req.method === 'POST' && url === '/api/account/password-reset-confirm') {
+      const now = Date.now();
+      const source = clientSource(req);
+      const body = await readBody(req);
+      const account = body && typeof body.account === 'string' ? body.account : '';
+      if (!/^[a-zA-Z0-9_\-]{3,32}$/.test(account))
+        return json(res, 400, { ok: false, code: 'INVALID_ACCOUNT', error: '账号格式无效' });
+      if (!body || typeof body.token !== 'string' || !body.token)
+        return json(res, 400, { ok: false, code: 'INVALID_BODY', error: '需要 token 字段' });
+      if (typeof body.newPassword !== 'string' || body.newPassword.length < PASSWORD_MIN_LEN || body.newPassword.length > PASSWORD_MAX_LEN)
+        return json(res, 400, { ok: false, code: 'INVALID_PASSWORD', error: `密码需为 ${PASSWORD_MIN_LEN}-${PASSWORD_MAX_LEN} 位` });
+      const rl = rateLimit('reset-confirm:acct:' + account, RESET_CONFIRM_MAX, RESET_RATE_WINDOW_MS, now);
+      if (!rl.ok)
+        return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '请求过于频繁，请稍后再试', retry_after: rl.retryAfter }, { 'Retry-After': String(rl.retryAfter) });
+      const lockSec = getResetLock(account, now);
+      if (lockSec > 0)
+        return json(res, 429, { ok: false, code: 'LOCKED', error: '尝试过于频繁，请稍后再试', retry_after: lockSec }, { 'Retry-After': String(lockSec) });
+      const key = sha256Hex(body.token);
+      const rec = db.resets[key];
+      const valid = !!(rec && rec.user === account && now <= rec.expires);
+      if (!valid) {
+        if (rec && rec.user === account && now > rec.expires) delete db.resets[key]; // 过期即清理
+        const fr = recordResetFailure(account, now);
+        audit('password_reset_confirm_fail', { account, source, reason: !rec ? 'not_found' : rec.user !== account ? 'account_mismatch' : 'expired', locked: fr.locked });
+        if (fr.locked)
+          return json(res, 429, { ok: false, code: 'LOCKED', error: '尝试过于频繁，请稍后再试', retry_after: fr.retryAfter }, { 'Retry-After': String(fr.retryAfter) });
+        return json(res, 400, { ok: false, code: 'RESET_TOKEN_INVALID', error: '重置令牌无效或已过期' });
+      }
+      // 令牌单次使用：立即销毁，并清理该账号其他未用令牌
+      delete db.resets[key];
+      for (const [k, t] of Object.entries(db.resets)) {
+        if (t.user === account) delete db.resets[k];
+      }
+      const salt = crypto.randomBytes(16).toString('hex');
+      db.users[account] = { salt, hash: scryptHash(body.newPassword, salt), created: db.users[account].created };
+      // 密码已变更：吊销该账号全部登录 token
+      for (const [tk, t] of Object.entries(db.tokens)) {
+        if (t.user === account) delete db.tokens[tk];
+      }
+      resetFailures.delete('reset-fail:' + account);
+      saveDb();
+      pushNotification(account, '密码已重置', '账号密码刚刚被重置，如非本人操作请立即联系管理员。');
+      saveDb();
+      audit('password_reset_ok', { account, source });
+      return json(res, 200, { ok: true });
+    }
+    // ========== 扩展 API 结束 ==========
 
     return json(res, 404, { ok: false, error: '未知接口' });
   } catch (e) {

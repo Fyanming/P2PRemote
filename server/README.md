@@ -14,7 +14,9 @@ server/
 ├── README.md                         本文件：部署、计划任务、frp 映射、巡检、回滚
 ├── PROTOCOL.md                       服务端协议（Auth HTTP / Punch UDP / Relay UDP）
 ├── auth/
-│   ├── auth-server.js                AuthServer 源码（含设备连接密码/票据/限速/审计）
+│   ├── auth-server.js                AuthServer 源码（含设备连接密码/票据/限速/审计、设备管理/历史/通知/密码重置/壁纸扩展 API）
+│   ├── tests/
+│   │   └── api-ext.test.js           扩展 API 自测（node --test，起本地服务真实请求断言）
 │   └── start-auth.bat                计划任务 P2P-AuthServer 启动脚本
 ├── relay/
 │   ├── relay-server.js               RelayServer 源码
@@ -45,7 +47,7 @@ server/
 
 | 主机 | 服务器目录 | 运行时文件（不入库） |
 |---|---|---|
-| 8.163.29.60 | `C:\p2p-relay\` | `data.json`（账号/设备/密码哈希/票据摘要）、`conf1.toml`（真实 frp 配置，含令牌）、`logs\`、`backup\` |
+| 8.163.29.60 | `C:\p2p-relay\` | `data.json`（账号/设备/密码哈希/票据摘要/历史/通知/重置令牌摘要）、`wallpapers\`（设备壁纸 JPEG）、`conf1.toml`（真实 frp 配置，含令牌）、`logs\`（含 `auth-audit.log`、`reset-delivery.log`——后者仅限开发期使用，见 PROTOCOL.md 2.5 红线）、`backup\` |
 | 8.163.29.60 | `C:\p2p-update\` | `update-config.json`、`keys\`（TLS/Ed25519 私钥，ACL 仅 SYSTEM/Administrators）、`packages\`、`logs\`、`backup\`、`stage\` |
 | 47.114.87.165 | `C:\p2p-punch\` | `logs\`、`backup\` |
 
@@ -83,6 +85,18 @@ server/
 | `P2P_PASSWORD_FAILURE_WINDOW_MS` | `600000` | 失败计数窗口（10 分钟） |
 | `P2P_PASSWORD_LOCK_MS` | `300000` | 锁定时长（5 分钟） |
 | `P2P_AUTHORIZE_RATE_MAX` | `120` | 每来源每分钟 `POST /api/device/authorize` 上限 |
+| `P2P_WALLPAPER_DIR` | `<脚本目录>\wallpapers\` | 壁纸存盘目录（运行时文件，不入库） |
+| `P2P_WALLPAPER_MAX_BYTES` | `307200` | 单张壁纸上限（300KB） |
+| `P2P_WALLPAPER_PER_ACCOUNT` | `20` | 每账号壁纸数量配额 |
+| `P2P_HISTORY_MAX` | `500` | 每账号连接历史保留条数 |
+| `P2P_NOTIF_MAX` | `200` | 每账号通知保留条数 |
+| `P2P_RESET_TTL_MS` | `600000` | 密码重置令牌有效期（10 分钟） |
+| `P2P_RESET_REQ_MAX_ACCOUNT` | `5` | 每账号每小时重置申请上限 |
+| `P2P_RESET_REQ_MAX_IP` | `20` | 每来源 IP 每小时重置申请上限 |
+| `P2P_RESET_CONFIRM_MAX` | `10` | 每账号每小时重置确认尝试上限 |
+| `P2P_RESET_FAIL_MAX` | `5` | 重置确认失败次数阈值（超过锁定） |
+| `P2P_RESET_FAIL_LOCK_MS` | `900000` | 重置确认失败锁定时长（15 分钟） |
+| `P2P_RESET_DELIVERY_LOG` | `<脚本目录>\logs\reset-delivery.log` | 开发投递通道：重置令牌输出文件（⚠️ 生产必须接入邮件/短信后关闭） |
 
 ### PunchServer
 
