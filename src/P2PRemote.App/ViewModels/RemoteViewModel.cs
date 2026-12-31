@@ -19,6 +19,7 @@ using P2PRemote.Session.Input;
 using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Punch;
+using P2PRemote.Session.Shell;
 using P2PRemote.Transport;
 using P2PRemote.Update;
 using P2PRemote.Video;
@@ -96,6 +97,20 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource? _fileCts;
     private PortMappingClient? _portClient;
     private Task? _portRunTask;
+
+    // 远程命令行（信道 4）
+    private ShellClient? _shellClient;
+    private Task? _shellRunTask;
+    private bool _isShellOpen;
+    private bool _shellRunning;
+    private bool _shellOpening;
+    private string _shellInput = string.Empty;
+    private string _shellStatusText = "未连接";
+    private readonly System.Text.StringBuilder _shellBuffer = new();
+    private readonly System.Text.Decoder _shellDecoder = System.Text.Encoding.UTF8.GetDecoder();
+    private readonly object _shellGate = new();
+    private bool _shellRenderPending;
+    private const int ShellRenderDebounceMs = 60;
     private bool _isFileTransferOpen;
     private string _fileRemotePath = string.Empty;
     private string _fileTransferStatusText = "选择远端文件下载，或上传本地文件/目录";
@@ -239,9 +254,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         SetViewModeCommand = new RelayCommand(() => SetMode(viewOnly: true));
         TogglePauseControlCommand = new RelayCommand(TogglePauseControl);
         OpenFileTransferCommand = new AsyncRelayCommand(OpenFileTransferAsync);
-        OpenTerminalCommand = new RelayCommand(() => ShowPlaceholder(
-            "远程命令行",
-            "shell 消息类型与被控端 agent 执行/回传 stdout 尚未接入；当前为入口占位（TODO），不会在受控端执行命令。"));
+        OpenTerminalCommand = new AsyncRelayCommand(OpenShellAsync);
         OpenPortMapCommand = new AsyncRelayCommand(OpenPortMapAsync);
         CaptureScreenCommand = new RelayCommand(() => ShowPlaceholder(
             "截取远程屏幕",
@@ -267,6 +280,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         TogglePortMappingCommand = new AsyncRelayCommand(p => TogglePortMappingAsync(p as PortMappingRow));
         DeletePortMappingCommand = new AsyncRelayCommand(p => DeletePortMappingAsync(p as PortMappingRow));
         ClosePortMapCommand = new RelayCommand(() => IsPortMapOpen = false);
+
+        // 远程命令行面板命令（信道 4）
+        ShellSendCommand = new AsyncRelayCommand(ShellSendAsync, () => CanShellSend);
+        ShellKillCommand = new AsyncRelayCommand(ShellKillAsync, () => _shellRunning);
+        ShellClearCommand = new RelayCommand(() => { lock (_shellGate) { _shellBuffer.Clear(); } RenderShellBuffer(true); });
+        CloseShellCommand = new AsyncRelayCommand(CloseShellAsync);
 
         NotifyDerived();
     }
@@ -518,7 +537,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public RelayCommand SetViewModeCommand { get; }
     public RelayCommand TogglePauseControlCommand { get; }
     public AsyncRelayCommand OpenFileTransferCommand { get; }
-    public RelayCommand OpenTerminalCommand { get; }
+    public AsyncRelayCommand OpenTerminalCommand { get; }
+    public AsyncRelayCommand ShellSendCommand { get; }
+    public AsyncRelayCommand ShellKillCommand { get; }
+    public RelayCommand ShellClearCommand { get; }
+    public AsyncRelayCommand CloseShellCommand { get; }
     public AsyncRelayCommand OpenPortMapCommand { get; }
     public RelayCommand CaptureScreenCommand { get; }
     public RelayCommand ConfigureShortcutsCommand { get; }
@@ -894,6 +917,278 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         get => _portMapMessage;
         private set => SetProperty(ref _portMapMessage, value);
+    }
+
+    // ===== 远程命令行面板（信道 4） =====
+    public bool IsShellOpen
+    {
+        get => _isShellOpen;
+        set => SetProperty(ref _isShellOpen, value);
+    }
+
+    public bool ShellRunning
+    {
+        get => _shellRunning;
+        private set
+        {
+            if (SetProperty(ref _shellRunning, value))
+            {
+                ShellSendCommand.RaiseCanExecuteChanged();
+                ShellKillCommand.RaiseCanExecuteChanged();
+                OnPropertyChanged(nameof(CanShellSend));
+            }
+        }
+    }
+
+    public bool ShellOpening
+    {
+        get => _shellOpening;
+        private set => SetProperty(ref _shellOpening, value);
+    }
+
+    public string ShellInput
+    {
+        get => _shellInput;
+        set
+        {
+            if (SetProperty(ref _shellInput, value ?? string.Empty))
+            {
+                ShellSendCommand.RaiseCanExecuteChanged();
+                OnPropertyChanged(nameof(CanShellSend));
+            }
+        }
+    }
+
+    public bool CanShellSend => ShellRunning && !string.IsNullOrEmpty(_shellInput);
+
+    public string ShellStatusText
+    {
+        get => _shellStatusText;
+        private set => SetProperty(ref _shellStatusText, value);
+    }
+
+    public string ShellOutputText
+    {
+        get
+        {
+            lock (_shellGate)
+            {
+                return _shellBuffer.ToString();
+            }
+        }
+    }
+
+    private void SetShellStatus(string text)
+    {
+        ShellStatusText = text;
+    }
+
+    private async Task OpenShellAsync()
+    {
+        if (_shellClient is null || !_isConnected)
+        {
+            _toast.Show("远程命令行需要已建立的远控会话", ToastKind.Warning, 2600);
+            return;
+        }
+        if (_shellOpening)
+        {
+            return;
+        }
+        IsShellOpen = true;
+        if (_shellRunning)
+        {
+            return;
+        }
+        ShellOpening = true;
+        SetShellStatus("正在请求被控端打开命令行…");
+        try
+        {
+            ShellOpenResult result = await _shellClient.OpenAsync(cols: 120, rows: 30).ConfigureAwait(true);
+            if (result.Ok)
+            {
+                lock (_shellGate)
+                {
+                    _shellBuffer.Clear();
+                }
+                RenderShellBuffer(true);
+                ShellRunning = true;
+                SetShellStatus($"已连接被控端 {result.Shell ?? "shell"} · 输入命令后回车执行");
+            }
+            else
+            {
+                ShellRunning = false;
+                SetShellStatus($"打开失败：{result.Error ?? result.ErrorCode ?? "未知错误"}");
+            }
+        }
+        catch (Exception ex)
+        {
+            ShellRunning = false;
+            SetShellStatus($"打开失败：{ex.Message}");
+        }
+        finally
+        {
+            ShellOpening = false;
+        }
+    }
+
+    private async Task ShellSendAsync()
+    {
+        ShellClient? client = _shellClient;
+        string line = ShellInput;
+        if (client is null || !ShellRunning || string.IsNullOrEmpty(line))
+        {
+            return;
+        }
+        ShellInput = string.Empty;
+        try
+        {
+            await client.SendStdinTextAsync(line).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"命令发送失败：{ex.Message}", ToastKind.Warning, 2600);
+        }
+    }
+
+    private async Task ShellKillAsync()
+    {
+        ShellClient? client = _shellClient;
+        if (client is null)
+        {
+            return;
+        }
+        try
+        {
+            await client.SendKillAsync().ConfigureAwait(true);
+            SetShellStatus("已请求结束命令行进程");
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"结束进程失败：{ex.Message}", ToastKind.Warning, 2600);
+        }
+    }
+
+    private async Task CloseShellAsync()
+    {
+        IsShellOpen = false;
+        ShellClient? client = _shellClient;
+        if (client is not null && ShellRunning)
+        {
+            try
+            {
+                await client.SendCloseAsync().ConfigureAwait(true);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void OnShellStdout(byte[] data) => AppendShellOutput(data);
+
+    private void OnShellStderr(byte[] data) => AppendShellOutput(data);
+
+    private void AppendShellOutput(byte[] data)
+    {
+        OnUi(() =>
+        {
+            char[] chars = new char[System.Text.Encoding.UTF8.GetMaxCharCount(data.Length)];
+            int charCount;
+            lock (_shellGate)
+            {
+                charCount = _shellDecoder.GetChars(data, 0, data.Length, chars, 0, flush: false);
+                if (charCount > 0)
+                {
+                    _shellBuffer.Append(chars, 0, charCount);
+                    TrimShellBufferLocked();
+                }
+            }
+            RenderShellBuffer(false);
+        });
+    }
+
+    private void TrimShellBufferLocked()
+    {
+        int maxChars = _shellClient?.MaxUiBufferBytes ?? (1024 * 1024);
+        maxChars /= 2;
+        if (_shellBuffer.Length > maxChars)
+        {
+            _shellBuffer.Remove(0, _shellBuffer.Length - maxChars);
+        }
+    }
+
+    private void RenderShellBuffer(bool immediate)
+    {
+        if (immediate)
+        {
+            _shellRenderPending = false;
+            OnPropertyChanged(nameof(ShellOutputText));
+            return;
+        }
+        if (_shellRenderPending)
+        {
+            return;
+        }
+        _shellRenderPending = true;
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is null)
+        {
+            _shellRenderPending = false;
+            OnPropertyChanged(nameof(ShellOutputText));
+            return;
+        }
+        _ = dispatcher.InvokeAsync(async () =>
+        {
+            await Task.Delay(ShellRenderDebounceMs).ConfigureAwait(true);
+            _shellRenderPending = false;
+            OnPropertyChanged(nameof(ShellOutputText));
+        });
+    }
+
+    private void OnShellExited(int code)
+    {
+        OnUi(() =>
+        {
+            ShellRunning = false;
+            lock (_shellGate)
+            {
+                _shellBuffer.Append($"\n[进程已退出，退出码 {code}]\n");
+            }
+            RenderShellBuffer(true);
+            SetShellStatus($"命令行进程已退出（code={code}）");
+        });
+    }
+
+    private void OnShellHostError(string errorCode, string message)
+    {
+        OnUi(() =>
+        {
+            lock (_shellGate)
+            {
+                _shellBuffer.Append($"\n[被控端] {message}\n");
+            }
+            RenderShellBuffer(true);
+            if (errorCode is "session_paused" or "shell_disabled" or "output_overflow" or "shell_closed")
+            {
+                ShellRunning = false;
+            }
+            SetShellStatus(message);
+        });
+    }
+
+    private void OnShellClosed()
+    {
+        OnUi(() =>
+        {
+            ShellRunning = false;
+            lock (_shellGate)
+            {
+                _shellBuffer.Append("\n[连接已断开，命令行通道关闭]\n");
+            }
+            RenderShellBuffer(true);
+            SetShellStatus("连接已断开");
+            IsShellOpen = true;
+        });
     }
 
     // ===== 会话内显示/控制偏好 =====
@@ -3529,16 +3824,27 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             _portClient.Changed -= OnPortMappingsChanged;
         }
+        ShellClient? shellClient = _shellClient;
+        if (shellClient is not null)
+        {
+            shellClient.Stdout -= OnShellStdout;
+            shellClient.Stderr -= OnShellStderr;
+            shellClient.Exited -= OnShellExited;
+            shellClient.HostError -= OnShellHostError;
+            shellClient.Closed -= OnShellClosed;
+        }
         var runTask = _runTask;
         var monitorTask = _monitorTask;
         var fileRunTask = _fileRunTask;
         var portRunTask = _portRunTask;
         var clipboardRunTask = _clipboardRunTask;
+        var shellRunTask = _shellRunTask;
         _runTask = null;
         _monitorTask = null;
         _fileRunTask = null;
         _portRunTask = null;
         _clipboardRunTask = null;
+        _shellRunTask = null;
         if (runTask is not null)
         {
             try
@@ -3559,7 +3865,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             {
             }
         }
-        foreach (Task? featureTask in new[] { fileRunTask, portRunTask, clipboardRunTask, inputRunTask })
+        foreach (Task? featureTask in new[] { fileRunTask, portRunTask, clipboardRunTask, inputRunTask, shellRunTask })
         {
             if (featureTask is not null)
             {
@@ -3585,6 +3891,23 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         _fileClient = null;
         _portClient = null;
         _clipboardSession = null;
+        if (shellClient is not null)
+        {
+            shellClient.Stdout -= OnShellStdout;
+            shellClient.Stderr -= OnShellStderr;
+            shellClient.Exited -= OnShellExited;
+            shellClient.HostError -= OnShellHostError;
+            shellClient.Closed -= OnShellClosed;
+            try
+            {
+                await shellClient.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        _shellClient = null;
+        ShellRunning = false;
         try
         {
             _renderer?.Dispose();
@@ -3702,7 +4025,15 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             _sessionPause);
         _portClient.Changed += OnPortMappingsChanged;
         _portRunTask = Task.Run(() => _portClient.RunAsync(ct), CancellationToken.None);
-        HandleLog("[ui] 功能信道就绪：剪贴板(3) / 文件传输(5) / 端口映射(7)（输入信道 2 随控制闸门启用）");
+
+        _shellClient = new ShellClient(conn, new ShellClientOptions { MaxUiBufferBytes = 1024 * 1024 }, HandleLog);
+        _shellClient.Stdout += OnShellStdout;
+        _shellClient.Stderr += OnShellStderr;
+        _shellClient.Exited += OnShellExited;
+        _shellClient.HostError += OnShellHostError;
+        _shellClient.Closed += OnShellClosed;
+        _shellRunTask = Task.Run(() => _shellClient.RunAsync(ct), CancellationToken.None);
+        HandleLog("[ui] 功能信道就绪：剪贴板(3) / 命令行(4) / 文件传输(5) / 端口映射(7)（输入信道 2 随控制闸门启用）");
     }
 
     private static IReadOnlyList<string> ParseHostList(string? text)

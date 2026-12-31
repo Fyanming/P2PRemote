@@ -199,6 +199,21 @@
 
                                     <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
 
+                                    <TextBlock Text="远程命令行策略（信道 4）" Style="{StaticResource SectionLabel}" Margin="0,12,0,5"/>
+                                    <WrapPanel>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostShellPolicy" Content="自动" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ShellPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=0, Mode=TwoWay}"/>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostShellPolicy" Content="关闭" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ShellPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=1, Mode=TwoWay}"/>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostShellPolicy" Content="询问" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ShellPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=2, Mode=TwoWay}"/>
+                                        <RadioButton Style="{StaticResource PillRadio}" GroupName="HostShellPolicy" Content="允许" Height="30" Padding="12,0" Margin="0,0,6,6"
+                                                     IsChecked="{Binding ShellPolicyIndex, Converter={StaticResource NumberEquals}, ConverterParameter=3, Mode=TwoWay}"/>
+                                    </WrapPanel>
+                                    <TextBlock Text="自动：同账号允许、跨账号询问；关闭后控制端命令行面板不可用。Windows 被控端默认 PowerShell，进程窗口隐藏，会话结束自动清理。" Style="{StaticResource RowDesc}"/>
+
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+
                                     <TextBlock Text="LAN 直连" Style="{StaticResource SectionLabel}" Margin="0,12,0,5"/>
                                     <Border Background="{StaticResource Brush.SegmentTrack}" CornerRadius="10" Padding="3">
                                         <UniformGrid Columns="3">

@@ -3,6 +3,7 @@ using P2PRemote.Session.Display;
 using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.Input;
 using P2PRemote.Session.PortMapping;
+using P2PRemote.Session.Shell;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 
@@ -31,6 +32,7 @@ public sealed class HostSessionOptions
 
     public FileTransferHostOptions? FileTransfer { get; init; }
     public PortMappingHostOptions? PortMapping { get; init; }
+    public ShellHostOptions? Shell { get; init; }
     public IInputInjector? InputInjector { get; init; }
     public InputHostOptions? Input { get; init; }
     public Action<string>? Log { get; init; }
@@ -39,7 +41,7 @@ public sealed class HostSessionOptions
 
 /// <summary>
 /// 被控端单次会话整合：信道 0/1 视频与控制（RemoteSessionHost）+ 信道 2 输入接收 +
-/// 信道 3 剪贴板 + 信道 5 文件传输 + 信道 7 端口映射。信道 4 终端尚未实现（仅保留编号）。
+/// 信道 3 剪贴板 + 信道 4 远程命令行 + 信道 5 文件传输 + 信道 7 端口映射。
 /// 任一功能信道异常不影响其它模块；会话结束（控制端 bye/连接关闭/取消）统一收尾。
 /// </summary>
 public sealed class HostSessionRunner : IAsyncDisposable
@@ -71,6 +73,7 @@ public sealed class HostSessionRunner : IAsyncDisposable
         IHostClipboardBridge? bridge = null;
         FileTransferHost? fileHost = null;
         PortMappingHost? portHost = null;
+        ShellHost? shellHost = null;
         LocalDesktopMediaAdapter? localProvider = null;
         try
         {
@@ -111,8 +114,13 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 tasks.Add(Task.Run(() => portHost.RunAsync(featureCts.Token), CancellationToken.None));
             }
 
-            log?.Invoke($"[host] 会话模块就绪：路径={_options.Path} 认证={_options.AuthMode} 同账号={_options.SameAccount} 剪贴板={(_options.Clipboard is not null)} 文件={(_options.FileTransfer is not null)} 端口映射={(_options.PortMapping is not null)} 输入注入={(_options.InputInjector?.IsAvailable == true)}");
-            log?.Invoke("[host] 信道 4 终端（Terminal/AgentExec）尚未实现，仅保留编号");
+            if (_options.Shell is not null)
+            {
+                shellHost = new ShellHost(_connection, _options.Shell, log, pauseState);
+                tasks.Add(Task.Run(() => shellHost.RunAsync(featureCts.Token), CancellationToken.None));
+            }
+
+            log?.Invoke($"[host] 会话模块就绪：路径={_options.Path} 认证={_options.AuthMode} 同账号={_options.SameAccount} 剪贴板={(_options.Clipboard is not null)} 文件={(_options.FileTransfer is not null)} 端口映射={(_options.PortMapping is not null)} 命令行={(_options.Shell is not null && _options.Shell.Policy != ShellPolicy.Off)} 输入注入={(_options.InputInjector?.IsAvailable == true)}");
 
             var sessionOptions = new RemoteSessionHostOptions
             {
@@ -219,6 +227,16 @@ public sealed class HostSessionRunner : IAsyncDisposable
                 try
                 {
                     await portHost.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            if (shellHost is not null)
+            {
+                try
+                {
+                    await shellHost.DisposeAsync().ConfigureAwait(false);
                 }
                 catch
                 {

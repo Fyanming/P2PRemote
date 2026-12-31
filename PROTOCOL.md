@@ -1,6 +1,6 @@
 # P2PRemote 客户端 mux 信道与功能协议
 
-本文档描述 ARQ 连接上的 mux 信道分配及 4 个功能信道的应用层协议（剪贴板、文件传输、端口映射、输入）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
+本文档描述 ARQ 连接上的 mux 信道分配及 5 个功能信道的应用层协议（远程命令行、剪贴板、文件传输、端口映射、输入）。服务端协议（认证/打洞/中继）见 [server/PROTOCOL.md](server/PROTOCOL.md)。
 
 底层 ARQ 提供按信道独立序号、可靠有序、自动分片/重传/去重；应用层消息大小不超过 32 MiB。同一信道上并发发送时，`ArqConnection.SendMessageAsync` 按信道串行化整条消息，避免分片交错。
 
@@ -12,7 +12,7 @@
 | 1 | Video（H.264 Annex-B / 合成帧） | 已实现 |
 | 2 | Input（输入事件） | 已实现（InputChannel / InputController / SendInput 注入） |
 | 3 | Clipboard（剪贴板同步） | 已实现 |
-| 4 | Terminal / AgentExec | 预留（WPF 占位 TODO） |
+| 4 | Terminal（远程命令行） | 已实现（ShellHost / ShellClient / ShellWire） |
 | 5 | FileTransfer（文件传输） | 已实现 |
 | 6 | Audio | 保留 |
 | 7 | PortMapping（端口映射） | 已实现 |
@@ -157,11 +157,47 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 - 权限校验失败、系统拒绝或 `SendInput` 返回失败时返回错误（仅含 Win32 错误码/消息），由主机计数并限频记录。
 - 控制端 WPF 在原生视频子窗口上捕获鼠标/键盘/滚轮并映射为归一化坐标；控制/观看切换、暂停控制、焦点丢失释放与快捷键说明已接线。
 
-## 6. 预留/未实现
+## 6. 远程命令行协议（信道 4）
 
-- 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
+实现：`P2PRemote.Session.Shell`（`ShellHost`、`ShellClient`、`ShellWire`、`ShellLimits`/`ShellModels`）。
+
+### 6.1 消息格式
+
+每条消息：`type(1) + payloadLength(i32 LE) + payload(0..64 KiB)`；ARQ 负责可靠有序分片/重组，应用层不再分片。长度字段与实际长度不一致、头部不足 5 字节、负载 > 64 KiB 一律视为非法帧丢弃。
+
+控制端 → 被控端：
+
+| type | 名称 | 负载 |
+|---|---|---|
+| 0x01 | stdin | 原始字节（UTF-8 输入行，控制端发送时补 `\n`；单条 ≤ 64 KiB） |
+| 0x02 | resize | `cols(i32 LE) + rows(i32 LE)`（2..1000 × 2..500；行式管道 shell 仅记录不调整窗口） |
+| 0x03 | kill | 无（Kill 进程树，不发 exited） |
+| 0x04 | open | UTF-8 JSON `{"cols":120,"rows":30}`（字段可选） |
+| 0x05 | close | 无（关闭终端，等价 kill） |
+
+被控端 → 控制端：
+
+| type | 名称 | 负载 |
+|---|---|---|
+| 0x10 | stdout | 原始字节（≤ 64 KiB/条） |
+| 0x11 | stderr | 原始字节（≤ 64 KiB/条） |
+| 0x12 | exited | `exitCode(i32 LE)` |
+| 0x13 | opened | UTF-8 JSON `{"ok":true,"shell":"powershell","errorCode":null,"error":null}` |
+| 0x14 | error | UTF-8 文本 `"errorCode: 描述"`（异步错误：`shell_not_open`、`session_paused`、`output_overflow` 等） |
+
+### 6.2 流程与限制
+
+1. 会话建立后控制端先发 `open`；被控端按策略校验后启动 shell 子进程（Windows：powershell 默认 / cmd 可配置，隐藏窗口、重定向管道，启动后注入 UTF-8 输出编码初始化行；非 Windows：`/bin/sh`；工作目录默认登录用户 Profile），回 `opened(ok, shell)`。同一会话同一时间仅一个 shell 进程，`opened(ok=false)` 错误码：`shell_disabled / approval_required / shell_already_open / spawn_failed`。
+2. stdin 在 open 之前到达回 `error "shell_not_open: ..."`；未知/被控端自身方向的帧忽略（前向兼容）。
+3. 输出背压：被控端输出泵 ≤64 KiB 分片进发送队列（累计待发上限 8 MiB，超过丢弃并限频回报 `output_overflow`），发送 await ARQ 发送窗口形成背压，进程管道满时 shell 自然阻塞，不会无限积压。
+4. 生命周期：kill/close → Kill 整个进程树（不发 exited）；进程自然退出 → 发 `exited(code)`；会话暂停（session.pause）→ 立即 Kill 进程树并回报 `session_paused`；会话结束/断连/Dispose → Kill 进程树。控制端 RunAsync 感知信道关闭后触发 `Closed`（UI 断开提示并禁用输入）。
+5. 策略（对齐剪贴板 Off/Ask/Allow）：`shell_policy = auto（默认，同账号 Allow / 跨账号 Ask）/ off / ask / allow`；`Ask` 需被控端本机确认回调，无回调拒绝（`approval_required`）；`Off` 不创建进程。仅已建立的 ARQ 会话内可用，无独立鉴权面。
+6. 隐私：日志只记录状态/计数/退出码，不记录命令内容、输出内容与路径明细。
+
+## 7. 预留/未实现
+
 - 信道 6 音频：保留编号。
-- 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
+- 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 4 远程命令行、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
 - 被控端/控制端本地剪贴板桥均只处理内存内容；Host 日志只记录状态与计数，不记录按键内容、坐标明细或剪贴板内容。
 
 ## 8. 控制信道（信道 0）扩展：开机自启 / 无登录桌面状态 / Ctrl+Alt+Del

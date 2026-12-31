@@ -52,6 +52,9 @@ internal static class Program
         await Run("文件传输端到端（浏览/断点/覆盖/取消/路径安全）", FeatureTests.TestFileTransferEndToEnd);
         await Run("文件传输权限与大小/数量限额", FeatureTests.TestFileTransferLimits);
         await Run("端口映射端到端（多映射/限额/非回环授权）", FeatureTests.TestPortMappingEndToEnd);
+        await Run("命令行信道 4 分帧与校验（全类型回环/非法帧/超限）", FeatureTests.TestShellWireAndFraming);
+        await Run("远程命令行端到端（open/stdin/stdout/stderr/kill/重开/断连清理）", FeatureTests.TestShellSessionEndToEnd);
+        await Run("远程命令行策略闸门（Off/Ask 确认与拒绝）", FeatureTests.TestShellPolicyGate);
         await Run("暂停模块语义：文件传输/端口映射拒绝新流并取消进行中、恢复可用", FeatureTests.TestModulesPauseRejectAndCancel);
         await Run("LAN 发现/TOFU/密码准入/直连（单机回环 47820）", TestLanDirectEndToEnd);
         await Run("LAN 同 device_id 双角色 + 同账号 token 直连（回归）", TestLanDualRoleSameAccountToken);

@@ -9,6 +9,7 @@ using P2PRemote.Session.Lan;
 using P2PRemote.Session.PortMapping;
 using P2PRemote.Session.Presence;
 using P2PRemote.Session.Punch;
+using P2PRemote.Session.Shell;
 using P2PRemote.Transport;
 using P2PRemote.Video;
 
@@ -24,6 +25,8 @@ public sealed class HostAgentOptions
     public IHostDesktopMediaProvider? DesktopMedia { get; init; }
     public Func<HostApprovalRequest, CancellationToken, Task<bool>>? ApprovalCallback { get; init; }
     public Func<ClipboardOffer, Task<bool>>? ClipboardApprovalCallback { get; init; }
+    /// <summary>远程命令行（信道 4）Ask 策略本机确认回调；null 视为拒绝（不静默放行）。</summary>
+    public Func<Task<bool>>? ShellApprovalCallback { get; init; }
     public IInputInjector? InputInjector { get; init; }
     public Action<string>? Log { get; init; }
     public TimeSpan ApprovalTimeout { get; init; } = HostAgent.DefaultApprovalTimeout;
@@ -895,6 +898,21 @@ public sealed class HostAgent : IAsyncDisposable
             AllowNonLoopbackTargets = cfg.PortMappingAllowNonLoopbackTargets,
             AllowedTargetHosts = HostProvisioner.ParseHostList(cfg.PortMappingAllowedHosts),
         };
+        HostShellMode shellMode = cfg.ShellModeValue;
+        ShellPolicy shellPolicy = shellMode switch
+        {
+            HostShellMode.Off => ShellPolicy.Off,
+            HostShellMode.Ask => ShellPolicy.Ask,
+            HostShellMode.Allow => ShellPolicy.Allow,
+            _ => info.SameAccount ? ShellPolicy.Allow : ShellPolicy.Ask,
+        };
+        var shellOptions = new ShellHostOptions
+        {
+            Enabled = shellPolicy != ShellPolicy.Off,
+            Policy = shellPolicy,
+            ShellKind = cfg.ShellKind,
+            Approval = _options.ShellApprovalCallback,
+        };
 
         return new HostSessionOptions
         {
@@ -923,6 +941,7 @@ public sealed class HostAgent : IAsyncDisposable
             ClipboardBridge = clipboardBridge,
             FileTransfer = fileOptions,
             PortMapping = portOptions,
+            Shell = shellOptions,
             InputInjector = injector,
             Input = new InputHostOptions
             {

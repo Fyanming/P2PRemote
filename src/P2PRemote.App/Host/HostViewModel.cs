@@ -72,6 +72,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     private string _fileRoot = string.Empty;
     private bool _fileTransferEnabled = true;
     private int _clipboardPolicyIndex;
+    private int _shellPolicyIndex;
     private int _lanModeIndex;
     private int _lanAdmissionPolicyIndex = 2;
     private bool _portMappingAllowNonLoopback;
@@ -560,6 +561,12 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
     {
         get => _clipboardPolicyIndex;
         set => SetProperty(ref _clipboardPolicyIndex, value);
+    }
+
+    public int ShellPolicyIndex
+    {
+        get => _shellPolicyIndex;
+        set => SetProperty(ref _shellPolicyIndex, value);
     }
 
     public int LanModeIndex
@@ -1327,6 +1334,13 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             3 => "allow",
             _ => "auto",
         };
+        _config.ShellPolicy = _shellPolicyIndex switch
+        {
+            1 => "off",
+            2 => "ask",
+            3 => "allow",
+            _ => "auto",
+        };
         _config.LanMode = _lanModeIndex switch
         {
             1 => "on",
@@ -1572,6 +1586,13 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
             HostClipboardMode.Allow => 3,
             _ => 0,
         };
+        _shellPolicyIndex = _config.ShellModeValue switch
+        {
+            HostShellMode.Off => 1,
+            HostShellMode.Ask => 2,
+            HostShellMode.Allow => 3,
+            _ => 0,
+        };
         _lanModeIndex = _config.LanMode switch
         {
             "on" => 1,
@@ -1626,6 +1647,7 @@ public sealed class HostViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(FileRoot));
         OnPropertyChanged(nameof(FileTransferEnabled));
         OnPropertyChanged(nameof(ClipboardPolicyIndex));
+        OnPropertyChanged(nameof(ShellPolicyIndex));
         OnPropertyChanged(nameof(LanModeIndex));
         OnPropertyChanged(nameof(LanAdmissionPolicyIndex));
         OnPropertyChanged(nameof(PortMappingAllowNonLoopback));

@@ -40,6 +40,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
 
     private DeviceModel? _selectedDevice;
     private DeviceModel? _localDevice;
+    private DeviceModel? _terminalDevice;
     private int _filterMode;
     private bool _isRefreshing;
     private string _localPasswordInput = string.Empty;
@@ -95,6 +96,11 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         MonitorOffCommand = new RelayCommand(() =>
             _toast.Show("关闭被控显示器：需被控端保持采集链路，后端尚未接入（TODO），不会中断当前画面", ToastKind.Info, 3400));
         CloseTerminalCommand = new RelayCommand(() => IsTerminalOpen = false);
+        TerminalStartSessionCommand = new RelayCommand(() =>
+        {
+            IsTerminalOpen = false;
+            ConnectDevice(_terminalDevice ?? SelectedDevice, viewOnly: false);
+        });
         CloseFileDrawerCommand = new RelayCommand(() => IsFileDrawerOpen = false);
         RefreshCommand = new AsyncRelayCommand(RefreshAsync, () => !IsRefreshing);
         FilterCommand = new RelayCommand(p =>
@@ -158,6 +164,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
     public RelayCommand VirtualDisplayCommand { get; }
     public RelayCommand MonitorOffCommand { get; }
     public RelayCommand CloseTerminalCommand { get; }
+    public RelayCommand TerminalStartSessionCommand { get; }
     public RelayCommand CloseFileDrawerCommand { get; }
     public AsyncRelayCommand RefreshCommand { get; }
     public RelayCommand FilterCommand { get; }
@@ -478,6 +485,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         if (device is not null && !device.IsLocal)
         {
             OverlayDeviceName = device.DisplayName;
+            _terminalDevice = device;
         }
         IsTerminalOpen = true;
     }

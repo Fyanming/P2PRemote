@@ -23,6 +23,15 @@ public enum HostClipboardMode
     Allow = 3,
 }
 
+/// <summary>被控端远程命令行（信道 4）策略：Auto 表示同账号 Allow、跨账号 Ask。</summary>
+public enum HostShellMode
+{
+    Auto = 0,
+    Off = 1,
+    Ask = 2,
+    Allow = 3,
+}
+
 public static class HostPolicyNames
 {
     public static HostAccessPolicy ParseAccess(string? value) => value?.Trim().ToLowerInvariant() switch
@@ -52,6 +61,22 @@ public static class HostPolicyNames
         HostClipboardMode.Off => "off",
         HostClipboardMode.Ask => "ask",
         HostClipboardMode.Allow => "allow",
+        _ => "auto",
+    };
+
+    public static HostShellMode ParseShell(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "off" => HostShellMode.Off,
+        "ask" => HostShellMode.Ask,
+        "allow" => HostShellMode.Allow,
+        _ => HostShellMode.Auto,
+    };
+
+    public static string ToWire(HostShellMode mode) => mode switch
+    {
+        HostShellMode.Off => "off",
+        HostShellMode.Ask => "ask",
+        HostShellMode.Allow => "allow",
         _ => "auto",
     };
 }
@@ -88,6 +113,14 @@ public sealed class HostConfig
     /// <summary>auto / off / ask / allow，默认 auto（同账号允许、跨账号询问）。</summary>
     [JsonPropertyName("clipboard_policy")]
     public string ClipboardPolicy { get; set; } = "auto";
+
+    /// <summary>远程命令行（信道 4）：auto / off / ask / allow，默认 auto（同账号允许、跨账号询问）。</summary>
+    [JsonPropertyName("shell_policy")]
+    public string ShellPolicy { get; set; } = "auto";
+
+    /// <summary>Windows 被控端 shell 种类：powershell（默认）/ cmd；非 Windows 固定 /bin/sh。</summary>
+    [JsonPropertyName("shell_kind")]
+    public string ShellKind { get; set; } = "powershell";
 
     [JsonPropertyName("clipboard_allow_sensitive")]
     public bool ClipboardAllowSensitive { get; set; }
@@ -190,6 +223,8 @@ public sealed class HostConfig
     public HostAccessPolicy AccessPolicyValue => HostPolicyNames.ParseAccess(AccessPolicy);
 
     public HostClipboardMode ClipboardModeValue => HostPolicyNames.ParseClipboard(ClipboardPolicy);
+
+    public HostShellMode ShellModeValue => HostPolicyNames.ParseShell(ShellPolicy);
 
     public ServerEndpoints BuildEndpoints()
     {
@@ -319,6 +354,10 @@ public sealed class HostConfigStore
         config.DeviceName = string.IsNullOrWhiteSpace(config.DeviceName) ? Environment.MachineName : config.DeviceName.Trim();
         config.AccessPolicy = HostPolicyNames.ToWire(HostPolicyNames.ParseAccess(config.AccessPolicy));
         config.ClipboardPolicy = HostPolicyNames.ToWire(HostPolicyNames.ParseClipboard(config.ClipboardPolicy));
+        config.ShellPolicy = HostPolicyNames.ToWire(HostPolicyNames.ParseShell(config.ShellPolicy));
+        config.ShellKind = string.IsNullOrWhiteSpace(config.ShellKind)
+            ? "powershell"
+            : (config.ShellKind.Trim().ToLowerInvariant() == "cmd" ? "cmd" : "powershell");
         config.FileTransferRoot = (config.FileTransferRoot ?? string.Empty).Trim();
         config.PortMappingAllowedHosts = config.PortMappingAllowedHosts ?? string.Empty;
         config.LanMode = string.IsNullOrWhiteSpace(config.LanMode) ? "auto" : config.LanMode.Trim().ToLowerInvariant();
