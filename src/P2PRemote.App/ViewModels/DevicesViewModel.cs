@@ -106,9 +106,9 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
             ConnectDevice(_deviceOpsTarget ?? SelectedDevice, viewOnly: false, openFileTransfer: true);
         });
         VirtualDisplayCommand = new RelayCommand(() =>
-            _toast.Show("虚拟屏：需要被控端虚拟显示驱动（IDD）与控制信道支持，后端尚未接入（TODO）", ToastKind.Info, 3200));
+            _toast.Show("虚拟屏：需被控端 IddCx 驱动支持；远控会话内「显示屏」面板可检测被控端虚拟屏（待驱动接入）", ToastKind.Info, 3200));
         MonitorOffCommand = new RelayCommand(() =>
-            _toast.Show("关闭被控显示器：需被控端保持采集链路，后端尚未接入（TODO），不会中断当前画面", ToastKind.Info, 3400));
+            _toast.Show("关闭被控显示器：在远控会话「显示屏」面板中开关（控制信道真实下发，画面保持；设备列表页无会话，不支持远程执行）", ToastKind.Info, 3400));
         CloseTerminalCommand = new RelayCommand(() => IsTerminalOpen = false);
         TerminalStartSessionCommand = new RelayCommand(() =>
         {

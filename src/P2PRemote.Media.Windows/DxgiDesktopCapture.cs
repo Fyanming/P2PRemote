@@ -28,7 +28,9 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     private const int DxgiErrorAccessLost = unchecked((int)0x887A0026);
 
     private readonly DxgiCaptureOptions _options;
+    private readonly object _switchGate = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private int _effectiveOutputIndex;
     private D3D11VideoResources? _resources;
     private IDXGIOutputDuplication? _duplication;
     private IDXGIOutput1? _output1;
@@ -47,6 +49,9 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     /// <summary>ACCESS_LOST 后成功重建 duplication 的次数（显示器关闭/分辨率切换后捕获不中断的诊断依据）。</summary>
     public int RebuildCount { get; private set; }
 
+    /// <summary>当前 duplication 绑定的全局输出序号（-1 = 自动选择主显示器）。</summary>
+    public int CurrentOutputIndex => _effectiveOutputIndex;
+
     /// <summary>AcquireNextFrame/ReleaseFrame 收到 DXGI_ERROR_ACCESS_LOST，上层据此重建编码器并清关键帧状态。</summary>
     public event Action? DuplicationLost;
 
@@ -54,6 +59,7 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     {
         DpiAwareness.EnsurePerMonitorAware();
         _options = options ?? new DxgiCaptureOptions();
+        _effectiveOutputIndex = _options.OutputIndex;
         try
         {
             EnsureDuplication();
@@ -259,9 +265,9 @@ public sealed class DxgiDesktopCapture : IVideoCapture
         }
 
         DxgiOutputInfo? chosen;
-        if (_options.OutputIndex >= 0 && _options.OutputIndex < outputs.Count)
+        if (_effectiveOutputIndex >= 0 && _effectiveOutputIndex < outputs.Count)
         {
-            chosen = outputs[_options.OutputIndex];
+            chosen = outputs[_effectiveOutputIndex];
         }
         else
         {
@@ -351,6 +357,46 @@ public sealed class DxgiDesktopCapture : IVideoCapture
     {
         ResetDuplication();
     }
+
+    /// <summary>
+    /// 切换采集目标输出（全局适配器→输出序号；-1 恢复自动选择主显示器）。
+    /// 释放当前 duplication 后按新输出重建；新输出尺寸变化由上层按帧宽高重建编码器。
+    /// </summary>
+    /// <returns>切换是否成功（校验当前 duplication 归属输出）。</returns>
+    public bool SwitchOutput(int outputIndex)
+    {
+        if (_disposed != 0)
+        {
+            return false;
+        }
+        lock (_switchGate)
+        {
+            _effectiveOutputIndex = outputIndex;
+            try
+            {
+                ResetDuplication();
+                EnsureDuplication();
+                return _duplication is not null;
+            }
+            catch (Exception ex)
+            {
+                // 新输出不可用时回退到自动选择，保证采集链路尽量不中断。
+                try
+                {
+                    _effectiveOutputIndex = -1;
+                    EnsureDuplication();
+                }
+                catch
+                {
+                }
+                SwitchFailure = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    /// <summary>最近一次 SwitchOutput 失败原因（诊断用）。</summary>
+    public string? SwitchFailure { get; private set; }
 
     private void ResetDuplication()
     {

@@ -37,8 +37,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         (3840, 2160, "3840 × 2160 (4K)"),
     };
 
-    private static readonly string[] ScaleNames = { "适应窗口", "100%", "125%", "150%", "200%" };
-    private static readonly string[] ScaleShortNames = { "适应", "100%", "125%", "150%", "200%" };
+    // 缩放语义：0=适应窗口（本机渲染适应），1-3=被控端屏幕缩放档位（Windows 显示 DPI，经控制信道下发）。
+    private static readonly string[] ScaleNames = { "适应窗口", "100%", "125%", "150%" };
+    private static readonly int[] ScalePercentValues = { 100, 100, 125, 150 };
+    // 画质档位对应被控端平均码率（kbps；0=自动=保持被控端当前码率）。
+    private static readonly int[] QualityBitrateKbps = { 0, 8000, 16000, 32000 };
     private static readonly string[] QualityNames = { "自动", "流畅", "高清", "真彩" };
     private static readonly string[] QualityDetails = { "按带宽调节", "低码率", "高码率", "4:4:4 采样" };
 
@@ -181,6 +184,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
     private int _resolutionIndex;
     private int _scaleIndex;
+    private int _hostScalePercent;
     private int _fps;
     private int _qualityIndex;
     private bool _showNetworkStatus = true;
@@ -219,7 +223,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
 
         var s = settings.Current;
         _resolutionIndex = Math.Clamp(s.ResolutionIndex, 0, 3);
-        _scaleIndex = Math.Clamp(s.ScaleIndex, 0, 4);
+        _scaleIndex = Math.Clamp(s.ScaleIndex, 0, ScaleNames.Length - 1);
         _fps = s.Fps is 30 or 60 or 120 ? s.Fps : 60;
         _qualityIndex = Math.Clamp(s.QualityIndex, 0, 3);
         if (_resolutionIndex == 3 && _fps == 120)
@@ -255,6 +259,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
             ActiveSubmenu = _activeSubmenu == key ? string.Empty : key;
+            if (key == "display")
+            {
+                // 打开显示屏子菜单时向被控端请求真实显示器列表（display.request/list_monitors）。
+                _ = LoadMonitorsAsync();
+            }
         });
         CloseControlCenterCommand = new RelayCommand(() => IsControlCenterOpen = false);
         TogglePinCommand = new RelayCommand(TogglePin);
@@ -269,9 +278,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OpenFileTransferCommand = new AsyncRelayCommand(OpenFileTransferAsync);
         OpenTerminalCommand = new AsyncRelayCommand(OpenShellAsync);
         OpenPortMapCommand = new AsyncRelayCommand(OpenPortMapAsync);
-        CaptureScreenCommand = new RelayCommand(() => ShowPlaceholder(
-            "截取远程屏幕",
-            "当前版本未保留可导出的 RGB 帧缓冲，截屏保存尚未接入（TODO）；已建立的视频流不受影响。"));
+        CaptureScreenCommand = new AsyncRelayCommand(CaptureScreenAsync, () => HasVideoFrame);
         ConfigureShortcutsCommand = new RelayCommand(OpenShortcuts);
         CloseShortcutsCommand = new RelayCommand(() => IsShortcutsOpen = false);
         ClosePlaceholderCommand = new RelayCommand(() => IsPlaceholderOpen = false);
@@ -591,7 +598,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     public RelayCommand ShellClearCommand { get; }
     public AsyncRelayCommand CloseShellCommand { get; }
     public AsyncRelayCommand OpenPortMapCommand { get; }
-    public RelayCommand CaptureScreenCommand { get; }
+    public AsyncRelayCommand CaptureScreenCommand { get; }
     public RelayCommand ConfigureShortcutsCommand { get; }
     public RelayCommand CloseShortcutsCommand { get; }
     public RelayCommand ClosePlaceholderCommand { get; }
@@ -1264,28 +1271,78 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    public double ScaleFactor => _scaleIndex switch
-    {
-        0 => 1.0, // 适应窗口
-        1 => 1.0, // 100%
-        2 => 1.25,
-        3 => 1.5,
-        _ => 2.0,
-    };
+    /// <summary>本机渲染缩放系数：缩放改造后控制端始终按「适应窗口」渲染（原 100-200% 本机缩放已改为被控端屏幕缩放）。</summary>
+    public double ScaleFactor => 1.0;
 
     public int ScaleIndex
     {
         get => _scaleIndex;
         set
         {
-            if (value is < 0 or > 4 || value == _scaleIndex)
+            if (value < 0 || value >= ScaleNames.Length || value == _scaleIndex)
             {
                 return;
             }
             _scaleIndex = value;
             OnPropertyChanged();
             NotifyDisplayChanged();
-            _toast.Show($"画面缩放：{ScaleNames[value]}（已在本机即时生效）", ToastKind.Info, 2200);
+            if (value == 0)
+            {
+                // 适应窗口：仅本机渲染适应，不修改被控端缩放。
+                _toast.Show("本机画面适应窗口（不改变被控端缩放）", ToastKind.Info, 2200);
+            }
+            else
+            {
+                _ = ApplyScaleAsync(ScalePercentValues[value], ScaleNames[value]);
+            }
+        }
+    }
+
+    private async Task ApplyScaleAsync(int scalePercent, string displayName)
+    {
+        var controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            _toast.Show($"已选择被控端屏幕缩放 {displayName}（连接建立后应用到被控端并回执）", ToastKind.Info, 2600);
+            return;
+        }
+        try
+        {
+            ControlMessage result = await controller.SetDisplayScaleAsync(scalePercent).ConfigureAwait(true);
+            OnUi(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                if (result.Ok == true)
+                {
+                    int readback = result.Display?.ScalePercent ?? 0;
+                    _hostScalePercent = readback > 0 ? readback : scalePercent;
+                    if (readback > 0 && readback != scalePercent)
+                    {
+                        _toast.Show($"被控端已写入缩放 {displayName}，回读实际生效 {_hostScalePercent}%（Windows 可能需注销后完全生效）", ToastKind.Warning, 4200);
+                    }
+                    else
+                    {
+                        _toast.Show($"被控端屏幕缩放已应用并回执：{_hostScalePercent}%", ToastKind.Success, 2600);
+                    }
+                }
+                else
+                {
+                    _toast.Show($"被控端屏幕缩放失败：{result.ErrorText ?? "未知错误"}", ToastKind.Warning, 4200);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            OnUi(() =>
+            {
+                if (!_disposed)
+                {
+                    _toast.Show($"缩放请求失败：{ex.Message}", ToastKind.Warning, 3200);
+                }
+            });
         }
     }
 
@@ -1354,7 +1411,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                 _toast.Show("4K 下不支持 120 fps，已保持 60 fps", ToastKind.Warning);
             }
             NotifyDisplayChanged();
-            _toast.Show($"帧率上限：{_fps} fps（编码重新协商待接入 TODO）", ToastKind.Info, 2400);
+            _ = ApplyRenegotiateAsync(fps: _fps, label: $"{_fps} fps");
         }
     }
 
@@ -1370,7 +1427,53 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             _qualityIndex = value;
             OnPropertyChanged();
             NotifyDisplayChanged();
-            _toast.Show($"画质模式：{QualityNames[value]}（编码参数协商待接入 TODO）", ToastKind.Info, 2400);
+            int kbps = QualityBitrateKbps[value];
+            _ = ApplyRenegotiateAsync(bitrateKbps: kbps > 0 ? kbps : null, label: $"{QualityNames[value]} · {QualityDetails[value]}");
+        }
+    }
+
+    /// <summary>发送 video.renegotiate（帧率/码率热重配，下一关键帧生效）；失败回退并提示，不伪造成功。</summary>
+    private async Task ApplyRenegotiateAsync(int? fps = null, int? bitrateKbps = null, string label = "")
+    {
+        var controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            _toast.Show($"已选择 {label}（连接建立后重新协商生效）", ToastKind.Info, 2600);
+            return;
+        }
+        try
+        {
+            ControlMessage result = await controller.SendVideoRenegotiateAsync(fps, bitrateKbps).ConfigureAwait(true);
+            OnUi(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                if (result.Ok == true)
+                {
+                    string applied = string.Join(" · ", new[]
+                    {
+                        result.AppliedFps is int af ? $"{af} fps" : null,
+                        result.AppliedBitrateKbps is int ab ? $"{ab / 1000.0:F1} Mbps" : null,
+                    }.Where(s => s is not null));
+                    _toast.Show($"被控端编码参数已应用：{label}（{(string.IsNullOrEmpty(applied) ? "下一关键帧生效" : $"生效值 {applied}")}）", ToastKind.Success, 3200);
+                }
+                else
+                {
+                    _toast.Show($"{label} 协商失败，保持原参数：{result.ErrorText ?? "未知错误"}", ToastKind.Warning, 4200);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            OnUi(() =>
+            {
+                if (!_disposed)
+                {
+                    _toast.Show($"{label} 协商请求失败：{ex.Message}", ToastKind.Warning, 3200);
+                }
+            });
         }
     }
 
@@ -1391,7 +1494,9 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    public string ScaleHeaderText => ScaleNames[ScaleIndex];
+    public string ScaleHeaderText => ScaleIndex == 0
+        ? "本机 · 适应窗口"
+        : $"被控端 · {ScaleNames[ScaleIndex]}";
     public string FpsHeaderText => $"{Fps} fps";
     public string QualityHeaderText => $"{QualityNames[QualityIndex]} · {QualityDetails[QualityIndex]}";
 
@@ -1399,6 +1504,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         get
         {
+            var selected = Monitors.FirstOrDefault(m => m.IsSelected);
+            if (selected is not null && selected.Width > 0)
+            {
+                return $"{selected.Title}（{selected.Width} × {selected.Height}）";
+            }
             int w = HasVideoFrame && _hostWidth > 0 ? _hostWidth : Resolutions[ResolutionIndex].Width;
             int h = HasVideoFrame && _hostHeight > 0 ? _hostHeight : Resolutions[ResolutionIndex].Height;
             return $"显示屏 1（{w} × {h}）";
@@ -1896,17 +2006,213 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    public int SelectedDisplayIndex
+    // ===== 显示屏切换（display.request / list_monitors + set_monitor）=====
+    private bool _switchingMonitor;
+    public ObservableCollection<RemoteMonitorModel> Monitors { get; } = new();
+    public bool MonitorsLoaded => Monitors.Count > 0;
+    public string MonitorsSummary => Monitors.Count == 0 ? "连接后自动获取被控端显示器列表" : $"被控端共 {Monitors.Count} 块显示器";
+
+    private async Task LoadMonitorsAsync()
     {
-        get => 0;
-        set
+        var controller = _controller;
+        if (controller is null || !IsConnected)
         {
-            if (value != 0)
-            {
-                _toast.Show("切换显示屏：需要被控端上报多屏列表，尚未接入（TODO）", ToastKind.Info, 2800);
-            }
-            OnPropertyChanged();
+            return;
         }
+        try
+        {
+            ControlMessage result = await controller.ListHostMonitorsAsync().ConfigureAwait(true);
+            if (result.Monitors is not { Length: > 0 } list)
+            {
+                OnUi(() =>
+                {
+                    if (!_disposed)
+                    {
+                        _toast.Show("被控端未上报显示器列表（旧版本被控端或无多屏）", ToastKind.Info, 2600);
+                    }
+                });
+                return;
+            }
+            OnUi(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                int previous = SelectedMonitorIndexInternal;
+                Monitors.Clear();
+                foreach (var m in list)
+                {
+                    var model = new RemoteMonitorModel(m)
+                    {
+                        IsSelected = previous < 0 ? m.IsCurrentCaptureTarget || m.IsPrimary : m.Index == previous,
+                    };
+                    model.SelectRequested += async self => await SelectMonitorAsync(self).ConfigureAwait(false);
+                    Monitors.Add(model);
+                }
+                OnPropertyChanged(nameof(MonitorsLoaded));
+                OnPropertyChanged(nameof(MonitorsSummary));
+                OnPropertyChanged(nameof(DisplaySummary));
+            });
+        }
+        catch (Exception ex)
+        {
+            HandleLog($"[ui] 获取被控端显示器列表失败: {ex.Message}");
+        }
+    }
+
+    private int SelectedMonitorIndexInternal => Monitors.FirstOrDefault(m => m.IsSelected)?.Index ?? -1;
+
+    private async Task SelectMonitorAsync(RemoteMonitorModel monitor)
+    {
+        if (monitor.IsSelected || _switchingMonitor)
+        {
+            return;
+        }
+        var controller = _controller;
+        if (controller is null || !IsConnected)
+        {
+            _toast.Show("连接建立后可切换采集显示器", ToastKind.Info, 2400);
+            monitor.IsSelected = !monitor.IsSelected;
+            return;
+        }
+        _switchingMonitor = true;
+        try
+        {
+            ControlMessage result = await controller.SetHostMonitorAsync(monitor.Index).ConfigureAwait(true);
+            OnUi(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                if (result.Ok == true)
+                {
+                    foreach (var m in Monitors)
+                    {
+                        m.IsSelected = m.Index == monitor.Index;
+                        m.Refresh(result.Monitors?.FirstOrDefault(x => x.Index == m.Index));
+                    }
+                    OnPropertyChanged(nameof(DisplaySummary));
+                    _toast.Show($"已切换到显示屏 {monitor.Index + 1}（{monitor.Summary}）", ToastKind.Success, 2800);
+                }
+                else
+                {
+                    monitor.IsSelected = false;
+                    _toast.Show($"切换显示器失败：{result.ErrorText ?? "未知错误"}", ToastKind.Warning, 4200);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            OnUi(() =>
+            {
+                if (!_disposed)
+                {
+                    monitor.IsSelected = false;
+                    _toast.Show($"切换显示器请求失败：{ex.Message}", ToastKind.Warning, 3200);
+                }
+            });
+        }
+        finally
+        {
+            _switchingMonitor = false;
+        }
+    }
+
+    // ===== 截屏保存（真实解码帧 NV12 → PNG）=====
+    private bool _isCapturingScreen;
+
+    private async Task CaptureScreenAsync()
+    {
+        var controller = _controller;
+        if (controller is null || !HasVideoFrame || _isCapturingScreen)
+        {
+            if (!_isCapturingScreen)
+            {
+                _toast.Show("需画面呈现后才可截屏保存", ToastKind.Info, 2200);
+            }
+            return;
+        }
+        _isCapturingScreen = true;
+        try
+        {
+            VideoFrameSnapshot? snapshot = await controller.CaptureLatestFrameAsync(TimeSpan.FromMilliseconds(800)).ConfigureAwait(true);
+            if (snapshot is null || snapshot.Nv12.Length == 0)
+            {
+                _toast.Show("未能取到当前解码帧（稍后重试）", ToastKind.Warning, 2600);
+                return;
+            }
+            var dialog = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "保存远程屏幕截图",
+                Filter = "PNG 图片|*.png",
+                FileName = $"P2PRemote_{DateTime.Now:yyyyMMdd_HHmmss}_{snapshot.Width}x{snapshot.Height}.png",
+            };
+            if (dialog.ShowDialog() != true)
+            {
+                return;
+            }
+            string path = dialog.FileName;
+            VideoFrameSnapshot frame = snapshot;
+            await Task.Run(() =>
+            {
+                byte[] bgra = Nv12ToBgra(frame.Nv12, frame.Width, frame.Height, frame.YStride, frame.UvStride);
+                WritePng(bgra, frame.Width, frame.Height, path);
+            }).ConfigureAwait(true);
+            HandleLog($"[ui] 截屏已保存: {path}（{snapshot.Width}×{snapshot.Height}）");
+            _toast.Show($"截屏已保存：{path}", ToastKind.Success, 3200);
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"截屏保存失败：{ex.Message}", ToastKind.Error, 3600);
+        }
+        finally
+        {
+            _isCapturingScreen = false;
+        }
+    }
+
+    /// <summary>NV12 → BGRA（BT.601，与渲染管线 VideoProcessor 默认色彩空间一致口径）。</summary>
+    internal static byte[] Nv12ToBgra(byte[] nv12, int width, int height, int yStride, int uvStride)
+    {
+        var bgra = new byte[width * height * 4];
+        int uvHeight = height / 2;
+        for (int y = 0; y < height; y++)
+        {
+            int yRow = y * yStride;
+            int uvRow = (y / 2) * uvStride + yStride * height;
+            int outRow = y * width * 4;
+            for (int x = 0; x < width; x++)
+            {
+                int yy = nv12[yRow + x];
+                int u = nv12[uvRow + (x & ~1)] - 128;
+                int v = nv12[uvRow + (x | 1)] - 128;
+                int c = yy;
+                int d = u;
+                int e = v;
+                int r = (298 * c + 409 * e + 128) >> 8;
+                int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+                int b = (298 * c + 516 * d + 128) >> 8;
+                int o = outRow + x * 4;
+                bgra[o] = (byte)Math.Clamp(b, 0, 255);
+                bgra[o + 1] = (byte)Math.Clamp(g, 0, 255);
+                bgra[o + 2] = (byte)Math.Clamp(r, 0, 255);
+                bgra[o + 3] = 255;
+            }
+        }
+        return bgra;
+    }
+
+    private static void WritePng(byte[] bgra, int width, int height, string path)
+    {
+        var bitmap = new System.Windows.Media.Imaging.WriteableBitmap(
+            width, height, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null);
+        bitmap.WritePixels(new System.Windows.Int32Rect(0, 0, width, height), bgra, width * 4, 0);
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+        using FileStream stream = File.Create(path);
+        encoder.Save(stream);
     }
 
     public bool ShowNetworkStatus
@@ -3501,6 +3807,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         OnPropertyChanged(nameof(SessionCapsuleText));
         OnPropertyChanged(nameof(ModeStatusText));
         OnPropertyChanged(nameof(HasVideoFrame));
+        CaptureScreenCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(IsConnected));
         OnPropertyChanged(nameof(IsConnecting));
         OnPropertyChanged(nameof(IsFailed));
@@ -5020,5 +5327,74 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
         }
         await CleanupSessionAsync().ConfigureAwait(false);
+    }
+}
+
+/// <summary>控制端显示屏子菜单的单块被控端显示器（display.result.monitors 映射）。</summary>
+public sealed class RemoteMonitorModel : ObservableObject
+{
+    private bool _isSelected;
+
+    public RemoteMonitorModel(Session.Display.DisplayMonitor source)
+    {
+        Index = source.Index;
+        DeviceName = source.DeviceName;
+        Width = source.Width;
+        Height = source.Height;
+        IsPrimary = source.IsPrimary;
+        IsCurrentCaptureTarget = source.IsCurrentCaptureTarget;
+        _isSelected = IsCurrentCaptureTarget;
+    }
+
+    public int Index { get; }
+    public string? DeviceName { get; private set; }
+    public int Width { get; private set; }
+    public int Height { get; private set; }
+    public bool IsPrimary { get; private set; }
+    public bool IsCurrentCaptureTarget { get; private set; }
+
+    public string Title => $"显示屏 {Index + 1}";
+    public string Badge => IsCurrentCaptureTarget ? "当前画面" : IsPrimary ? "主屏" : string.Empty;
+    public string Summary
+    {
+        get
+        {
+            string size = Width > 0 ? $" · {Width}×{Height}" : string.Empty;
+            string device = string.IsNullOrWhiteSpace(DeviceName) ? string.Empty : $" · {DeviceName}";
+            string current = IsCurrentCaptureTarget ? " · 正在采集" : string.Empty;
+            return $"{Title}{size}{device}{current}";
+        }
+    }
+
+    /// <summary>勾选变化即请求切换采集目标（避免 ItemsControl 内 RadioButton 双向绑定索引的转换器限制）。</summary>
+    public event Func<RemoteMonitorModel, Task>? SelectRequested;
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (SetProperty(ref _isSelected, value) && value)
+            {
+                _ = SelectRequested?.Invoke(this);
+            }
+            OnPropertyChanged(nameof(Badge));
+        }
+    }
+
+    /// <summary>用被控端最新回执刷新显示信息（切换成功后）。</summary>
+    public void Refresh(Session.Display.DisplayMonitor? source)
+    {
+        if (source is null)
+        {
+            return;
+        }
+        DeviceName = source.DeviceName;
+        Width = source.Width;
+        Height = source.Height;
+        IsPrimary = source.IsPrimary;
+        IsCurrentCaptureTarget = source.IsCurrentCaptureTarget;
+        OnPropertyChanged(nameof(Summary));
+        OnPropertyChanged(nameof(Badge));
     }
 }

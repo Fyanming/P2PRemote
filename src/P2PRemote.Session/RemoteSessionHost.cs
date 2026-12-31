@@ -20,6 +20,9 @@ public sealed class RemoteSessionHostOptions
     /// <summary>会话结束时自动恢复临时显示模式并重新点亮显示器。</summary>
     public bool RestoreDisplayOnExit { get; init; } = true;
 
+    /// <summary>会话结束时还原被控端屏幕缩放（DPI 档位）；默认还原，可由配置关闭。</summary>
+    public bool RestoreScaleOnExit { get; init; } = true;
+
     /// <summary>服务模式传给助手的视频管线参数；为空时使用 1920x1080@60 默认值。</summary>
     public VideoPipelineOptions? Pipeline { get; init; }
 
@@ -809,17 +812,26 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            var restored = await _displayControl.RestoreAsync(cts.Token).ConfigureAwait(false);
-            _temporaryDisplayApplied = false;
+            DisplayOperationResult? restored = null;
+            if (_temporaryDisplayApplied)
+            {
+                restored = await _displayControl.RestoreModeAsync(cts.Token).ConfigureAwait(false);
+                _temporaryDisplayApplied = false;
+            }
+            if (_scaleApplied && _options.RestoreScaleOnExit)
+            {
+                DisplayOperationResult scale = await _displayControl.RestoreScaleAsync(cts.Token).ConfigureAwait(false);
+                restored = restored is null ? scale : restored;
+            }
             _scaleApplied = false;
             if (_monitorOffApplied)
             {
                 await _displayControl.SetMonitorOffAsync(false, cts.Token).ConfigureAwait(false);
                 _monitorOffApplied = false;
             }
-            _log?.Invoke(restored.Ok
-                ? $"[host] 会话结束已恢复显示设置: {restored.State.Width}x{restored.State.Height}@{restored.State.RefreshHz}"
-                : $"[host] 恢复显示设置失败: {restored.Error}");
+            _log?.Invoke(restored is { Ok: true }
+                ? $"[host] 会话结束已恢复显示设置: {restored.State.Width}x{restored.State.Height}@{restored.State.RefreshHz}" + (_options.RestoreScaleOnExit ? "" : "（缩放按配置不还原）")
+                : restored is not null ? $"[host] 恢复显示设置失败: {restored.Error}" : "[host] 会话结束恢复显示设置完成");
         }
         catch (Exception ex)
         {
@@ -877,6 +889,9 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                         break;
                     case ControlMessageTypes.DisplayRequest:
                         await HandleDisplayRequestAsync(msg, runCts.Token).ConfigureAwait(false);
+                        break;
+                    case ControlMessageTypes.VideoRenegotiate:
+                        await HandleVideoRenegotiateAsync(msg, runCts.Token).ConfigureAwait(false);
                         break;
                     case ControlMessageTypes.InputSas:
                         await HandleInputSasAsync(msg, runCts.Token).ConfigureAwait(false);
@@ -1561,6 +1576,21 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                     op = await _displayControl.SetVirtualDisplayAsync(enabled, ct).ConfigureAwait(false);
                     _log?.Invoke($"[host] 虚拟屏请求 enabled={enabled} ok={op.Ok} error={op.Error ?? "无"}");
                     break;
+                case DisplayActions.ListMonitors:
+                    IReadOnlyList<DisplayMonitor> monitors = await _displayControl.ListMonitorsAsync(ct).ConfigureAwait(false);
+                    result.Monitors = monitors.ToArray();
+                    op = new DisplayOperationResult(true, null, await _displayControl.GetStateAsync(ct).ConfigureAwait(false));
+                    _log?.Invoke($"[host] 上报显示器列表 {monitors.Count} 块");
+                    break;
+                case DisplayActions.SetMonitor:
+                    op = await _displayControl.SwitchMonitorAsync(msg.MonitorIndex ?? -1, ct).ConfigureAwait(false);
+                    _log?.Invoke($"[host] 切换采集显示器 #{msg.MonitorIndex} ok={op.Ok} error={op.Error ?? "无"}");
+                    if (op.Ok)
+                    {
+                        // 新输出尺寸变化后按帧宽高重建编码器并请求关键帧，控制端以新 hello 知晓。
+                        RequestKeyFrameSafe();
+                    }
+                    break;
                 default:
                     op = new DisplayOperationResult(false, $"未知显示控制动作: {msg.Action}", await _displayControl.GetStateAsync(ct).ConfigureAwait(false));
                     break;
@@ -1583,6 +1613,58 @@ public sealed class RemoteSessionHost : IAsyncDisposable
 
     private async Task TrySendDisplayResultAsync(ControlMessage result, CancellationToken ct)
     {
+        await TrySendControlAsync(result, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 编码参数重新协商（video.renegotiate）：帧率/码率热重配由视频会话实现（本地模式支持；
+    /// 服务/助手模式经 IPC 编码在助手进程内，暂不支持并如实回执）。失败时保持原参数并返回错误。
+    /// </summary>
+    private async Task HandleVideoRenegotiateAsync(ControlMessage msg, CancellationToken ct)
+    {
+        var result = new ControlMessage
+        {
+            Type = ControlMessageTypes.VideoRenegotiateResult,
+            RequestId = msg.RequestId,
+            Action = msg.Action,
+            Ok = false,
+        };
+        try
+        {
+            IHostVideoSession? session = _videoSession;
+            if (session is null)
+            {
+                result.ErrorText = "视频会话未启动，无法重配编码参数";
+            }
+            else if (session is not IVideoSessionRenegotiation renegotiable)
+            {
+                result.ErrorText = "当前会话模式暂不支持编码参数热重配（服务/助手模式待接入）";
+                _log?.Invoke($"[host] video.renegotiate 拒绝：{result.ErrorText}");
+            }
+            else
+            {
+                VideoRenegotiateResult op = await renegotiable.RenegotiateAsync(
+                    new VideoRenegotiateRequest(msg.TargetFps, msg.BitrateKbps), ct).ConfigureAwait(false);
+                result.Ok = op.Ok;
+                result.ErrorText = op.Error;
+                result.AppliedFps = op.AppliedFps;
+                result.AppliedBitrateKbps = op.AppliedBitrateKbps;
+                _log?.Invoke($"[host] video.renegotiate fps={msg.TargetFps?.ToString() ?? "保持"} 码率={msg.BitrateKbps?.ToString() ?? "保持"}kbps ok={op.Ok} 生效fps={op.AppliedFps?.ToString() ?? "无"} 生效码率={op.AppliedBitrateKbps?.ToString() ?? "无"} error={op.Error ?? "无"}");
+                if (op.Ok)
+                {
+                    RequestKeyFrameSafe();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            result.Ok = false;
+            result.ErrorText = ex.Message;
+        }
         await TrySendControlAsync(result, ct).ConfigureAwait(false);
     }
 

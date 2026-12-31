@@ -122,6 +122,10 @@ public sealed class HostConfig
     [JsonPropertyName("shell_kind")]
     public string ShellKind { get; set; } = "powershell";
 
+    /// <summary>会话结束是否还原被控端屏幕缩放（DPI 档位）；默认还原，防止远控改乱被控端显示。</summary>
+    [JsonPropertyName("restore_display_scaling")]
+    public bool RestoreDisplayScaling { get; set; } = true;
+
     [JsonPropertyName("clipboard_allow_sensitive")]
     public bool ClipboardAllowSensitive { get; set; }
 

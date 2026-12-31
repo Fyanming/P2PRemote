@@ -3,7 +3,6 @@ using System.Diagnostics;
 using P2PRemote.Transport;
 
 namespace P2PRemote.Video.Synthetic;
-
 /// <summary>
 /// 跨平台合成编解码：源端生成确定性 NV12 图案，"编码"为 [24 字节头 + 原始 NV12 + CRC32C]，
 /// 解码端校验 CRC 与图案后还原 NV12 帧。用于在没有 DXGI/Media Foundation 的 Linux 上验证
@@ -151,20 +150,38 @@ public sealed class SyntheticVideoSource : IVideoCapture
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
-public sealed class SyntheticVideoEncoder : IVideoEncoder
+public sealed class SyntheticVideoEncoder : IVideoEncoder, IVideoEncoderHotReconfig
 {
     private readonly VideoPipelineOptions _options;
     private bool _forceKeyFrame;
+    private int _currentBitRate;
 
     public SyntheticVideoEncoder(VideoPipelineOptions options)
     {
         _options = options;
+        _currentBitRate = Math.Clamp(options.BitRate, 100_000, 500_000_000);
     }
 
     public string Name => "SyntheticCrcEncoder";
     public VideoCodec Codec => VideoCodec.Synthetic;
     public bool IsHardware => false;
     public string? FallbackReason => null;
+
+    /// <summary>合成编码器当前平均码率（热重配后由 Host 断言回读）。</summary>
+    public int CurrentBitRate => _currentBitRate;
+
+    /// <summary>热重配码率：合成编码器直接更新目标值并回读。</summary>
+    public bool TrySetBitRate(int bitsPerSecond, out int appliedBitsPerSecond)
+    {
+        if (bitsPerSecond <= 0)
+        {
+            appliedBitsPerSecond = 0;
+            return false;
+        }
+        appliedBitsPerSecond = Math.Clamp(bitsPerSecond, 100_000, 500_000_000);
+        _currentBitRate = appliedBitsPerSecond;
+        return true;
+    }
 
     public void RequestKeyFrame() => _forceKeyFrame = true;
 

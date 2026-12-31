@@ -226,7 +226,35 @@ type(1) | button(1) | flags(1) | reserved(1) | x(int32 LE) | y(int32 LE) | wheel
 ## 7. 预留/未实现
 
 - 信道 4 终端（`Terminal / AgentExec`）：仅保留编号，待接入。
+<<<<<<< HEAD
 - IddCx 虚拟屏驱动未实现：隐私屏当前为尽力而为策略（见 8.7 privacy.screen），壁纸服务未接入。
+=======
+- 信道 6 音频：保留编号。
+
+## 7. 显示控制扩展（信道 0 display.request / display.result）
+
+在既有 `display.request {requestId, action, ...}` → `display.result {requestId, action, ok, error, display}` 基础上新增动作与字段（旧对端忽略未知 action/字段）。`display` 为被控端 `DisplayState`（含 `width/height/refreshHz/scalePercent/monitorOff/modeTemporary/displayName/captureSource`，缩放回执另带 `scaleSource`）。
+
+### 7.1 `set_scale`：被控端屏幕缩放（Windows 显示 DPI 档位）
+
+- 控制端 → 被控端：`{"type":"display.request","requestId":"n","action":"set_scale","scalePercent":125}`；档位 `100/125/150`（协议支持 100–300，可扩展）。
+- 被控端执行：Windows DisplayConfig API 无公开 per-monitor DPI 写入接口（`DISPLAYCONFIG_SCALING` 为显示模式缩放而非 DPI），降级为写 `HKCU\Control Panel\Desktop\WindowMetrics\AppliedDPI` + 广播 `WM_SETTINGCHANGE`；回读用 `shcore GetDpiForMonitor(MDT_EFFECTIVE_DPI)`。
+- **已知限制（待实机验证）**：已运行进程与当前桌面会话可能需注销后完全生效；回执 `ok=true` 仅代表注册表写入成功，`display.scalePercent` 为回读实际生效值，回读 ≠ 请求值时控制端如实提示。
+- 还原：原值记入内存与恢复日志（`display-restore.json`，崩溃恢复同样还原）；会话结束默认还原，可由被控端配置 `restore_display_scaling`（默认 true）关闭。
+
+### 7.2 `list_monitors` / `set_monitor`：多屏列表与采集目标切换
+
+- `{"action":"list_monitors"}` → `display.result.monitors[]`：`{index, deviceName, friendlyName, isPrimary, active, isCurrentCaptureTarget, width, height, refreshHz, scalePercent}`；`index` 为被控端全局 DXGI 输出序号。
+- `{"action":"set_monitor","monitorIndex":1}`：切换 DXGI 采集目标输出（释放 duplication 后按新输出重建，尺寸变化由被控端按帧宽高重建编码器并发新 hello + 关键帧）。
+- 限制：仅 DXGI 采集支持切换（GDI 回退/服务模式不支持时 `ok=false` 并说明原因）；Windows 实机多屏切换待验证。
+
+### 7.3 `video.renegotiate` / `video.renegotiate.result`：编码参数重新协商
+
+- 控制端 → 被控端：`{"type":"video.renegotiate","requestId":"n","targetFps":30,"bitrateKbps":8000}`；字段缺省/0 表示保持该项。
+- 被控端：码率经编码器 ICodecAPI 即时热重配（回读值为准）；帧率不支持流中修改，加入待重建队列，在下一帧前按新帧率重建编码器生效。成功后请求关键帧。
+- 回执：`{"type":"video.renegotiate.result","requestId":"n","ok":true,"appliedFps":30,"appliedBitrateKbps":1500}`；失败 `ok=false` + `error`（保持原参数回退，不伪造成功）。服务/助手模式（编码在助手进程内）暂不支持，回执失败。
+- 分辨率档位变更仍走 `set_mode`（临时显示模式，见 §8.2 相关 hello 重发流程）；被控端不支持请求的分辨率时回执失败并列出可用模式（日志）。
+>>>>>>> feat/ws-display
 - 被控端宿主已合并进统一桌面端 `P2PRemote.App`（`P2PRemote.App.exe host/agent` 提供 CLI 兼容入口，核心仍为 `P2PRemote.Session.Host`）：已整合信道 0/1 视频与控制、信道 2 输入注入、信道 3 剪贴板、信道 5 文件传输、信道 7 端口映射，并负责设备身份/心跳/Punch/LAN 监听与 Off/Ask/Allow 会话准入；`P2PRemote.Client agent` 保留为最小调试入口。
 >>>>>>> feat/ws-control
 - 被控端/控制端本地剪贴板桥均只处理内存内容；Host 日志只记录状态与计数，不记录按键内容、坐标明细或剪贴板内容。
