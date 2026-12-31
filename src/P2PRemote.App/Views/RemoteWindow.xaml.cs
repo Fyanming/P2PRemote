@@ -5,6 +5,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using P2PRemote.App.ViewModels;
 using P2PRemote.Session.Input;
@@ -1160,6 +1161,15 @@ public partial class RemoteWindow : Window
     private void Hotspot_MouseEnter(object sender, MouseEventArgs e)
     {
         _vm?.ShowChrome();
+    }
+
+    private void ShellOutputBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (sender is TextBox box)
+        {
+            box.CaretIndex = box.Text.Length;
+            box.ScrollToEnd();
+        }
     }
 
     private void FileList_MouseDoubleClick(object sender, MouseButtonEventArgs e)

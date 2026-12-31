@@ -854,7 +854,9 @@
                                 <StackPanel Orientation="Horizontal">
                                     <Path Data="{StaticResource Icon.Terminal}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
                                     <TextBlock Text="远程命令行" Margin="9,0,0,0" VerticalAlignment="Center"/>
-                                    <Border Style="{StaticResource TodoBadge}"><TextBlock Text="待接入" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/></Border>
+                                    <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="信道 4" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
                                 </StackPanel>
                             </Button>
                             <Button Style="{StaticResource CcItemButton}" Height="38" Command="{Binding OpenPortMapCommand}">
@@ -875,7 +877,7 @@
                                     <TextBlock Text="Ctrl+Alt+S" FontSize="10.5" Foreground="{StaticResource Brush.Text3}" FontFamily="{StaticResource Font.Mono}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                 </Grid>
                             </Button>
-                            <TextBlock Style="{StaticResource SubNote}" Text="远程命令行（信道 4）与截屏尚未接入（TODO）；文件传输（信道 5）与端口映射（信道 7）真实走 ARQ 信道。"/>
+                            <TextBlock Style="{StaticResource SubNote}" Text="远程命令行（信道 4）真实走 ARQ 信道：被控端 PowerShell/cmd 进程经策略（Off/Ask/Allow）准入；截屏尚未接入（TODO）。文件传输（信道 5）与端口映射（信道 7）同样真实传输。"/>
                         </StackPanel>
 
                         <!-- 更多 -->
@@ -1097,6 +1099,70 @@
                         <ProgressBar Height="4" Margin="0,10,0,0" Minimum="0" Maximum="100" Value="{Binding FileTransferProgress, Mode=OneWay}"
                                      Foreground="{StaticResource Brush.Brand500}" Background="{StaticResource Brush.BgSubtle}" BorderThickness="0"/>
                         <TextBlock Text="{Binding FileTransferStatusText}" FontSize="11.5" Foreground="{StaticResource Brush.Text2}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Popup>
+
+        <!-- ===== 远程命令行面板（信道 4） ===== -->
+        <Popup x:Name="ShellPopup" IsOpen="{Binding IsShellOpen, Mode=TwoWay}" StaysOpen="False" AllowsTransparency="True"
+               PlacementTarget="{Binding ElementName=Root}" Placement="Relative" HorizontalOffset="340" VerticalOffset="90">
+            <Border Width="640" Height="540" Background="White" CornerRadius="18" Padding="20" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Effect="{StaticResource Shadow.Pop}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0">
+                        <StackPanel Orientation="Horizontal">
+                            <Border Width="36" Height="36" CornerRadius="10" Background="{StaticResource Brush.Brand50}">
+                                <Path Data="{StaticResource Icon.Terminal}" Width="18" Height="18" Stretch="Uniform" Stroke="{StaticResource Brush.Brand500}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="远程命令行" FontSize="17" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+                                    <Border Background="{StaticResource Brush.OnlineSoft}" CornerRadius="5" Padding="5,1" Margin="7,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="信道 4 · ARQ 加密" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Online600}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="被控端 PowerShell/cmd 进程 · Off/Ask/Allow 策略准入 · 会话结束自动清理" FontSize="11" Foreground="{StaticResource Brush.Text3}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+                        <Button Style="{StaticResource IconButtonSmall}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding CloseShellCommand}">
+                            <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                    </Grid>
+
+                    <Border Grid.Row="1" Background="#0D141F" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="12" Margin="0,14,0,0" Padding="10,8">
+                        <TextBox x:Name="ShellOutputBox" Text="{Binding ShellOutputText, Mode=OneWay}" IsReadOnly="True" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                 Foreground="#C3D0E0" Background="Transparent" BorderThickness="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                 TextChanged="ShellOutputBox_TextChanged" IsTabStop="False"/>
+                    </Border>
+
+                    <Grid Grid.Row="2" Margin="0,12,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="PS>" FontFamily="{StaticResource Font.Mono}" FontSize="12.5" Foreground="{StaticResource Brush.Brand600}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBox Grid.Column="1" Style="{StaticResource InputBox}" Height="34" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                                 Text="{Binding ShellInput, UpdateSourceTrigger=PropertyChanged}"
+                                 infra:TextBoxHelper.Placeholder="输入命令后回车发送到被控端">
+                            <TextBox.InputBindings>
+                                <KeyBinding Key="Enter" Command="{Binding ShellSendCommand}"/>
+                            </TextBox.InputBindings>
+                        </TextBox>
+                        <Button Grid.Column="2" Style="{StaticResource BtnInk}" Height="34" Padding="14,0" Margin="8,0,0,0" Content="发送" Command="{Binding ShellSendCommand}"/>
+                    </Grid>
+
+                    <StackPanel Grid.Row="3" Margin="0,10,0,0" Orientation="Horizontal">
+                        <Button Style="{StaticResource BtnSecondary}" Height="32" Padding="12,0" Content="结束进程" Command="{Binding ShellKillCommand}"/>
+                        <Button Style="{StaticResource BtnSecondary}" Height="32" Padding="12,0" Margin="8,0,0,0" Content="清屏" Command="{Binding ShellClearCommand}"/>
+                        <TextBlock Text="{Binding ShellStatusText}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                 </Grid>
             </Border>

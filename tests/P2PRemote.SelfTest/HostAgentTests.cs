@@ -196,6 +196,7 @@ internal static class HostAgentTests
             ClipboardBridge = bridge,
             FileTransfer = new FileTransferHostOptions { Enabled = true, RootDirectory = root },
             PortMapping = new PortMappingHostOptions(),
+            Shell = new P2PRemote.Session.Shell.ShellHostOptions { Policy = P2PRemote.Session.Shell.ShellPolicy.Allow },
             InputInjector = injector,
             Log = msg =>
             {
@@ -240,7 +241,7 @@ internal static class HostAgentTests
         Assert(hostResult.InputEventsReceived == 6 && hostResult.InputEventsInjected == 6, $"输入事件统计错误: received={hostResult.InputEventsReceived} injected={hostResult.InputEventsInjected}");
         Assert(injector.Count == 6 && injector.Snapshot()[0].Type == P2PRemote.Session.Input.InputEventType.MouseMove, "记录型注入器事件不匹配");
         Assert(display.GetStateCalls >= 1, "显示控制未处理 get_state");
-        Assert(hostLogs.Any(l => l.Contains("信道 4 终端", StringComparison.Ordinal)), "未标注信道 4 终端未实现依赖");
+        Assert(hostLogs.Any(l => l.Contains("命令行=True", StringComparison.Ordinal)), "Host 会话未接入信道 4 远程命令行模块");
         await runner.DisposeAsync();
         try
         {

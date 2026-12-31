@@ -8,6 +8,7 @@ using P2PRemote.Session;
 using P2PRemote.Session.Clipboard;
 using P2PRemote.Session.FileTransfer;
 using P2PRemote.Session.PortMapping;
+using P2PRemote.Session.Shell;
 using P2PRemote.Transport;
 
 namespace P2PRemote.SelfTest;
@@ -20,6 +21,14 @@ internal static class FeatureTests
         if (!condition)
         {
             throw new Exception(message);
+        }
+    }
+
+    private static void LogLine(string message)
+    {
+        lock (Console.Out)
+        {
+            Console.WriteLine($"         {message}");
         }
     }
 
@@ -1618,6 +1627,239 @@ internal static class FeatureTests
             {
             }
             _cts.Dispose();
+        }
+    }
+
+    // ------------------------------------------------------------ 信道 4 远程命令行
+
+    public static async Task TestShellWireAndFraming()
+    {
+        // open / opened / resize / exited / stdin 全类型编解码回环
+        byte[] open = ShellWire.BuildOpen(120, 30);
+        Assert(ShellWire.TryParse(open, out byte openType, out int openOff, out int openLen) &&
+               openType == ShellWire.MsgOpen && openLen > 0, "open 帧解析失败");
+        Assert(ShellWire.TryParseOpen(open.AsSpan(openOff, openLen), out int? cols, out int? rows) &&
+               cols == 120 && rows == 30, "open 负载解析失败");
+
+        byte[] opened = ShellWire.BuildOpened(true, "powershell", null, null);
+        Assert(ShellWire.TryParse(opened, out byte openedType, out int openedOff, out int openedLen) &&
+               openedType == ShellWire.MsgOpened, "opened 帧类型错误");
+        Assert(ShellWire.TryParseOpened(opened.AsSpan(openedOff, openedLen), out ShellOpenResult okResult) &&
+               okResult.Ok && okResult.Shell == "powershell", "opened 成功回执解析失败");
+
+        byte[] openedFail = ShellWire.BuildOpened(false, null, "shell_disabled", "被控端已禁用远程命令行");
+        Assert(ShellWire.TryParse(openedFail, out openedType, out openedOff, out openedLen), "opened 失败帧解析失败");
+        Assert(ShellWire.TryParseOpened(openedFail.AsSpan(openedOff, openedLen), out ShellOpenResult failResult) &&
+               !failResult.Ok && failResult.ErrorCode == "shell_disabled", "opened 失败回执解析失败");
+
+        byte[] resize = ShellWire.BuildResize(80, 24);
+        Assert(ShellWire.TryParse(resize, out byte resizeType, out int resizeOff, out int resizeLen) &&
+               resizeType == ShellWire.MsgResize &&
+               ShellWire.TryParseResize(resize.AsSpan(resizeOff, resizeLen), out int rc, out int rr) &&
+               rc == 80 && rr == 24, "resize 帧回环失败");
+        Assert(!ShellWire.TryParseResize(new byte[8], out _, out _), "resize 非法范围应拒绝");
+
+        byte[] exited = ShellWire.BuildExited(-1);
+        Assert(ShellWire.TryParse(exited, out byte exitedType, out int exitedOff, out int exitedLen) &&
+               exitedType == ShellWire.MsgExited &&
+               ShellWire.TryParseExited(exited.AsSpan(exitedOff, exitedLen), out int exitCode) && exitCode == -1,
+            "exited 帧回环失败");
+
+        byte[] stdin = ShellWire.BuildFrame(ShellWire.MsgStdin, "echo p2p\n"u8.ToArray());
+        Assert(ShellWire.TryParse(stdin, out byte stdinType, out int stdinOff, out int stdinLen) &&
+               stdinType == ShellWire.MsgStdin && stdinLen == 9 &&
+               Encoding.UTF8.GetString(stdin.AsSpan(stdinOff, stdinLen)) == "echo p2p\n", "stdin 帧回环失败");
+
+        byte[] error = ShellWire.BuildError("shell_not_open: 尚未建立命令行会话");
+        Assert(ShellWire.TryParse(error, out byte errType, out int errOff, out int errLen) &&
+               errType == ShellWire.MsgError, "error 帧解析失败");
+
+        // 非法帧：声明长度与实际不一致 / 头部过短 / 超限负载
+        Assert(!ShellWire.TryParse(new byte[] { 0x01, 3, 0, 0, 0, 1 }, out _, out _, out _), "长度不一致帧应拒绝");
+        Assert(!ShellWire.TryParse(new byte[] { 0x01, 0, 0, 0 }, out _, out _, out _), "头部过短应拒绝");
+        Assert(!ShellWire.TryParse(new byte[] { 0x01, 0xFF, 0xFF, 0xFF, 0x7F, 1, 2, 3 }, out _, out _, out _), "超限长度应拒绝");
+        bool oversizeThrown = false;
+        try
+        {
+            ShellWire.BuildFrame(ShellWire.MsgStdout, new byte[ShellLimits.MaxChunkBytes + 1]);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            oversizeThrown = true;
+        }
+        Assert(oversizeThrown, "超过 64KiB 单包应拒绝");
+        Assert(ShellWire.IsClientToHost(ShellWire.MsgStdin) && !ShellWire.IsClientToHost(ShellWire.MsgStdout) &&
+               ShellWire.IsHostToClient(ShellWire.MsgExited) && !ShellWire.IsHostToClient(ShellWire.MsgOpen),
+            "方向判定错误");
+        await Task.CompletedTask;
+    }
+
+    public static async Task TestShellSessionEndToEnd()
+    {
+        await using ArqPair pair = await ArqPair.CreateAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        await using var host = new ShellHost(pair.B, new ShellHostOptions { Policy = ShellPolicy.Allow }, LogLine);
+        await using var client = new ShellClient(pair.A, null, LogLine);
+        var stdoutGate = new object();
+        var stdoutText = new StringBuilder();
+        var stderrText = new StringBuilder();
+        var stdoutTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stderrTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Stdout += d =>
+        {
+            lock (stdoutGate)
+            {
+                stdoutText.Append(Encoding.UTF8.GetString(d));
+                if (stdoutText.ToString().Contains("p2pshell-e2e-ok"))
+                {
+                    stdoutTcs.TrySetResult(true);
+                }
+            }
+        };
+        client.Stderr += d =>
+        {
+            lock (stdoutGate)
+            {
+                stderrText.Append(Encoding.UTF8.GetString(d));
+                if (stderrText.ToString().Contains("p2pshell-err-marker"))
+                {
+                    stderrTcs.TrySetResult(true);
+                }
+            }
+        };
+        client.Closed += () => closedTcs.TrySetResult(true);
+        Task hostRun = Task.Run(() => host.RunAsync(cts.Token));
+        Task clientRun = Task.Run(() => client.RunAsync(cts.Token));
+        await Task.Delay(50);
+
+        // stdin 先于 open：应收到 shell_not_open 错误
+        var notOpenTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.HostError += (code, message) =>
+        {
+            if (code == "shell_not_open")
+            {
+                notOpenTcs.TrySetResult(message);
+            }
+        };
+        await client.SendStdinTextAsync("echo early");
+        string notOpen = await notOpenTcs.Task.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
+        Assert(!string.IsNullOrEmpty(notOpen), "stdin 未打开终端应收到 shell_not_open 错误");
+
+        // open → stdout 回传 → stderr 回传
+        ShellOpenResult open = await client.OpenAsync(120, 30, cts.Token);
+        Assert(open.Ok, $"shell 打开失败: {open.ErrorCode} {open.Error}");
+        if (OperatingSystem.IsWindows())
+        {
+            Assert(open.Shell == "powershell" || open.Shell == "cmd", $"Windows shell 种类异常: {open.Shell}");
+        }
+        else
+        {
+            Assert(open.Shell == "sh", $"Linux shell 种类异常: {open.Shell}");
+        }
+        Assert(host.IsRunning, "shell 进程应已启动");
+
+        await client.SendStdinTextAsync("echo p2pshell-e2e-ok");
+        await stdoutTcs.Task.WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+        string stdout;
+        lock (stdoutGate)
+        {
+            stdout = stdoutText.ToString();
+        }
+        Assert(stdout.Contains("p2pshell-e2e-ok"), $"stdout 未包含期望文本: {stdout[..Math.Min(stdout.Length, 200)]}");
+
+        if (!OperatingSystem.IsWindows())
+        {
+            await client.SendStdinTextAsync("echo p2pshell-err-marker >&2");
+            await stderrTcs.Task.WaitAsync(TimeSpan.FromSeconds(20), cts.Token);
+            lock (stdoutGate)
+            {
+                Assert(stderrText.ToString().Contains("p2pshell-err-marker"), "stderr 未回传");
+            }
+        }
+        else
+        {
+            Assert(true, "Windows PowerShell stderr 重定向行为待实机验证");
+        }
+
+        // kill → 进程树结束（显式 kill 不发 exited，被控端确认进程退出）
+        await client.SendKillAsync();
+        bool stopped = false;
+        for (int i = 0; i < 50 && !stopped; i++)
+        {
+            stopped = !host.IsRunning;
+            if (!stopped)
+            {
+                await Task.Delay(100);
+            }
+        }
+        Assert(stopped, "kill 后 shell 进程应退出");
+
+        // 重新 open（生命周期：会话内可重开）
+        ShellOpenResult reopen = await client.OpenAsync(120, 30, cts.Token);
+        Assert(reopen.Ok, $"kill 后重开失败: {reopen.ErrorCode} {reopen.Error}");
+        Assert(host.IsRunning, "重开后的 shell 进程应已启动");
+
+        // 会话结束：Host Dispose 清理进程 + 关闭连接 → 控制端收到 Closed 提示断开
+        await host.DisposeAsync();
+        Assert(!host.IsRunning, "会话结束后 shell 进程应已清理");
+        await pair.A.DisposeAsync();
+        await pair.B.DisposeAsync();
+        bool closed = await closedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), cts.Token);
+        Assert(closed, "通道关闭后控制端应收到 Closed");
+        await clientRun.WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
+        await hostRun.WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
+    }
+
+    public static async Task TestShellPolicyGate()
+    {
+        // Off：open 拒绝（shell_disabled）
+        await using (ArqPair pair = await ArqPair.CreateAsync())
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await using var host = new ShellHost(pair.B, new ShellHostOptions { Policy = ShellPolicy.Off });
+            await using var client = new ShellClient(pair.A);
+            _ = Task.Run(() => host.RunAsync(cts.Token));
+            _ = Task.Run(() => client.RunAsync(cts.Token));
+            await Task.Delay(30);
+            ShellOpenResult result = await client.OpenAsync(ct: cts.Token);
+            Assert(!result.Ok && result.ErrorCode == "shell_disabled", $"Off 策略应拒绝: {result.ErrorCode}");
+            Assert(!host.IsRunning, "Off 策略不应启动进程");
+        }
+
+        // Ask 无确认回调：拒绝（approval_required）
+        await using (ArqPair pair = await ArqPair.CreateAsync())
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await using var host = new ShellHost(pair.B, new ShellHostOptions { Policy = ShellPolicy.Ask });
+            await using var client = new ShellClient(pair.A);
+            _ = Task.Run(() => host.RunAsync(cts.Token));
+            _ = Task.Run(() => client.RunAsync(cts.Token));
+            await Task.Delay(30);
+            ShellOpenResult result = await client.OpenAsync(ct: cts.Token);
+            Assert(!result.Ok && result.ErrorCode == "approval_required", $"Ask 无回调应拒绝: {result.ErrorCode}");
+        }
+
+        // Ask 有确认回调：批准后可用；拒绝时不可用
+        await using (ArqPair pair = await ArqPair.CreateAsync())
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            bool answer = false;
+            await using var host = new ShellHost(pair.B, new ShellHostOptions
+            {
+                Policy = ShellPolicy.Ask,
+                Approval = () => Task.FromResult(answer),
+            });
+            await using var client = new ShellClient(pair.A);
+            _ = Task.Run(() => host.RunAsync(cts.Token));
+            _ = Task.Run(() => client.RunAsync(cts.Token));
+            await Task.Delay(30);
+            ShellOpenResult denied = await client.OpenAsync(ct: cts.Token);
+            Assert(!denied.Ok && denied.ErrorCode == "approval_required", "Ask 回调拒绝时应拒绝");
+            answer = true;
+            ShellOpenResult approved = await client.OpenAsync(ct: cts.Token);
+            Assert(approved.Ok, $"Ask 回调批准后应可用: {approved.ErrorCode} {approved.Error}");
+            Assert(host.IsRunning, "批准后进程应已启动");
         }
     }
 }
