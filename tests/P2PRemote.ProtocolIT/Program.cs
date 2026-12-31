@@ -759,8 +759,8 @@ internal static class Program
                 };
                 using var e2eCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
                 e2eCts.CancelAfter(TimeSpan.FromSeconds(40));
-                var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog);
-                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, onProgress: guestProgressHandler);
+                var hostNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), hostLog, relayEnabled: true);
+                var guestNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), guestLog, onProgress: guestProgressHandler, relayEnabled: true);
                 Task<ArqConnection>? hostTask = null;
                 ArqConnection? hostConn = null;
                 ArqConnection? guestConn = null;
@@ -981,7 +981,7 @@ internal static class Program
             }
             else
             {
-                var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, lanOptions);
+                var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, lanOptions, relayEnabled: true);
                 connection = initiator
                     ? (connectionPassword is null
                         ? await negotiator.ConnectAsync(deviceId, deviceSecret, target!, cts.Token)

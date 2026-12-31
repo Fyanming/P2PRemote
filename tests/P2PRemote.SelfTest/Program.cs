@@ -42,6 +42,8 @@ internal static class Program
         await Run("ARQ 丢包/乱序/重复下可靠传输", () => TestArqLossy(quick));
         await Run("ARQ 超大消息（> 拥塞窗口）背压与重组", TestLargeMessage);
         await Run("中继承载（RelayDatagramLink + 假中继服务）", TestRelayLoopback);
+        await Run("TCP 中继承载（TcpRelayStreamLink + 假 TCP 中继服务）", TestTcpRelayLoopback);
+        await Run("中继默认关闭：RelayEnabled=false 打洞失败抛 RELAY_DISABLED 且不触达中继", TestRelayDisabledNegotiator);
         await Run("合成视频管线回环（无丢包）", () => TestSyntheticPipeline(lossRate: 0, frames: quick ? 8 : 20));
         await Run("合成视频管线回环（3% 丢包 + 乱序 + 重复）", () => TestSyntheticPipeline(lossRate: 0.03, frames: quick ? 10 : 25));
         await Run("mux 信道表与并发消息原子性", FeatureTests.TestChannelTableAndConcurrentSend);
@@ -445,6 +447,115 @@ internal static class Program
         Assert(received is not null && received.SequenceEqual(payload), "中继链路消息不一致");
         Assert(relay.ForwardedPackets > 0, "假中继未转发任何数据");
         Console.WriteLine($"       假中继注册端点数={relay.RegisteredEndpoints} 转发包数={relay.ForwardedPackets}");
+    }
+
+    private static async Task TestTcpRelayLoopback()
+    {
+        await using var relay = new FakeTcpRelayServer();
+        string session = "selftest-tcp-" + Guid.NewGuid().ToString("N");
+        await using var clientInner = await TcpRelayStreamLink.ConnectAsync(relay.EndPoint, TimeSpan.FromSeconds(5));
+        await using var serverInner = await TcpRelayStreamLink.ConnectAsync(relay.EndPoint, TimeSpan.FromSeconds(5));
+        await using var clientLink = new RelayDatagramLink(clientInner, relay.EndPoint, session, "111111111");
+        await using var serverLink = new RelayDatagramLink(serverInner, relay.EndPoint, session, "222222222");
+
+        var readyTask = Task.WhenAll(
+            clientLink.WaitReadyAsync(TimeSpan.FromSeconds(5)),
+            serverLink.WaitReadyAsync(TimeSpan.FromSeconds(5)));
+        var acceptTask = ArqConnection.AcceptAsync(serverLink);
+        await readyTask;
+        await using var client = await ArqConnection.ConnectAsync(clientLink);
+        await using var server = await acceptTask;
+
+        byte[] payload = MakePayload(98, 70_000);
+        await client.SendMessageAsync(MuxChannelIds.Video, payload);
+        byte[]? received = await server.ReceiveMessageAsync(MuxChannelIds.Video).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert(received is not null && received.SequenceEqual(payload), "TCP 中继链路消息不一致");
+        Assert(relay.ForwardedPackets > 0, "假 TCP 中继未转发任何数据");
+        Assert(clientLink.IsInitiatorSide is not null && serverLink.IsInitiatorSide is not null,
+            "TCP 中继状态帧 initiator 未解析");
+        Assert(clientLink.IsInitiatorSide != serverLink.IsInitiatorSide, "TCP 中继两侧 initiator 判定应互斥");
+        Console.WriteLine($"       假 TCP 中继注册连接数={relay.RegisteredConnections} 转发帧数={relay.ForwardedPackets}");
+    }
+
+    /// <summary>
+    /// 中继默认关闭（RelayEnabled=false）：直连探测失败时必须抛 RelayDisabledException（错误码 RELAY_DISABLED），
+    /// 且全程不向假中继端点发送任何数据包；HostConfig.allow_relay 默认 false。
+    /// </summary>
+    private static async Task TestRelayDisabledNegotiator()
+    {
+        Assert(!new P2PRemote.Session.Host.HostConfig().AllowRelay, "HostConfig.allow_relay 默认应为 false");
+        Assert(new ConnectionNegotiator() is not null, "ConnectionNegotiator 默认构造应可用");
+
+        // 假中继端点：本地 UDP socket 监听并统计收包数，测试结束时必须为 0。
+        using var relaySock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        relaySock.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var relayEp = (IPEndPoint)relaySock.LocalEndPoint!;
+        int relayPackets = 0;
+        long relayPacketsTotal = 0;
+        var relayRecvTask = Task.Run(async () =>
+        {
+            byte[] buf = new byte[2048];
+            try
+            {
+                while (true)
+                {
+                    int n = await relaySock.ReceiveAsync(buf, SocketFlags.None);
+                    if (n > 0)
+                    {
+                        Interlocked.Increment(ref relayPackets);
+                        Interlocked.Add(ref relayPacketsTotal, 1);
+                    }
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (SocketException)
+            {
+            }
+        });
+
+        var endpoints = new ServerEndpoints
+        {
+            AuthHost = "127.0.0.1",
+            AuthPort = 1,
+            PunchHost = "127.0.0.1",
+            PunchPort = 1,
+            RelayHost = relayEp.Address.ToString(),
+            RelayPort = relayEp.Port,
+            RelayTcpHost = "127.0.0.1",
+            RelayTcpPort = 1,
+        };
+        // offer 无对端直连端点（offer_has_no_peer_endpoint 分支）：默认（RelayEnabled=false）必须直接失败，不进入中继建立。
+        var offer = new PunchOffer(
+            "selftest-relay-disabled",
+            PeerEndPoint: new IPEndPoint(IPAddress.Loopback, 1),
+            RelayEndPoint: relayEp,
+            IsInitiator: true,
+            SameOwner: true,
+            RelayTcpEndPoint: new IPEndPoint(IPAddress.Loopback, 1));
+
+        await using var transport = new UnifiedUdpTransport(new UnifiedUdpOptions { EnableLan = false });
+        var punchLink = transport.CreatePunchLink(endpoints.PunchEndPoint);
+        await using var punch = new PunchClient(punchLink, endpoints, "000000001", "selftest-secret", log: null, diagRole: "controller", diagSession: "selftest");
+
+        RelayDisabledException? disabled = null;
+        try
+        {
+            await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log: null, relayEnabled: false);
+            await negotiator.EstablishAsync(transport, punch, offer, initiator: true, "000000001", CancellationToken.None, () => { });
+        }
+        catch (RelayDisabledException ex)
+        {
+            disabled = ex;
+        }
+        Assert(disabled is not null, "RelayEnabled=false 时直连不可用应抛 RelayDisabledException");
+        Assert(RelayDisabledException.Code == "RELAY_DISABLED", "错误码应为 RELAY_DISABLED");
+        Assert(disabled!.Message.Contains("中继已禁用", StringComparison.Ordinal), $"用户可见文案应含“中继已禁用”: {disabled.Message}");
+        await Task.Delay(200); // 留出假中继接收窗口，确认零触达
+        Assert(Interlocked.Read(ref relayPacketsTotal) == 0, $"中继端点不应收到任何数据包（实际 {Interlocked.Read(ref relayPacketsTotal)}）");
+        relaySock.Dispose();
+        await relayRecvTask;
     }
 
     private static async Task TestSyntheticPipeline(double lossRate, int frames)
@@ -1922,6 +2033,293 @@ internal static class Program
             try
             {
                 await _loop.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            _cts.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 假 TCP 中继服务：按 relay-server.js TCP 监听实现（[u16 BE 帧长] 分帧；0x01 注册 / 0x02 数据；
+    /// 回 0x03 JSON；转发 0x04 + payload），用于 SelfTest 验证 TcpRelayStreamLink。
+    /// </summary>
+    private sealed class FakeTcpRelayServer : IAsyncDisposable
+    {
+        private sealed class ClientState
+        {
+            public TcpClient Client = null!;
+            public NetworkStream Stream = null!;
+            public string? Session;
+            public bool SideA;
+        }
+
+        private sealed class SessionState
+        {
+            public ClientState? A;
+            public ClientState? B;
+        }
+
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _acceptLoop;
+        private readonly List<ClientState> _clients = new();
+        private readonly Dictionary<string, SessionState> _sessions = new();
+        private int _disposed;
+        public long ForwardedPackets;
+        public int RegisteredConnections;
+
+        public FakeTcpRelayServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            EndPoint = (IPEndPoint)_listener.LocalEndpoint;
+            _acceptLoop = Task.Run(AcceptLoopAsync);
+        }
+
+        public IPEndPoint EndPoint { get; }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    break;
+                }
+                client.NoDelay = true;
+                var state = new ClientState { Client = client, Stream = client.GetStream() };
+                lock (_clients)
+                {
+                    _clients.Add(state);
+                }
+                _ = Task.Run(() => ClientLoopAsync(state));
+            }
+        }
+
+        private async Task ClientLoopAsync(ClientState state)
+        {
+            byte[] header = new byte[2];
+            byte[] buffer = new byte[ushort.MaxValue];
+            try
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    await ReadExactAsync(state.Stream, header).ConfigureAwait(false);
+                    int bodyLength = BinaryPrimitives.ReadUInt16BigEndian(header);
+                    if (bodyLength == 0)
+                    {
+                        continue;
+                    }
+                    await ReadExactAsync(state.Stream, buffer.AsMemory(0, bodyLength)).ConfigureAwait(false);
+                    HandleFrame(state, buffer.AsSpan(0, bodyLength));
+                }
+            }
+            catch
+            {
+                // 连接结束：立即释放侧别（比 UDP 120s 空闲更快回收）。
+            }
+            finally
+            {
+                Release(state);
+            }
+        }
+
+        private void HandleFrame(ClientState state, ReadOnlySpan<byte> body)
+        {
+            if (body.IsEmpty)
+            {
+                return;
+            }
+            byte type = body[0];
+            if (type == 1)
+            {
+                Register(state, body[1..]);
+            }
+            else if (type == 2)
+            {
+                Forward(state, body);
+            }
+        }
+
+        private void Register(ClientState state, ReadOnlySpan<byte> jsonSpan)
+        {
+            string? session;
+            try
+            {
+                using var doc = JsonDocument.Parse(jsonSpan.ToArray());
+                session = doc.RootElement.TryGetProperty("session", out var s) ? s.GetString() : null;
+            }
+            catch (JsonException)
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(session))
+            {
+                return;
+            }
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(session, out var st))
+                {
+                    st = new SessionState();
+                    _sessions[session] = st;
+                }
+                if (ReferenceEquals(st.A, state))
+                {
+                    // 重复注册：不重新分配侧别。
+                }
+                else if (st.A is null)
+                {
+                    st.A = state;
+                    state.SideA = true;
+                    RegisteredConnections++;
+                }
+                else if (!ReferenceEquals(st.B, state))
+                {
+                    st.B = state;
+                    state.SideA = false;
+                    RegisteredConnections++;
+                }
+                state.Session = session;
+                int ready = (st.A is null ? 0 : 1) + (st.B is null ? 0 : 1);
+                bool initiator = state.SideA;
+                byte[] replyJson = JsonSerializer.SerializeToUtf8Bytes(new { ok = true, ready, initiator });
+                WriteFrame(state, new byte[] { 3 }.Concat(replyJson).ToArray());
+            }
+        }
+
+        private void Forward(ClientState state, ReadOnlySpan<byte> body)
+        {
+            if (body.Length < 3 || state.Session is null)
+            {
+                return;
+            }
+            int sLen = BinaryPrimitives.ReadUInt16BigEndian(body.Slice(1, 2));
+            if (body.Length < 3 + sLen)
+            {
+                return;
+            }
+            string session = Encoding.UTF8.GetString(body.Slice(3, sLen));
+            byte[] payload = body[(3 + sLen)..].ToArray();
+            lock (_sessions)
+            {
+                if (!_sessions.TryGetValue(session, out var st))
+                {
+                    return;
+                }
+                ClientState? target = st.A is not null && ReferenceEquals(st.A, state) ? st.B :
+                                      st.B is not null && ReferenceEquals(st.B, state) ? st.A : null;
+                if (target is null)
+                {
+                    return;
+                }
+                byte[] forwarded = new byte[1 + payload.Length];
+                forwarded[0] = 4;
+                payload.CopyTo(forwarded, 1);
+                WriteFrame(target, forwarded);
+                Interlocked.Increment(ref ForwardedPackets);
+            }
+        }
+
+        private static void WriteFrame(ClientState state, byte[] body)
+        {
+            byte[] frame = new byte[2 + body.Length];
+            BinaryPrimitives.WriteUInt16BigEndian(frame, (ushort)body.Length);
+            body.CopyTo(frame, 2);
+            try
+            {
+                state.Stream.Write(frame);
+                state.Stream.Flush();
+            }
+            catch
+            {
+            }
+        }
+
+        private void Release(ClientState state)
+        {
+            lock (_sessions)
+            {
+                if (state.Session is not null && _sessions.TryGetValue(state.Session, out var st))
+                {
+                    if (ReferenceEquals(st.A, state))
+                    {
+                        st.A = null;
+                    }
+                    if (ReferenceEquals(st.B, state))
+                    {
+                        st.B = null;
+                    }
+                }
+            }
+            try
+            {
+                state.Client.Close();
+            }
+            catch
+            {
+            }
+            lock (_clients)
+            {
+                _clients.Remove(state);
+            }
+        }
+
+        private static async Task ReadExactAsync(NetworkStream stream, Memory<byte> target)
+        {
+            int total = 0;
+            while (total < target.Length)
+            {
+                int read = await stream.ReadAsync(target[total..]).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new IOException("EOF");
+                }
+                total += read;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+            _cts.Cancel();
+            try
+            {
+                _listener.Stop();
+            }
+            catch
+            {
+            }
+            lock (_clients)
+            {
+                foreach (var c in _clients)
+                {
+                    try
+                    {
+                        c.Client.Close();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            try
+            {
+                await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             }
             catch
             {

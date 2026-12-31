@@ -53,6 +53,22 @@ public sealed class ConnectionAuthorizationException : InvalidOperationException
     public string? ServerError { get; }
 }
 
+/// <summary>中继传输优先级：TcpFirst（默认）TCP 失败回退 UDP；UdpOnly 与旧行为完全一致。</summary>
+public enum RelayTransportPreference
+{
+    /// <summary>先尝试 TCP 中继（连接+就绪共享一个短预算），失败回退 UDP 中继（默认）。</summary>
+    TcpFirst,
+
+    /// <summary>先尝试 UDP 中继，失败回退 TCP 中继。</summary>
+    UdpFirst,
+
+    /// <summary>只尝试 TCP 中继。</summary>
+    TcpOnly,
+
+    /// <summary>只尝试 UDP 中继（与历史行为一致）。</summary>
+    UdpOnly,
+}
+
 /// <summary>
 /// 会话连接建立：选路 LAN Direct &gt; WAN Direct &gt; Relay。
 /// 单 UDP socket 统一承载 Punch 注册/心跳/探测、LAN 发现（UDP 47820 广播+组播 TTL=1）、
@@ -66,6 +82,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private const int ArqHandshakeTimeoutMs = LanConstants.ArqHandshakeTimeoutMs;
     private const int DirectHandshakeTimeoutMs = ArqHandshakeTimeoutMs;
     private const int RelayReadyTimeoutMs = 10_000;
+
+    /// <summary>TCP 中继尝试总预算（连接 + 信令就绪共享；ARQ 握手仍用独立 5s 预算），失败回退 UDP。</summary>
+    private const int TcpRelayAttemptTimeoutMs = 5_000;
     private static readonly TimeSpan PunchRequestTimeout = TimeSpan.FromSeconds(8);
     private const string CrossAccountTicketRequiredError = "跨账号连接需要设备密码授权票据";
     private const string TicketRejectedError = "连接授权无效或已过期";
@@ -78,6 +97,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     private readonly Action<string>? _log;
     private readonly LanDirectOptions? _lan;
     private readonly Action<ConnectionProgress>? _onProgress;
+    private readonly RelayTransportPreference _relayTransportPreference;
+    /// <summary>中继路径开关：默认 false（frps 出口带宽受限，打洞失败直接报错不回退中继）；true 时保持 LAN>WAN>Relay 回退。</summary>
+    private readonly bool _relayEnabled;
     private long _progressSequence;
     private bool _hostBusy;
     private string _diagRole = "controller";
@@ -109,6 +131,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     /// <summary>最近一次成功建立连接的类型化路径（供 UI 与等待状态机使用，未知为 Unknown）。</summary>
     public ConnectionPath LastPathKind { get; private set; } = ConnectionPath.Unknown;
 
+    /// <summary>最近一次成功建立连接时中继使用的传输：tcp / udp；非中继路径或未知为 null。</summary>
+    public string? LastRelayTransport { get; private set; }
+
     /// <summary>最近一次连接的认证方式：LAN 为 token/password；WAN 为 same_owner/ticket。</summary>
     public string? LastAuthMode { get; private set; }
 
@@ -123,7 +148,9 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         TransportOptions? transportOptions = null,
         Action<string>? log = null,
         LanDirectOptions? lan = null,
-        Action<ConnectionProgress>? onProgress = null)
+        Action<ConnectionProgress>? onProgress = null,
+        RelayTransportPreference relayTransportPreference = RelayTransportPreference.TcpFirst,
+        bool relayEnabled = false)
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
         _transportOptions = transportOptions ?? new TransportOptions();
@@ -132,6 +159,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         _log = log;
         _lan = lan;
         _onProgress = onProgress;
+        _relayTransportPreference = relayTransportPreference;
+        _relayEnabled = relayEnabled;
     }
 
     /// <summary>发出类型化进度（协商线程同步回调）；回调必须快速返回，异常仅记日志且不影响建连。</summary>
@@ -175,6 +204,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
+        LastRelayTransport = null;
         BeginDiag("controller");
         var transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, isHost: false, out bool lanActive));
         Diag("connect_start",
@@ -188,7 +218,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             ("network_profile", LanNetworkProfile.Detect().ToString()),
             ("auth", $"{_endpoints.AuthHost}:{_endpoints.AuthPort}"),
             ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
-            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
+            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"),
+            ("relay_tcp", $"{_endpoints.RelayTcpHost}:{_endpoints.RelayTcpPort}"));
         bool handedOff = false;
         try
         {
@@ -311,6 +342,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
+        LastRelayTransport = null;
         BeginDiag("controller");
         Diag("connect_start", null,
             ("local_device", DiagnosticMask.DeviceId(deviceId)),
@@ -322,7 +354,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             ("network_profile", LanNetworkProfile.Detect().ToString()),
             ("auth", $"{_endpoints.AuthHost}:{_endpoints.AuthPort}"),
             ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
-            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
+            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"),
+            ("relay_tcp", $"{_endpoints.RelayTcpHost}:{_endpoints.RelayTcpPort}"));
         try
         {
             // 控制端优先使用自己的 LAN 选项（含同账号 AccountToken/DeviceName），与 v0.2.2 行为一致；
@@ -626,6 +659,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         LastControllerDeviceId = null;
         LastPeerEndPoint = null;
         LastSameOwner = null;
+        LastRelayTransport = null;
         BeginDiag("host");
         var transport = new UnifiedUdpTransport(BuildUdpOptions(deviceId, isHost: true, out bool lanActive));
         Diag("accept_start", null,
@@ -635,7 +669,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             ("lan_port", lanActive ? _lan?.Port : 0),
             ("network_profile", LanNetworkProfile.Detect().ToString()),
             ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
-            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
+            ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"),
+            ("relay_tcp", $"{_endpoints.RelayTcpHost}:{_endpoints.RelayTcpPort}"));
         bool handedOff = false;
         try
         {
@@ -788,7 +823,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 ("endpoint_registered", endpoint.IsRegistered),
                 ("network_profile", LanNetworkProfile.Detect().ToString()),
                 ("punch", $"{_endpoints.PunchHost}:{_endpoints.PunchPort}"),
-                ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"));
+                ("relay", $"{_endpoints.RelayHost}:{_endpoints.RelayPort}"),
+            ("relay_tcp", $"{_endpoints.RelayTcpHost}:{_endpoints.RelayTcpPort}"));
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             Task<LanAcceptResult?>? lanTask = null;
             if (lanActive)
@@ -1100,7 +1136,8 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         }
     }
 
-    private async Task<ArqConnection> EstablishAsync(
+    /// <summary>internal 供 SelfTest 注入假 offer/端点验证中继开关语义；正常流程仅由本类内部调用。</summary>
+    internal async Task<ArqConnection> EstablishAsync(
         UnifiedUdpTransport transport,
         PunchClient punch,
         PunchOffer offer,
@@ -1122,6 +1159,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             ("is_initiator", initiator),
             ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
             ("relay_endpoint", offer.RelayEndPoint.ToString()));
+        string relaySkipReason;
         if (offer.Direct && offer.PeerEndPoint is not null)
         {
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");
@@ -1193,6 +1231,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                         ("path", "direct"), ("ok", false), ("punch_session", offer.Session),
                         ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
                     Diag("fallback_to_relay", DiagnosticCodes.ArqHandshakeTimeout, ("from_path", "direct"), ("reason", "arq_timeout"));
+                    relaySkipReason = "arq_timeout";
                     ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
                 catch (TimeoutException ex)
@@ -1203,6 +1242,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                         ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
                         ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
                     Diag("fallback_to_relay", DiagnosticCodes.ArqHandshakeTimeout, ("from_path", "direct"), ("reason", "arq_timeout"));
+                    relaySkipReason = "arq_timeout";
                     ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
                 catch (TransportException ex)
@@ -1213,6 +1253,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                         ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
                         ("message", DiagnosticMask.SafeText(ex.Message)), ("elapsed_ms", arqSw.ElapsedMilliseconds));
                     Diag("fallback_to_relay", DiagnosticCodes.ArqHandshakeFailed, ("from_path", "direct"), ("reason", "arq_failed"));
+                    relaySkipReason = "arq_failed";
                     ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
                 }
             }
@@ -1220,6 +1261,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             {
                 _log?.Invoke("[negotiate] 打洞失败，回退中继");
                 Diag("fallback_to_relay", DiagnosticCodes.PunchProbeFailed, ("from_path", "punch_probe"), ("reason", "probe_failed"));
+                relaySkipReason = "punch_probe_failed";
                 ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "直连不可用，切换中继…");
             }
         }
@@ -1231,9 +1273,216 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             }
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，使用中继 {offer.RelayEndPoint}");
             Diag("relay_direct_unavailable", null, ("punch_session", offer.Session), ("reason", "offer_has_no_peer_endpoint"));
+            relaySkipReason = "offer_has_no_peer_endpoint";
             ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
         }
 
+        // 中继开关（RelayEnabled=false，默认）：中继服务器带宽受限（frp 出口 ~1Mbps），直连失败不再回退中继，
+        // 抛出明确错误码 RELAY_DISABLED；RelayEnabled=true 时保持 LAN > WAN > Relay 原有回退。
+        if (!_relayEnabled)
+        {
+            _log?.Invoke($"[negotiate] 中继已禁用（RelayEnabled=false，reason={relaySkipReason}）：直连不可用，连接失败");
+            Diag("relay_disabled", RelayDisabledException.Code,
+                ("punch_session", offer.Session),
+                ("reason", relaySkipReason),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+            throw new RelayDisabledException("中继已禁用：当前网络无法直连，请检查网络后重试");
+        }
+
+        // 中继回退：按配置优先级依次尝试 TCP / UDP 中继（TcpFirst 默认，TCP 失败回退 UDP）。
+        // 两种传输都由 RelayDatagramLink 适配为 IDatagramLink，ARQ 握手预算（5s）与失败语义保持一致。
+        string[] relayAttempts = _relayTransportPreference switch
+        {
+            RelayTransportPreference.TcpFirst => new[] { "tcp", "udp" },
+            RelayTransportPreference.UdpFirst => new[] { "udp", "tcp" },
+            RelayTransportPreference.TcpOnly => new[] { "tcp" },
+            RelayTransportPreference.UdpOnly => new[] { "udp" },
+            _ => new[] { "tcp", "udp" },
+        };
+        Exception? relayFailure = null;
+        for (int i = 0; i < relayAttempts.Length; i++)
+        {
+            string relayTransport = relayAttempts[i];
+            ArqConnection relayConn;
+            try
+            {
+                relayConn = relayTransport == "tcp"
+                    ? await EstablishRelayTcpAsync(offer, deviceId, initiator, markHandedOff, ct).ConfigureAwait(false)
+                    : await EstablishRelayUdpAsync(transport, offer, deviceId, initiator, sharedMode, attachLease, markHandedOff, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                relayFailure = ex;
+                _log?.Invoke($"[negotiate] {relayTransport.ToUpperInvariant()} 中继建立失败（{ex.Message}）" +
+                             (i + 1 < relayAttempts.Length ? $"，回退 {relayAttempts[i + 1].ToUpperInvariant()} 中继" : "，无更多中继传输可用"));
+                ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay,
+                    i + 1 < relayAttempts.Length
+                        ? $"{(relayTransport == "tcp" ? "TCP" : "UDP")} 中继不可用，尝试备用中继…"
+                        : "中继会话建立失败…");
+                continue;
+            }
+            return relayConn;
+        }
+        // 所有中继传输尝试均失败：重抛最后一次的原始异常（保留 ConnectionTimeoutException 错误码语义）。
+        throw relayFailure!;
+    }
+
+    /// <summary>TCP 中继建立：TcpRelayStreamLink（连接+就绪共享 5s 预算，socket 断开提前失败）+ ARQ 握手 5s。</summary>
+    private async Task<ArqConnection> EstablishRelayTcpAsync(
+        PunchOffer offer,
+        string deviceId,
+        bool initiator,
+        Action markHandedOff,
+        CancellationToken ct)
+    {
+        IPEndPoint tcpEndPoint = offer.RelayTcpEndPoint ?? _endpoints.RelayTcpEndPoint;
+        var attemptSw = Stopwatch.StartNew();
+        Diag("relay_tcp_attempt_start", null,
+            ("punch_session", offer.Session),
+            ("relay_tcp_endpoint", tcpEndPoint.ToString()),
+            ("budget_ms", TcpRelayAttemptTimeoutMs));
+        TcpRelayStreamLink tcpInner;
+        try
+        {
+            int remainingMs = Math.Max(500, TcpRelayAttemptTimeoutMs - (int)attemptSw.ElapsedMilliseconds);
+            tcpInner = await TcpRelayStreamLink.ConnectAsync(
+                tcpEndPoint, TimeSpan.FromMilliseconds(remainingMs), _diagRole, _diagSession, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Diag("relay_tcp_connect_failed", DiagnosticCodes.RelayTcpConnectFailed,
+                ("punch_session", offer.Session),
+                ("relay_tcp_endpoint", tcpEndPoint.ToString()),
+                ("error_type", ex.GetType().Name),
+                ("message", DiagnosticMask.SafeText(ex.Message)),
+                ("elapsed_ms", attemptSw.ElapsedMilliseconds));
+            throw;
+        }
+        var relay = new RelayDatagramLink(tcpInner, tcpEndPoint, offer.Session, deviceId, ownsInner: true, diagRole: _diagRole, diagSession: _diagSession);
+        try
+        {
+            ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
+            var readySw = Stopwatch.StartNew();
+            Diag("relay_wait_ready_start", null,
+                ("punch_session", offer.Session),
+                ("relay_endpoint", tcpEndPoint.ToString()),
+                ("relay_transport", "tcp"));
+            int readyBudgetMs = Math.Max(500, TcpRelayAttemptTimeoutMs - (int)attemptSw.ElapsedMilliseconds);
+            using var readyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readyCts.CancelAfter(readyBudgetMs);
+            // TCP 在就绪前断开时立即结束等待（快速回退 UDP），不等满预算。
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await tcpInner.WhenClosed.ConfigureAwait(false);
+                    readyCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+            try
+            {
+                await relay.WaitReadyAsync(TimeSpan.FromMilliseconds(readyBudgetMs), readyCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                Diag("relay_wait_ready_failed", DiagnosticCodes.RelayReadyTimeout,
+                    ("punch_session", offer.Session),
+                    ("relay_endpoint", tcpEndPoint.ToString()),
+                    ("relay_transport", "tcp"),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("budget_ms", readyBudgetMs),
+                    ("elapsed_ms", readySw.ElapsedMilliseconds));
+                throw new ConnectionTimeoutException(
+                    DiagnosticCodes.RelayReadyTimeout,
+                    ConnectionPath.Relay,
+                    readyBudgetMs,
+                    $"中继信令就绪超时（{readyBudgetMs / 1000} 秒）：服务端未在预算内确认两侧已登记（0x03 ready=2）",
+                    ex);
+            }
+            _log?.Invoke($"[negotiate] TCP 中继会话就绪 {tcpEndPoint} session={offer.Session}");
+            Diag("relay_ready_confirmed", null,
+                ("punch_session", offer.Session),
+                ("relay_endpoint", tcpEndPoint.ToString()),
+                ("relay_transport", "tcp"),
+                ("initiator_side", relay.IsInitiatorSide),
+                ("elapsed_ms", readySw.ElapsedMilliseconds));
+            var relayArqSw = Stopwatch.StartNew();
+            ArqConnection relayConn;
+            try
+            {
+                relayConn = initiator
+                    ? await ArqConnection.ConnectAsync(relay, _arqHandshakeOptions, ct).ConfigureAwait(false)
+                    : await ArqConnection.AcceptAsync(relay, _arqHandshakeOptions, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                bool timeout = ex is TimeoutException ||
+                               (ex is OperationCanceledException && !ct.IsCancellationRequested);
+                string code = timeout ? DiagnosticCodes.RelayArqTimeout : DiagnosticCodes.RelayArqFailed;
+                Diag("arq_handshake", code,
+                    ("path", "relay"), ("ok", false), ("punch_session", offer.Session),
+                    ("relay_endpoint", tcpEndPoint.ToString()),
+                    ("relay_transport", "tcp"),
+                    ("budget_ms", ArqHandshakeTimeoutMs),
+                    ("error_type", ex.GetType().Name),
+                    ("message", DiagnosticMask.SafeText(ex.Message)),
+                    ("elapsed_ms", relayArqSw.ElapsedMilliseconds));
+                if (timeout)
+                {
+                    throw new ConnectionTimeoutException(
+                        DiagnosticCodes.RelayArqTimeout,
+                        ConnectionPath.Relay,
+                        ArqHandshakeTimeoutMs,
+                        $"中继 ARQ 握手超时（{ArqHandshakeTimeoutMs / 1000} 秒）：中继信令已就绪（两侧 ready=2），但数据通道未完成可靠连接握手",
+                        ex);
+                }
+                throw new ConnectionTimeoutException(code, ConnectionPath.Relay, ArqHandshakeTimeoutMs,
+                    $"中继 ARQ 握手失败：{ex.Message}", ex);
+            }
+            // TCP 链路无共享 socket / 租约语义；RelayDatagramLink(ownsInner) 随 ARQ 连接释放时一并清理。
+            markHandedOff();
+            LastPath = "relay";
+            LastPathKind = ConnectionPath.Relay;
+            LastRelayTransport = "tcp";
+            Diag("arq_handshake", null,
+                ("path", "relay"), ("ok", true), ("punch_session", offer.Session),
+                ("relay_endpoint", tcpEndPoint.ToString()),
+                ("relay_transport", "tcp"),
+                ("arq_session", $"0x{relayConn.SessionId:X8}"),
+                ("elapsed_ms", relayArqSw.ElapsedMilliseconds));
+            Diag("route_selected", null,
+                ("path", "relay"),
+                ("relay_transport", "tcp"),
+                ("auth_mode", LastAuthMode),
+                ("same_owner", LastSameOwner),
+                ("punch_session", offer.Session),
+                ("relay_endpoint", tcpEndPoint.ToString()),
+                ("arq_session", $"0x{relayConn.SessionId:X8}"),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+            return relayConn;
+        }
+        catch
+        {
+            await relay.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>UDP 中继建立（原路径）：复用统一 UDP socket，ready 10s + ARQ 握手 5s 预算不变。</summary>
+    private async Task<ArqConnection> EstablishRelayUdpAsync(
+        UnifiedUdpTransport transport,
+        PunchOffer offer,
+        string deviceId,
+        bool initiator,
+        bool sharedMode,
+        Action<UdpMuxLink>? attachLease,
+        Action markHandedOff,
+        CancellationToken ct)
+    {
         // 中继回退复用同一 UDP socket（单 socket 统一承载）：路由按来源端点把中继服务端数据送入中继通道，
         // 与直连 ARQ 通道隔离，残留直连包不会混入中继载荷。
         var relayInner = transport.CreateRelayLink(offer.RelayEndPoint);
@@ -1243,7 +1492,10 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         {
             ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay, "正在建立中继会话…");
             var readySw = Stopwatch.StartNew();
-            Diag("relay_wait_ready_start", null, ("punch_session", offer.Session), ("relay_endpoint", offer.RelayEndPoint.ToString()));
+            Diag("relay_wait_ready_start", null,
+                ("punch_session", offer.Session),
+                ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                ("relay_transport", "udp"));
             try
             {
                 await relay.WaitReadyAsync(TimeSpan.FromMilliseconds(RelayReadyTimeoutMs), ct).ConfigureAwait(false);
@@ -1253,6 +1505,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 Diag("relay_wait_ready_failed", DiagnosticCodes.RelayReadyTimeout,
                     ("punch_session", offer.Session),
                     ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                    ("relay_transport", "udp"),
                     ("error_type", ex.GetType().Name),
                     ("message", DiagnosticMask.SafeText(ex.Message)),
                     ("budget_ms", RelayReadyTimeoutMs),
@@ -1268,6 +1521,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             Diag("relay_ready_confirmed", null,
                 ("punch_session", offer.Session),
                 ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                ("relay_transport", "udp"),
                 ("initiator_side", relay.IsInitiatorSide),
                 ("elapsed_ms", readySw.ElapsedMilliseconds));
             var relayArqSw = Stopwatch.StartNew();
@@ -1286,6 +1540,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
                 Diag("arq_handshake", code,
                     ("path", "relay"), ("ok", false), ("punch_session", offer.Session),
                     ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                    ("relay_transport", "udp"),
                     ("budget_ms", ArqHandshakeTimeoutMs),
                     ("error_type", ex.GetType().Name),
                     ("message", DiagnosticMask.SafeText(ex.Message)),
@@ -1313,13 +1568,16 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             markHandedOff();
             LastPath = "relay";
             LastPathKind = ConnectionPath.Relay;
+            LastRelayTransport = "udp";
             Diag("arq_handshake", null,
                 ("path", "relay"), ("ok", true), ("punch_session", offer.Session),
                 ("relay_endpoint", offer.RelayEndPoint.ToString()),
+                ("relay_transport", "udp"),
                 ("arq_session", $"0x{relayConn.SessionId:X8}"),
                 ("elapsed_ms", relayArqSw.ElapsedMilliseconds));
             Diag("route_selected", null,
                 ("path", "relay"),
+                ("relay_transport", "udp"),
                 ("auth_mode", LastAuthMode),
                 ("same_owner", LastSameOwner),
                 ("punch_session", offer.Session),

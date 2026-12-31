@@ -610,6 +610,14 @@
                                         <TextBlock Text="服务端地址来自 ServerEndpoints 默认配置" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                     </Grid>
                                     <Grid Margin="0,12,0,0">
+                                        <StackPanel Margin="0,0,70,0">
+                                            <TextBlock Text="允许中继回退" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="{Binding RelayEnabledDesc}" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <ToggleButton Style="{StaticResource ToggleSwitch}" HorizontalAlignment="Right" VerticalAlignment="Center" IsChecked="{Binding RelayEnabled, Mode=TwoWay}"/>
+                                    </Grid>
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+                                    <Grid Margin="0,12,0,0">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="130"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                                         <Grid.RowDefinitions><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/><RowDefinition Height="30"/></Grid.RowDefinitions>
                                         <TextBlock Grid.Row="0" Text="认证服务" Style="{StaticResource MetaLabel}"/>

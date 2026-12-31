@@ -1448,7 +1448,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             var negotiator = new ConnectionNegotiator(
                 log: HandleLog,
                 lan: lanOptions,
-                onProgress: progress => OnUi(() => ApplyConnectionProgress(capturedAttempt, progress)));
+                onProgress: progress => OnUi(() => ApplyConnectionProgress(capturedAttempt, progress)),
+                relayEnabled: _settings.Current.RelayEnabled);
             var conn = await negotiator.ConnectOnEndpointAsync(
                 endpoint,
                 session.DeviceId,
@@ -2178,6 +2179,11 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
                         authEx.Message,
                         "请检查网络是否能访问认证服务后重试。"),
                 };
+                break;
+            case RelayDisabledException relayDisabled:
+                title = "中继已禁用";
+                message = relayDisabled.Message;
+                hint = "中继服务器带宽受限，默认仅使用 LAN/打洞直连；当前网络无法直连。请检查双方网络（同一局域网或可打洞的 NAT），或在设置页「允许中继回退」开启后重试。";
                 break;
             case LanSecurityException lanSecEx:
                 title = "局域网设备校验失败";

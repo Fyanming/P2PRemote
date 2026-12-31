@@ -170,6 +170,23 @@ public sealed class HostConfig
     [JsonPropertyName("relay_port")]
     public int? RelayPort { get; set; }
 
+    [JsonPropertyName("relay_tcp_host")]
+    public string? RelayTcpHost { get; set; }
+
+    [JsonPropertyName("relay_tcp_port")]
+    public int? RelayTcpPort { get; set; }
+
+    // 中继传输优先级：tcp_first（默认）/ udp_first / tcp_only / udp_only
+    [JsonPropertyName("relay_transport")]
+    public string? RelayTransport { get; set; }
+
+    /// <summary>
+    /// 是否允许中继回退（allow_relay）。默认 false：中继服务器带宽受限（frp 出口 ~1Mbps），
+    /// LAN/打洞直连失败时直接报错（RELAY_DISABLED），不回退中继；true 时保持 LAN &gt; WAN &gt; Relay 回退。
+    /// </summary>
+    [JsonPropertyName("allow_relay")]
+    public bool AllowRelay { get; set; }
+
     public HostAccessPolicy AccessPolicyValue => HostPolicyNames.ParseAccess(AccessPolicy);
 
     public HostClipboardMode ClipboardModeValue => HostPolicyNames.ParseClipboard(ClipboardPolicy);
@@ -185,8 +202,22 @@ public sealed class HostConfig
             PunchPort = PunchPort is > 0 ? PunchPort.Value : d.PunchPort,
             RelayHost = string.IsNullOrWhiteSpace(RelayHost) ? d.RelayHost : RelayHost!.Trim(),
             RelayPort = RelayPort is > 0 ? RelayPort.Value : d.RelayPort,
+            RelayTcpHost = string.IsNullOrWhiteSpace(RelayTcpHost) ? d.RelayTcpHost : RelayTcpHost!.Trim(),
+            RelayTcpPort = RelayTcpPort is > 0 ? RelayTcpPort.Value : d.RelayTcpPort,
         };
     }
+
+    /// <summary>解析 relay_transport 配置（tcp_first/udp_first/tcp_only/udp_only）；非法或为空时 TcpFirst。</summary>
+    public RelayTransportPreference ResolveRelayTransportPreference() => (RelayTransport ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "udp_first" => RelayTransportPreference.UdpFirst,
+        "udp-first" => RelayTransportPreference.UdpFirst,
+        "tcp_only" => RelayTransportPreference.TcpOnly,
+        "tcp-only" => RelayTransportPreference.TcpOnly,
+        "udp_only" => RelayTransportPreference.UdpOnly,
+        "udp-only" => RelayTransportPreference.UdpOnly,
+        _ => RelayTransportPreference.TcpFirst,
+    };
 
     public string ResolveFileRoot(string configDirectory)
     {

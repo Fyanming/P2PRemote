@@ -15,7 +15,8 @@ public sealed record PunchOffer(
     IPEndPoint? PeerEndPoint,
     IPEndPoint RelayEndPoint,
     bool IsInitiator,
-    bool SameOwner)
+    bool SameOwner,
+    IPEndPoint? RelayTcpEndPoint = null)
 {
     public bool Direct => PeerEndPoint is not null;
 }
@@ -80,6 +81,7 @@ public sealed class PunchClient : IAsyncDisposable
     private TaskCompletionSource<bool> _probeSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private byte[]? _probeTag;
     private IPEndPoint? _serverRelayEndPoint;
+    private IPEndPoint? _serverRelayTcpEndPoint;
     private volatile bool _heartbeatEnabled = true;
     private volatile bool _registered;
     private volatile bool _detached;
@@ -130,6 +132,9 @@ public sealed class PunchClient : IAsyncDisposable
 
     /// <summary>服务端在 punch/incoming 中下发的中继地址；尚未收到时为配置默认值。</summary>
     public IPEndPoint RelayEndPoint => _serverRelayEndPoint ?? _endpoints.RelayEndPoint;
+
+    /// <summary>服务端下发的中继 TCP 地址（可选 relay_tcp_host/relay_tcp_port）；未下发时为 null（回退配置默认值）。</summary>
+    public IPEndPoint? RelayTcpEndPoint => _serverRelayTcpEndPoint;
 
     /// <summary>最近一次 heartbeat_ack 中的在线设备数；-1 表示尚未收到。</summary>
     public int OnlineDevices => Volatile.Read(ref _onlineDevices);
@@ -310,6 +315,15 @@ public sealed class PunchClient : IAsyncDisposable
         }
         _serverRelayEndPoint = relay;
 
+        IPEndPoint? relayTcp = null;
+        string? relayTcpHost = GetString(root, "relay_tcp_host");
+        int? relayTcpPort = GetInt(root, "relay_tcp_port");
+        if (relayTcpHost is not null && relayTcpPort is int rtp && IPAddress.TryParse(relayTcpHost, out var relayTcpIp))
+        {
+            relayTcp = new IPEndPoint(relayTcpIp, rtp);
+        }
+        _serverRelayTcpEndPoint = relayTcp;
+
         bool sameOwner = root.TryGetProperty("same_owner", out var so) && so.ValueKind == JsonValueKind.True;
         bool isInitiator = fallbackInitiator;
         if (root.TryGetProperty("initiator", out var ini) &&
@@ -317,7 +331,7 @@ public sealed class PunchClient : IAsyncDisposable
         {
             isInitiator = ini.GetBoolean();
         }
-        return new PunchOffer(session, peer, relay, isInitiator, sameOwner);
+        return new PunchOffer(session, peer, relay, isInitiator, sameOwner, relayTcp);
     }
 
     /// <summary>

@@ -20,6 +20,17 @@ public sealed class ConnectionTimeoutException : TimeoutException
     public int BudgetMs { get; }
 }
 
+/// <summary>中继被禁用（RelayEnabled=false）且打洞直连失败时抛出：明确失败原因，不再回退中继。</summary>
+public sealed class RelayDisabledException : InvalidOperationException
+{
+    public RelayDisabledException(string message) : base(message)
+    {
+    }
+
+    /// <summary>错误码：RELAY_DISABLED。</summary>
+    public const string Code = "RELAY_DISABLED";
+}
+
 /// <summary>被控端经控制信道 error 消息回传的明确错误（如 approval_timeout / approval_denied）。</summary>
 public sealed class HostErrorException : InvalidOperationException
 {

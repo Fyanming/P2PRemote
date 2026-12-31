@@ -20,7 +20,7 @@ param(
     [int]$AuthPort = 10163,
     [string]$PunchHost = "47.114.87.165",
     [int]$PunchPort = 3478,
-    [string]$RelayHost = "8.163.29.60",
+    [string]$RelayHost = "47.114.87.165",
     [int]$RelayPort = 63187,
     [int]$MaxLogBytes = 52428800,
     [switch]$NoPause

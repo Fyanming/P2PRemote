@@ -19,3 +19,6 @@ server/update/*.pem
 server/update/*.key
 
 dist/
+
+# 团队工作资产（日志/报告/部署文档）仅存本地，不入库
+team/

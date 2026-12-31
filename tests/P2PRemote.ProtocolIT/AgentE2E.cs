@@ -266,7 +266,7 @@ internal static class AgentE2E
                     }
                     Check("endpoint-session-exclusive", busyRejected, "第二会话租约应被拒绝");
 
-                    var endpointNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg));
+                    var endpointNegotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg), relayEnabled: true);
                     ArqConnection conn = await endpointNegotiator.ConnectOnEndpointAsync(
                         endpoint, sameGuestId, sameGuestSecret, hostId, null, cts.Token);
                     await using (conn)
@@ -370,7 +370,7 @@ internal static class AgentE2E
                         hostEndpoint = LocalDeviceEndpointRegistry.Acquire(relayHostId, relayHostSecret, relayEndpoints, null, log);
                         bool hostReg = await hostEndpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), cts.Token);
                         Check("relay-host-endpoint-registered", hostReg, $"registered={hostEndpoint.IsRegistered}");
-                        var hostNegotiator = new ConnectionNegotiator(relayEndpoints, new TransportOptions(), msg => log("[relay-host] " + msg));
+                        var hostNegotiator = new ConnectionNegotiator(relayEndpoints, new TransportOptions(), msg => log("[relay-host] " + msg), relayEnabled: true);
                         Task<ArqConnection> acceptTask = hostNegotiator.AcceptOnEndpointAsync(
                             hostEndpoint, relayHostId, relayHostSecret, cts.Token, TimeSpan.FromSeconds(20));
 
@@ -378,7 +378,7 @@ internal static class AgentE2E
                         bool guestReg = await guestEndpoint.WaitRegisteredAsync(TimeSpan.FromSeconds(5), cts.Token);
                         Check("relay-guest-endpoint-registered", guestReg, $"registered={guestEndpoint.IsRegistered}");
                         using IDisposable guestLease = await guestEndpoint.AcquireSessionAsync(TimeSpan.FromSeconds(2), cts.Token);
-                        var guestNegotiator = new ConnectionNegotiator(relayEndpoints, new TransportOptions(), msg => log("[relay-guest] " + msg));
+                        var guestNegotiator = new ConnectionNegotiator(relayEndpoints, new TransportOptions(), msg => log("[relay-guest] " + msg), relayEnabled: true);
                         ArqConnection guestConn = await guestNegotiator.ConnectOnEndpointAsync(
                             guestEndpoint, sameGuestId, sameGuestSecret, relayHostId, null, cts.Token);
                         await using (guestConn)
@@ -503,7 +503,7 @@ internal static class AgentE2E
         CancellationToken ct,
         Action<string> log)
     {
-        var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg), lan);
+        var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), msg => log("[neg] " + msg), lan, relayEnabled: true);
         ArqConnection conn = await negotiator.ConnectAsync(guestId, guestSecret, targetId, password, ct).ConfigureAwait(false);
         return new GuestConnect(conn, negotiator.LastPath ?? "unknown", negotiator.LastSameOwner, negotiator.LastAuthMode);
     }

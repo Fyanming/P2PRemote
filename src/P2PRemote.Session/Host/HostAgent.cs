@@ -335,7 +335,7 @@ public sealed class HostAgent : IAsyncDisposable
                         _log?.Invoke(msg);
                     };
 
-                    await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lanOptions);
+                    await using var negotiator = new ConnectionNegotiator(_endpoints, new TransportOptions(), log, lanOptions, relayTransportPreference: cfg.ResolveRelayTransportPreference(), relayEnabled: cfg.AllowRelay);
                     conn = await negotiator.AcceptOnEndpointAsync(endpoint, cfg.DeviceId, cfg.DeviceSecret, listenerCts.Token, _options.PunchWaitTimeout).ConfigureAwait(false);
                     string path = negotiator.LastPath ?? pathFromLog ?? "unknown";
                     var info = new HostSessionInfo

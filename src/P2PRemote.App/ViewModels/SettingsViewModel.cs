@@ -767,11 +767,21 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         set { if (_settings.Current.HideFloatingOrbOnFullscreen != value) { _settings.Current.HideFloatingOrbOnFullscreen = value; _settings.Save(); OnPropertyChanged(); } }
     }
 
+    public bool RelayEnabled
+    {
+        get => _settings.Current.RelayEnabled;
+        set { if (_settings.Current.RelayEnabled != value) { _settings.Current.RelayEnabled = value; _settings.Save(); OnPropertyChanged(); } }
+    }
+
+    public string RelayEnabledDesc => RelayEnabled
+        ? "已开启：直连失败时回退中继（带宽受限，可能卡顿）"
+        : "已关闭：中继服务器带宽受限，建议直连；直连失败将提示错误";
+
     // ===== 网络信息（来自 ServerEndpoints） =====
     public string AuthEndpointText => $"{ServerEndpoints.Default.AuthHost}:{ServerEndpoints.Default.AuthPort}（HTTP JSON）";
     public string PunchEndpointText => $"{ServerEndpoints.Default.PunchHost}:{ServerEndpoints.Default.PunchPort}（UDP 打洞协调）";
-    public string RelayEndpointText => $"{ServerEndpoints.Default.RelayHost}:{ServerEndpoints.Default.RelayPort}（UDP 中继回退）";
-    public string ConnectionPolicyText => "LAN Direct（UDP 47820）> WAN Direct > Relay；被拒/忙/公钥不一致不回退";
+    public string RelayEndpointText => $"{ServerEndpoints.Default.RelayHost}:{ServerEndpoints.Default.RelayPort}（中继，默认关闭）";
+    public string ConnectionPolicyText => "LAN Direct（UDP 47820）> WAN Direct；中继默认关闭（可在下方开关打开回退）";
 
     // ===== LAN 直连（专用网络默认开、公用网络默认关） =====
     public int LanModeIndex

@@ -410,7 +410,7 @@ internal static class Program
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
         LanDirectOptions? lanOptions = BuildGuestLanOptions(config, store, args, log);
-        await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, lanOptions);
+        await using var negotiator = new ConnectionNegotiator(endpoints, new TransportOptions(), log, lanOptions, relayTransportPreference: config.ResolveRelayTransportPreference(), relayEnabled: config.AllowRelay);
         ArqConnection? conn = null;
         try
         {

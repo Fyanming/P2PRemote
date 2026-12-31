@@ -10,7 +10,7 @@ using P2PRemote.Transport;
 namespace P2PRemote.Session.Relay;
 
 /// <summary>
-/// 中继链路（8.163.29.60 UDP 63187，内部 3479 经 frp 映射）。
+/// 中继链路（默认 47.114.87.165 UDP 63187 直连公网；原 8.163.29.60:63187 经 frp，仅作显式覆盖）。
 ///
 /// 服务端真实协议（二进制帧，首字节区分类型）：
 /// - 注册/保活: 0x01 + JSON {"session":"...","device":"..."}

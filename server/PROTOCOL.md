@@ -272,6 +272,26 @@ connectTickets[sha256(ticket)] = { device_id, requester_device_id, created, expi
 - 空闲超过 120 秒的 session 由服务端清理，客户端需重新 `0x01` 保活。
 - 服务端按端点（`ip:port`）反查 session/side，一个端点只能属于一个 session。
 
+### 4.1 RelayServer TCP 变体（127.0.0.1:3480，公网经 frp TCP 隧道暴露）
+
+自 2026-12-29 起同一进程新增 TCP 监听，与 UDP 共享同一 `sessions` 表与 a/b 侧别逻辑，**UDP 协议完全不变**，两协议端点以传输类型区分（内部端点键 `udp://ip:port` / `tcp://ip:port`），互不混淆。
+
+帧格式（双向统一，**长度前缀分帧**，保留数据报边界）：`[u16 BE 帧长][帧体]`，帧长上限 65535 字节。
+
+| 方向 | 帧体格式 | 说明 |
+|---|---|---|
+| 客户端 → 服务端 | `0x01 + JSON {"session":"...","device":"..."}` | 注册/保活，语义与 UDP 相同（注册帧也包进分帧） |
+| 客户端 → 服务端 | `0x02 + u16 BE session长度 + session UTF-8 + payload` | 数据帧，语义与 UDP 相同 |
+| 服务端 → 客户端 | `0x03 + JSON {"ok":true,"ready":1\|2,"initiator":bool}` | 注册响应，语义与 UDP 相同（同样包分帧） |
+| 服务端 → 客户端 | `0x04 + payload` | 转发数据；**新增 0x04 帧类型**（UDP 转发为无头 payload，TCP 流上需类型头避免与 0x03 状态帧歧义） |
+
+行为与限制：
+
+- TCP 断开即注销对应端点并清理反查表（比 120s 空闲更快回收）；连接建立后未在注册超时内发送 `0x01` 即被断开（默认 10s）。
+- 连接数限流：每 IP 默认最多 2 条、总量默认 64 条，超限直接断开；均可由环境变量覆盖（`RELAY_UDP_PORT`/`RELAY_TCP_PORT`/`RELAY_TCP_HOST`/`RELAY_TCP_MAX_CONNS`/`RELAY_TCP_MAX_PER_IP`/`RELAY_TCP_REG_TIMEOUT_MS`）。UDP 监听端口也可用 `RELAY_UDP_PORT` 覆盖（默认 3479）。
+- TCP 侧 `setNoDelay(true)` 禁用 Nagle；半包/粘包按帧长缓冲解析。
+- 兼容性矩阵：旧客户端（仅 UDP）对新服务端零影响；新客户端对旧服务端（无 TCP 监听）TCP 尝试失败自动回退 UDP。
+
 ## 5. 端到端调用顺序（跨账号控制）
 
 1. 被控端注册设备，启动时 `register` 到 Punch；用户设置连接密码：`POST /api/device/password`。

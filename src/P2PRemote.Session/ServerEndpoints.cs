@@ -3,7 +3,10 @@ using System.Net;
 namespace P2PRemote.Session;
 
 /// <summary>
-/// 服务端地址（与线上一致：8.163.29.60 提供 HTTP 认证 TCP 10163 与中继 UDP 63187，47.114.87.165 提供打洞协调 UDP 3478）。
+/// 服务端地址（8.163.29.60 提供 HTTP 认证 TCP 10163，47.114.87.165 提供打洞协调 UDP 3478 与应急中继）。
+/// 中继默认直连公网 47.114.87.165（UDP 63187 / TCP 63188，不经 frp）；原 8.163.29.60:63187(UDP)/10164(TCP)
+/// 走 frp 隧道、带宽 ~1Mbps，仅保留为显式配置/命令行覆盖值，不再作为默认。
+/// 未配置/服务端未启用 TCP 中继时客户端自动回退 UDP 中继。
 /// </summary>
 public sealed class ServerEndpoints
 {
@@ -13,11 +16,15 @@ public sealed class ServerEndpoints
     public string PunchHost { get; init; } = "47.114.87.165";
     public int PunchPort { get; init; } = 3478;
 
-    public string RelayHost { get; init; } = "8.163.29.60";
+    public string RelayHost { get; init; } = "47.114.87.165";
     public int RelayPort { get; init; } = 63187;
+
+    public string RelayTcpHost { get; init; } = "47.114.87.165";
+    public int RelayTcpPort { get; init; } = 63188;
 
     public static ServerEndpoints Default { get; } = new();
 
     public IPEndPoint PunchEndPoint => new(IPAddress.Parse(PunchHost), PunchPort);
     public IPEndPoint RelayEndPoint => new(IPAddress.Parse(RelayHost), RelayPort);
+    public IPEndPoint RelayTcpEndPoint => new(IPAddress.Parse(RelayTcpHost), RelayTcpPort);
 }

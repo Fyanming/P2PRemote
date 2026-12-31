@@ -145,6 +145,7 @@ public static class DiagnosticCodes
     public const string RelayReadyTimeout = "RELAY_READY_TIMEOUT";
     public const string RelayArqTimeout = "RELAY_ARQ_TIMEOUT";
     public const string RelayArqFailed = "RELAY_ARQ_FAILED";
+    public const string RelayTcpConnectFailed = "RELAY_TCP_CONNECT_FAILED";
 
     public const string EndpointBusy = "ENDPOINT_BUSY";
     public const string EndpointRegisterTimeout = "ENDPOINT_REGISTER_TIMEOUT";
@@ -208,6 +209,8 @@ public static class DiagnosticCodes
                 return LanRejected;
             case DeviceEndpointBusyException:
                 return EndpointBusy;
+            case RelayDisabledException:
+                return RelayDisabledException.Code;
             case PunchException punch:
                 if (punch.ServerError.Contains("目标设备不在线", StringComparison.Ordinal))
                 {
