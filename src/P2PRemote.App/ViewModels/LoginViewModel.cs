@@ -39,8 +39,14 @@ public sealed partial class LoginViewModel : ObservableObject
         ToggleModeCommand = new RelayCommand(ToggleMode);
         TogglePasswordVisibilityCommand = new RelayCommand(() => IsPasswordVisible = !IsPasswordVisible);
         OpenAssistCommand = new RelayCommand(_onOpenAssistRequested);
-        ForgotPasswordCommand = new RelayCommand(() => _toast.Show("找回密码需服务端支持重置流程（TODO）", ToastKind.Info));
-        AgreementCommand = new RelayCommand(() => _toast.Show("《用户协议》与《隐私政策》静态页尚未接入（TODO）", ToastKind.Info));
+        ForgotPasswordCommand = new RelayCommand(() =>
+        {
+            new P2PRemote.App.Views.ForgotPasswordWindow(new P2PRemote.App.Views.ForgotPasswordViewModel()).ShowDialog();
+        });
+        AgreementCommand = new RelayCommand(() =>
+        {
+            new P2PRemote.App.Views.AgreementWindow().ShowDialog();
+        });
     }
 
     public AsyncRelayCommand SubmitCommand { get; }

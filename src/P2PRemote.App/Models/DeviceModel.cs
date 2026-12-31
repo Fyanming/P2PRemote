@@ -19,10 +19,22 @@ public sealed class DeviceModel : ObservableObject
     private DevicePresence _presence;
     private string? _wallpaperUri;
 
+    private string _displayName = string.Empty;
+
     public string DeviceId { get; init; } = string.Empty;
     public bool IsLocal { get; init; }
     public DateTimeOffset CreatedAt { get; init; }
-    public string DisplayName { get; init; } = string.Empty;
+    public string DisplayName
+    {
+        get => _displayName;
+        set
+        {
+            if (SetProperty(ref _displayName, value))
+            {
+                OnPropertyChanged(nameof(Initial));
+            }
+        }
+    }
     public string WallpaperKey { get; init; } = "home";
     public string SpecText { get; init; } = string.Empty;
     public string SecondaryText { get; init; } = string.Empty;

@@ -58,6 +58,14 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
     private bool _isTerminalOpen;
     private bool _isFileDrawerOpen;
     private string _overlayDeviceName = string.Empty;
+    private bool _isDeviceOpsOpen;
+    private DeviceModel? _deviceOpsTarget;
+    private string _renameInput = string.Empty;
+    private string _deviceOpsMessage = string.Empty;
+    private bool _deviceOpsBusy;
+
+    private readonly ApiClient _api = new();
+    private readonly DeviceLocalStore _localStore;
 
     public DevicesViewModel(
         AuthService auth,
@@ -75,6 +83,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         _host = host;
         _openRemote = openRemote;
         _session = session;
+        _localStore = new DeviceLocalStore(settings.DataDirectory);
         _probeClient = probeClient ?? new PresenceProbeClient(ServerEndpoints.Default);
 
         AllDevices = new ObservableCollection<DeviceModel>();
@@ -91,6 +100,11 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         ConnectDeviceViewCommand = new RelayCommand(p => ConnectDevice(p as DeviceModel ?? SelectedDevice, viewOnly: true));
         TerminalCommand = new RelayCommand(p => OpenTerminal(p as DeviceModel ?? SelectedDevice));
         FileTransferCommand = new RelayCommand(p => OpenFileDrawer(p as DeviceModel ?? SelectedDevice));
+        FileDrawerConnectCommand = new RelayCommand(() =>
+        {
+            IsFileDrawerOpen = false;
+            ConnectDevice(_deviceOpsTarget ?? SelectedDevice, viewOnly: false, openFileTransfer: true);
+        });
         VirtualDisplayCommand = new RelayCommand(() =>
             _toast.Show("虚拟屏：需要被控端虚拟显示驱动（IDD）与控制信道支持，后端尚未接入（TODO）", ToastKind.Info, 3200));
         MonitorOffCommand = new RelayCommand(() =>
@@ -121,11 +135,11 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
             FilterMode = 0;
             _toast.Show("已显示全部设备", ToastKind.Info, 1600);
         });
-        DeviceMoreCommand = new RelayCommand(p =>
-        {
-            string name = (p as DeviceModel)?.DisplayName ?? "设备";
-            _toast.Show($"{name}：重命名 / 移除设备需服务端接口支持（TODO）", ToastKind.Info, 2600);
-        });
+        DeviceMoreCommand = new RelayCommand(p => OpenDeviceOps(p as DeviceModel));
+        CloseDeviceOpsCommand = new RelayCommand(() => IsDeviceOpsOpen = false);
+        ConfirmRenameCommand = new AsyncRelayCommand(ConfirmRenameAsync, () => CanConfirmRename);
+        ToggleFavoriteCommand = new AsyncRelayCommand(ToggleFavoriteAsync, () => !DeviceOpsBusy);
+        RemoveDeviceCommand = new AsyncRelayCommand(RemoveDeviceAsync, () => !DeviceOpsBusy);
         CopyDeviceCodeCommand = new RelayCommand(CopyLocalDeviceCode);
 
         _settings.Changed += (_, _) => ApplyWallpaperSetting();
@@ -161,11 +175,16 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
     public RelayCommand ConnectDeviceViewCommand { get; }
     public RelayCommand TerminalCommand { get; }
     public RelayCommand FileTransferCommand { get; }
+    public RelayCommand FileDrawerConnectCommand { get; }
     public RelayCommand VirtualDisplayCommand { get; }
     public RelayCommand MonitorOffCommand { get; }
     public RelayCommand CloseTerminalCommand { get; }
     public RelayCommand TerminalStartSessionCommand { get; }
     public RelayCommand CloseFileDrawerCommand { get; }
+    public RelayCommand CloseDeviceOpsCommand { get; }
+    public AsyncRelayCommand ConfirmRenameCommand { get; }
+    public AsyncRelayCommand ToggleFavoriteCommand { get; }
+    public AsyncRelayCommand RemoveDeviceCommand { get; }
     public AsyncRelayCommand RefreshCommand { get; }
     public RelayCommand FilterCommand { get; }
     public RelayCommand OpenAllDevicesCommand { get; }
@@ -402,6 +421,298 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _overlayDeviceName, value);
     }
 
+    // ===== 设备操作（重命名/收藏/移除：服务端优先，离线降级本地持久化） =====
+    public bool IsDeviceOpsOpen
+    {
+        get => _isDeviceOpsOpen;
+        set => SetProperty(ref _isDeviceOpsOpen, value);
+    }
+
+    /// <summary>本机持久化的连接历史（设备卡片发起/协助连接时记录）。</summary>
+    public IReadOnlyList<LocalHistoryEntry> GetLocalHistory(int max = 100) => _localStore.GetHistory(max);
+
+    /// <summary>设备显示名（优先当前列表中的名称，其次本地持久化名称）。</summary>
+    public string ResolveDeviceName(string deviceId)
+    {
+        string? name = AllDevices.FirstOrDefault(d => d.DeviceId == deviceId)?.DisplayName;
+        if (!string.IsNullOrEmpty(name))
+        {
+            return name;
+        }
+        string local = _localStore.GetName(deviceId);
+        return string.IsNullOrEmpty(local) ? DeviceModel.FormatDeviceCode(deviceId) : local;
+    }
+
+    public DeviceModel? DeviceOpsTarget => _deviceOpsTarget;
+    public string DeviceOpsName => _deviceOpsTarget?.DisplayName ?? "设备";
+    public bool DeviceOpsIsLocalDevice => _deviceOpsTarget is { IsLocal: true };
+
+    public string RenameInput
+    {
+        get => _renameInput;
+        set
+        {
+            if (SetProperty(ref _renameInput, value))
+            {
+                _deviceOpsMessage = string.Empty;
+                OnPropertyChanged(nameof(DeviceOpsMessage));
+                ConfirmRenameCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public string DeviceOpsMessage
+    {
+        get => _deviceOpsMessage;
+        private set => SetProperty(ref _deviceOpsMessage, value);
+    }
+
+    public bool DeviceOpsBusy
+    {
+        get => _deviceOpsBusy;
+        private set
+        {
+            if (SetProperty(ref _deviceOpsBusy, value))
+            {
+                ConfirmRenameCommand.RaiseCanExecuteChanged();
+                ToggleFavoriteCommand.RaiseCanExecuteChanged();
+                RemoveDeviceCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool CanConfirmRename => !DeviceOpsBusy && !string.IsNullOrWhiteSpace(RenameInput) && RenameInput.Trim().Length <= 32;
+
+    private void OpenDeviceOps(DeviceModel? device)
+    {
+        if (device is null)
+        {
+            _toast.Show("请先选择一台设备", ToastKind.Info, 2000);
+            return;
+        }
+        _deviceOpsTarget = device;
+        RenameInput = device.DisplayName;
+        DeviceOpsMessage = string.Empty;
+        OnPropertyChanged(nameof(DeviceOpsTarget));
+        OnPropertyChanged(nameof(DeviceOpsName));
+        OnPropertyChanged(nameof(DeviceOpsIsLocalDevice));
+        ConfirmRenameCommand.RaiseCanExecuteChanged();
+        IsDeviceOpsOpen = true;
+    }
+
+    private async Task ConfirmRenameAsync()
+    {
+        var device = _deviceOpsTarget;
+        if (device is null || !CanConfirmRename)
+        {
+            return;
+        }
+        string name = RenameInput.Trim();
+        DeviceOpsBusy = true;
+        try
+        {
+            string token = _auth.Session?.Token ?? string.Empty;
+            ApiResult result = await _api.RenameDeviceAsync(token, device.DeviceId, name).ConfigureAwait(true);
+            if (result.Ok)
+            {
+                device.DisplayName = name;
+                _localStore.SetName(device.DeviceId, name);
+                DeviceOpsMessage = "已重命名";
+                _toast.Show($"已重命名为「{name}」", ToastKind.Success, 2400);
+                IsDeviceOpsOpen = false;
+            }
+            else if (result.Offline)
+            {
+                device.DisplayName = name;
+                _localStore.SetName(device.DeviceId, name);
+                DeviceOpsMessage = "服务端不可达：已保存本地名称，联网后可再次同步到服务端";
+                _toast.Show(DeviceOpsMessage, ToastKind.Warning, 4200);
+            }
+            else
+            {
+                DeviceOpsMessage = $"重命名失败：{result.Error}";
+                _toast.Show(DeviceOpsMessage, ToastKind.Error, 3600);
+            }
+        }
+        catch (Exception ex)
+        {
+            DeviceOpsMessage = $"重命名失败：{ex.Message}";
+        }
+        finally
+        {
+            DeviceOpsBusy = false;
+        }
+    }
+
+    private async Task ToggleFavoriteAsync()
+    {
+        var device = _deviceOpsTarget;
+        if (device is null)
+        {
+            return;
+        }
+        bool target = !_localStore.IsFavorite(device.DeviceId);
+        DeviceOpsBusy = true;
+        try
+        {
+            string token = _auth.Session?.Token ?? string.Empty;
+            ApiResult result = await _api.SetFavoriteAsync(token, device.DeviceId, target).ConfigureAwait(true);
+            if (result.Ok || result.Offline)
+            {
+                // 服务端成功或离线均落本地（离线时联网后再次操作会重试同步）。
+                _localStore.SetFavorite(device.DeviceId, target);
+                string text = target ? "已加入收藏" : "已取消收藏";
+                if (result.Offline)
+                {
+                    DeviceOpsMessage = $"{text}（离线模式，仅保存在本机）";
+                    _toast.Show(DeviceOpsMessage, ToastKind.Warning, 3600);
+                }
+                else
+                {
+                    DeviceOpsMessage = text;
+                    _toast.Show(text, ToastKind.Success, 2200);
+                }
+                RebuildOtherDevices();
+            }
+            else
+            {
+                DeviceOpsMessage = $"收藏操作失败：{result.Error}";
+                _toast.Show(DeviceOpsMessage, ToastKind.Error, 3600);
+            }
+        }
+        catch (Exception ex)
+        {
+            DeviceOpsMessage = $"收藏操作失败：{ex.Message}";
+        }
+        finally
+        {
+            DeviceOpsBusy = false;
+        }
+    }
+
+    private async Task RemoveDeviceAsync()
+    {
+        var device = _deviceOpsTarget;
+        if (device is null)
+        {
+            return;
+        }
+        if (device.IsLocal)
+        {
+            DeviceOpsMessage = "本机设备不能被移除；如需重置本机设备请退出登录后重新注册";
+            return;
+        }
+        MessageBoxResult confirm = MessageBox.Show(
+            Application.Current?.MainWindow,
+            $"确定移除设备「{device.DisplayName}」（{device.FormattedCode}）吗？\n\n移除后该设备将从账号设备列表中删除，此操作不可撤销。",
+            "移除设备",
+            MessageBoxButton.OKCancel,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.OK)
+        {
+            return;
+        }
+        DeviceOpsBusy = true;
+        try
+        {
+            string token = _auth.Session?.Token ?? string.Empty;
+            ApiResult result = await _api.RemoveDeviceAsync(token, device.DeviceId).ConfigureAwait(true);
+            if (result.Ok)
+            {
+                _localStore.SetHidden(device.DeviceId, false);
+                _toast.Show($"已移除设备「{device.DisplayName}」", ToastKind.Success, 3000);
+                IsDeviceOpsOpen = false;
+                await RefreshAsync().ConfigureAwait(true);
+            }
+            else if (result.Offline)
+            {
+                // 离线降级：立即从列表移除并记录本地隐藏；下次联网刷新时服务端仍存在则恢复显示。
+                _localStore.SetHidden(device.DeviceId, true);
+                AllDevices.Remove(device);
+                if (ReferenceEquals(SelectedDevice, device))
+                {
+                    SelectedDevice = AllDevices.FirstOrDefault(d => !d.IsLocal) ?? LocalDevice;
+                }
+                RebuildOtherDevices();
+                OnPropertyChanged(nameof(HasAnyRemoteAccountDevice));
+                IsDeviceOpsOpen = false;
+                _toast.Show("服务端不可达：已在本机隐藏该设备，联网刷新后如服务端仍存在会恢复显示", ToastKind.Warning, 4600);
+            }
+            else
+            {
+                DeviceOpsMessage = $"移除失败：{result.Error}";
+                _toast.Show(DeviceOpsMessage, ToastKind.Error, 3600);
+            }
+        }
+        catch (Exception ex)
+        {
+            DeviceOpsMessage = $"移除失败：{ex.Message}";
+        }
+        finally
+        {
+            DeviceOpsBusy = false;
+        }
+    }
+
+    /// <summary>记录连接历史：本地持久化 + 服务端尽力上报（离线静默降级）。</summary>
+    private void RecordHistory(string deviceId, string action)
+    {
+        if (string.IsNullOrEmpty(deviceId))
+        {
+            return;
+        }
+        long ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        try
+        {
+            _localStore.AppendHistory(deviceId, action, ts);
+        }
+        catch
+        {
+        }
+        string token = _auth.Session?.Token ?? string.Empty;
+        if (!string.IsNullOrEmpty(token))
+        {
+            // 服务端 action ∈ connect|disconnect|fail；本地细分动作上报时归一化为 connect。
+            string serverAction = action switch
+            {
+                "connect" or "assist-connect" or "file-transfer" => "connect",
+                _ => "connect",
+            };
+            _ = _api.AddHistoryAsync(token, deviceId, serverAction, ts);
+        }
+    }
+
+    /// <summary>联网时拉取服务端收藏列表合并本地（服务端成功后覆盖本机同 ID 状态）。</summary>
+    private async Task SyncFavoritesFromServerAsync()
+    {
+        string token = _auth.Session?.Token ?? string.Empty;
+        if (string.IsNullOrEmpty(token))
+        {
+            return;
+        }
+        try
+        {
+            FavoritesResult favorites = await _api.GetFavoritesAsync(token).ConfigureAwait(true);
+            if (favorites.Ok)
+            {
+                var serverIds = new HashSet<string>(favorites.DeviceIds, StringComparer.Ordinal);
+                foreach (var device in AllDevices.Where(d => !d.IsLocal))
+                {
+                    bool local = _localStore.IsFavorite(device.DeviceId);
+                    bool server = serverIds.Contains(device.DeviceId);
+                    if (server != local)
+                    {
+                        _localStore.SetFavorite(device.DeviceId, server);
+                    }
+                }
+                RebuildOtherDevices();
+            }
+        }
+        catch
+        {
+        }
+    }
+
     public void OpenConnectDialog()
     {
         ConnectMode = 0;
@@ -459,7 +770,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void ConnectDevice(DeviceModel? device, bool viewOnly)
+    private void ConnectDevice(DeviceModel? device, bool viewOnly, bool openFileTransfer = false)
     {
         if (device is null)
         {
@@ -471,11 +782,13 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
             _toast.Show("本机设备不能远程连接自己；可把本机设备码与密码告诉对方发起协助", ToastKind.Info);
             return;
         }
+        RecordHistory(device.DeviceId, "connect");
         _openRemote(new RemoteRequest
         {
             Device = device,
             IsViewOnly = viewOnly,
             IsAssist = false,
+            OpenFileTransferOnConnect = openFileTransfer,
             ReportDevicePresence = (id, presence) => MarkDevicePresence(id, presence),
         });
     }
@@ -492,11 +805,18 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
 
     private void OpenFileDrawer(DeviceModel? device)
     {
-        if (device is not null && !device.IsLocal)
+        if (device is null || device.IsLocal)
         {
-            OverlayDeviceName = device.DisplayName;
+            _toast.Show("文件传输面向远端设备：请先在设备卡片上选择要传输的设备", ToastKind.Info, 2800);
+            return;
         }
+        _deviceOpsTarget = device;
+        OverlayDeviceName = device.DisplayName;
         IsFileDrawerOpen = true;
+        if (!_settings.Current.FileTransferEnabled)
+        {
+            _toast.Show("已在设置中关闭文件传输；连接建立后可在设置页重新开启", ToastKind.Warning, 3200);
+        }
     }
 
     private void CloseConnectDialog() => IsConnectDialogOpen = false;
@@ -575,6 +895,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
         bool viewOnly = ConnectMode == 1;
         string password = ConnectPassword;
         IsConnectDialogOpen = false;
+        RecordHistory(targetId, "assist-connect");
         _openRemote(new RemoteRequest
         {
             Device = target,
@@ -644,6 +965,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
             SyncCompleted?.Invoke(this, EventArgs.Empty);
             RequestImmediateProbe(force: true);
             _toast.Show("设备列表已刷新", ToastKind.Success, 1800);
+            _ = SyncFavoritesFromServerAsync();
         }
         catch (Exception ex)
         {
@@ -695,6 +1017,21 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
                 {
                     device.Presence = presence;
                 }
+                // 服务端存储的设备名（POST /api/device/{id}/rename 后 GET /api/device 返回 name 字段）；
+                // 服务端未返回时回退本地保存的名称（离线降级写入）。
+                string serverName = info.Name;
+                string localName = _localStore.GetName(device.DeviceId);
+                if (!string.IsNullOrWhiteSpace(serverName))
+                {
+                    device.DisplayName = serverName;
+                    _localStore.SetName(device.DeviceId, serverName);
+                }
+                else if (!string.IsNullOrWhiteSpace(localName))
+                {
+                    device.DisplayName = localName;
+                }
+                // 服务端列表已确认存在的设备清除本地隐藏标记（离线移除降级在联网后自动恢复）。
+                _localStore.SetHidden(device.DeviceId, false);
                 AllDevices.Add(device);
             }
         }
@@ -800,6 +1137,7 @@ public sealed class DevicesViewModel : ObservableObject, IDisposable
             {
                 1 => d.IsOnline,
                 2 => d.IsOffline,
+                3 => _localStore.IsFavorite(d.DeviceId),
                 _ => true,
             };
             if (match)

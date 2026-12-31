@@ -61,6 +61,10 @@ public sealed class DeviceInfo
     /// <summary>设备创建时间（Unix 毫秒）。</summary>
     [JsonPropertyName("created")]
     public long Created { get; set; }
+
+    /// <summary>设备自定义名称（POST /api/device/{id}/rename 后由服务端返回；缺省为空，客户端回退本地名称）。</summary>
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
 }
 
 public sealed class AuthResult

@@ -822,7 +822,7 @@
             </Border>
         </Grid>
 
-        <!-- ===== 文件传输抽屉占位（TODO） ===== -->
+        <!-- ===== 文件传输抽屉（ARQ 信道 5，经远控会话文件面板真实传输） ===== -->
         <Grid x:Name="FileOverlay" Visibility="{Binding IsFileDrawerOpen, Converter={StaticResource BoolToVis}}" Panel.ZIndex="90">
             <Border Background="#52101A28"/>
             <Border x:Name="FileDrawer" Width="360" HorizontalAlignment="Right" Background="White" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1,0,0,0"
@@ -844,7 +844,7 @@
                             <TextBlock Text="文件传输" FontSize="15.5" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
                             <StackPanel Orientation="Horizontal" Margin="0,3,0,0">
                                 <Ellipse Width="5" Height="5" Fill="{StaticResource Brush.Online}" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding OverlayDeviceName, Mode=OneWay, StringFormat=与 {0} 之间 · 占位入口（TODO）}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="5,0,0,0"/>
+                                <TextBlock Text="{Binding OverlayDeviceName, Mode=OneWay, StringFormat=与 {0} 之间 · ARQ 信道 5}" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="5,0,0,0"/>
                             </StackPanel>
                         </StackPanel>
                         <Button Style="{StaticResource IconButton}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding CloseFileDrawerCommand}">
@@ -854,28 +854,62 @@
                     <Border Grid.Row="0" Height="1" Background="{StaticResource Brush.Line}" VerticalAlignment="Bottom"/>
 
                     <StackPanel Grid.Row="1" Margin="18,16">
-                        <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line3}" BorderThickness="1" CornerRadius="12" Height="118" Padding="16">
-                            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                                <Path Data="{StaticResource Icon.Download}" Width="24" Height="24" Stretch="Uniform" Stroke="{StaticResource Brush.Text3}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center"/>
-                                <TextBlock Text="点击选择文件，或把文件拖到这里" FontSize="12.5" Foreground="{StaticResource Brush.Text2}" Margin="0,8,0,0" HorizontalAlignment="Center"/>
-                                <TextBlock Text="后端未接入 · 暂无上传 / 下载能力" FontSize="11" Foreground="{StaticResource Brush.Text4}" Margin="0,4,0,0" HorizontalAlignment="Center"/>
-                            </StackPanel>
-                        </Border>
-                        <Border Background="{StaticResource Brush.WarnSoft}" CornerRadius="10" Padding="12,10" Margin="0,14,0,0">
+                        <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line3}" BorderThickness="1" CornerRadius="12" Padding="16">
                             <StackPanel>
-                                <TextBlock Text="TODO：文件传输协议尚未接入" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.WarnInk}"/>
-                                <TextBlock Text="需要基于 ARQ 文件流的文件分块、断点续传、校验与被控端磁盘选择器。当前抽屉仅作入口占位，不会创建传输队列或读写文件。" TextWrapping="Wrap" FontSize="12" Foreground="#7A5A10" Margin="0,4,0,0" LineHeight="19"/>
+                                <Path Data="{StaticResource Icon.Download}" Width="24" Height="24" Stretch="Uniform" Stroke="{StaticResource Brush.Text3}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" HorizontalAlignment="Center"/>
+                                <TextBlock Text="连接建立后打开文件面板，可浏览被控端目录并上传 / 下载文件" FontSize="12.5" Foreground="{StaticResource Brush.Text2}" Margin="0,8,0,0" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
+                        <Button Style="{StaticResource BtnInk}" Content="连接并打开文件面板" Height="40" Margin="0,14,0,0"
+                                Command="{Binding FileDrawerConnectCommand}" CommandParameter="{Binding SelectedDevice}"/>
+                        <TextBlock Text="传输经 ARQ 可靠 UDP 加密信道直连，不经过第三方服务器；支持断点续传、SHA-256 校验与传输取消。跨账号设备连接前需输入对方连接密码。" TextWrapping="Wrap" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="0,12,0,0" LineHeight="19"/>
                     </StackPanel>
 
                     <Border Grid.Row="2" BorderBrush="{StaticResource Brush.Line}" BorderThickness="0,1,0,0" Background="#FBFDFE" Padding="18,12">
                         <StackPanel Orientation="Horizontal">
                             <Path Data="{StaticResource Icon.Lock}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Text3}"/>
-                            <TextBlock Text="传输通道将复用 ARQ 可靠 UDP 加密信道，不经过第三方服务器" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="文件传输可在设置页开关；会话内也可从控制中心打开文件面板" FontSize="11.5" Foreground="{StaticResource Brush.Text3}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Border>
                 </Grid>
+            </Border>
+        </Grid>
+
+        <!-- ===== 设备操作（重命名 / 收藏 / 移除） ===== -->
+        <Grid Visibility="{Binding IsDeviceOpsOpen, Converter={StaticResource BoolToVis}}" Panel.ZIndex="100">
+            <Border Background="#70101A28" MouseDown="OnDeviceOpsBackdropMouseDown"/>
+            <Border Width="400" HorizontalAlignment="Center" VerticalAlignment="Center" Background="White" CornerRadius="16" Padding="20,18"
+                    BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" Effect="{StaticResource Shadow.Pop}">
+                <StackPanel>
+                    <Grid>
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="{StaticResource Icon.More}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7"/>
+                            <TextBlock Text="{Binding DeviceOpsName, Mode=OneWay, StringFormat=设备操作 · {0}}" FontSize="15" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="8,0,0,0"/>
+                        </StackPanel>
+                        <Button Style="{StaticResource IconButton}" HorizontalAlignment="Right" VerticalAlignment="Top" Command="{Binding CloseDeviceOpsCommand}">
+                            <Path Data="{StaticResource Icon.Close}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                    </Grid>
+
+                    <TextBlock Text="设备名称" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,14,0,6"/>
+                    <TextBox Height="38" Text="{Binding RenameInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" MaxLength="32"
+                             VerticalContentAlignment="Center" Padding="10,0" BorderBrush="{StaticResource Brush.Line3}"/>
+                    <Button Style="{StaticResource BtnSecondary}" Content="保存名称" Height="34" Margin="0,10,0,0" HorizontalAlignment="Left"
+                            Command="{Binding ConfirmRenameCommand}"/>
+
+                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,14,0,0"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                        <Button Style="{StaticResource BtnSecondary}" Content="收藏 / 取消收藏" Height="34" Padding="14,0"
+                                Command="{Binding ToggleFavoriteCommand}"/>
+                        <Button Style="{StaticResource BtnSecondary}" Content="移除设备" Height="34" Padding="14,0" Margin="8,0,0,0"
+                                Command="{Binding RemoveDeviceCommand}"
+                                Visibility="{Binding DeviceOpsIsLocalDevice, Converter={StaticResource InvBoolToVis}}"/>
+                    </StackPanel>
+
+                    <TextBlock Text="{Binding DeviceOpsMessage}" FontSize="12" Foreground="{StaticResource Brush.WarnInk}" Margin="0,12,0,0" TextWrapping="Wrap"
+                               Visibility="{Binding DeviceOpsMessage, Converter={StaticResource NotNullToVis}}"/>
+                    <TextBlock Text="重命名与收藏会优先同步服务端；服务端不可达时降级保存到本机（%LocalAppData%\P2PRemote\devices.json）。" FontSize="11" Foreground="{StaticResource Brush.Text4}" Margin="0,8,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
             </Border>
         </Grid>
     </Grid>

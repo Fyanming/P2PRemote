@@ -16,10 +16,18 @@ using P2PRemote.Update;
 
 namespace P2PRemote.App.ViewModels;
 
-public sealed class ShortcutItem
+public sealed class ShortcutItem : ObservableObject
 {
     public required string Action { get; init; }
-    public required IReadOnlyList<string> Keys { get; init; }
+
+    private ObservableCollection<string> _keys = new();
+    public ObservableCollection<string> Keys
+    {
+        get => _keys;
+        set { if (SetProperty(ref _keys, value)) { OnPropertyChanged(nameof(KeysText)); } }
+    }
+
+    public string KeysText => string.Join(" + ", Keys);
 }
 
 public sealed class SettingsViewModel : ObservableObject, IDisposable
@@ -101,7 +109,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
                 SelectedTabIndex = parsed;
             }
         });
-        EditShortcutCommand = new RelayCommand(p => _toast.Show($"快捷键录制功能尚未接入（TODO）：{p}", ToastKind.Info));
+        EditShortcutCommand = new RelayCommand(p => StartShortcutRecording(p as string));
         CheckUpdateCommand = new AsyncRelayCommand(CheckUpdateAsync, () => !IsUpdateBusy);
         InstallUpdateCommand = new AsyncRelayCommand(InstallUpdateAsync, () => _update is not null && HasAvailableUpdate && !IsUpdateBusy && !IsUpdateSkipped);
         RetryUpdateCommand = new AsyncRelayCommand(RetryUpdateAsync, () => _update is not null && !IsUpdateBusy);
@@ -113,7 +121,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         EnableLanOneClickCommand = new AsyncRelayCommand(EnableLanOneClickAsync, () => !IsLanBusy);
         RefreshLanCommand = new AsyncRelayCommand(RefreshLanAsync);
         OpenNetworkSettingsCommand = new RelayCommand(OpenNetworkSettings);
-        FeedbackCommand = new RelayCommand(() => _toast.Show("反馈通道尚未接入（TODO）", ToastKind.Info));
+        FeedbackCommand = new AsyncRelayCommand(FeedbackAsync, () => !IsExportingDiagnostics);
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
         _settings.Changed += (_, _) => NotifyHostSettingsChanged();
@@ -124,17 +132,27 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
 
         _ = RefreshAutoStartAsync();
         _ = RefreshLanFirewallAsync();
-        Shortcuts = new ObservableCollection<ShortcutItem>
-        {
-            new() { Action = "全屏 / 退出全屏", Keys = new[] { "Ctrl", "Alt", "F" } },
-            new() { Action = "显示 / 隐藏控制中心", Keys = new[] { "Ctrl", "Alt", "C" } },
-            new() { Action = "切换显示屏", Keys = new[] { "Ctrl", "Alt", "→" } },
-            new() { Action = "创建 / 切换虚拟屏", Keys = new[] { "Ctrl", "Alt", "V" } },
-            new() { Action = "锁定被控端键鼠", Keys = new[] { "Ctrl", "Alt", "L" } },
-            new() { Action = "静音 / 取消静音", Keys = new[] { "Ctrl", "Alt", "M" } },
-            new() { Action = "截取远程屏幕", Keys = new[] { "Ctrl", "Alt", "S" } },
-        };
+        _hotkeys = new GlobalHotkeyManager();
+        ApplyShortcutBindings();
+        Shortcuts = new ObservableCollection<ShortcutItem>(
+            AppSettings.DefaultShortcutKeys().Keys
+                .Concat(settings.Current.ShortcutKeys.Keys.Where(k => !AppSettings.DefaultShortcutKeys().ContainsKey(k)))
+                .Distinct()
+                .Select(action =>
+                {
+                    settings.Current.ShortcutKeys.TryGetValue(action, out string? gesture);
+                    return new ShortcutItem
+                    {
+                        Action = action,
+                        Keys = new ObservableCollection<string>(
+                            P2PRemote.App.Models.ShortcutGesture.Parse(gesture).Serialize()
+                                .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)),
+                    };
+                })
+                .ToList());
     }
+
+    private readonly GlobalHotkeyManager? _hotkeys;
 
     public AsyncRelayCommand ApplyCommand { get; }
     public RelayCommand ResetCommand { get; }
@@ -151,7 +169,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand EnableLanOneClickCommand { get; }
     public AsyncRelayCommand RefreshLanCommand { get; }
     public RelayCommand OpenNetworkSettingsCommand { get; }
-    public RelayCommand FeedbackCommand { get; }
+    public AsyncRelayCommand FeedbackCommand { get; }
     public RelayCommand HelpCommand { get; }
     public ObservableCollection<ShortcutItem> Shortcuts { get; }
 
@@ -1251,6 +1269,68 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         SkipUpdateCommand.RaiseCanExecuteChanged();
     }
 
+    // ===== 快捷键录制 =====
+    private Dictionary<string, string> CurrentActionToGesture()
+    {
+        var map = new Dictionary<string, string>(AppSettings.DefaultShortcutKeys(), StringComparer.Ordinal);
+        foreach (var (action, gesture) in _settings.Current.ShortcutKeys)
+        {
+            map[action] = gesture;
+        }
+        return map;
+    }
+
+    private void ApplyShortcutBindings()
+    {
+        try
+        {
+            _hotkeys?.ApplyBindings(CurrentActionToGesture());
+        }
+        catch
+        {
+            // 全局热键注册失败（权限/平台）不影响设置保存；会话内快捷键不受影响。
+        }
+    }
+
+    private void StartShortcutRecording(string? action)
+    {
+        if (string.IsNullOrEmpty(action))
+        {
+            return;
+        }
+        var vm = new P2PRemote.App.Views.ShortcutRecorderViewModel(
+            action,
+            CurrentActionToGesture().TryGetValue(action, out string? current) ? current : null,
+            gesture => P2PRemote.App.Models.ShortcutGesture.FindConflict(gesture, CurrentActionToGesture(), action),
+            resetDefault: () =>
+            {
+                _settings.Current.ShortcutKeys.Remove(action);
+                _settings.Save();
+            });
+        var window = new P2PRemote.App.Views.ShortcutRecorderWindow(vm);
+        vm.OnResult = gesture =>
+        {
+            if (gesture is null || !gesture.IsValid)
+            {
+                return;
+            }
+            _settings.Current.ShortcutKeys[action] = gesture.Serialize();
+            _settings.Save();
+            _toast.Show($"已将「{action}」设置为 {gesture.Display}", ToastKind.Success, 2600);
+        };
+        window.ShowDialog();
+        // 录制完成后（含恢复默认）同步列表显示并重新注册全局热键。
+        var item = Shortcuts.FirstOrDefault(s => s.Action == action);
+        if (item is not null)
+        {
+            CurrentActionToGesture().TryGetValue(action, out string? gesture);
+            item.Keys = new ObservableCollection<string>(
+                P2PRemote.App.Models.ShortcutGesture.Parse(gesture).Serialize()
+                    .Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        }
+        ApplyShortcutBindings();
+    }
+
     public void Dispose()
     {
         if (_update is not null)
@@ -1261,6 +1341,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         {
             _host.LanStateChanged -= OnHostLanStateChanged;
         }
+        _hotkeys?.Dispose();
     }
 
     private void OpenLogs()
@@ -1282,6 +1363,64 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>导出脱敏诊断包到桌面（与 CLI --export-diagnostics 共用 DiagnosticsExporter）。</summary>
+    /// <summary>
+    /// 反馈通道：生成脱敏诊断包（复用 DiagnosticsExporter，与设置页导出/CLI --export-diagnostics 同源），
+    /// 将压缩包路径复制到剪贴板并打开所在目录，便于随反馈问题一并提交。
+    /// </summary>
+    private async Task FeedbackAsync()
+    {
+        if (IsExportingDiagnostics)
+        {
+            return;
+        }
+        IsExportingDiagnostics = true;
+        try
+        {
+            _toast.Show("正在生成反馈诊断包（脱敏，约需数秒）…", ToastKind.Info, 2600);
+            string? configPath = _host?.ConfigStore.FilePath;
+            string dataDirectory = _settings.DataDirectory;
+            DiagnosticsExportResult result = await Task.Run(() => DiagnosticsExporter.ExportAsync(new DiagnosticsExportOptions
+            {
+                OutputPath = null,
+                DataDirectory = dataDirectory,
+                ConfigPath = configPath,
+                AppVersion = AppVersionInfo.Display,
+            })).ConfigureAwait(true);
+            string pathText = result.ZipPath;
+            bool copied = false;
+            try
+            {
+                Clipboard.SetText(pathText);
+                copied = true;
+            }
+            catch
+            {
+            }
+            _toast.Show(copied
+                ? $"反馈诊断包已生成，路径已复制到剪贴板：{pathText}"
+                : $"反馈诊断包已生成：{pathText}（复制到剪贴板失败，请手动复制）", ToastKind.Success, 8000);
+            try
+            {
+                string? dir = Path.GetDirectoryName(pathText);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+                }
+            }
+            catch
+            {
+            }
+        }
+        catch (Exception ex)
+        {
+            _toast.Show($"生成反馈诊断包失败：{ex.Message}", ToastKind.Warning, 5000);
+        }
+        finally
+        {
+            IsExportingDiagnostics = false;
+        }
+    }
+
     private async Task ExportDiagnosticsAsync()
     {
         if (IsExportingDiagnostics)

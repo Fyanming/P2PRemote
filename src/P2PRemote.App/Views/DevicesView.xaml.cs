@@ -92,4 +92,13 @@ public partial class DevicesView : UserControl
         ConnectScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.97, 1, duration) { EasingFunction = ease });
         ConnectDialog.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(220)));
     }
+
+    /// <summary>点击设备操作弹层遮罩关闭（保留输入内容）。</summary>
+    private void OnDeviceOpsBackdropMouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if (_vm is not null)
+        {
+            _vm.IsDeviceOpsOpen = false;
+        }
+    }
 }

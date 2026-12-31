@@ -17,4 +17,7 @@ public sealed class RemoteRequest
 
     /// <summary>更新恢复宽限截止时间（Unix 毫秒，切换时刻 + 180s）。</summary>
     public long ResumeDeadlineUnixMs { get; init; }
+
+    /// <summary>连接成功且首帧呈现后自动打开文件传输面板（设备卡片“文件传输”入口）。</summary>
+    public bool OpenFileTransferOnConnect { get; init; }
 }

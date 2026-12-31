@@ -666,7 +666,7 @@
                                                         </ItemsControl>
                                                         <Button Style="{StaticResource IconButtonSmall}" Margin="8,0,0,0"
                                                                 Command="{Binding DataContext.EditShortcutCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                CommandParameter="{Binding Action}" ToolTip="录制快捷键（TODO）">
+                                                                CommandParameter="{Binding Action}" ToolTip="录制快捷键（Esc 取消，需含 Ctrl/Alt/Win）">
                                                             <Path Data="{StaticResource Icon.Pen}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                                         </Button>
                                                     </StackPanel>
