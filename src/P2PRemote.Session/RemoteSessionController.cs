@@ -1218,20 +1218,6 @@ public sealed class RemoteSessionController : IAsyncDisposable
         }
     }
 
-    private void FailPendingRenegotiate(Exception error)
-    {
-        List<TaskCompletionSource<ControlMessage>> pending;
-        lock (_pendingGate)
-        {
-            pending = _pendingRenegotiate.Values.ToList();
-            _pendingRenegotiate.Clear();
-        }
-        foreach (var tcs in pending)
-        {
-            tcs.TrySetException(error);
-        }
-    }
-
     private void InvokeSafe(Action<ControlMessage>? handler, ControlMessage msg)
     {
         if (handler is null)
