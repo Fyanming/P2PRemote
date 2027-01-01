@@ -27,6 +27,10 @@ public class RemotePage : ContentPage
     private readonly Grid _overlay = new();
     private readonly Grid _root;
     private readonly Label _fpsLabel = new();
+    private readonly Label _diagText = new();
+    private Button _diagToggleButton = new();
+    private Border _diagBorder = new();
+    private bool _diagVisible;
 
     private RemoteConnectionService? _connection;
     private AndroidH264Decoder? _decoder;
@@ -114,6 +118,58 @@ public class RemotePage : ContentPage
         _retryButton.Clicked += async (_, _) => await ConnectAsync();
         _retryButton.HorizontalOptions = LayoutOptions.Center;
 
+        _diagText.FontSize = 10;
+        _diagText.TextColor = Theme.Text3;
+        _diagText.LineBreakMode = LineBreakMode.NoWrap;
+        var diagCopy = new Button
+        {
+            Text = "复制诊断",
+            FontSize = 12,
+            TextColor = Colors.White,
+            BackgroundColor = Theme.Bg2,
+            CornerRadius = 8,
+            HeightRequest = 32,
+            Padding = new Thickness(12, 0),
+        };
+        diagCopy.Clicked += async (_, _) =>
+        {
+            await Clipboard.SetTextAsync(_diagText.Text ?? "");
+            await DisplayAlert("已复制", "诊断信息已复制到剪贴板", "好");
+        };
+        var diagScroll = new ScrollView
+        {
+            Content = _diagText,
+            MaximumHeightRequest = 180,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Default,
+        };
+        var diagBorder = new Border
+        {
+            Content = diagScroll,
+            BackgroundColor = Color.FromRgba(0, 0, 0, 0.45f),
+            Stroke = Theme.Stroke,
+            StrokeThickness = 1,
+            Padding = new Thickness(8, 6),
+            MaximumWidthRequest = 620,
+            IsVisible = false,
+        };
+        _diagBorder = diagBorder;
+        _diagToggleButton = new Button
+        {
+            Text = "查看诊断 ▸",
+            FontSize = 12,
+            TextColor = Theme.Text3,
+            BackgroundColor = Colors.Transparent,
+            BorderWidth = 0,
+            HeightRequest = 30,
+            Padding = new Thickness(8, 0),
+        };
+        _diagToggleButton.Clicked += (_, _) =>
+        {
+            _diagVisible = !_diagVisible;
+            diagBorder.IsVisible = _diagVisible;
+            _diagToggleButton.Text = _diagVisible ? "隐藏诊断 ▾" : "查看诊断 ▸";
+        };
+
         _overlay.VerticalOptions = LayoutOptions.Center;
         _overlay.HorizontalOptions = LayoutOptions.Center;
         _overlay.RowSpacing = 12;
@@ -122,11 +178,14 @@ public class RemotePage : ContentPage
         _overlay.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
         _overlay.Children.Add(_spinner);
         _overlay.Children.Add(_stateTitle);
-        var detailStack = new VerticalStackLayout { Spacing = 12, Children = { _stateDetail, _retryButton } };
+        var detailStack = new VerticalStackLayout { Spacing = 12, Children = { _stateDetail, _retryButton, _diagToggleButton } };
         _overlay.Children.Add(detailStack);
         Grid.SetRow(_spinner, 0);
         Grid.SetRow(_stateTitle, 1);
         Grid.SetRow(detailStack, 2);
+        _overlay.Children.Add(diagBorder);
+        Grid.SetRow(diagBorder, 3);
+        _overlay.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
 
         _root = new Grid { Children = { _surface, toolbar, _overlay } };
 
@@ -189,6 +248,11 @@ public class RemotePage : ContentPage
         _connecting = true;
         _connectCts ??= new CancellationTokenSource();
         var ct = _connectCts.Token;
+
+        // 关键：酒店/公共 Wi-Fi 若被系统判为"无互联网"，Android 会把默认网络切到蜂窝
+        // （蜂窝 CGNAT 多为对称型，打洞无法会合）。连接前显式绑定到已验证的 Wi-Fi。
+        string bindResult = AndroidPlatformSupport.BindToPreferredNetwork();
+        OnLog($"[mobile] 网络绑定：{bindResult}");
 
         ShowOverlay(connected: false, "正在连接…", $"目标设备：{_device.DeviceId}", showRetry: false);
         UpdateSpinner(true);
@@ -255,9 +319,11 @@ public class RemotePage : ContentPage
         catch (Exception ex)
         {
             OnLog($"[mobile] 连接失败: {ex.GetType().Name}: {ex.Message}");
+            string diag = await Task.Run(() => DiagTail.LoadTail(60)).ConfigureAwait(false);
             MainThread.BeginInvokeOnMainThread(() =>
             {
                 ShowOverlay(connected: false, "连接失败", ex.Message, showRetry: true);
+                _diagText.Text = diag;
                 UpdateSpinner(false);
             });
         }

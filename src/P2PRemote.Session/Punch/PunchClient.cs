@@ -366,7 +366,19 @@ public sealed class PunchClient : IAsyncDisposable
     /// 不改变控制面默认目标（控制面/心跳始终保持指向打洞服务器）。
     /// </summary>
     public async Task<bool> ProbeAsync(IPEndPoint peer, byte[] sessionTag, TimeSpan timeout, CancellationToken ct = default)
+        => await ProbeAsync(new[] { peer }, sessionTag, timeout, ct).ConfigureAwait(false);
+
+    /// <summary>
+    /// 多目标打洞探测：对每个候选端点轮流发送探测包（PPRB + 会话标签），
+    /// 任一候选命中（收到对端同标签探测包）即算穿透成功。
+    /// 候选 = 对端注册端点 + 端口预测扫描（对称 NAT 的映射端口通常紧邻其朝打洞服务器的分配）。
+    /// </summary>
+    public async Task<bool> ProbeAsync(IReadOnlyList<IPEndPoint> targets, byte[] sessionTag, TimeSpan timeout, CancellationToken ct = default)
     {
+        if (targets is null || targets.Count == 0)
+        {
+            throw new ArgumentException("探测目标不能为空", nameof(targets));
+        }
         if (sessionTag.Length != ProbeTagLength)
         {
             throw new ArgumentException("会话标签必须为 8 字节", nameof(sessionTag));
@@ -387,32 +399,39 @@ public sealed class PunchClient : IAsyncDisposable
         if (!directSend)
         {
             // 兼容测试/独立 UdpDatagramLink：临时切换目标，结束后恢复打洞服务地址。
-            _link.RemoteEndPoint = peer;
+            _link.RemoteEndPoint = targets[0];
         }
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
+        int targetIndex = 0;
         try
         {
             while (!seen.Task.IsCompleted && !timeoutCts.IsCancellationRequested)
             {
                 if (directSend)
                 {
-                    await ((UdpMuxLink)_link).SendToAsync(peer, probe, timeoutCts.Token).ConfigureAwait(false);
+                    var mux = (UdpMuxLink)_link;
+                    // 每轮把全部候选端点各打一发（多候选轮询保证端口扫描在窗口内均匀覆盖）。
+                    for (int i = 0; i < targets.Count && !seen.Task.IsCompleted; i++)
+                    {
+                        await mux.SendToAsync(targets[i], probe, timeoutCts.Token).ConfigureAwait(false);
+                    }
                     IPEndPoint? learned;
                     lock (_stateGate)
                     {
                         learned = _probePeerSource;
                     }
-                    if (learned is not null && !learned.Equals(peer))
+                    if (learned is not null && !targets.Contains(learned))
                     {
                         // 收到对端探测包后，改向它的真实来源地址继续打，帮助对侧 NAT 放行入向包。
-                        await ((UdpMuxLink)_link).SendToAsync(learned, probe, timeoutCts.Token).ConfigureAwait(false);
+                        await mux.SendToAsync(learned, probe, timeoutCts.Token).ConfigureAwait(false);
                     }
                 }
                 else
                 {
                     await _link.SendAsync(probe, timeoutCts.Token).ConfigureAwait(false);
                 }
+                targetIndex++;
                 var delay = Task.Delay(80, timeoutCts.Token);
                 var winner = await Task.WhenAny(seen.Task, delay).ConfigureAwait(false);
                 if (winner == seen.Task)

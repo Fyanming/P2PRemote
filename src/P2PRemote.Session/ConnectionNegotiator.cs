@@ -1141,6 +1141,28 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         }
     }
 
+    /// <summary>端口预测扫描半径：注册端点 ±N。9 个目标 × 80ms 轮询在 8s 窗口内均匀覆盖，包量约 900 发/侧（12B/发），可忽略。</summary>
+    private const int PunchProbePortSweep = 4;
+
+    /// <summary>
+    /// 构建打洞探测目标：对端注册端点（服务器观测的 NAT 映射）+ 端口预测扫描。
+    /// 对称 NAT 场景下对端朝本侧的真实映射端口不在 offer 里，但其分配通常紧邻
+    /// 朝打洞服务器的映射端口，向 ±N 扫描可显著提高"任一侧扫中"的概率。
+    /// </summary>
+    private static IReadOnlyList<IPEndPoint> BuildProbeTargets(IPEndPoint peer)
+    {
+        var targets = new List<IPEndPoint>(1 + PunchProbePortSweep * 2) { peer };
+        for (int i = 1; i <= PunchProbePortSweep; i++)
+        {
+            targets.Add(new IPEndPoint(peer.Address, peer.Port + i));
+            if (peer.Port - i > 0)
+            {
+                targets.Add(new IPEndPoint(peer.Address, peer.Port - i));
+            }
+        }
+        return targets;
+    }
+
     /// <summary>internal 供 SelfTest 注入假 offer/端点验证中继开关语义；正常流程仅由本类内部调用。</summary>
     internal async Task<ArqConnection> EstablishAsync(
         UnifiedUdpTransport transport,
@@ -1170,10 +1192,14 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             _log?.Invoke($"[negotiate] 会话 {offer.Session}，尝试打洞直连 {offer.PeerEndPoint}");
             ReportProgress(ConnectionStage.Punching, ConnectionPath.Unknown, "正在打洞探测…");
             var probeSw = Stopwatch.StartNew();
-            bool punched = await punch.ProbeAsync(offer.PeerEndPoint, SessionTag(offer.Session), TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+            // 探测窗口 8s：酒店/家宽 NAT 下双方探测包需在窗口内交叠；端口预测扫描覆盖对称 NAT
+            // （对端朝本侧的映射端口通常紧邻其朝打洞服务器的分配，任一侧扫中即可会合）。
+            IReadOnlyList<IPEndPoint> probeTargets = BuildProbeTargets(offer.PeerEndPoint);
+            bool punched = await punch.ProbeAsync(probeTargets, SessionTag(offer.Session), TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
             Diag("punch_probe_result", punched ? null : DiagnosticCodes.PunchProbeFailed,
                 ("punch_session", offer.Session),
                 ("punched", punched),
+                ("probe_targets", probeTargets.Count),
                 ("peer_endpoint", DiagnosticMask.Endpoint(offer.PeerEndPoint)),
                 ("is_initiator", initiator),
                 ("elapsed_ms", probeSw.ElapsedMilliseconds));
