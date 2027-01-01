@@ -34,6 +34,7 @@ public partial class RemoteWindow : Window
     private const uint WmSysKeyUp = 0x0105;
     private const uint WmKillFocus = 0x0008;
     private const uint WmMouseMove = 0x0200;
+    private const uint WmSetCursor = 0x0020;
     private const uint WmLeftButtonDown = 0x0201;
     private const uint WmLeftButtonUp = 0x0202;
     private const uint WmRightButtonDown = 0x0204;
@@ -119,6 +120,9 @@ public partial class RemoteWindow : Window
     private static extern bool GetCursorPos(out PointStruct point);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr SetCursor(IntPtr hCursor);
+
+    [DllImport("user32.dll")]
     private static extern int SetWindowRgn(IntPtr hwnd, IntPtr hRgn, bool redraw);
 
     [DllImport("gdi32.dll")]
@@ -182,6 +186,7 @@ public partial class RemoteWindow : Window
     private bool _lastTimedOut;
     private bool _wasFailed;
     private bool _focusWaitDefaultOnShow;
+    private LocalCursorOverlay? _localCursorOverlay;
 
     public RemoteWindow()
     {
@@ -191,7 +196,11 @@ public partial class RemoteWindow : Window
         Closing += OnWindowClosing;
         Closed += OnClosed;
         Activated += (_, _) => OnWindowActivated();
-        Deactivated += (_, _) => _vm?.ReleaseInput();
+        Deactivated += (_, _) =>
+        {
+            _vm?.ReleaseInput();
+            HideLocalCursorOverlay();
+        };
         SizeChanged += (_, _) => UpdateLayoutDepended();
         Root.SizeChanged += (_, _) => UpdateLayoutDepended();
         VideoArea.SizeChanged += (_, _) =>
@@ -281,6 +290,8 @@ public partial class RemoteWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _localCursorOverlay?.Close();
+        _localCursorOverlay = null;
         _windowClosed = true;
         _pendingTimeoutFocus = false;
         _cursorTimer.Stop();
@@ -397,6 +408,7 @@ public partial class RemoteWindow : Window
             {
                 _vm.ReleaseInput();
             }
+            UpdateLocalCursorOverlay();
         }
     }
 
@@ -1080,6 +1092,56 @@ public partial class RemoteWindow : Window
         }
     }
 
+    /// <summary>
+    /// 本地鼠标指针叠加（控制模式）：自绘箭头跟随本地鼠标位置即时重绘（零延迟），
+    /// 视频区隐藏系统光标由本层显示；顶栏/弹层/面板上恢复系统光标样式。
+    /// </summary>
+    private void UpdateLocalCursorOverlay()
+    {
+        if (_windowClosed || _vm is null || !_vm.CanSendInput || !IsActive || !_videoShown)
+        {
+            HideLocalCursorOverlay();
+            return;
+        }
+        if (!GetCursorPos(out PointStruct p))
+        {
+            HideLocalCursorOverlay();
+            return;
+        }
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            Point topLeft = this.PointToScreen(new Point(0, 0));
+            double relX = (p.X - topLeft.X) / dpi.DpiScaleX;
+            double relY = (p.Y - topLeft.Y) / dpi.DpiScaleY;
+            bool overChromeTop = _vm.IsChromeVisible && relY <= TopBarHeightDip;
+            if (relX < 0 || relX > ActualWidth || relY < 0 || relY > ActualHeight || overChromeTop || IsOverlayPanelOpen)
+            {
+                HideLocalCursorOverlay();
+                return;
+            }
+        }
+        catch
+        {
+            HideLocalCursorOverlay();
+            return;
+        }
+        _localCursorOverlay ??= new LocalCursorOverlay();
+        if (!_localCursorOverlay.IsVisible)
+        {
+            _localCursorOverlay.Show();
+        }
+        _localCursorOverlay.MoveToScreenPixel(p.X, p.Y);
+    }
+
+    private void HideLocalCursorOverlay()
+    {
+        if (_localCursorOverlay is { IsVisible: true })
+        {
+            _localCursorOverlay.Hide();
+        }
+    }
+
     private bool TryGetCursorInWindow(out double relX, out double relY)
     {
         relX = relY = 0;
@@ -1113,6 +1175,7 @@ public partial class RemoteWindow : Window
         {
             return;
         }
+        UpdateLocalCursorOverlay();
         if (!GetCursorPos(out PointStruct p))
         {
             return;
@@ -1269,6 +1332,10 @@ public partial class RemoteWindow : Window
                 return new IntPtr(1);
 
             case WmMouseMove:
+                if (vm is not null && vm.CanSendInput)
+                {
+                    UpdateLocalCursorOverlay();
+                }
                 if (vm is not null && HandleHiddenTopHotspot(vm))
                 {
                     return IntPtr.Zero;
@@ -1277,6 +1344,15 @@ public partial class RemoteWindow : Window
                 {
                     vm.OnRemoteMouseMove(moveX, moveY);
                     return IntPtr.Zero;
+                }
+                break;
+
+            case WmSetCursor:
+                if (vm is not null && vm.CanSendInput)
+                {
+                    // 本地鼠标叠加层接管指针显示：隐藏视频区系统光标，避免与本地叠加指针重影。
+                    SetCursor(IntPtr.Zero);
+                    return new IntPtr(1);
                 }
                 break;
 
