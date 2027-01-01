@@ -2,6 +2,7 @@ using System.Drawing;
 using System.IO;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace P2PRemote.App.Services;
 
@@ -96,7 +97,7 @@ public static class AppIcon
             {
                 var source = new IconBitmapDecoder(
                     new Uri(icoPath, UriKind.Absolute),
-                    IconBitmapCreateOptions.None,
+                    BitmapCreateOptions.None,
                     BitmapCacheOption.OnLoad);
                 return source.Frames[0];
             }
