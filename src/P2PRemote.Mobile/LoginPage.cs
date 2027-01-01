@@ -6,7 +6,7 @@ using P2PRemote.Mobile.Views;
 namespace P2PRemote.Mobile;
 
 /// <summary>
-/// 登录页：账号/密码登录（与 Windows 端同一认证体系），成功后进入设备列表。
+/// 登录页（UU 远程手机版风格）：深色底 + 品牌渐变 Logo/按钮。
 /// </summary>
 public class LoginPage : ContentPage
 {
@@ -20,21 +20,52 @@ public class LoginPage : ContentPage
 
     public LoginPage()
     {
-        Title = "登录";
-        BackgroundColor = Theme.BgWindow;
+        BackgroundColor = Theme.Bg0;
+        NavigationPage.SetHasNavigationBar(this, false);
 
         var card = new Grid
         {
-            RowDefinitions = { new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto) },
+            RowDefinitions =
+            {
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+                new RowDefinition(GridLength.Auto),
+            },
             RowSpacing = 14,
             Padding = 28,
-            BackgroundColor = Theme.BgCard,
+            BackgroundColor = Theme.Bg1,
         };
+
+        // Logo 徽标（品牌渐变圆角块）
+        var logoBadge = new Border
+        {
+            Background = Theme.BrandGradient(),
+            StrokeShape = new Microsoft.Maui.Controls.Shapes.RoundRectangle { CornerRadius = new CornerRadius(20) },
+            WidthRequest = 72,
+            HeightRequest = 72,
+            HorizontalOptions = LayoutOptions.Center,
+        };
+        var logoGlyph = new Label
+        {
+            Text = "P2P",
+            FontSize = 20,
+            FontAttributes = FontAttributes.Bold,
+            TextColor = Colors.White,
+            HorizontalOptions = LayoutOptions.Center,
+            VerticalOptions = LayoutOptions.Center,
+        };
+        logoBadge.Content = logoGlyph;
 
         var logo = new Label
         {
             Text = "P2P 远控",
-            FontSize = 30,
+            FontSize = 26,
             FontAttributes = FontAttributes.Bold,
             TextColor = Theme.Text1,
             HorizontalTextAlignment = TextAlignment.Center,
@@ -42,23 +73,26 @@ public class LoginPage : ContentPage
         };
         var subtitle = new Label
         {
-            Text = "Android 控制端 · 与桌面端同一账号体系",
+            Text = "手机掌控你的电脑",
             FontSize = 13,
-            TextColor = Theme.Text3,
+            TextColor = Theme.Text2,
             HorizontalTextAlignment = TextAlignment.Center,
             HorizontalOptions = LayoutOptions.Center,
         };
 
         _username.Placeholder = "账号 / 手机号";
+        _username.PlaceholderColor = Theme.Text3;
         _username.ReturnType = ReturnType.Next;
         _password.Placeholder = "密码";
+        _password.PlaceholderColor = Theme.Text3;
         _password.IsPassword = true;
         StyleInput(_username);
         StyleInput(_password);
 
-        var rememberRow = new HorizontalStackLayout { Spacing = 8, VerticalOptions = LayoutOptions.Center };
+        var rememberRow = new HorizontalStackLayout { Spacing = 8 };
         var rememberLabel = new Label { Text = "记住账号", FontSize = 14, TextColor = Theme.Text2, VerticalOptions = LayoutOptions.Center };
         _remember.IsChecked = SessionStore.Load().Remember;
+        _remember.Color = Theme.Brand500;
         rememberRow.Children.Add(_remember);
         rememberRow.Children.Add(rememberLabel);
 
@@ -68,50 +102,52 @@ public class LoginPage : ContentPage
             FontSize = 16,
             FontAttributes = FontAttributes.Bold,
             TextColor = Colors.White,
-            BackgroundColor = Theme.Brand500,
-            CornerRadius = 10,
-            HeightRequest = 48,
+            BackgroundColor = Colors.Transparent,
+            CornerRadius = 14,
+            HeightRequest = 50,
         };
+        _loginButton.Background = Theme.BrandGradient(vertical: true);
         _loginButton.Clicked += OnLoginClicked;
 
         _error.TextColor = Theme.Danger;
         _error.FontSize = 13;
         _error.IsVisible = false;
 
-        _status.TextColor = Theme.Text3;
+        _status.TextColor = Theme.Text2;
         _status.FontSize = 13;
         _status.IsVisible = false;
 
-        card.Add(logo);
-        Grid.SetRow(logo, 0);
-        card.Add(subtitle);
-        Grid.SetRow(subtitle, 1);
-        card.Add(_username);
-        Grid.SetRow(_username, 2);
-        card.Add(_password);
-        Grid.SetRow(_password, 3);
-        card.Add(rememberRow);
-        Grid.SetRow(rememberRow, 4);
-        card.Add(_loginButton);
-        Grid.SetRow(_loginButton, 5);
-        card.Add(_error);
-        Grid.SetRow(_error, 6);
-        card.Add(_status);
-        Grid.SetRow(_status, 7);
+        card.Add(logoBadge); Grid.SetRow(logoBadge, 0);
+        card.Add(logo); Grid.SetRow(logo, 1);
+        card.Add(subtitle); Grid.SetRow(subtitle, 2);
+        card.Add(_username); Grid.SetRow(_username, 3);
+        card.Add(_password); Grid.SetRow(_password, 4);
+        card.Add(rememberRow); Grid.SetRow(rememberRow, 5);
+        card.Add(_loginButton); Grid.SetRow(_loginButton, 6);
+        card.Add(_error); Grid.SetRow(_error, 7);
+        card.Add(_status); Grid.SetRow(_status, 8);
 
-        // 居中卡片
         Content = new Grid
         {
             VerticalOptions = LayoutOptions.Center,
             HorizontalOptions = LayoutOptions.Center,
             WidthRequest = 420,
             MaximumWidthRequest = 460,
-            Children = { card },
+            Padding = 24,
+            Children =
+            {
+                new Border
+                {
+                    Stroke = Theme.Stroke,
+                    StrokeThickness = 1,
+                    StrokeShape = new Microsoft.Maui.Controls.Shapes.RoundRectangle { CornerRadius = new CornerRadius(24) },
+                    Content = card,
+                },
+            },
         };
 
         if (_auth.HasSession)
         {
-            // 已有会话 → 验证后直接进设备列表
             _status.Text = "正在恢复会话…";
             _status.IsVisible = true;
             _ = Task.Run(async () =>
@@ -119,7 +155,7 @@ public class LoginPage : ContentPage
                 try
                 {
                     await _auth.RefreshDevicesAsync();
-                    MainThread.BeginInvokeOnMainThread(() => GoDevices());
+                    MainThread.BeginInvokeOnMainThread(GoDevices);
                 }
                 catch
                 {
@@ -131,9 +167,9 @@ public class LoginPage : ContentPage
 
     private static void StyleInput(Entry e)
     {
-        e.BackgroundColor = Theme.BgSubtle;
+        e.BackgroundColor = Theme.Bg2;
         e.TextColor = Theme.Text1;
-        e.HeightRequest = 46;
+        e.HeightRequest = 50;
         e.FontSize = 15;
         e.Margin = new Thickness(0);
     }

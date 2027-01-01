@@ -16,7 +16,11 @@ public class MainApplication : MauiApplication
     {
     }
 
-    protected override MauiApp CreateMauiApp() => MauiProgram.CreateMauiApp();
+    protected override MauiApp CreateMauiApp()
+    {
+        AndroidPlatformSupport.Acquire();
+        return MauiProgram.CreateMauiApp();
+    }
 }
 
 // 横竖屏都支持：fullUser 跟随用户/系统设置旋转

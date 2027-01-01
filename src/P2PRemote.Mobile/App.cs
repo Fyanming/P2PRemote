@@ -11,7 +11,7 @@ public class App : Microsoft.Maui.Controls.Application
     {
         MainPage = new NavigationPage(new LoginPage())
         {
-            BarBackgroundColor = Theme.BgPanel,
+            BarBackgroundColor = Theme.Bg1,
             BarTextColor = Theme.Text1,
         };
     }

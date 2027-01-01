@@ -3,6 +3,7 @@ using P2PRemote.Mobile.Platforms.Android;
 using P2PRemote.Session;
 using P2PRemote.Session.Auth;
 using P2PRemote.Session.Input;
+using P2PRemote.Session.Lan;
 using P2PRemote.Session.Punch;
 using P2PRemote.Transport;
 using P2PRemote.Video;
@@ -43,19 +44,21 @@ public sealed class RemoteConnectionService : IAsyncDisposable
     public bool SameAccount { get; private set; }
 
     /// <summary>
-    /// 发起连接：打洞/中继协商 + ARQ 建立（不含会话运行，运行由 StartSessionAsync）。
+    /// 发起连接：LAN 直连优先（同网段 UDP 47820 发现）→ 打洞 → 中继兜底，ARQ 建立。
     /// </summary>
     public async Task ConnectAsync(
         string myDeviceId,
         string myDeviceSecret,
         string targetDeviceId,
         string? connectionPassword,
+        string? accountToken,
         IProgress<MobileConnectProgress>? progress,
         CancellationToken ct)
     {
-        progress?.Report(new MobileConnectProgress("正在向打洞服务登记…"));
+        progress?.Report(new MobileConnectProgress("正在准备连接…"));
+        LanDirectOptions? lanOptions = BuildLanOptions(myDeviceId, accountToken);
         _endpoint = LocalDeviceEndpointRegistry.Acquire(
-            myDeviceId, myDeviceSecret, ServerEndpoints.Default, lan: null, log: _log);
+            myDeviceId, myDeviceSecret, ServerEndpoints.Default, lan: lanOptions, log: _log);
         try
         {
             _endpointLease = await _endpoint.AcquireSessionAsync(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
@@ -69,8 +72,9 @@ public sealed class RemoteConnectionService : IAsyncDisposable
 
         _negotiator = new ConnectionNegotiator(
             log: _log,
-            lan: null,
+            lan: lanOptions,
             onProgress: p => progress?.Report(new MobileConnectProgress(p.Detail)),
+            relayTransportPreference: RelayTransportPreference.UdpFirst,
             relayEnabled: true);
         try
         {
@@ -91,6 +95,36 @@ public sealed class RemoteConnectionService : IAsyncDisposable
         {
             await CleanupEndpointAsync().ConfigureAwait(false);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// 构建 LAN 直连选项（对标 Windows 端 BuildLanOptions）：移动端 Wi-Fi 网段默认启用。
+    /// </summary>
+    private static LanDirectOptions? BuildLanOptions(string deviceId, string? accountToken)
+    {
+        if (string.IsNullOrEmpty(deviceId))
+        {
+            return null;
+        }
+        try
+        {
+            LanIdentity identity = LanIdentity.LoadOrCreate(LanIdentityStore.DefaultPath(), deviceId);
+            return new LanDirectOptions
+            {
+                Enabled = true,
+                Port = LanConstants.DefaultPort,
+                AdmissionPolicy = LanAdmissionPolicy.SameAccountAndDeviceCode,
+                Identity = identity,
+                TrustStore = LanTrustStore.Shared,
+                Cache = LanPeerCache.Shared,
+                AccountToken = accountToken,
+                DeviceName = Environment.MachineName,
+            };
+        }
+        catch
+        {
+            return null;
         }
     }
 

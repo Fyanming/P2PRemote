@@ -66,7 +66,7 @@ public class RemotePage : ContentPage
         _auth = auth;
         _device = device;
         Title = device.Name;
-        BackgroundColor = Theme.RemoteBg;
+        BackgroundColor = Theme.Bg0;
 
         // 悬浮工具条
         var disconnectButton = MakeToolButton("断开", Theme.Danger, OnDisconnectClicked);
@@ -76,7 +76,7 @@ public class RemotePage : ContentPage
         {
             Text = "",
             FontSize = 11,
-            TextColor = Color.FromRgba(1, 1, 1, 0.75f),
+            TextColor = Color.FromRgba(1, 1, 1, 0.75),
             VerticalOptions = LayoutOptions.Center,
             Margin = new Thickness(8, 0, 0, 0),
         };
@@ -101,7 +101,7 @@ public class RemotePage : ContentPage
         _stateTitle.HorizontalTextAlignment = TextAlignment.Center;
         _stateTitle.HorizontalOptions = LayoutOptions.Center;
         _stateDetail.FontSize = 13;
-        _stateDetail.TextColor = Theme.Text4;
+        _stateDetail.TextColor = Theme.Text3;
         _stateDetail.HorizontalTextAlignment = TextAlignment.Center;
         _stateDetail.HorizontalOptions = LayoutOptions.Center;
         _retryButton.Text = "重试";
@@ -162,7 +162,20 @@ public class RemotePage : ContentPage
     protected override void OnDisappearing()
     {
         base.OnDisappearing();
+        SaveWallpaper();
         _ = ShutdownAsync();
+    }
+
+    /// <summary>把当前远端画面截图存为设备卡片壁纸（PixelCopy，主线程）。</summary>
+    private void SaveWallpaper()
+    {
+        var platformView = _surface.PlatformViewRef;
+        if (platformView is null || _remoteWidth <= 0)
+        {
+            return;
+        }
+        MainThread.BeginInvokeOnMainThread(() =>
+            DeviceWallpaperStore.SaveFromSurface(_device.DeviceId, platformView));
     }
 
     // ===== 连接 =====
@@ -191,6 +204,7 @@ public class RemotePage : ContentPage
                 _auth.State.DeviceSecret,
                 _device.DeviceId,
                 connectionPassword: null,
+                accountToken: _auth.State.Token,
                 progress,
                 ct).ConfigureAwait(false);
             OnLog($"[mobile] 连接建立 path={service.LastPath} sameAccount={service.SameAccount}");
@@ -274,6 +288,7 @@ public class RemotePage : ContentPage
         {
             return;
         }
+        SaveWallpaper();
         await ShutdownAsync();
         await Navigation.PopAsync();
     }

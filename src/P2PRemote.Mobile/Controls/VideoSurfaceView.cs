@@ -27,6 +27,9 @@ public class VideoSurfaceView : Microsoft.Maui.Controls.View
 
     public event EventHandler<bool>? KeepScreenOnChanged;
 
+    /// <summary>Android 平台视图引用（RemoteSurfaceView，用于 PixelCopy 截图）。</summary>
+    public object? PlatformViewRef { get; set; }
+
     public void RaiseSurfaceCreated(object surface) => SurfaceCreated?.Invoke(surface);
 
     public void RaiseSurfaceDestroyed() => SurfaceDestroyed?.Invoke();

@@ -39,6 +39,10 @@ public class VideoSurfaceViewHandler : ViewHandler<VideoSurfaceView, RemoteSurfa
     protected override void ConnectHandler(RemoteSurfaceView platformView)
     {
         base.ConnectHandler(platformView);
+        if (VirtualView is not null)
+        {
+            VirtualView.PlatformViewRef = platformView;
+        }
         platformView.KeepScreenOn = VirtualView?.KeepScreenOn ?? false;
         // Surface 创建/销毁通知
         platformView.Holder.AddCallback(new SurfaceCallback(this));
@@ -50,6 +54,10 @@ public class VideoSurfaceViewHandler : ViewHandler<VideoSurfaceView, RemoteSurfa
 
     protected override void DisconnectHandler(RemoteSurfaceView platformView)
     {
+        if (VirtualView is not null)
+        {
+            VirtualView.PlatformViewRef = null;
+        }
         VirtualView?.RaiseSurfaceDestroyed();
         base.DisconnectHandler(platformView);
     }
