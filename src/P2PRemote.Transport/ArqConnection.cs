@@ -958,9 +958,19 @@ public sealed class ArqConnection : IAsyncDisposable
             long now = NowUs();
             int budget = _options.MaxBurstPackets;
 
+            // 信道按优先级调度：输入/控制最优先，避免视频/文件传输的大流量
+            // 在拥塞窗口满载时让鼠标事件排队秒级延迟（操作不流畅的主因）。
+            // 重传与新分片共用同一排序。
+            List<SendChannel>? ordered = null;
+            if (_sendChannels.Count > 1)
+            {
+                ordered = [.. _sendChannels.Values];
+                ordered.Sort(static (a, b) => ChannelPriority(a.Id).CompareTo(ChannelPriority(b.Id)));
+            }
+
             // 1) 超时 / NACK 重传
             bool cwndReduced = false;
-            foreach (var sc in _sendChannels.Values)
+            foreach (var sc in ordered ?? _sendChannels.Values.ToList())
             {
                 foreach (var p in sc.InFlight.Values)
                 {
@@ -1033,8 +1043,8 @@ public sealed class ArqConnection : IAsyncDisposable
             int maxBurst = Math.Min(_options.MaxBurstPackets, 64);
             _pacerTokens = Math.Min(maxBurst, _pacerTokens + elapsedUs * ratePps / 1_000_000.0);
 
-            // 3) 新分片发送
-            foreach (var sc in _sendChannels.Values)
+            // 3) 新分片发送（按信道优先级：输入 > 控制 > 视频 > 其他）
+            foreach (var sc in ordered ?? _sendChannels.Values.ToList())
             {
                 while (sc.Ready.Count > 0)
                 {
@@ -1112,6 +1122,15 @@ public sealed class ArqConnection : IAsyncDisposable
         }
         return (earliest, immediate);
     }
+
+    /// <summary>信道发送优先级：输入 0 / 控制 1 最优先，视频 10，其余大流量信道最后。</summary>
+    private static int ChannelPriority(byte id) => id switch
+    {
+        MuxChannelIds.Input => 0,
+        MuxChannelIds.Control => 1,
+        MuxChannelIds.Video => 10,
+        _ => 20 + id,
+    };
 
     private long RtoForLocked(OutPacket p)
     {

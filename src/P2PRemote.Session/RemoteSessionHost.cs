@@ -86,6 +86,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
     private InputHostSession? _inputHost;
     private CancellationTokenSource? _runCts;
     private IHostVideoSession? _videoSession;
+    private AdaptiveBitrateController? _adaptiveBitrate;
     private CancellationTokenSource? _streamCts;
     private Task? _streamTask;
     private Task? _orchestratorTask;
@@ -587,8 +588,11 @@ public sealed class RemoteSessionHost : IAsyncDisposable
         {
             return;
         }
-        IHostVideoSession session = await _desktopSession.StartVideoAsync(EffectivePipeline(), ct).ConfigureAwait(false);
+        VideoPipelineOptions pipeline = EffectivePipeline();
+        IHostVideoSession session = await _desktopSession.StartVideoAsync(pipeline, ct).ConfigureAwait(false);
         _videoSession = session;
+        _adaptiveBitrate = new AdaptiveBitrateController((int)Math.Max(1_500_000, pipeline.BitRate) / 1000, _log);
+        _log?.Invoke($"[host] 自适应码率已启用（初始 {pipeline.BitRate / 1_000_000.0:F1} Mbps，链路拥塞时自动降档）");
         _localFallbackMetadata = new IVideoSessionMetadata(session.EncoderName, session.IsHardware, session.FallbackReason);
         _log?.Invoke($"[host] 视频会话就绪: 编码器={session.EncoderName} 硬件={session.IsHardware} 回退={session.FallbackReason ?? "无"} 抓屏={session.CaptureSource} 格式={session.Format}");
     }
@@ -713,6 +717,7 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 continue;
             }
             Interlocked.Increment(ref _framesCaptured);
+            long sendStartTicks = Stopwatch.GetTimestamp();
             try
             {
                 await _pauseState.WaitWhilePausedAsync(ct).ConfigureAwait(false);
@@ -734,6 +739,10 @@ public sealed class RemoteSessionHost : IAsyncDisposable
                 continue;
             }
             long encodedCount = Interlocked.Increment(ref _framesEncoded);
+            // 自适应码率：发送等待时间驱动拥塞降档/空闲回升（本地模式支持热重配）。
+            double sendWaitMs = (Stopwatch.GetTimestamp() - sendStartTicks) * 1000.0 / Stopwatch.Frequency;
+            double frameBudgetMs = frameIntervalTicks * 1000.0 / Stopwatch.Frequency;
+            _adaptiveBitrate?.OnFrameSent(sendWaitMs, frameBudgetMs, session as IVideoSessionRenegotiation, ct);
             if (frame.IsKeyFrame)
             {
                 Interlocked.Increment(ref _keyFrames);
