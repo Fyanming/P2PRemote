@@ -322,9 +322,22 @@ public sealed class PunchClient : IAsyncDisposable
         IPEndPoint relay = _endpoints.RelayEndPoint;
         string? relayHost = GetString(root, "relay_host");
         int? relayPort = GetInt(root, "relay_port");
+        bool relayFromServer = false;
         if (relayHost is not null && relayPort is int rp && IPAddress.TryParse(relayHost, out var relayIp))
         {
             relay = new IPEndPoint(relayIp, rp);
+            relayFromServer = true;
+        }
+        if (relayFromServer && relayHost == ServerEndpoints.LegacyRelayHost)
+        {
+            // 打洞服务器未配置 P2P_RELAY_PUBLIC_HOST 时默认下发已停用的 8.163.29.60（frp 中继已下线、实测无响应）。
+            // 忽略该遗留地址回退到配置默认（47.114.87.165:63187），否则两侧都在死中继上注册、永远无法会合。
+            relay = _endpoints.RelayEndPoint;
+            DiagnosticLog.Write(_diagRole, "punch_relay_legacy_overridden", _diagSession, null,
+                ("server_relay", $"{relayHost}:{relayPort}"),
+                ("fallback_relay", relay.ToString()),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+            _log?.Invoke($"[punch] 服务端下发遗留中继地址 {relayHost}:{relayPort}（已停用），回退 {_endpoints.RelayEndPoint}");
         }
         _serverRelayEndPoint = relay;
 

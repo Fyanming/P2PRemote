@@ -22,6 +22,13 @@ public sealed class ServerEndpoints
     public string RelayTcpHost { get; init; } = "47.114.87.165";
     public int RelayTcpPort { get; init; } = 63188;
 
+    /// <summary>
+    /// 遗留中继主机（8.163.29.60，经 frp）。该中继已停用且实测无响应；
+    /// 旧版打洞服务器未设置 P2P_RELAY_PUBLIC_HOST 时会把它作为 relay_host 下发，
+    /// 客户端识别到该地址时回退到配置默认中继（47.114.87.165:63187）。
+    /// </summary>
+    public const string LegacyRelayHost = "8.163.29.60";
+
     public static ServerEndpoints Default { get; } = new();
 
     public IPEndPoint PunchEndPoint => new(IPAddress.Parse(PunchHost), PunchPort);
