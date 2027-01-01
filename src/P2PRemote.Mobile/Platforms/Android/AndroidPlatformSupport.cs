@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using Android.Content;
+using P2PRemote.Session;
 using P2PRemote.Session.Diagnostics;
 
 namespace P2PRemote.Mobile.Platforms.Android;
@@ -35,9 +38,12 @@ public static class AndroidPlatformSupport
     }
 
     /// <summary>
-    /// 把进程 socket 绑定到最佳已验证网络（Wi-Fi/以太网优先于蜂窝）。
-    /// 仅当存在「已通过联网验证的 Wi-Fi/以太网」时才绑定；否则保持系统默认，
-    /// 避免绑到一个实际上不通的网络导致打洞注册都发不出去。
+    /// 把进程 socket 绑定到最佳 Wi-Fi/以太网。
+    /// 关键教训（2027-01-02 实锤）：酒店 Wi-Fi 有强制门户或 Android 联网检测被拦时，
+    /// 系统不会给 Wi-Fi 打 Validated 标记并把默认网络切到蜂窝（蜂窝 CGNAT 对称型，
+    /// UDP 打洞永远无法会合）——而 Windows 版不做联网校验直接走 Wi-Fi 能打通。
+    /// 因此：Wi-Fi/以太网永远优先于蜂窝（不管是否 Validated），并且绑定后用实测
+    /// UDP 探测 punch 服务器验证连通性，不通再降级试下一个候选。
     /// 返回绑定描述（写入诊断日志）。
     /// </summary>
     public static string BindToPreferredNetwork()
@@ -51,51 +57,99 @@ public static class AndroidPlatformSupport
                 return "connectivity-service-unavailable";
             }
 
-            global::Android.Net.Network? best = null;
-            string bestDesc = "-";
-            int bestScore = int.MinValue;
+            var candidates = new List<(global::Android.Net.Network Network, string Desc, int Score)>();
+            bool hasCellular = false;
             foreach (global::Android.Net.Network network in cm.GetAllNetworks())
             {
                 var caps = cm.GetNetworkCapabilities(network);
-                if (caps is null || !caps.HasCapability(global::Android.Net.NetCapability.Validated))
+                if (caps is null)
                 {
                     continue;
                 }
                 bool wifi = caps.HasTransport(global::Android.Net.TransportType.Wifi);
                 bool ethernet = caps.HasTransport(global::Android.Net.TransportType.Ethernet);
                 bool cellular = caps.HasTransport(global::Android.Net.TransportType.Cellular);
-                bool vpn = caps.HasTransport(global::Android.Net.TransportType.Vpn);// Wi-Fi/以太网 = 2，蜂窝 = 0；VPN 网络跳过（其底层才是真实出口）。
-                int score = wifi || ethernet ? 2 : cellular ? 0 : -1;
-                if (vpn)
+                if (caps.HasTransport(global::Android.Net.TransportType.Vpn))
+                {
+                    continue; // VPN 网络跳过（其底层才是真实出口）
+                }
+                if (cellular && !wifi && !ethernet)
+                {
+                    hasCellular = true;
+                    continue;
+                }
+                if (!wifi && !ethernet)
                 {
                     continue;
                 }
-                string desc = $"{(wifi ? "wifi" : ethernet ? "ethernet" : cellular ? "cellular" : "other")}";
-                if (score > bestScore)
+                bool validated = caps.HasCapability(global::Android.Net.NetCapability.Validated);
+                // Validated 的 Wi-Fi 优先；未验证的 Wi-Fi 仍然优先于任何蜂窝。
+                candidates.Add((network, wifi ? "wifi" : "ethernet", validated ? 2 : 1));
+            }
+            candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
+
+            foreach (var candidate in candidates)
+            {
+                try
                 {
-                    bestScore = score;
-                    best = network;
-                    bestDesc = desc;
+                    if (!cm.BindProcessToNetwork(candidate.Network))
+                    {
+                        DiagnosticLog.Write("controller", "network_bind_candidate", null, null,
+                            ("network", candidate.Desc), ("validated", candidate.Score == 2), ("ok", false), ("reason", "bind-failed"));
+                        continue;
+                    }
+                    // 绑定后创建的 socket 走该网络：实测到 punch 服务器可达才认定可用。
+                    bool reachable = VerifyPunchReachable();
+                    DiagnosticLog.Write("controller", "network_bind_candidate", null, null,
+                        ("network", candidate.Desc), ("validated", candidate.Score == 2), ("ok", reachable));
+                    if (reachable)
+                    {
+                        DiagnosticLog.Write("controller", "network_bind", null, null,
+                            ("ok", true), ("network", candidate.Desc), ("validated", candidate.Score == 2));
+                        return $"bound({candidate.Desc}{(candidate.Score == 2 ? "" : ",unvalidated")},verified)";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DiagnosticLog.Write("controller", "network_bind_candidate", null, DiagnosticCodes.FromException(ex),
+                        ("network", candidate.Desc), ("ok", false), ("message", DiagnosticMask.SafeText(ex.Message)));
                 }
             }
 
-            if (best is null || bestScore < 0)
-            {
-                DiagnosticLog.Write("controller", "network_bind_skipped", null, null,
-                    ("reason", "no_validated_wifi_or_ethernet"));
-                return "default(no-validated-wifi)";
-            }
-
-            bool bound = cm.BindProcessToNetwork(best);
-            DiagnosticLog.Write("controller", "network_bind", null, null,
-                ("ok", bound), ("network", bestDesc));
-            return bound ? $"wifi-bound({bestDesc})" : "bind-failed";
+            // 没有 Wi-Fi 候选或全部验证失败：保持系统默认（多半是蜂窝）。
+            string fallback = hasCellular ? "default(cellular,no-usable-wifi)" : "default(no-wifi)";
+            DiagnosticLog.Write("controller", "network_bind_skipped", null, null,
+                ("reason", hasCellular ? "wifi_candidates_failed_verification" : "no_wifi_networks"));
+            return fallback;
         }
         catch (Exception ex)
         {
             DiagnosticLog.Write("controller", "network_bind_error", null, null,
                 ("message", DiagnosticMask.SafeText(ex.Message)));
             return "bind-error";
+        }
+    }
+
+    /// <summary>用当前绑定网络实测 UDP 到 punch 服务器可达（无效凭证也会收到错误响应，能收到即链路通）。</summary>
+    private static bool VerifyPunchReachable()
+    {
+        try
+        {
+            var punch = ServerEndpoints.Default.PunchEndPoint;
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.ReceiveTimeout = 3000;
+            socket.SendTimeout = 3000;
+            socket.Bind(new IPEndPoint(IPAddress.Any, 0));
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes(
+                "{\"type\":\"register\",\"device_id\":\"net-verify\",\"device_secret\":\"probe\"}");
+            socket.SendTo(payload, punch);
+            var buffer = new byte[512];
+            socket.Receive(buffer); // 任意响应（含"凭证校验失败"）都说明该网络可达服务器
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

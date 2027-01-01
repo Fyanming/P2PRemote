@@ -37,10 +37,11 @@ public static class DiagTail
                 switch (ev)
                 {
                     case "network_bind":
-                        bind = $"已绑定 {GetStr(root, "network")}（ok={GetBool(root, "ok")}）";
+                        bool validated = GetBool(root, "validated");
+                        bind = $"{GetStr(root, "network")}（UDP 实测可达{(!validated ? "，系统未标 Validated（强制门户类 Wi-Fi 属正常）" : "")}）";
                         break;
                     case "network_bind_skipped":
-                        bind = $"未绑定（{GetStr(root, "reason")}，保持系统默认网络）";
+                        bind = $"未绑定 Wi-Fi（{GetStr(root, "reason")}），走系统默认网络";
                         break;
                     case "network_bind_error":
                         bind = $"绑定异常: {GetStr(root, "message")}";
