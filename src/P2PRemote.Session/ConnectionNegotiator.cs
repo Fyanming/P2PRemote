@@ -53,14 +53,14 @@ public sealed class ConnectionAuthorizationException : InvalidOperationException
     public string? ServerError { get; }
 }
 
-/// <summary>中继传输优先级：TcpFirst（默认）TCP 失败回退 UDP；UdpOnly 与旧行为完全一致。</summary>
+/// <summary>中继传输优先级：UdpFirst（默认，实测 TCP 中继 63188 不可用，TCP 会白白耗 5s 预算并推迟对端会合）；UdpOnly 与旧行为完全一致。</summary>
 public enum RelayTransportPreference
 {
-    /// <summary>先尝试 TCP 中继（连接+就绪共享一个短预算），失败回退 UDP 中继（默认）。</summary>
-    TcpFirst,
-
-    /// <summary>先尝试 UDP 中继，失败回退 TCP 中继。</summary>
+    /// <summary>先尝试 UDP 中继，失败回退 TCP 中继（默认）。</summary>
     UdpFirst,
+
+    /// <summary>先尝试 TCP 中继（连接+就绪共享一个短预算），失败回退 UDP 中继。</summary>
+    TcpFirst,
 
     /// <summary>只尝试 TCP 中继。</summary>
     TcpOnly,
@@ -81,7 +81,12 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     /// <summary>WAN 直连/中继 ARQ 握手的独立预算（与 LAN accept/Auth、Ask 确认、首帧预算分离）。</summary>
     private const int ArqHandshakeTimeoutMs = LanConstants.ArqHandshakeTimeoutMs;
     private const int DirectHandshakeTimeoutMs = ArqHandshakeTimeoutMs;
-    private const int RelayReadyTimeoutMs = 10_000;
+    /// <summary>
+    /// UDP 中继就绪预算。中继要求两侧都在同一 session 上登记（0x03 ready=2）才算就绪，
+    /// 对端（被控端）要先走完 打洞探测(3s)→直连ARQ(5s)→TCP中继回退(5s) 才开始注册 UDP 中继（旧版本 TcpFirst 约 13s），
+    /// 预算必须覆盖两侧到达的时间差，否则两侧在时间窗上错过、双双失败。
+    /// </summary>
+    private const int RelayReadyTimeoutMs = 25_000;
 
     /// <summary>TCP 中继尝试总预算（连接 + 信令就绪共享；ARQ 握手仍用独立 5s 预算），失败回退 UDP。</summary>
     private const int TcpRelayAttemptTimeoutMs = 5_000;
@@ -149,7 +154,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
         Action<string>? log = null,
         LanDirectOptions? lan = null,
         Action<ConnectionProgress>? onProgress = null,
-        RelayTransportPreference relayTransportPreference = RelayTransportPreference.TcpFirst,
+        RelayTransportPreference relayTransportPreference = RelayTransportPreference.UdpFirst,
         bool relayEnabled = false)
     {
         _endpoints = endpoints ?? ServerEndpoints.Default;
@@ -1306,6 +1311,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             _ => new[] { "tcp", "udp" },
         };
         Exception? relayFailure = null;
+        Exception? firstRelayFailure = null;
         for (int i = 0; i < relayAttempts.Length; i++)
         {
             string relayTransport = relayAttempts[i];
@@ -1319,6 +1325,7 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 relayFailure = ex;
+                firstRelayFailure ??= ex;
                 _log?.Invoke($"[negotiate] {relayTransport.ToUpperInvariant()} 中继建立失败（{ex.Message}）" +
                              (i + 1 < relayAttempts.Length ? $"，回退 {relayAttempts[i + 1].ToUpperInvariant()} 中继" : "，无更多中继传输可用"));
                 ReportProgress(ConnectionStage.Relay, ConnectionPath.Relay,
@@ -1329,8 +1336,17 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             }
             return relayConn;
         }
-        // 所有中继传输尝试均失败：重抛最后一次的原始异常（保留 ConnectionTimeoutException 错误码语义）。
-        throw relayFailure!;
+        // 所有中继传输尝试均失败：重抛首个失败（根因，如"信令就绪超时=对端未到场"），
+        // 末次失败（如 TCP 连接超时）只是备选路径的结果，对外展示会误导排查方向。
+        if (!ReferenceEquals(firstRelayFailure, relayFailure))
+        {
+            _log?.Invoke($"[negotiate] 备选中继传输亦失败：{relayFailure!.Message}");
+            Diag("relay_backup_attempt_failed", DiagnosticCodes.FromException(relayFailure!),
+                ("error_type", relayFailure!.GetType().Name),
+                ("message", DiagnosticMask.SafeText(relayFailure!.Message)),
+                ("elapsed_ms", _diagSw.ElapsedMilliseconds));
+        }
+        throw firstRelayFailure!;
     }
 
     /// <summary>TCP 中继建立：TcpRelayStreamLink（连接+就绪共享 5s 预算，socket 断开提前失败）+ ARQ 握手 5s。</summary>

@@ -270,16 +270,18 @@ public sealed class HostConfig
         };
     }
 
-    /// <summary>解析 relay_transport 配置（tcp_first/udp_first/tcp_only/udp_only）；非法或为空时 TcpFirst。</summary>
+    /// <summary>解析 relay_transport 配置（udp_first/tcp_first/tcp_only/udp_only）；非法或为空时 UdpFirst（TCP 中继 63188 实测不可用，TcpFirst 会白白耗 5s 并推迟 UDP 中继会合）。</summary>
     public RelayTransportPreference ResolveRelayTransportPreference() => (RelayTransport ?? string.Empty).Trim().ToLowerInvariant() switch
     {
+        "tcp_first" => RelayTransportPreference.TcpFirst,
+        "tcp-first" => RelayTransportPreference.TcpFirst,
         "udp_first" => RelayTransportPreference.UdpFirst,
         "udp-first" => RelayTransportPreference.UdpFirst,
         "tcp_only" => RelayTransportPreference.TcpOnly,
         "tcp-only" => RelayTransportPreference.TcpOnly,
         "udp_only" => RelayTransportPreference.UdpOnly,
         "udp-only" => RelayTransportPreference.UdpOnly,
-        _ => RelayTransportPreference.TcpFirst,
+        _ => RelayTransportPreference.UdpFirst,
     };
 
     public string ResolveFileRoot(string configDirectory)
