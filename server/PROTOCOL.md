@@ -263,12 +263,36 @@ resets[sha256(token)]  = { user, created, expires }              # 密码重置�
 - body `{ids:[string]}`（≤500）。返回 `{ok:true, updated:<本次标记条数>}`。
 
 #### POST /api/account/password-reset-request
-- body `{account}`。账号存在且未限速：签发 32 字节随机令牌，**只存 SHA-256 摘要**（10 分钟有效、同一账号仅保留最新一张），经投递通道发出（见下方红线），并产生通知。返回恒为 `{ok:true, resetTokenSent:<账号是否存在>}`（`resetTokenSent:false` 会暴露账号是否存在；如需防枚举可在网关层统一改写为 true）。
-- 限速：每账号 5 次/小时（`P2P_RESET_REQ_MAX_ACCOUNT`）+ 每来源 IP 20 次/小时（`P2P_RESET_REQ_MAX_IP`），超限 `RATE_LIMITED`(429)。错误 `INVALID_ACCOUNT`(400)。
+- body `{account}`。**account 支持两种形态**：
+  - **邮箱**（含 `@`，2027-01-01 起）：走萝卜芽代发（模板 `forgot`），防枚举——无论邮箱是否绑定 P2PRemote 账号，统一返回 `{ok:true, resetTokenSent:true, viaEmail:true, expireIn, resendAfter}`；真实门槛在验码步（见 verify-code）。错误 `INVALID_EMAIL`(400)、`EMAIL_CHANNEL_DISABLED`(503，`P2P_LUOBYA_ENABLED=0`)、`LBY_SEND_FAILED`/`LBY_UNAVAILABLE`(502)。
+  - **用户名**：旧 DEV 通道（令牌写日志，见下方红线）。返回 `{ok:true, resetTokenSent:<账号是否存在>}`。
+- 限速：邮箱维度 5 次/小时（`P2P_RESET_REQ_MAX_ACCOUNT` / `P2P_EMAIL_REQ_MAX`）+ 每来源 IP 20 次/小时（`P2P_RESET_REQ_MAX_IP`），超限 `RATE_LIMITED`(429)。
+
+#### POST /api/account/email/send-code（2027-01-01，萝卜芽代发）
+- body `{email, purpose}`；`purpose ∈ bind|reset`（bind 需登录态；reset 公开，等同 reset-request 的邮箱路径）。
+- 经萝卜芽 `action=sendCode`（模板 bind/forgot）发码。成功 `{ok:true, expireIn, resendAfter}`。
+- 限速：每邮箱 5 次/小时（`P2P_EMAIL_REQ_MAX`）+ 每 IP 20 次/小时。错误 `INVALID_EMAIL`、`INVALID_PURPOSE`(400)、`AUTH_INVALID`(401)、`RATE_LIMITED`(429)、`EMAIL_CHANNEL_DISABLED`(503)、`LBY_SEND_FAILED`/`LBY_UNAVAILABLE`(502)。
+
+#### POST /api/account/email/bind-confirm（2027-01-01，需登录态）
+- body `{email, code}`。服务端经萝卜芽 `action=code` 代验（code=0 即证明邮箱所有权），写入 `db.users[<user>].email`（小写归一）。
+- 成功 `{ok:true, email}` 并产生通知。错误 `LBY_CODE_INVALID`（萝卜芽 1004）、`LBY_EMAIL_NOT_BOUND`（萝卜芽 2003：该邮箱未绑定萝卜芽账号）、`LBY_UNAVAILABLE`(400)、`EMAIL_TAKEN`(409，邮箱已绑定其他 P2PRemote 账号)、`INVALID_EMAIL`/`INVALID_BODY`(400)、`RATE_LIMITED`(429)。
+- 同一邮箱换绑到新账号：直接覆盖（先删旧账号的 email 由冲突检查兜底——旧账号的 email 保留，需用户自行换绑）。
+
+#### GET /api/account/email（2027-01-01，需登录态）
+- 返回 `{ok:true, email:<绑定邮箱|null>}`。
+
+#### POST /api/account/password-reset-verify-code（2027-01-01，公开）
+- body `{email, code}`。萝卜芽代验通过 → 按 email 解析 P2PRemote 账号 → 签发重置令牌（SHA-256 落库，10 分钟、单次、同账号仅保留最新）。令牌经 HTTPS 返回给刚证明拥有该邮箱的请求方，等价于邮件投递。
+- 成功 `{ok:true, account, resetToken(64hex), expiresInMs}`。错误 `LBY_CODE_INVALID`/`LBY_EMAIL_NOT_BOUND`/`LBY_UNAVAILABLE`、`EMAIL_NOT_BOUND_P2P`（邮箱真实存在但未绑定 P2PRemote 账号）(400)、`INVALID_EMAIL`/`INVALID_BODY`(400)、`RATE_LIMITED`/`LOCKED`(429，失败 5 次锁 15 分钟，与 confirm 同一套锁定但键为 `email:<addr>`)。
+- 通知：验码通过即向该账号推送"密码重置验证通过"提醒。
 
 #### POST /api/account/password-reset-confirm
-- body `{account, token, newPassword}`（6–128 位）。令牌单次使用：确认成功即销毁并清理同账号其他令牌、重设 scrypt、**吊销该账号全部登录 token**。
-- 失败（令牌无效/过期/账号不匹配）计失败次数，5 次/小时（`P2P_RESET_FAIL_MAX`）触发锁定 15 分钟（`P2P_RESET_FAIL_LOCK_MS`）返回 `LOCKED`(429)；确认尝试限每账号 10 次/小时（`P2P_RESET_CONFIRM_MAX`）。错误 `INVALID_ACCOUNT`、`INVALID_BODY`、`INVALID_PASSWORD`(400)、`RESET_TOKEN_INVALID`(400)、`RATE_LIMITED`/`LOCKED`(429)。
+- body `{account, token, newPassword}`（6–128 位）。**account 也支持邮箱**（自动解析为对应账号，`EMAIL_NOT_BOUND_P2P`(400)）。令牌单次使用：确认成功即销毁并清理同账号其他令牌、重设 scrypt（**保留 email 字段**）、**吊销该账号全部登录 token**。
+- 失败（令牌无效/过期/账号不匹配）计失败次数，5 次/小时（`P2P_RESET_FAIL_MAX`）触发锁定 15 分钟（`P2P_RESET_FAIL_LOCK_MS`）返回 `LOCKED`(429)；确认尝试限每账号 10 次/小时（`P2P_RESET_CONFIRM_MAX`）。错误 `INVALID_ACCOUNT`/`INVALID_EMAIL`、`INVALID_BODY`、`INVALID_PASSWORD`(400)、`RESET_TOKEN_INVALID`(400)、`RATE_LIMITED`/`LOCKED`(429)。
+
+#### 萝卜芽集成配置（2027-01-01）
+- 环境变量：`P2P_LUOBYA_LOGIN_URL`（必填，上游 punycode 域名不随仓库分发，未配置即禁用邮箱/短信通道）、`P2P_LUOBYA_TIMEOUT_MS`（默认 15000）、`P2P_LUOBYA_ENABLED=0` 关闭邮箱通道。
+- **约束（萝卜芽侧确认）**：验证码只能通过其 `action=code` 登录接口消费，要求邮箱绑定过萝卜芽账号（否则 2003）；没有独立"只验码"接口。因此邮箱找回只覆盖"绑定过萝卜芽账号且已在 P2PRemote 绑定邮箱"的用户。测试用本地 mock：`server/auth/tests/email-reset.test.js`（12 项）。
 
 #### POST /api/device/{deviceId}/wallpaper
 - Content-Type 必须为 `image/jpeg`，body 为 JPEG 原始字节：≤300KB（`P2P_WALLPAPER_MAX_BYTES`），魔数校验（SOI/EOI），SOF 宽高 >8192 拒绝（建议 1600x900）。覆盖同一设备壁纸不受配额限制；新设备受每账号 20 张配额（`P2P_WALLPAPER_PER_ACCOUNT`）。每账号上传限 30 次/分钟。
@@ -277,7 +301,7 @@ resets[sha256(token)]  = { user, created, expires }              # 密码重置�
 #### GET /wallpaper/{deviceId}（公开读，无需鉴权）
 - 静态返回 `image/jpeg`，`Cache-Control: public, max-age=600`；不存在 404（`NOT_FOUND`）。deviceId 严格 9 位数字，无路径穿越面。
 
-> ⚠️ **红线（生产启用前必须处理）**：当前环境无邮件/短信服务，密码重置令牌经 `deliverResetToken()`（auth-server.js 中唯一投递注入点）写入 `logs/reset-delivery.log` 并打印到服务端控制台——任何能读取服务器日志的人都可以重置任意账号密码。生产启用这两个 reset 接口前，必须将 `deliverResetToken()` 替换为真实邮件/短信服务，否则必须在网关层关闭这两个接口。
+> ⚠️ **红线（更新于 2027-01-01）**：邮箱验证码通道（萝卜芽代发代验）已上线，覆盖"已绑定邮箱"的账号，是生产推荐路径。但**用户名路径的旧 DEV 通道仍在**：`deliverResetToken()` 把令牌写入 `logs/reset-delivery.log` 并打印到控制台——任何能读服务器日志的人可重置任意未绑定邮箱账号的密码。若被控端/网关无法保证日志私有，应在网关层拒绝"用户名形态"的 reset-request（邮箱形态不受影响）。
 
 ## 3. PunchServer：UDP JSON 协议（47.114.87.165:3478）
 

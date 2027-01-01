@@ -5,15 +5,19 @@ using P2PRemote.App.Services;
 namespace P2PRemote.App.Views;
 
 /// <summary>
-/// 找回密码两步流程（服务端 POST /api/account/password-reset-request → /confirm）：
-/// 第 1 步提交账号申请重置令牌；第 2 步输入令牌与新密码完成重置。
-/// 服务端不可达时明确提示离线，不伪造发送/重置成功。
+/// 找回密码——邮箱验证码流程（服务端经萝卜芽代发代验，2027-01-01）：
+/// 第 1 步输入绑定邮箱发送验证码（POST /api/account/password-reset-request {account=email}）；
+/// 第 2 步输入验证码换取一次性重置令牌（POST /api/account/password-reset-verify-code）；
+/// 第 3 步设置新密码（POST /api/account/password-reset-confirm）。
+/// 前提：邮箱已在 P2PRemote 绑定且该邮箱绑定过萝卜芽账号；服务端不可达时明确提示，不伪造成功。
 /// </summary>
 public sealed class ForgotPasswordViewModel : ObservableObject
 {
     private readonly ApiClient _api;
     private int _step;
-    private string _account = string.Empty;
+    private string _email = string.Empty;
+    private string _code = string.Empty;
+    private string _resolvedAccount = string.Empty;
     private string _resetToken = string.Empty;
     private string _newPassword = string.Empty;
     private string _confirmPassword = string.Empty;
@@ -24,30 +28,36 @@ public sealed class ForgotPasswordViewModel : ObservableObject
     {
         _api = api ?? new ApiClient();
         RequestCommand = new AsyncRelayCommand(RequestAsync, () => !_busy);
+        VerifyCommand = new AsyncRelayCommand(VerifyAsync, () => !_busy);
         ConfirmCommand = new AsyncRelayCommand(ConfirmAsync, () => !_busy);
         CloseCommand = new RelayCommand(() => OnClose?.Invoke());
         RestartCommand = new RelayCommand(() => { _step = 0; _message = string.Empty; Refresh(); });
     }
 
     public AsyncRelayCommand RequestCommand { get; }
+    public AsyncRelayCommand VerifyCommand { get; }
     public AsyncRelayCommand ConfirmCommand { get; }
     public RelayCommand CloseCommand { get; }
     public RelayCommand RestartCommand { get; }
 
     public Action? OnClose { get; set; }
 
-    public bool IsStepRequest => _step == 0;
-    public bool IsStepConfirm => _step == 1;
-    public string StepHint => _step == 0
-        ? "第 1 步 / 共 2 步：输入账号申请密码重置，重置令牌将按服务端配置的渠道发送给您。"
-        : "第 2 步 / 共 2 步：输入收到的重置令牌并设置新密码。";
-
-    public string Account
+    public bool IsStepEmail => _step == 0;
+    public bool IsStepCode => _step == 1;
+    public bool IsStepPassword => _step == 2;
+    public string StepHint => _step switch
     {
-        get => _account;
+        0 => "第 1 步 / 共 3 步：输入已绑定的邮箱，验证码将发送到该邮箱（邮箱需绑定过萝卜芽账号）。",
+        1 => $"第 2 步 / 共 3 步：输入邮箱 {_email} 收到的 6 位验证码（10 分钟内有效）。",
+        _ => $"第 3 步 / 共 3 步：为账号 {_resolvedAccount} 设置新密码。",
+    };
+
+    public string Email
+    {
+        get => _email;
         set
         {
-            if (SetProperty(ref _account, value))
+            if (SetProperty(ref _email, value))
             {
                 _message = string.Empty;
                 OnPropertyChanged(nameof(Message));
@@ -56,12 +66,12 @@ public sealed class ForgotPasswordViewModel : ObservableObject
         }
     }
 
-    public string ResetToken
+    public string Code
     {
-        get => _resetToken;
+        get => _code;
         set
         {
-            if (SetProperty(ref _resetToken, value))
+            if (SetProperty(ref _code, value))
             {
                 _message = string.Empty;
                 OnPropertyChanged(nameof(Message));
@@ -83,39 +93,34 @@ public sealed class ForgotPasswordViewModel : ObservableObject
 
     private async Task RequestAsync()
     {
-        string account = Account.Trim();
-        if (account.Length == 0)
+        string email = Email.Trim();
+        if (email.Length == 0 || !email.Contains('@'))
         {
-            Message = "请输入注册时使用的账号";
+            Message = "请输入已绑定的邮箱地址";
             return;
         }
         _busy = true;
         RequestCommand.RaiseCanExecuteChanged();
         try
         {
-            var result = await _api.PasswordResetRequestAsync(account).ConfigureAwait(true);
+            var result = await _api.PasswordResetRequestAsync(email).ConfigureAwait(true);
             if (result.Offline)
             {
-                Message = "服务端不可达，无法申请重置令牌；请检查网络后重试";
+                Message = "服务端不可达，无法发送验证码；请检查网络后重试";
                 return;
             }
             if (!result.Ok)
             {
-                Message = result.Error ?? "申请失败，请稍后重试";
+                Message = result.Error ?? "验证码发送失败，请稍后重试";
                 return;
             }
-            if (!result.ResetTokenSent)
-            {
-                Message = "服务端未确认发送重置令牌；请确认账号存在或稍后重试";
-                return;
-            }
-            Message = $"重置令牌已发送给账号 {account}（若未收到请检查账号归属与接收渠道）";
+            Message = $"验证码已发送至 {email}，请查收（约 10 分钟内有效）";
             _step = 1;
             Refresh();
         }
         catch (Exception ex)
         {
-            Message = $"申请失败：{ex.Message}";
+            Message = $"发送失败：{ex.Message}";
         }
         finally
         {
@@ -124,14 +129,48 @@ public sealed class ForgotPasswordViewModel : ObservableObject
         }
     }
 
-    private async Task ConfirmAsync()
+    private async Task VerifyAsync()
     {
-        string account = Account.Trim();
-        if (string.IsNullOrWhiteSpace(ResetToken))
+        string code = Code.Trim();
+        if (code.Length == 0)
         {
-            Message = "请输入重置令牌";
+            Message = "请输入邮箱收到的验证码";
             return;
         }
+        _busy = true;
+        VerifyCommand.RaiseCanExecuteChanged();
+        try
+        {
+            var result = await _api.PasswordResetVerifyCodeAsync(Email.Trim(), code).ConfigureAwait(true);
+            if (result.Offline)
+            {
+                Message = "服务端不可达，无法验证；请检查网络后重试";
+                return;
+            }
+            if (!result.Ok)
+            {
+                Message = result.Error ?? "验证码错误或已过期";
+                return;
+            }
+            _resolvedAccount = result.Account ?? string.Empty;
+            _resetToken = result.ResetToken ?? string.Empty;
+            Message = string.Empty;
+            _step = 2;
+            Refresh();
+        }
+        catch (Exception ex)
+        {
+            Message = $"验证失败：{ex.Message}";
+        }
+        finally
+        {
+            _busy = false;
+            VerifyCommand.RaiseCanExecuteChanged();
+        }
+    }
+
+    private async Task ConfirmAsync()
+    {
         if (NewPassword.Length < 6)
         {
             Message = "新密码至少 6 位";
@@ -146,7 +185,7 @@ public sealed class ForgotPasswordViewModel : ObservableObject
         ConfirmCommand.RaiseCanExecuteChanged();
         try
         {
-            var result = await _api.PasswordResetConfirmAsync(account, ResetToken.Trim(), NewPassword).ConfigureAwait(true);
+            var result = await _api.PasswordResetConfirmAsync(_resolvedAccount, _resetToken, NewPassword).ConfigureAwait(true);
             if (result.Offline)
             {
                 Message = "服务端不可达，无法完成重置；请检查网络后重试";
@@ -159,7 +198,9 @@ public sealed class ForgotPasswordViewModel : ObservableObject
             }
             Message = "密码已重置，请使用新密码登录";
             _step = 0;
-            ResetToken = string.Empty;
+            _resetToken = string.Empty;
+            _resolvedAccount = string.Empty;
+            Code = string.Empty;
             NewPassword = string.Empty;
             ConfirmPassword = string.Empty;
             Refresh();
@@ -178,8 +219,9 @@ public sealed class ForgotPasswordViewModel : ObservableObject
 
     private void Refresh()
     {
-        OnPropertyChanged(nameof(IsStepRequest));
-        OnPropertyChanged(nameof(IsStepConfirm));
+        OnPropertyChanged(nameof(IsStepEmail));
+        OnPropertyChanged(nameof(IsStepCode));
+        OnPropertyChanged(nameof(IsStepPassword));
         OnPropertyChanged(nameof(StepHint));
         OnPropertyChanged(nameof(Message));
         OnPropertyChanged(nameof(HasMessage));

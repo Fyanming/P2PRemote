@@ -121,6 +121,8 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         EnableLanOneClickCommand = new AsyncRelayCommand(EnableLanOneClickAsync, () => !IsLanBusy);
         RefreshLanCommand = new AsyncRelayCommand(RefreshLanAsync);
         OpenNetworkSettingsCommand = new RelayCommand(OpenNetworkSettings);
+        BindEmailCommand = new RelayCommand(OpenBindEmail);
+        _ = LoadBoundEmailAsync();
         FeedbackCommand = new AsyncRelayCommand(FeedbackAsync, () => !IsExportingDiagnostics);
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
@@ -972,6 +974,47 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         }
     }
     public string AccountText => string.IsNullOrEmpty(_auth.Session?.Username) ? "-" : _auth.Session!.Username;
+
+    private string? _boundEmail;
+    /// <summary>当前账号绑定的邮箱（异步加载，未绑定为 null）。</summary>
+    public string BoundEmailText => _boundEmail ?? "未绑定";
+
+    public RelayCommand BindEmailCommand { get; }
+
+    private void OpenBindEmail()
+    {
+        string? token = _auth.Session?.Token;
+        if (string.IsNullOrEmpty(token))
+        {
+            _toast.Show("请先登录后再绑定邮箱", ToastKind.Warning, 3200);
+            return;
+        }
+        var vm = new Views.BindEmailViewModel(token);
+        vm.OnBound = email =>
+        {
+            _boundEmail = email;
+            OnPropertyChanged(nameof(BoundEmailText));
+            _toast.Show($"邮箱绑定成功：{email}，可用于找回密码", ToastKind.Success, 4200);
+        };
+        new Views.BindEmailWindow(vm).ShowDialog();
+    }
+
+    private async Task LoadBoundEmailAsync()
+    {
+        string? token = _auth.Session?.Token;
+        if (string.IsNullOrEmpty(token)) return;
+        try
+        {
+            var r = await new ApiClient().GetAccountEmailAsync(token).ConfigureAwait(true);
+            if (r.Ok)
+            {
+                _boundEmail = r.Email;
+                OnPropertyChanged(nameof(BoundEmailText));
+            }
+        }
+        catch { /* 展示性数据，失败静默保持"未绑定"文案不阻塞设置页 */ }
+    }
+
     public string LocalDeviceCodeText => string.IsNullOrEmpty(_auth.Session?.DeviceId) ? "未注册" : DeviceModel.FormatDeviceCode(_auth.Session!.DeviceId);
     public bool LocalPasswordIsSet => _auth.Session?.LocalPasswordSet ?? false;
     public string LocalPasswordStateText => LocalPasswordIsSet ? "已设置连接密码" : "未设置连接密码";

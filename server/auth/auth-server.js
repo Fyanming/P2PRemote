@@ -40,6 +40,74 @@ const RESET_FAIL_LOCK_MS = Number(process.env.P2P_RESET_FAIL_LOCK_MS || 15 * 60 
 const RESET_DELIVERY_FILE = process.env.P2P_RESET_DELIVERY_LOG || path.join(__dirname, 'logs', 'reset-delivery.log');
 const HISTORY_ACTIONS = ['connect', 'disconnect', 'fail'];
 
+// ---------- 萝卜芽开放接口（邮箱验证码代发代验；2027-01-01 接入） ----------
+// 上游验证码服务商文档不随仓库分发；上游地址仅经环境变量 P2P_LUOBYA_* 配置。
+// 约束（萝卜芽侧确认）：验证码校验只能通过 action=code 完成，要求邮箱已绑定萝卜芽账号，
+// 否则返回 2003。没有独立的"只验码"接口。本服务因此只对"绑定了邮箱的 P2PRemote 账号"
+// 提供邮箱找回，未绑定邮箱的账号仍走旧的账号名+日志令牌 DEV 通道（生产应关闭）。
+const LUOBYA_LOGIN_URL = process.env.P2P_LUOBYA_LOGIN_URL || '';
+const LUOBYA_TIMEOUT_MS = Number(process.env.P2P_LUOBYA_TIMEOUT_MS || 15000);
+const LUOBYA_ENABLED = process.env.P2P_LUOBYA_ENABLED !== '0' && !!LUOBYA_LOGIN_URL;
+const LUOBYA_TYPE_BY_PURPOSE = { bind: 'bind', reset: 'forgot' };
+const EMAIL_RE = /^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,253}\.[A-Za-z]{2,24}$/;
+const EMAIL_MAX_PER_HOUR = Number(process.env.P2P_EMAIL_REQ_MAX || 5); // 每邮箱每小时发码上限
+
+function lbyRequest(payload) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(LUOBYA_LOGIN_URL); } catch (e) { return resolve({ ok: false, code: 'LBY_UNAVAILABLE', error: '萝卜芽接口地址无效' }); }
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    const mod = u.protocol === 'http:' ? require('http') : require('https');
+    const req = mod.request(u, { method: 'POST', timeout: LUOBYA_TIMEOUT_MS, headers: {
+      'Content-Type': 'application/json', 'Content-Length': body.length, Accept: 'application/json',
+    } }, (rsp) => {
+      const chunks = [];
+      rsp.on('data', (c) => chunks.push(c));
+      rsp.on('end', () => {
+        let data = null;
+        try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) {}
+        if (!data || typeof data.code !== 'number')
+          return resolve({ ok: false, code: 'LBY_UNAVAILABLE', error: '萝卜芽接口响应异常' });
+        resolve({ ok: data.code === 0, lbyCode: data.code, message: String(data.message || ''), data: data.data || null });
+      });
+    });
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    req.on('error', () => resolve({ ok: false, code: 'LBY_UNAVAILABLE', error: '萝卜芽接口不可达' }));
+    req.write(body);
+    req.end();
+  });
+}
+
+// 发码：purpose 'bind'（绑定邮箱）| 'reset'（找回密码），映射萝卜芽模板 bind/forgot
+async function lbySendCode(email, purpose) {
+  const r = await lbyRequest({ action: 'sendCode', account: email, type: LUOBYA_TYPE_BY_PURPOSE[purpose] || 'login' });
+  if (!r.ok) {
+    // 2003 在发码阶段不报（萝卜芽发码不查绑定），此处主要透传 1005 短信/邮件服务未配置与限流
+    if (r.lbyCode === 1005) return { ok: false, code: 'LBY_SEND_FAILED', error: '验证码发送失败：' + r.message };
+    return { ok: false, code: 'LBY_UNAVAILABLE', error: '验证码发送失败：' + (r.message || '萝卜芽接口不可用') };
+  }
+  return { ok: true, expireIn: (r.data && r.data.expireIn) || 600, resendAfter: (r.data && r.data.resendAfter) || 60 };
+}
+
+// 验码：经萝卜芽 action=code 代验。code=0 即证明该邮箱所有权（验证码一次性，验后作废）。
+// lbyCode 2003 = 邮箱未绑定萝卜芽账号；1004 = 验证码错误或过期。
+async function lbyVerifyCode(email, code) {
+  const r = await lbyRequest({ action: 'code', account: email, code: String(code) });
+  if (r.ok) return { ok: true };
+  if (r.lbyCode === 2003) return { ok: false, code: 'LBY_EMAIL_NOT_BOUND', error: '该邮箱未绑定萝卜芽账号，无法通过邮箱验证（需先在萝卜芽绑定该邮箱）' };
+  if (r.lbyCode === 1004) return { ok: false, code: 'LBY_CODE_INVALID', error: '验证码错误或已过期' };
+  return { ok: false, code: 'LBY_UNAVAILABLE', error: '验证失败：' + (r.message || '萝卜芽接口不可用') };
+}
+
+function normalizeEmail(e) { return String(e || '').trim().toLowerCase(); }
+function findByEmail(email) {
+  const norm = normalizeEmail(email);
+  for (const [name, u] of Object.entries(db.users)) {
+    if (u.email && String(u.email).toLowerCase() === norm) return name;
+  }
+  return null;
+}
+
 // ---------- 存储层 ----------
 let db = { users: {}, tokens: {}, devices: {} }; // users: name->{salt,hash,created}; tokens: token->{user,expire}; devices: id->{secret,owner,created,password?}
 try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) {}
@@ -731,11 +799,36 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 申请密码重置（限速：账号+来源 IP 双维度；令牌只存 SHA-256 摘要）
+    // account 支持两种形态：用户名（走旧 DEV 日志通道）或邮箱（走萝卜芽代发，2027-01-01）。
     if (req.method === 'POST' && url === '/api/account/password-reset-request') {
       const now = Date.now();
       const source = clientSource(req);
       const body = await readBody(req);
-      const account = body && typeof body.account === 'string' ? body.account : '';
+      const account = body && typeof body.account === 'string' ? body.account.trim() : '';
+      if (!account)
+        return json(res, 400, { ok: false, code: 'INVALID_ACCOUNT', error: '账号格式无效' });
+      // —— 邮箱路径：防枚举，无论是否绑定 P2PRemote 账号都统一响应"已发送"（真实门槛在验码）——
+      if (account.includes('@')) {
+        if (!LUOBYA_ENABLED)
+          return json(res, 503, { ok: false, code: 'EMAIL_CHANNEL_DISABLED', error: '邮箱验证码通道未启用' });
+        const email = normalizeEmail(account);
+        if (!EMAIL_RE.test(email))
+          return json(res, 400, { ok: false, code: 'INVALID_EMAIL', error: '邮箱格式无效' });
+        const byEmail = rateLimit('reset-req:email:' + email, RESET_REQ_MAX_ACCOUNT, RESET_RATE_WINDOW_MS, now);
+        const byIp = rateLimit('reset-req:ip:' + source, RESET_REQ_MAX_IP, RESET_RATE_WINDOW_MS, now);
+        if (!byEmail.ok || !byIp.ok) {
+          const retryAfter = Math.max(byEmail.retryAfter, byIp.retryAfter);
+          audit('password_reset_request_rate_limited', { email, source });
+          return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '请求过于频繁，请稍后再试', retry_after: retryAfter }, { 'Retry-After': String(retryAfter) });
+        }
+        const r = await lbySendCode(email, 'reset');
+        if (!r.ok) {
+          audit('password_reset_email_send_fail', { email, source, reason: r.code });
+          return json(res, 502, { ok: false, code: r.code, error: r.error });
+        }
+        audit('password_reset_request_email', { email, source });
+        return json(res, 200, { ok: true, resetTokenSent: true, viaEmail: true, expireIn: r.expireIn, resendAfter: r.resendAfter });
+      }
       if (!/^[a-zA-Z0-9_\-]{3,32}$/.test(account))
         return json(res, 400, { ok: false, code: 'INVALID_ACCOUNT', error: '账号格式无效' });
       const byAccount = rateLimit('reset-req:acct:' + account, RESET_REQ_MAX_ACCOUNT, RESET_RATE_WINDOW_MS, now);
@@ -768,11 +861,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 确认密码重置（令牌单次有效、10 分钟过期、失败次数限制+锁定）
+    // account 支持邮箱：先解析为对应 P2PRemote 用户名，其余逻辑不变。
     if (req.method === 'POST' && url === '/api/account/password-reset-confirm') {
       const now = Date.now();
       const source = clientSource(req);
       const body = await readBody(req);
-      const account = body && typeof body.account === 'string' ? body.account : '';
+      let account = body && typeof body.account === 'string' ? body.account.trim() : '';
+      if (account.includes('@')) {
+        if (!EMAIL_RE.test(normalizeEmail(account)))
+          return json(res, 400, { ok: false, code: 'INVALID_EMAIL', error: '邮箱格式无效' });
+        const resolved = findByEmail(account);
+        if (!resolved)
+          return json(res, 400, { ok: false, code: 'EMAIL_NOT_BOUND_P2P', error: '该邮箱未绑定任何 P2PRemote 账号' });
+        account = resolved;
+      }
       if (!/^[a-zA-Z0-9_\-]{3,32}$/.test(account))
         return json(res, 400, { ok: false, code: 'INVALID_ACCOUNT', error: '账号格式无效' });
       if (!body || typeof body.token !== 'string' || !body.token)
@@ -802,7 +904,7 @@ const server = http.createServer(async (req, res) => {
         if (t.user === account) delete db.resets[k];
       }
       const salt = crypto.randomBytes(16).toString('hex');
-      db.users[account] = { salt, hash: scryptHash(body.newPassword, salt), created: db.users[account].created };
+      db.users[account] = { salt, hash: scryptHash(body.newPassword, salt), created: db.users[account].created, email: db.users[account].email };
       // 密码已变更：吊销该账号全部登录 token
       for (const [tk, t] of Object.entries(db.tokens)) {
         if (t.user === account) delete db.tokens[tk];
@@ -814,6 +916,132 @@ const server = http.createServer(async (req, res) => {
       audit('password_reset_ok', { account, source });
       return json(res, 200, { ok: true });
     }
+    // 邮箱发码（萝卜芽代发）。purpose=bind 需登录；purpose=reset 公开（防枚举：统一响应）。
+    if (req.method === 'POST' && url === '/api/account/email/send-code') {
+      if (!LUOBYA_ENABLED)
+        return json(res, 503, { ok: false, code: 'EMAIL_CHANNEL_DISABLED', error: '邮箱验证码通道未启用' });
+      const source = clientSource(req);
+      const body = await readBody(req);
+      const email = normalizeEmail(body && body.email);
+      const purpose = body && body.purpose === 'reset' ? 'reset' : body && body.purpose === 'bind' ? 'bind' : '';
+      if (!EMAIL_RE.test(email))
+        return json(res, 400, { ok: false, code: 'INVALID_EMAIL', error: '邮箱格式无效' });
+      if (!purpose)
+        return json(res, 400, { ok: false, code: 'INVALID_PURPOSE', error: 'purpose 只能是 bind/reset' });
+      if (purpose === 'bind') {
+        const user = checkToken(getAuth(req));
+        if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      }
+      const byEmail = rateLimit('email-code:' + email, EMAIL_MAX_PER_HOUR, RESET_RATE_WINDOW_MS, Date.now());
+      const byIp = rateLimit('email-code:ip:' + source, RESET_REQ_MAX_IP, RESET_RATE_WINDOW_MS, Date.now());
+      if (!byEmail.ok || !byIp.ok) {
+        const retryAfter = Math.max(byEmail.retryAfter, byIp.retryAfter);
+        audit('email_send_code_rate_limited', { email, purpose, source });
+        return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '发送过于频繁，请稍后再试', retry_after: retryAfter }, { 'Retry-After': String(retryAfter) });
+      }
+      const r = await lbySendCode(email, purpose);
+      if (!r.ok) {
+        audit('email_send_code_fail', { email, purpose, source, reason: r.code });
+        return json(res, 502, { ok: false, code: r.code, error: r.error });
+      }
+      audit('email_send_code', { email, purpose, source });
+      return json(res, 200, { ok: true, expireIn: r.expireIn, resendAfter: r.resendAfter });
+    }
+
+    // 绑定邮箱确认（需登录）：萝卜芽验码通过即证明邮箱所有权，写入 P2PRemote 账号。
+    if (req.method === 'POST' && url === '/api/account/email/bind-confirm') {
+      if (!LUOBYA_ENABLED)
+        return json(res, 503, { ok: false, code: 'EMAIL_CHANNEL_DISABLED', error: '邮箱验证码通道未启用' });
+      const source = clientSource(req);
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      const body = await readBody(req);
+      const email = normalizeEmail(body && body.email);
+      const code = body && typeof body.code === 'string' ? body.code.trim() : '';
+      if (!EMAIL_RE.test(email))
+        return json(res, 400, { ok: false, code: 'INVALID_EMAIL', error: '邮箱格式无效' });
+      if (!code || code.length > 12)
+        return json(res, 400, { ok: false, code: 'INVALID_BODY', error: '需要 code 字段' });
+      const rl = rateLimit('email-bind:' + user, RESET_CONFIRM_MAX, RESET_RATE_WINDOW_MS, Date.now());
+      if (!rl.ok)
+        return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '尝试过于频繁，请稍后再试', retry_after: rl.retryAfter }, { 'Retry-After': String(rl.retryAfter) });
+      const v = await lbyVerifyCode(email, code);
+      if (!v.ok) {
+        audit('email_bind_fail', { user, email, source, reason: v.code });
+        return json(res, 400, { ok: false, code: v.code, error: v.error });
+      }
+      const owner = findByEmail(email);
+      if (owner && owner !== user) {
+        audit('email_bind_conflict', { user, email, source, owner });
+        return json(res, 409, { ok: false, code: 'EMAIL_TAKEN', error: '该邮箱已绑定其他 P2PRemote 账号' });
+      }
+      db.users[user] = db.users[user] || {};
+      db.users[user].email = email;
+      saveDb();
+      pushNotification(user, '邮箱绑定成功', '账号已绑定邮箱 ' + email + '，可用于找回密码。');
+      saveDb();
+      audit('email_bind_ok', { user, email, source });
+      return json(res, 200, { ok: true, email });
+    }
+
+    // 邮箱验证码验码换重置令牌（公开；萝卜芽代验通过 → 发放 P2PRemote 重置令牌）。
+    // 令牌经 HTTPS 返回给"刚刚证明拥有该邮箱"的请求方，等价于邮件投递；令牌仍单次有效。
+    if (req.method === 'POST' && url === '/api/account/password-reset-verify-code') {
+      const now = Date.now();
+      const source = clientSource(req);
+      if (!LUOBYA_ENABLED)
+        return json(res, 503, { ok: false, code: 'EMAIL_CHANNEL_DISABLED', error: '邮箱验证码通道未启用' });
+      const body = await readBody(req);
+      const email = normalizeEmail(body && body.email);
+      const code = body && typeof body.code === 'string' ? body.code.trim() : '';
+      if (!EMAIL_RE.test(email))
+        return json(res, 400, { ok: false, code: 'INVALID_EMAIL', error: '邮箱格式无效' });
+      if (!code || code.length > 12)
+        return json(res, 400, { ok: false, code: 'INVALID_BODY', error: '需要 code 字段' });
+      const rl = rateLimit('reset-verify:email:' + email, RESET_CONFIRM_MAX, RESET_RATE_WINDOW_MS, now);
+      const rIp = rateLimit('reset-verify:ip:' + source, RESET_CONFIRM_MAX * 2, RESET_RATE_WINDOW_MS, now);
+      if (!rl.ok || !rIp.ok) {
+        const retryAfter = Math.max(rl.retryAfter, rIp.retryAfter);
+        audit('password_reset_verify_rate_limited', { email, source });
+        return json(res, 429, { ok: false, code: 'RATE_LIMITED', error: '尝试过于频繁，请稍后再试', retry_after: retryAfter }, { 'Retry-After': String(retryAfter) });
+      }
+      const lockSec = getResetLock('email:' + email, now);
+      if (lockSec > 0)
+        return json(res, 429, { ok: false, code: 'LOCKED', error: '尝试过于频繁，请稍后再试', retry_after: lockSec }, { 'Retry-After': String(lockSec) });
+      const v = await lbyVerifyCode(email, code);
+      if (!v.ok) {
+        const fr = recordResetFailure('email:' + email, now);
+        audit('password_reset_verify_fail', { email, source, reason: v.code, locked: fr.locked });
+        if (fr.locked)
+          return json(res, 429, { ok: false, code: 'LOCKED', error: '尝试过于频繁，请稍后再试', retry_after: fr.retryAfter }, { 'Retry-After': String(fr.retryAfter) });
+        return json(res, 400, { ok: false, code: v.code, error: v.error });
+      }
+      const account = findByEmail(email);
+      if (!account) {
+        // 邮箱在萝卜芽真实存在但未绑定任何 P2PRemote 账号：不发放令牌
+        audit('password_reset_verify_no_p2p_account', { email, source });
+        return json(res, 400, { ok: false, code: 'EMAIL_NOT_BOUND_P2P', error: '该邮箱未绑定任何 P2PRemote 账号，请先登录后在设置中绑定邮箱' });
+      }
+      const token = crypto.randomBytes(32).toString('hex');
+      const key = sha256Hex(token);
+      for (const [k, t] of Object.entries(db.resets)) {
+        if (t.user === account) delete db.resets[k];
+      }
+      db.resets[key] = { user: account, created: now, expires: now + RESET_TTL_MS };
+      saveDb();
+      pushNotification(account, '密码重置验证通过', '邮箱 ' + email + ' 刚刚通过验证码验证并申请了密码重置，如非本人操作请及时检查账号安全。');
+      saveDb();
+      audit('password_reset_verify_ok', { email, account, source });
+      return json(res, 200, { ok: true, account, resetToken: token, expiresInMs: RESET_TTL_MS });
+    }
+
+    // 查询当前账号绑定的邮箱（需登录）
+    if (req.method === 'GET' && url === '/api/account/email') {
+      const user = checkToken(getAuth(req));
+      if (!user) return json(res, 401, { ok: false, code: 'AUTH_INVALID', error: 'token 无效或过期' });
+      return json(res, 200, { ok: true, email: db.users[user] && db.users[user].email || null });
+    }
+
     // ========== 扩展 API 结束 ==========
 
     return json(res, 404, { ok: false, error: '未知接口' });

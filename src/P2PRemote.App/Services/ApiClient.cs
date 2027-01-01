@@ -67,6 +67,24 @@ public sealed class PasswordResetRequestResult : ApiResult
 {
     /// <summary>true 表示重置令牌已发送（或已在服务端生成待用户取回）。</summary>
     public bool ResetTokenSent { get; init; }
+
+    /// <summary>true 表示本次申请走邮箱验证码通道（服务端经萝卜芽代发）。</summary>
+    public bool ViaEmail { get; init; }
+}
+
+public sealed class PasswordResetVerifyCodeResult : ApiResult
+{
+    /// <summary>验码通过后解析出的 P2PRemote 账号名（用于随后的 confirm 步骤）。</summary>
+    public string? Account { get; init; }
+
+    /// <summary>一次性重置令牌（10 分钟有效），交由 password-reset-confirm 使用。</summary>
+    public string? ResetToken { get; init; }
+}
+
+public sealed class AccountEmailResult : ApiResult
+{
+    /// <summary>当前账号绑定的邮箱；未绑定为 null。</summary>
+    public string? Email { get; init; }
 }
 
 /// <summary>
@@ -219,6 +237,62 @@ public sealed class ApiClient
                 HttpStatus = result.HttpStatus,
                 Offline = result.Offline,
                 ResetTokenSent = payload is not null && payload.RootElement.TryGetProperty("resetTokenSent", out JsonElement sent) && sent.ValueKind == JsonValueKind.True,
+                ViaEmail = payload is not null && payload.RootElement.TryGetProperty("viaEmail", out JsonElement via) && via.ValueKind == JsonValueKind.True,
+            };
+        }
+    }
+
+    /// <summary>发送邮箱验证码（purpose=bind 需登录态；purpose=reset 公开）。</summary>
+    public async Task<ApiResult> EmailSendCodeAsync(string? token, string email, string purpose, CancellationToken ct = default)
+        => await SendAsync(token, HttpMethod.Post, "api/account/email/send-code", new Dictionary<string, object?>
+        {
+            ["email"] = email,
+            ["purpose"] = purpose,
+        }, ct).ConfigureAwait(false);
+
+    /// <summary>绑定邮箱确认（需登录态）：服务端经萝卜芽代验验证码后写入账号。</summary>
+    public async Task<ApiResult> EmailBindConfirmAsync(string token, string email, string code, CancellationToken ct = default)
+        => await SendAsync(token, HttpMethod.Post, "api/account/email/bind-confirm", new Dictionary<string, object?>
+        {
+            ["email"] = email,
+            ["code"] = code,
+        }, ct).ConfigureAwait(false);
+
+    /// <summary>查询当前账号绑定的邮箱（需登录态）。</summary>
+    public async Task<AccountEmailResult> GetAccountEmailAsync(string token, CancellationToken ct = default)
+    {
+        (ApiResult result, JsonDocument? payload) = await SendForPayloadAsync(token, HttpMethod.Get, "api/account/email", null, ct).ConfigureAwait(false);
+        using (payload)
+        {
+            return new AccountEmailResult
+            {
+                Ok = result.Ok,
+                Error = result.Error,
+                HttpStatus = result.HttpStatus,
+                Offline = result.Offline,
+                Email = payload is not null && payload.RootElement.TryGetProperty("email", out JsonElement em) && em.ValueKind == JsonValueKind.String
+                    ? em.GetString() : null,
+            };
+        }
+    }
+
+    /// <summary>邮箱验证码验码换重置令牌（公开；服务端经萝卜芽代验）。</summary>
+    public async Task<PasswordResetVerifyCodeResult> PasswordResetVerifyCodeAsync(string email, string code, CancellationToken ct = default)
+    {
+        (ApiResult result, JsonDocument? payload) = await SendForPayloadAsync(null, HttpMethod.Post, "api/account/password-reset-verify-code",
+            new Dictionary<string, object?> { ["email"] = email, ["code"] = code }, ct).ConfigureAwait(false);
+        using (payload)
+        {
+            string? GetStr(string name) => payload is not null && payload.RootElement.TryGetProperty(name, out JsonElement el) && el.ValueKind == JsonValueKind.String
+                ? el.GetString() : null;
+            return new PasswordResetVerifyCodeResult
+            {
+                Ok = result.Ok,
+                Error = result.Error,
+                HttpStatus = result.HttpStatus,
+                Offline = result.Offline,
+                Account = GetStr("account"),
+                ResetToken = GetStr("resetToken"),
             };
         }
     }
