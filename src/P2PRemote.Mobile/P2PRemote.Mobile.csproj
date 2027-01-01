@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>P2PRemote.Mobile</RootNamespace>
+    <AssemblyName>P2PRemote.Mobile</AssemblyName>
+    <ApplicationId>com.fyanming.p2premote</ApplicationId>
+    <ApplicationTitle>P2P 远控</ApplicationTitle>
+    <ApplicationVersion>1</ApplicationVersion>
+    <ApplicationDisplayVersion>0.1.0</ApplicationDisplayVersion>
+    <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
+    <MinSupportedAndroid>24.0</MinSupportedAndroid>
+    <TargetAndroidSdkVersion>34</TargetAndroidSdkVersion>
+    <SingleProject>true</SingleProject>
+    <UseMaui>true</UseMaui>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 控制端，不做被控端；APK 发布配置 -->
+    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.110" />
+    <PackageReference Include="Microsoft.Maui.Essentials" Version="10.0.110" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\P2PRemote.Transport\P2PRemote.Transport.csproj" />
+    <ProjectReference Include="..\P2PRemote.Video\P2PRemote.Video.csproj" />
+    <ProjectReference Include="..\P2PRemote.Session\P2PRemote.Session.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <MauiIcon Include="Resources\AppIcon\appicon.svg" />
+    <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#F8FBFD" BaseSize="128,128" />
+  </ItemGroup>
+
+</Project>
