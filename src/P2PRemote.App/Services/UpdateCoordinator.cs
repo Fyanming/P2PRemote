@@ -37,6 +37,9 @@ public sealed class UpdateCoordinatorOptions
     public Func<string, long>? FreeSpaceProvider { get; init; }
     /// <summary>测试注入：替代复制 exe/启动辅助进程；返回是否成功提交替换任务。</summary>
     public Func<UpdateJob, CancellationToken, Task<bool>>? HelperLauncher { get; init; }
+
+    /// <summary>GUI 模式：下载移交辅助进程（退出后弹进度条窗口执行下载+校验+替换），App 点击更新后立即退出。</summary>
+    public bool DelegateDownloadToHelper { get; init; }
     /// <summary>服务模式：若开机自启服务已安装，先经 UAC Broker 原子更新服务二进制并健康检查/回滚。</summary>
     public Func<string, string, string, CancellationToken, Task<UpdateServiceResult>>? ServiceUpdater { get; init; }
     public Action<string>? Log { get; init; }
@@ -844,7 +847,13 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     return false;
                 }
             }
-            if (needDownload)
+            bool delegateDownload = needDownload && _options.DelegateDownloadToHelper;
+            if (delegateDownload)
+            {
+                // 下载移交辅助进程（UI 进度条）：App 端只保留预检与 manifest 信息，staged 文件由 helper 下载产出。
+                Log($"[update] 下载移交辅助进程 UI：v{manifest.Version}（App 即将退出，进度窗口接管）");
+            }
+            else if (needDownload)
             {
                 bool downloaded = await DownloadCoreAsync(manifest, ct).ConfigureAwait(false);
                 if (!downloaded)
@@ -856,7 +865,7 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                     return false;
                 }
             }
-            if (!File.Exists(staged))
+            if (!File.Exists(staged) && !delegateDownload)
             {
                 SetState(UpdatePhase.Failed, error: "更新包不存在，请重试下载");
                 preparedForResume = prepared;
@@ -909,12 +918,20 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             string jobId = Guid.NewGuid().ToString("N");
             string installDir = Path.GetDirectoryName(target) ?? Environment.CurrentDirectory;
             string stagedInInstallDir = UpdateJobSecurity.StagedCopyPathFor(target, jobId);
-            CopyFileWithRetry(staged, stagedInInstallDir);
-            string stagedCopySha = UpdateClient.ComputeFileSha256(stagedInInstallDir);
-            if (!string.Equals(stagedCopySha, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+            bool stagedReady = File.Exists(staged);
+            if (stagedReady)
             {
-                TryDelete(stagedInInstallDir);
-                throw new UpdateVerificationException("复制待安装文件到安装目录后 SHA-256 不一致");
+                CopyFileWithRetry(staged, stagedInInstallDir);
+                string stagedCopySha = UpdateClient.ComputeFileSha256(stagedInInstallDir);
+                if (!string.Equals(stagedCopySha, manifest.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDelete(stagedInInstallDir);
+                    throw new UpdateVerificationException("复制待安装文件到安装目录后 SHA-256 不一致");
+                }
+            }
+            else if (!delegateDownload)
+            {
+                throw new UpdateVerificationException("更新包缺失且未开启下载移交，无法安装");
             }
             SetState(UpdatePhase.Installing, error: string.Empty);
             _installBanner = $"正在更新到 v{manifest.Version}…";
@@ -926,8 +943,9 @@ public sealed class UpdateCoordinator : IAsyncDisposable
             string jobFile = UpdateJobSecurity.JobFilePathFor(target, jobId);
             string helperToken = UpdateJobSecurity.NewToken();
             List<string> restartArgs = UpdateHealth.StripHealthArguments(_options.RestartArguments)
-                .Where(a => a is not "--update-helper" and not "--update-token")
+                .Where(a => a is not "--update-helper" and not "--update-token" and not "--minimized" and not "--updated")
                 .ToList();
+            restartArgs.Add("--updated");
             var job = new UpdateJob
             {
                 JobId = jobId,
@@ -946,6 +964,10 @@ public sealed class UpdateCoordinator : IAsyncDisposable
                 RestartWorkingDir = installDir,
                 ResultFile = UpdateJobSecurity.UpdatesResultPathFor(target),
                 LogFile = UpdateJobSecurity.UpdatesLogPathFor(target),
+                UiMode = delegateDownload,
+                DownloadUrl = delegateDownload ? manifest.Url : null,
+                TrustBaseUri = delegateDownload ? _options.TrustConfig.ManifestBaseUri.ToString() : null,
+                DownloadSizeBytes = delegateDownload ? manifest.SizeBytes : null,
             };
             File.WriteAllText(jobFile, JsonSerializer.Serialize(job, new JsonSerializerOptions { WriteIndented = true }));
 

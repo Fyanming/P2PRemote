@@ -1242,7 +1242,12 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         }
         bool ok = await _update.InstallAsync().ConfigureAwait(true);
         RefreshUpdateProperties();
-        if (!ok && _update.Phase == UpdatePhase.Failed)
+        if (ok)
+        {
+            // 更新任务已提交：程序即将退出，由辅助进程的进度窗口接管（下载/替换），完成后自动弹出新版主页面。
+            _toast.Show("正在退出并开始更新，进度窗口稍后弹出…", ToastKind.Info, 3000);
+        }
+        else if (_update.Phase == UpdatePhase.Failed)
         {
             _toast.Show(_update.ErrorText, ToastKind.Error, 4000);
         }

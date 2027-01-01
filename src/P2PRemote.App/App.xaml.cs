@@ -32,6 +32,7 @@ public partial class App : Application
     private bool _allowClose;
     private bool _exiting;
     private UpdateCoordinator? _updateCoordinator;
+    private ToastService? _toast;
     private UpdateResumeStore? _updateResumeStore;
     private IDisposable? _hostUpdateHook;
 
@@ -95,6 +96,7 @@ public partial class App : Application
         _host = new HostViewModel(_options.HostArgs, autoStart: false, settings: settingsService);
         _host.ConnectionPasswordChanged += (_, _) => _auth?.MarkLocalPasswordSet();
         var toast = new ToastService();
+        _toast = toast;
         _updateResumeStore = new UpdateResumeStore(settingsService.DataDirectory);
         UpdatePreferences updatePreferences = new UpdatePreferencesStore(settingsService.DataDirectory).LoadOrCreate();
         UpdateTrustConfig updateTrust = UpdateTrustConfig.Default.WithManifestBaseUri(
@@ -115,6 +117,7 @@ public partial class App : Application
             StartupDelay = UpdateConfiguration.ResolveStartupDelay(),
             CheckInterval = UpdateConfiguration.ResolveCheckInterval(),
             RestartArguments = _options.RawArgs,
+            DelegateDownloadToHelper = true,
             ServiceUpdater = async (staged, version, sha, ct) =>
             {
                 HostViewModel? host = _host;
@@ -161,6 +164,12 @@ public partial class App : Application
         _host.NotifyRequested += OnHostNotifyRequested;
 
         bool startMinimized = _options.HostArgs.Minimized || _host.Config.StartMinimized;
+        // 更新安装完成后重启：无论是否带 --minimized（更新会话把它从重启参数剔除，这里双保险），都弹出主页面并提示更新结果。
+        bool updatedFromRelease = _options.RawArgs.Contains("--updated", StringComparer.OrdinalIgnoreCase);
+        if (updatedFromRelease)
+        {
+            startMinimized = false;
+        }
         if (!startMinimized || !_tray.Available)
         {
             _mainWindow.Show();
@@ -170,6 +179,14 @@ public partial class App : Application
         {
             // 未登录时必须让用户看到登录界面；已恢复会话时保持托盘最小化启动。
             _mainWindow.Show();
+        }
+        if (updatedFromRelease)
+        {
+            P2PRemote.Update.UpdateInstallResult? installResult = _updateCoordinator.LastInstallResult;
+            string updateMessage = installResult is { Ok: true, RolledBack: false }
+                ? $"更新完成：v{installResult.FromVersion} → v{installResult.ToVersion}"
+                : $"已更新到 v{BuildInfo.Version}";
+            _toast.Show(updateMessage, ToastKind.Success, 4200);
         }
         // 新版本启动成功：等 WPF Dispatcher 进入空闲（窗口已加载、主视图初始化完成）后才写健康确认标记，
         // 不使用固定延时；辅助替换进程据此判定不回滚。
