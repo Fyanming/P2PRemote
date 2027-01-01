@@ -1180,8 +1180,14 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
             {
                 _log?.Invoke("[negotiate] 打洞探测成功，尝试建立直连 ARQ");
                 ReportProgress(ConnectionStage.Direct, ConnectionPath.WanDirect, "正在建立直连…");
-                var directLink = transport.CreateDirectLink(offer.PeerEndPoint);
-                directLink.RemoteEndPoint = offer.PeerEndPoint;
+                // 以对端探测包的真实来源地址为直连目标（对称 NAT/端口变化时比注册端点更可靠）；无探测来源时回退注册端点。
+                IPEndPoint directTarget = punch.LastProbePeerSource ?? offer.PeerEndPoint;
+                if (!directTarget.Equals(offer.PeerEndPoint))
+                {
+                    _log?.Invoke($"[negotiate] 使用探测包真实来源地址直连：{directTarget}（注册端点 {offer.PeerEndPoint}）");
+                }
+                var directLink = transport.CreateDirectLink(directTarget);
+                directLink.RemoteEndPoint = directTarget;
                 var arqSw = Stopwatch.StartNew();
                 try
                 {

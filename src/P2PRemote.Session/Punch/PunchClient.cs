@@ -80,8 +80,21 @@ public sealed class PunchClient : IAsyncDisposable
     private readonly Task _heartbeatTask;
     private TaskCompletionSource<bool> _probeSeen = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private byte[]? _probeTag;
+    private IPEndPoint? _probePeerSource;
     private IPEndPoint? _serverRelayEndPoint;
     private IPEndPoint? _serverRelayTcpEndPoint;
+    /// <summary>最近一次收到对端打洞探测包的真实来源地址（对称 NAT/端口变化时为对端那侧最新的有效映射）。</summary>
+    public IPEndPoint? LastProbePeerSource
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _probePeerSource;
+            }
+        }
+    }
+
     private volatile bool _heartbeatEnabled = true;
     private volatile bool _registered;
     private volatile bool _detached;
@@ -350,6 +363,7 @@ public sealed class PunchClient : IAsyncDisposable
         {
             _probeSeen = seen;
             _probeTag = sessionTag.ToArray();
+            _probePeerSource = null;
         }
 
         byte[] probe = new byte[ProbeMagic.Length + ProbeTagLength];
@@ -371,6 +385,16 @@ public sealed class PunchClient : IAsyncDisposable
                 if (directSend)
                 {
                     await ((UdpMuxLink)_link).SendToAsync(peer, probe, timeoutCts.Token).ConfigureAwait(false);
+                    IPEndPoint? learned;
+                    lock (_stateGate)
+                    {
+                        learned = _probePeerSource;
+                    }
+                    if (learned is not null && !learned.Equals(peer))
+                    {
+                        // 收到对端探测包后，改向它的真实来源地址继续打，帮助对侧 NAT 放行入向包。
+                        await ((UdpMuxLink)_link).SendToAsync(learned, probe, timeoutCts.Token).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
@@ -600,6 +624,11 @@ public sealed class PunchClient : IAsyncDisposable
                         if (tag is null || !span.Slice(ProbeMagic.Length, ProbeTagLength).SequenceEqual(tag))
                         {
                             seen = null;
+                        }
+                        if (seen is not null && dg.Source is IPEndPoint probeSource)
+                        {
+                            // 记录对端探测包的真实来源地址：NAT 打洞以"谁收到你的包、就往它的真实来源回"为准。
+                            _probePeerSource = probeSource;
                         }
                     }
                     seen?.TrySetResult(true);
