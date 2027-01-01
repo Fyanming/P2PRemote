@@ -307,6 +307,33 @@
             </Grid>
         </Border>
 
+        <!-- ===== 悬浮球（顶部栏收起态常驻）：点击展开顶部工具栏 ===== -->
+        <Button x:Name="FloatBall" Width="40" Height="40" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,10,0,0"
+                Panel.ZIndex="58" Cursor="Hand" FocusVisualStyle="{x:Null}" Click="FloatBall_Click" ToolTip="展开工具栏">
+            <Button.Template>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="BallCircle" Width="40" Height="40" CornerRadius="20" Background="#F2FFFFFF" BorderBrush="#88FFFFFF" BorderThickness="1" Effect="{StaticResource Shadow.Card}">
+                        <Path Data="{StaticResource Icon.Logo}" Fill="{StaticResource Brush.Brand500}" Width="18" Height="18" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="BallCircle" Property="Background" Value="#FFFFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Button.Template>
+            <Button.Style>
+                <Style TargetType="Button">
+                    <Setter Property="Visibility" Value="Visible"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsChromeVisible}" Value="True">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Button.Style>
+        </Button>
+
         <!-- ===== 画面区（铺满客户区；顶栏可见时由原生子窗口 region 裁剪出顶部 48px） ===== -->
         <Grid x:Name="VideoArea" ClipToBounds="True" Panel.ZIndex="10">
             <Border Background="{StaticResource Brush.BrandGradient}"/>
@@ -390,20 +417,7 @@
             </StackPanel>
         </Border>
 
-        <!-- 顶部 28px 唤出热区（仅工具栏隐藏时可命中，工具栏可见时不得遮挡顶栏按钮） -->
-        <Border x:Name="TopHotspot" VerticalAlignment="Top" Height="28" Background="Transparent"
-                Panel.ZIndex="55" MouseEnter="Hotspot_MouseEnter">
-            <Border.Style>
-                <Style TargetType="Border">
-                    <Setter Property="IsHitTestVisible" Value="True"/>
-                    <Style.Triggers>
-                        <DataTrigger Binding="{Binding IsChromeVisible}" Value="True">
-                            <Setter Property="IsHitTestVisible" Value="False"/>
-                        </DataTrigger>
-                    </Style.Triggers>
-                </Style>
-            </Border.Style>
-        </Border>
+        <!-- 顶部栏改为悬浮球：原 28px 悬停唤出热区已移除（点击悬浮球展开） -->
 
         <!-- ===== 会话胶囊 ===== -->
         <Popup x:Name="SessionPopup" IsOpen="{Binding ShowSessionCapsule, Mode=OneWay}" StaysOpen="True" AllowsTransparency="True"

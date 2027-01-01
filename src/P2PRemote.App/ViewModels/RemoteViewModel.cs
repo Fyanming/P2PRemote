@@ -3645,9 +3645,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
         {
             // 首帧门控：只有首帧已 Present、覆盖层淡出完成进入 Streaming 后才启用输入注入；更新期间暂停且释放按键。
             // 鼠标模式=本地 时暂停注入（已按下的键鼠自动释放），触控模式保持注入但事件经触控映射。
-            controller.SetEnabled(IsConnected && !IsFailed && !IsViewOnly && HasVideoFrame && IsStreaming
-                && !IsUpdating && !_sessionPausedByUpdate);
-            controller.SetPaused(_isInputPaused || IsUpdating || _sessionPausedByUpdate || _mouseModeIndex == 1);
+            bool gateEnabled = IsConnected && !IsFailed && !IsViewOnly && HasVideoFrame && IsStreaming
+                && !IsUpdating && !_sessionPausedByUpdate;
+            bool gatePaused = _isInputPaused || IsUpdating || _sessionPausedByUpdate || _mouseModeIndex == 1;
+            HandleLog($"[ui] 输入闸门重算: enabled={gateEnabled} paused={gatePaused} | conn={IsConnected} failed={IsFailed} viewOnly={IsViewOnly} hasFrame={HasVideoFrame} streaming={IsStreaming} updating={IsUpdating} sessionPaused={_sessionPausedByUpdate} inputPaused={_isInputPaused} mouseMode={_mouseModeIndex}");
+            controller.SetEnabled(gateEnabled);
+            controller.SetPaused(gatePaused);
         }
         NotifyInputState();
     }

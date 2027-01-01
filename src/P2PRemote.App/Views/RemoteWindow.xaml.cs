@@ -1194,11 +1194,7 @@ public partial class RemoteWindow : Window
             return;
         }
 
-        // 工具栏隐藏时：鼠标进入窗口顶部 28px 唤出（即使光标位于原生视频子窗口上也能检测）
-        if (TryGetCursorInTopHotspot())
-        {
-            _vm.ShowChrome();
-        }
+        // 顶部栏收起后由悬浮球点击展开（不再悬停唤出）。
     }
 
     private void Root_MouseMove(object sender, MouseEventArgs e)
@@ -1207,12 +1203,7 @@ public partial class RemoteWindow : Window
         {
             return;
         }
-        var position = e.GetPosition(Root);
-        if (position.Y <= TopHotspotHeightDip)
-        {
-            _vm.ShowChrome();
-        }
-        else if (_vm.IsChromeVisible)
+        if (_vm.IsChromeVisible)
         {
             _vm.KeepChromeAlive();
         }
@@ -1243,6 +1234,11 @@ public partial class RemoteWindow : Window
         {
             _vm.FileOpenEntryCommand.Execute(_vm.SelectedFileEntry);
         }
+    }
+
+    private void FloatBall_Click(object sender, RoutedEventArgs e)
+    {
+        _vm?.ShowChrome();
     }
 
     private void TopBar_MouseDown(object sender, MouseButtonEventArgs e)
