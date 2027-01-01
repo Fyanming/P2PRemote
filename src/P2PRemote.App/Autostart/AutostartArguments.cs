@@ -106,7 +106,9 @@ public sealed class AutostartArguments
                 case "--owner-sid":
                 {
                     string sid = NextValue(arg);
-                    if (!sid.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) || sid.Length > 185 || sid.Any(c => !(char.IsDigit(c) || c == '-')))
+                    // 合法 SID 形如 S-1-5-21-...：前缀含字母 S，仅须校验 S-1- 之后全为数字或连字符。
+                    if (!sid.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase) || sid.Length > 185
+                        || !sid[2..].All(c => char.IsDigit(c) || c == '-'))
                     {
                         throw new ArgumentException("--owner-sid 格式非法");
                     }

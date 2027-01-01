@@ -207,7 +207,8 @@ internal sealed class ServiceControlPipe : IAsyncDisposable
         Func<CancellationToken, Task>? onFinalizeUpdate = null)
     {
         _pipeName = HelperPipeNames.ServiceControl(instanceHash);
-        if (!ownerSid.StartsWith("S-1-", StringComparison.Ordinal) || ownerSid.Any(c => !(char.IsDigit(c) || c == '-')))
+        // 合法 SID 形如 S-1-5-21-...：前缀含字母 S，仅须校验 S-1- 之后全为数字或连字符。
+        if (!ownerSid.StartsWith("S-1-", StringComparison.Ordinal) || !ownerSid[2..].All(c => char.IsDigit(c) || c == '-'))
         {
             throw new ArgumentException("ownerSid 非法");
         }
