@@ -29,20 +29,22 @@
             <Setter Property="Template">
                         <Setter.Value>
 <ControlTemplate TargetType="{x:Type Button}">
-                    <Border x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="10" Padding="10,0,8,0">
-                        <Grid>
-                            <Border x:Name="ActiveBar" Width="3" Height="18" CornerRadius="1.5" Background="{StaticResource Brush.Brand500}"
-                                    HorizontalAlignment="Left" Margin="-10,0,0,0" Visibility="Collapsed"/>
-                            <ContentPresenter VerticalAlignment="Center"/>
-                        </Grid>
+                    <Border x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="10" Padding="10,0,8,0"
+                            BorderThickness="1" BorderBrush="Transparent">
+                        <ContentPresenter VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Root" Property="Background" Value="#55DCE7F0"/>
                         </Trigger>
                         <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                            <Setter TargetName="Root" Property="Background" Value="{StaticResource Brush.BgActive}"/>
-                            <Setter TargetName="ActiveBar" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="Root" Property="Background" Value="White"/>
+                            <Setter TargetName="Root" Property="BorderBrush" Value="#DCE5EE"/>
+                            <Setter TargetName="Root" Property="Effect">
+                                <Setter.Value>
+                                    <DropShadowEffect BlurRadius="10" ShadowDepth="2" Direction="270" Opacity="0.10" Color="#1B3B5C"/>
+                                </Setter.Value>
+                            </Setter>
                         </DataTrigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -185,7 +187,7 @@
                 </Border>
                 <TextBlock Text="P2PRemote" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}" Margin="7,0,0,0" VerticalAlignment="Center"/>
                 <Border Background="{StaticResource Brush.Brand50}" CornerRadius="6" Padding="5,2" Margin="6,0,0,0" VerticalAlignment="Center">
-                    <TextBlock Text="远程" Foreground="{StaticResource Brush.Brand600}" FontSize="10" FontWeight="SemiBold"/>
+                    <TextBlock Text="Beta" Foreground="{StaticResource Brush.Text3}" FontSize="10" FontWeight="SemiBold"/>
                 </Border>
             </StackPanel>
 
@@ -350,45 +352,29 @@
         </Grid>
 
         <!-- ================= 标题栏 ================= -->
+        <!-- 标题栏（UU 式：内容区顶部留白，右上=刷新/通知/头像/窗口按钮） -->
         <Grid Grid.Row="0" Grid.Column="1" Background="{StaticResource Brush.BgWindow}" MouseLeftButtonDown="TitleBar_MouseDown">
-            <Grid Margin="18,0,10,0">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding BreadcrumbRoot}" FontSize="12.5" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center"/>
-                    <TextBlock Text=" / " FontSize="12.5" Foreground="{StaticResource Brush.Text4}" VerticalAlignment="Center"/>
-                    <TextBlock Text="{Binding BreadcrumbLeaf}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink900}" VerticalAlignment="Center"/>
-                </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <Button Style="{StaticResource IconButton}" Command="{Binding RefreshCommand}" ToolTip="刷新设备列表">
-                        <Path Data="{StaticResource Icon.Refresh}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                    </Button>
-                    <Button Style="{StaticResource IconButton}" Command="{Binding NotificationsCommand}" ToolTip="通知" Margin="2,0,0,0">
-                        <Path Data="{StaticResource Icon.Bell}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                    </Button>
-                    <Border Background="{StaticResource Brush.BgSubtle}" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1"
-                            CornerRadius="11" Padding="8,0,10,0" Height="24" Margin="4,0,4,0" VerticalAlignment="Center" ToolTip="本机被控端状态">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="6" Height="6" Fill="{Binding HostPage.StatusBrush}" VerticalAlignment="Center"/>
-                            <TextBlock Text="{Binding HostStatusText}" FontSize="10.5" Foreground="{StaticResource Brush.Text2}" Margin="5,0,0,0" VerticalAlignment="Center" MaxWidth="120" TextTrimming="CharacterEllipsis"/>
-                        </StackPanel>
-                    </Border>
-                    <Button Width="32" Height="32" Background="Transparent" BorderThickness="0" Cursor="Hand" Margin="4,0,0,0"
-                            Command="{Binding ToggleAccountMenuCommand}" ToolTip="账号" FocusVisualStyle="{x:Null}">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border Width="30" Height="30" CornerRadius="15" Background="{StaticResource Brush.AvatarGradient}"
-                                        BorderBrush="#8CFFFFFF" BorderThickness="1.5">
-                                    <TextBlock Text="{Binding AccountInitial}" Foreground="White" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                </Border>
-                            </ControlTemplate>
-                        </Button.Template>
-                    </Button>
-                    <Button Style="{StaticResource IconButton}" Command="{Binding ToggleAccountMenuCommand}" ToolTip="菜单" Margin="2,0,0,0">
-                        <Path Data="{StaticResource Icon.More}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                    </Button>
-                    <Border Width="1" Height="18" Background="{StaticResource Brush.Line2}" Margin="8,0,8,0"/>
-                    <ctrl:WindowButtons/>
-                </StackPanel>
-            </Grid>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0">
+                <Button Style="{StaticResource IconButton}" Command="{Binding RefreshCommand}" ToolTip="刷新设备列表">
+                    <Path Data="{StaticResource Icon.Refresh}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                </Button>
+                <Button Style="{StaticResource IconButton}" Command="{Binding NotificationsCommand}" ToolTip="通知" Margin="2,0,0,0">
+                    <Path Data="{StaticResource Icon.Bell}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                </Button>
+                <Button Width="32" Height="32" Background="Transparent" BorderThickness="0" Cursor="Hand" Margin="6,0,2,0"
+                        Command="{Binding ToggleAccountMenuCommand}" ToolTip="账号" FocusVisualStyle="{x:Null}">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border Width="30" Height="30" CornerRadius="15" Background="{StaticResource Brush.AvatarGradient}"
+                                    BorderBrush="#8CFFFFFF" BorderThickness="1.5">
+                                <TextBlock Text="{Binding AccountInitial}" Foreground="White" FontSize="12" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+                <Border Width="1" Height="18" Background="{StaticResource Brush.Line2}" Margin="6,0,6,0"/>
+                <ctrl:WindowButtons/>
+            </StackPanel>
         </Grid>
 
         <!-- ================= 内容面板 ================= -->

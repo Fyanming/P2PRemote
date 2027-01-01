@@ -6,6 +6,33 @@
              Background="{StaticResource Brush.BgPanel}"
              TextOptions.TextFormattingMode="Display">
     <UserControl.Resources>
+        <!-- UU 式弹出菜单项（更多 ▾） -->
+        <Style x:Key="MoreMenuItem" TargetType="{x:Type Button}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Ink800}"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="Root" Background="{TemplateBinding Background}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter VerticalAlignment="Center" TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Root" Property="Background" Value="#F0F5FA"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Foreground" Value="{StaticResource Brush.Text4}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="StripButton" TargetType="{x:Type Button}">
             <Setter Property="Height" Value="46"/>
             <Setter Property="Background" Value="Transparent"/>
@@ -174,8 +201,8 @@
                                         <Setter Property="BorderThickness" Value="1"/>
                                         <Style.Triggers>
                                             <DataTrigger Binding="{Binding SelectedDevice.StatusKind}" Value="online">
-                                                <Setter Property="Background" Value="{StaticResource Brush.Ink900}"/>
-                                                <Setter Property="BorderBrush" Value="{StaticResource Brush.Ink900}"/>
+                                                <Setter Property="Background" Value="White"/>
+                                                <Setter Property="BorderBrush" Value="#DCE5EE"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding SelectedDevice.StatusKind}" Value="offline">
                                                 <Setter Property="Background" Value="{StaticResource Brush.OfflineCapsule}"/>
@@ -222,17 +249,21 @@
                                     Command="{Binding DeviceMoreCommand}" CommandParameter="{Binding SelectedDevice}" ToolTip="更多设备操作">
                                 <Path Data="{StaticResource Icon.Kebab}" Style="{StaticResource IconPathSmall}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                             </Button>
-                            <Border Width="1" Height="14" Background="{StaticResource Brush.Line2}" Margin="6,0,8,0"/>
-                            <TextBlock Text="{Binding SelectedDevice.SpecText}" FontSize="12" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="112"/>
-                            <TextBlock Text=" · " FontSize="12" Foreground="{StaticResource Brush.Text4}" VerticalAlignment="Center"/>
-                            <TextBlock Text="{Binding SelectedDevice.SecondaryText}" FontSize="12" Foreground="{StaticResource Brush.Text3}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="96"/>
                         </StackPanel>
-                        <Button Style="{StaticResource BtnSmall}" Height="30" HorizontalAlignment="Right" VerticalAlignment="Center" Command="{Binding OpenConnectDialogCommand}">
-                            <StackPanel Orientation="Horizontal">
-                                <Path Data="{StaticResource Icon.Link}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Ink700}"/>
-                                <TextBlock Text="设备码连接" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"/>
-                            </StackPanel>
-                        </Button>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <Button Style="{StaticResource BtnSmall}" Height="30" Command="{Binding OpenConnectDialogCommand}" ToolTip="跨账号连接：输入对方设备码与连接密码">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{StaticResource Icon.Link}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Ink700}"/>
+                                    <TextBlock Text="设备码连接" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource BtnSmall}" Height="30" Margin="8,0,0,0" Command="{Binding OpenAllDevicesCommand}" ToolTip="切换到其他设备">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{StaticResource Icon.Monitor}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Ink700}"/>
+                                    <TextBlock Text="{Binding AllDevices.Count, StringFormat=切换设备 ({0})}" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
                     </Grid>
 
                     <!-- ===== 主卡 ===== -->
@@ -310,57 +341,93 @@
                                 </Border>
                             </Grid>
 
-                            <!-- 功能条 6 项 -->
+                            <!-- 功能条（UU 式两段：文件传输 | 更多 ▾） -->
                             <Border Grid.Row="1" Background="White" BorderBrush="{StaticResource Brush.Line}" BorderThickness="0,1,0,0">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Button Grid.Column="0" Style="{StaticResource StripButton}" IsEnabled="{Binding SelectedCanConnect}"
-                                            Command="{Binding ConnectDeviceCommand}" CommandParameter="{Binding SelectedDevice}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Path Data="{StaticResource Icon.Control}" Width="15" Height="15" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                                            <TextBlock Text="远程控制" Margin="5,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Grid.Column="1" Style="{StaticResource StripButton}" IsEnabled="{Binding SelectedCanConnect}"
-                                            Command="{Binding ConnectDeviceViewCommand}" CommandParameter="{Binding SelectedDevice}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Path Data="{StaticResource Icon.Eye}" Width="15" Height="15" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                                            <TextBlock Text="远程观看" Margin="5,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Grid.Column="2" Style="{StaticResource StripButton}" IsEnabled="{Binding SelectedCanConnect}"
-                                            Command="{Binding TerminalCommand}" CommandParameter="{Binding SelectedDevice}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Path Data="{StaticResource Icon.Terminal}" Width="15" Height="15" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                                            <TextBlock Text="远程命令行" Margin="5,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Grid.Column="3" Style="{StaticResource StripButton}" IsEnabled="{Binding SelectedCanConnect}"
+                                    <Button Grid.Column="0" Style="{StaticResource StripButton}" Height="48" IsEnabled="{Binding SelectedCanConnect}"
                                             Command="{Binding FileTransferCommand}" CommandParameter="{Binding SelectedDevice}">
                                         <StackPanel Orientation="Horizontal">
                                             <Path Data="{StaticResource Icon.Folder}" Width="15" Height="15" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                                            <TextBlock Text="文件传输" Margin="5,0,0,0" VerticalAlignment="Center"/>
+                                            <TextBlock Text="文件传输" Margin="6,0,0,0" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Button>
-                                    <Button Grid.Column="4" Style="{StaticResource StripButton}" Command="{Binding VirtualDisplayCommand}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Path Data="{StaticResource Icon.VirtualScreen}" Width="15" Height="15" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                                            <TextBlock Text="虚拟屏" Margin="5,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
-                                    <Button Grid.Column="5" Style="{StaticResource StripButton}" Command="{Binding MonitorOffCommand}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Path Data="{StaticResource Icon.MonitorOff}" Width="15" Height="15" Stretch="Uniform" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
-                                            <TextBlock Text="关闭被控显示器" Margin="5,0,0,0" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </Button>
+                                    <Border Grid.Column="1" Background="Transparent">
+                                        <ToggleButton x:Name="MoreMenuToggle" Height="48" Cursor="Hand" FocusVisualStyle="{x:Null}">
+                                            <ToggleButton.Template>
+                                                <ControlTemplate TargetType="ToggleButton">
+                                                    <Border x:Name="Root" Background="Transparent">
+                                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+                                                            <Path Data="{StaticResource Icon.More}" Width="15" Height="15" Stretch="Uniform"
+                                                                  Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.6"
+                                                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                            <TextBlock Text="更多" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Brush.Ink800}"/>
+                                                            <Path Data="{StaticResource Icon.ChevronDown}" Width="11" Height="11" Stretch="Uniform" Stroke="#8A96A2" StrokeThickness="1.6"
+                                                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Margin="5,1,0,0" VerticalAlignment="Center"
+                                                                  RenderTransformOrigin="0.5,0.5">
+                                                                <Path.RenderTransform>
+                                                                    <RotateTransform Angle="0"/>
+                                                                </Path.RenderTransform>
+                                                            </Path>
+                                                        </StackPanel>
+                                                    </Border>
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="Root" Property="Background" Value="#F5F8FB"/>
+                                                        </Trigger>
+                                                        <Trigger Property="IsChecked" Value="True">
+                                                            <Setter TargetName="Root" Property="Background" Value="#EFF4F9"/>
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </ToggleButton.Template>
+                                        </ToggleButton>
+                                    </Border>
+                                    <Popup IsOpen="{Binding IsChecked, ElementName=MoreMenuToggle, Mode=TwoWay}"
+                                           PlacementTarget="{Binding ElementName=MoreMenuToggle}" Placement="Top"
+                                           HorizontalOffset="-170" VerticalOffset="-8" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                                        <Border Background="White" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="14"
+                                                Padding="6" MinWidth="236" Margin="8" Effect="{StaticResource Shadow.Pop}">
+                                            <StackPanel>
+                                                <Button Style="{StaticResource MoreMenuItem}" IsEnabled="{Binding SelectedCanConnect}"
+                                                        Command="{Binding ConnectDeviceViewCommand}" CommandParameter="{Binding SelectedDevice}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Path Data="{StaticResource Icon.Eye}" Width="15" Height="15" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                        <TextBlock Text="远程观看（不注入键鼠）" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button Style="{StaticResource MoreMenuItem}" IsEnabled="{Binding SelectedCanConnect}"
+                                                        Command="{Binding TerminalCommand}" CommandParameter="{Binding SelectedDevice}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Path Data="{StaticResource Icon.Terminal}" Width="15" Height="15" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                        <TextBlock Text="远程命令行" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button Style="{StaticResource MoreMenuItem}" Command="{Binding VirtualDisplayCommand}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Path Data="{StaticResource Icon.VirtualScreen}" Width="15" Height="15" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                        <TextBlock Text="虚拟屏（创建 / 拔出）" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Button Style="{StaticResource MoreMenuItem}" Command="{Binding MonitorOffCommand}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Path Data="{StaticResource Icon.MonitorOff}" Width="15" Height="15" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                        <TextBlock Text="关闭被控显示器" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                                <Border Height="1" Background="{StaticResource Brush.Line}" Margin="6,4"/>
+                                                <Button Style="{StaticResource MoreMenuItem}" Command="{Binding DeviceMoreCommand}" CommandParameter="{Binding SelectedDevice}">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Path Data="{StaticResource Icon.Kebab}" Width="15" Height="15" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+                                                        <TextBlock Text="设备操作（重命名 / 收藏 / 移除）" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                </Button>
+                                            </StackPanel>
+                                        </Border>
+                                    </Popup>
                                 </Grid>
                             </Border>
                         </Grid>
