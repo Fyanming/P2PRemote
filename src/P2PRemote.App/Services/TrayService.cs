@@ -38,7 +38,7 @@ public sealed class TrayService : IDisposable
         {
             var tray = new WinForms.NotifyIcon
             {
-                Icon = SystemIcons.Application,
+                Icon = TryLoadAppIcon() ?? SystemIcons.Application,
                 Text = "P2PRemote",
                 Visible = true,
             };
@@ -68,8 +68,25 @@ public sealed class TrayService : IDisposable
         }
     }
 
-    public void ShowMainWindow()
+    /// <summary>优先取 exe 内嵌的应用图标（Assets/app.ico 编译产物），失败回退系统默认。</summary>
+    private static Icon? TryLoadAppIcon()
     {
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exe) && System.IO.File.Exists(exe))
+            {
+                return Icon.ExtractAssociatedIcon(exe);
+            }
+        }
+        catch
+        {
+            // 图标提取失败时用系统默认图标
+        }
+        return null;
+    }
+
+    public void ShowMainWindow()    {
         if (_disposed)
         {
             return;
