@@ -126,6 +126,11 @@ public sealed class FileTransferHost : IAsyncDisposable
                 {
                     _log?.Invoke($"[file-host] I/O 错误: {ex.Message}");
                 }
+                catch (Exception ex)
+                {
+                    // 单条消息处理异常不终止接收循环，否则文件传输模块静默死亡、后续请求全部超时。
+                    _log?.Invoke($"[file-host] 消息处理异常: {ex.GetType().Name}: {ex.Message}");
+                }
             }
         }
         finally
@@ -197,6 +202,8 @@ public sealed class FileTransferHost : IAsyncDisposable
 
         string relativeBase = NormalizeRelative(control.Path);
         var entries = new List<FileTransferEntryDto>();
+        long listStartMs = Environment.TickCount64;
+        int skipped = 0;
         try
         {
             foreach (FileSystemInfo info in new DirectoryInfo(full).EnumerateFileSystemInfos())
@@ -207,29 +214,44 @@ public sealed class FileTransferHost : IAsyncDisposable
                     await SendControlAsync(response, ct).ConfigureAwait(false);
                     return;
                 }
-                if (FileTransferPathSafety.IsSymbolicLinkOrReparsePoint(info.FullName))
-                {
-                    continue;
-                }
-                bool isDir = info is DirectoryInfo;
+                string name;
+                bool isDir;
                 long size = 0;
-                if (!isDir && info is FileInfo file)
+                long modifiedUnixMs = 0;
+                try
                 {
-                    try
+                    if (FileTransferPathSafety.IsSymbolicLinkOrReparsePoint(info.FullName))
                     {
-                        size = file.Length;
+                        skipped++;
+                        continue;
                     }
-                    catch
+                    name = info.Name;
+                    isDir = info is DirectoryInfo;
+                    if (!isDir && info is FileInfo file)
                     {
-                        size = 0;
+                        try
+                        {
+                            size = file.Length;
+                        }
+                        catch
+                        {
+                            size = 0;
+                        }
                     }
+                    modifiedUnixMs = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+                {
+                    // 单个条目失效（被删除/占用/无权限）跳过即可，不能让整个目录列表失败。
+                    skipped++;
+                    continue;
                 }
                 entries.Add(new FileTransferEntryDto
                 {
-                    Name = info.Name,
+                    Name = name,
                     IsDirectory = isDir,
                     Size = size,
-                    ModifiedUnixMs = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
+                    ModifiedUnixMs = modifiedUnixMs,
                 });
             }
         }
@@ -247,6 +269,7 @@ public sealed class FileTransferHost : IAsyncDisposable
             }
             return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
         });
+        _log?.Invoke($"[file-host] 列目录 {relativeBase}: {entries.Count} 项（跳过 {skipped}），{Environment.TickCount64 - listStartMs}ms");
         response.Entries = entries;
         await SendControlAsync(response, ct).ConfigureAwait(false);
     }

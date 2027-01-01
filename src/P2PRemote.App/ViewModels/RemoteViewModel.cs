@@ -120,6 +120,7 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     private string _fileTransferStatusText = "选择远端文件下载，或上传本地文件/目录";
     private double _fileTransferProgress;
     private bool _isFileTransferBusy;
+    private bool _isFileListLoading;
     private RemoteFileEntryModel? _selectedFileEntry;
     private bool _isPortMapOpen;
     private string _newMapLocalPort = string.Empty;
@@ -909,6 +910,13 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     {
         get => _fileTransferStatusText;
         private set => SetProperty(ref _fileTransferStatusText, value);
+    }
+
+    /// <summary>远端目录列表是否正在加载（控制面板空态文案用：加载中显示“正在加载”，失败/空目录不显示）。</summary>
+    public bool IsFileListLoading
+    {
+        get => _isFileListLoading;
+        private set => SetProperty(ref _isFileListLoading, value);
     }
 
     public double FileTransferProgress
@@ -4825,15 +4833,20 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             FileTransferStatusText = "未连接，无法浏览远端目录";
             return;
         }
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            IsFileListLoading = true;
             FileTransferStatusText = "正在读取远端目录…";
+            HandleLog($"[file] 列目录请求: /{path}");
             FileListResult result = await client.ListAsync(path).ConfigureAwait(true);
+            watch.Stop();
             if (!result.Ok)
             {
                 FileEntries.Clear();
                 SelectedFileEntry = null;
                 FileTransferStatusText = $"打开目录失败：{result.Error}";
+                HandleLog($"[file] 列目录失败: /{path} code={result.ErrorCode} 耗时={watch.ElapsedMilliseconds}ms err={result.Error}");
                 return;
             }
             FileRemotePath = result.Path;
@@ -4851,10 +4864,17 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             }
             SelectedFileEntry = null;
             FileTransferStatusText = $"远端目录 /{FileRemotePath} · {FileEntries.Count} 项";
+            HandleLog($"[file] 列目录完成: /{FileRemotePath} {FileEntries.Count} 项 耗时={watch.ElapsedMilliseconds}ms");
         }
         catch (Exception ex)
         {
+            watch.Stop();
             FileTransferStatusText = $"读取远端目录失败：{ex.Message}";
+            HandleLog($"[file] 列目录异常: /{path} 耗时={watch.ElapsedMilliseconds}ms {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            IsFileListLoading = false;
         }
     }
 

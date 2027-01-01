@@ -151,6 +151,11 @@ public sealed class FileTransferClient : IAsyncDisposable
                 {
                     _log?.Invoke($"[file-client] I/O 错误: {ex.Message}");
                 }
+                catch (Exception ex)
+                {
+                    // 单条消息处理异常不终止接收循环，否则文件传输模块静默死亡、后续请求全部超时。
+                    _log?.Invoke($"[file-client] 消息处理异常: {ex.GetType().Name}: {ex.Message}");
+                }
             }
         }
         finally
@@ -835,14 +840,22 @@ public sealed class FileTransferClient : IAsyncDisposable
         {
             _pendingRequests[requestId] = tcs;
         }
+        // 发送+等待整体纳入超时：发送被 mux 发送窗口阻塞（慢链路/对端不回 ACK）时也要能超时退出，
+        // 否则 UI 会永远停留在"正在加载"。
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(FileTransferLimits.RequestTimeoutSeconds));
         try
         {
-            await _channel.SendAsync(FileTransferWire.BuildControl(request), ct).ConfigureAwait(false);
-            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+            await _channel.SendAsync(FileTransferWire.BuildControl(request), timeoutCts.Token).ConfigureAwait(false);
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new FileTransferException("timeout", $"等待被控端响应超时（{FileTransferLimits.RequestTimeoutSeconds} 秒）");
         }
         catch (TimeoutException)
         {
-            throw new FileTransferException("timeout", "等待被控端响应超时");
+            throw new FileTransferException("timeout", $"等待被控端响应超时（{FileTransferLimits.RequestTimeoutSeconds} 秒）");
         }
         finally
         {

@@ -16,6 +16,8 @@ public static class FileTransferLimits
     public const int MaxPathDepth = 32;
     public const int MaxFileNameBytes = 255;
     public const string PartSuffix = ".p2premote-part";
+    /// <summary>控制请求（list/mkdir/download_open/upload_open）发送+等待响应的总超时。</summary>
+    public const int RequestTimeoutSeconds = 20;
 }
 
 public sealed class FileTransferHostOptions
