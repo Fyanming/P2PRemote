@@ -41,9 +41,11 @@ const lby = http.createServer((req, res) => {
     if (mockDown) { res.destroy(); return; }
     const email = String(body.account || '').toLowerCase();
     if (body.action === 'sendCode') {
-      if (email.endsWith('@fail.test')) return reply(1005, '邮件服务未配置');
+      const target = String(body.phone || email || '');
+      if (target.endsWith('@fail.test')) return reply(1005, '邮件服务未配置');
+      if (target === '13900009999') return reply(1005, '短信服务未配置');
       const code = String(Math.floor(100000 + Math.random() * 900000));
-      mockCodes.set(email, code);
+      mockCodes.set(target, code);
       return reply(0, '验证码已发送至邮箱', { channel: 'email', expireIn: 600, resendAfter: 60 });
     }
     if (body.action === 'code') {
@@ -51,7 +53,14 @@ const lby = http.createServer((req, res) => {
       const expect = mockCodes.get(email);
       if (!expect || expect !== String(body.code)) return reply(1004, '验证码错误或已过期');
       mockCodes.delete(email); // 一次性
-      return reply(0, '登录成功', { token: 'mock-token' });
+      return reply(0, '登录成功', { token: 'mock-token', user: { username: 'mockuser', phone: '13900001111', email } });
+    }
+    if (body.action === 'submit') {
+      const phone = String(body.phone || '');
+      const expect = mockCodes.get(phone);
+      if (!expect || expect !== String(body.code)) return reply(1004, '验证码错误或已过期');
+      mockCodes.delete(phone);
+      return reply(0, '注册成功，请登录', { username: body.username, phone });
     }
     reply(1000, '请使用 POST 请求');
   });
@@ -94,6 +103,7 @@ test('00 启动萝卜芽 mock 与 AuthServer', async () => {
       P2P_AUTH_PORT: String(PORT),
       P2P_AUTH_DATA: path.join(TMP, 'data.json'),
       P2P_LUOBYA_LOGIN_URL: LBY_BASE,
+      P2P_LUOBYA_REGISTER_URL: `http://127.0.0.1:${LBY_PORT}/<upstream-hidden>/`,
       P2P_LUOBYA_TIMEOUT_MS: '3000',
     }),
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -111,12 +121,19 @@ async function readMockCode(email) {
   return (await r.json()).code;
 }
 
-test('01 注册两个账号', async () => {
-  let r = await api('POST', '/api/register', { json: { username: state.u1, password: 'pass1234' } });
-  assert.equal(r.status, 200);
-  r = await api('POST', '/api/register', { json: { username: state.u2, password: 'pass1234' } });
-  assert.equal(r.status, 200);
-  r = await api('POST', '/api/login', { json: { username: state.u1, password: 'pass1234' } });
+async function registerWithPhone(username, phone, password) {
+  let r = await api('POST', '/api/register/send-code', { json: { phone } });
+  assert.equal(r.status, 200, `发码 ${phone}`);
+  const code = await readMockCode(phone);
+  r = await api('POST', '/api/register', { json: { username, password, phone, code } });
+  assert.equal(r.status, 200, `注册 ${username}`);
+  return r;
+}
+
+test('01 注册两个账号（手机号+短信验证码）', async () => {
+  await registerWithPhone(state.u1, '13900001111', 'pass1234');
+  await registerWithPhone(state.u2, '13900002222', 'pass1234');
+  let r = await api('POST', '/api/login', { json: { username: state.u1, password: 'pass1234' } });
   state.token1 = r.json.token;
   r = await api('POST', '/api/login', { json: { username: state.u2, password: 'pass1234' } });
   state.token2 = r.json.token;
@@ -128,7 +145,7 @@ test('02 发码：bind 未登录 401 / 邮箱格式 400 / 成功', async () => {
   assert.equal(r.status, 401);
   r = await api('POST', '/api/account/email/send-code', { token: state.token1, json: { email: 'bad-email', purpose: 'bind' } });
   assert.equal(r.status, 400);
-  assert.equal(r.json.code, 'INVALID_EMAIL');
+  assert.equal(r.json.code, 'INVALID_CONTACT');
   r = await api('POST', '/api/account/email/send-code', { token: state.token1, json: { email: 'A@Test.Com', purpose: 'bind' } });
   assert.equal(r.status, 200);
   assert.ok(r.json.expireIn >= 300);
@@ -140,14 +157,14 @@ test('03 绑定：错码 / 萝卜芽未绑定邮箱 / 成功写入', async () =>
   assert.equal(r.json.code, 'LBY_CODE_INVALID');
   r = await api('POST', '/api/account/email/bind-confirm', { token: state.token1, json: { email: 'x@nolby.test', code: '123456' } });
   assert.equal(r.status, 400);
-  assert.equal(r.json.code, 'LBY_EMAIL_NOT_BOUND');
+  assert.equal(r.json.code, 'LBY_CONTACT_NOT_BOUND');
   // 重新发码拿真码再绑定
   r = await api('POST', '/api/account/email/send-code', { token: state.token1, json: { email: 'a@test.com', purpose: 'bind' } });
   assert.equal(r.status, 200);
   const code = await readMockCode('a@test.com');
   r = await api('POST', '/api/account/email/bind-confirm', { token: state.token1, json: { email: 'a@test.com', code } });
   assert.equal(r.status, 200, '绑定成功');
-  assert.equal(r.json.email, 'a@test.com');
+  assert.equal(r.json.contact, 'a@test.com');
 });
 
 test('04 邮箱占用：另一账号绑定同邮箱 409', async () => {
@@ -156,7 +173,7 @@ test('04 邮箱占用：另一账号绑定同邮箱 409', async () => {
   const code = await readMockCode('a@test.com');
   r = await api('POST', '/api/account/email/bind-confirm', { token: state.token2, json: { email: 'a@test.com', code } });
   assert.equal(r.status, 409);
-  assert.equal(r.json.code, 'EMAIL_TAKEN');
+  assert.equal(r.json.code, 'CONTACT_TAKEN');
 });
 
 test('05 邮箱找回：发码（含未绑定 P2PRemote 的邮箱也统一成功）/ 萝芽失败透传', async () => {
@@ -179,7 +196,7 @@ test('06 验码换令牌：错码 / 未绑定 P2PRemote / 成功返回账号+令
   const ghostCode = await readMockCode('ghost@nowhere.test');
   r = await api('POST', '/api/account/password-reset-verify-code', { json: { email: 'ghost@nowhere.test', code: ghostCode } });
   assert.equal(r.status, 400);
-  assert.equal(r.json.code, 'EMAIL_NOT_BOUND_P2P', '萝卜芽真实邮箱但未绑定 P2PRemote 账号');
+  assert.equal(r.json.code, 'CONTACT_NOT_BOUND_P2P', '萝卜芽真实邮箱但未绑定 P2PRemote 账号');
   // 正确链路
   r = await api('POST', '/api/account/password-reset-request', { json: { account: 'a@test.com' } });
   assert.equal(r.status, 200);

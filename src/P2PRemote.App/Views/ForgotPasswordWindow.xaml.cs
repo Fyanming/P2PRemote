@@ -47,7 +47,7 @@ public sealed class ForgotPasswordViewModel : ObservableObject
     public bool IsStepPassword => _step == 2;
     public string StepHint => _step switch
     {
-        0 => "第 1 步 / 共 3 步：输入已绑定的邮箱，验证码将发送到该邮箱（邮箱需绑定过萝卜芽账号）。",
+        0 => "第 1 步 / 共 3 步：输入已绑定的邮箱或手机号，验证码将发送到该联系方式（需注册过萝卜芽账号）。",
         1 => $"第 2 步 / 共 3 步：输入邮箱 {_email} 收到的 6 位验证码（10 分钟内有效）。",
         _ => $"第 3 步 / 共 3 步：为账号 {_resolvedAccount} 设置新密码。",
     };
@@ -94,9 +94,10 @@ public sealed class ForgotPasswordViewModel : ObservableObject
     private async Task RequestAsync()
     {
         string email = Email.Trim();
-        if (email.Length == 0 || !email.Contains('@'))
+        bool isPhone = System.Text.RegularExpressions.Regex.IsMatch(email, @"^1[3-9]\d{9}$");
+        if (email.Length == 0 || (!email.Contains('@') && !isPhone))
         {
-            Message = "请输入已绑定的邮箱地址";
+            Message = "请输入已绑定的邮箱或手机号";
             return;
         }
         _busy = true;

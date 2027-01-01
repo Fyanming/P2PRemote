@@ -87,6 +87,15 @@ public sealed class AccountEmailResult : ApiResult
     public string? Email { get; init; }
 }
 
+public sealed class AccountContactResult : ApiResult
+{
+    /// <summary>当前账号绑定的邮箱；未绑定为 null。</summary>
+    public string? Email { get; init; }
+
+    /// <summary>当前账号绑定的手机号；未绑定为 null。</summary>
+    public string? Phone { get; init; }
+}
+
 /// <summary>
 /// 设备/账号扩展 API 客户端（与服务端 auth 服务共同契约，Bearer token 鉴权）：
 /// POST /api/device/{id}/rename {name}、POST /api/device/{id}/remove、POST /api/device/{id}/favorite {on}、
@@ -242,38 +251,55 @@ public sealed class ApiClient
         }
     }
 
-    /// <summary>发送邮箱验证码（purpose=bind 需登录态；purpose=reset 公开）。</summary>
-    public async Task<ApiResult> EmailSendCodeAsync(string? token, string email, string purpose, CancellationToken ct = default)
-        => await SendAsync(token, HttpMethod.Post, "api/account/email/send-code", new Dictionary<string, object?>
+    /// <summary>发送验证码（contact=邮箱或手机号；purpose=bind 需登录态，reset/login/register 公开）。</summary>
+    public async Task<ApiResult> ContactSendCodeAsync(string? token, string contact, string purpose, CancellationToken ct = default)
+        => await SendAsync(token, HttpMethod.Post, "api/account/contact/send-code", new Dictionary<string, object?>
         {
-            ["email"] = email,
+            ["contact"] = contact,
             ["purpose"] = purpose,
         }, ct).ConfigureAwait(false);
 
-    /// <summary>绑定邮箱确认（需登录态）：服务端经萝卜芽代验验证码后写入账号。</summary>
-    public async Task<ApiResult> EmailBindConfirmAsync(string token, string email, string code, CancellationToken ct = default)
-        => await SendAsync(token, HttpMethod.Post, "api/account/email/bind-confirm", new Dictionary<string, object?>
+    /// <summary>兼容旧调用：发送邮箱验证码。</summary>
+    public async Task<ApiResult> EmailSendCodeAsync(string? token, string email, string purpose, CancellationToken ct = default)
+        => await ContactSendCodeAsync(token, email, purpose, ct).ConfigureAwait(false);
+
+    /// <summary>绑定邮箱/手机号确认（需登录态）：服务端经萝卜芽代验验证码后写入账号。</summary>
+    public async Task<ApiResult> ContactBindConfirmAsync(string token, string contact, string code, CancellationToken ct = default)
+        => await SendAsync(token, HttpMethod.Post, "api/account/contact/bind-confirm", new Dictionary<string, object?>
         {
-            ["email"] = email,
+            ["contact"] = contact,
             ["code"] = code,
         }, ct).ConfigureAwait(false);
 
-    /// <summary>查询当前账号绑定的邮箱（需登录态）。</summary>
-    public async Task<AccountEmailResult> GetAccountEmailAsync(string token, CancellationToken ct = default)
+    /// <summary>兼容旧调用：绑定邮箱确认。</summary>
+    public async Task<ApiResult> EmailBindConfirmAsync(string token, string email, string code, CancellationToken ct = default)
+        => await ContactBindConfirmAsync(token, email, code, ct).ConfigureAwait(false);
+
+    /// <summary>查询当前账号绑定的邮箱/手机号（需登录态）。</summary>
+    public async Task<AccountContactResult> GetAccountContactAsync(string token, CancellationToken ct = default)
     {
-        (ApiResult result, JsonDocument? payload) = await SendForPayloadAsync(token, HttpMethod.Get, "api/account/email", null, ct).ConfigureAwait(false);
+        (ApiResult result, JsonDocument? payload) = await SendForPayloadAsync(token, HttpMethod.Get, "api/account/contact", null, ct).ConfigureAwait(false);
         using (payload)
         {
-            return new AccountEmailResult
+            string? GetStr(string name) => payload is not null && payload.RootElement.TryGetProperty(name, out JsonElement el) && el.ValueKind == JsonValueKind.String
+                ? el.GetString() : null;
+            return new AccountContactResult
             {
                 Ok = result.Ok,
                 Error = result.Error,
                 HttpStatus = result.HttpStatus,
                 Offline = result.Offline,
-                Email = payload is not null && payload.RootElement.TryGetProperty("email", out JsonElement em) && em.ValueKind == JsonValueKind.String
-                    ? em.GetString() : null,
+                Email = GetStr("email"),
+                Phone = GetStr("phone"),
             };
         }
+    }
+
+    /// <summary>兼容旧调用：查询绑定的邮箱。</summary>
+    public async Task<AccountEmailResult> GetAccountEmailAsync(string token, CancellationToken ct = default)
+    {
+        var r = await GetAccountContactAsync(token, ct).ConfigureAwait(false);
+        return new AccountEmailResult { Ok = r.Ok, Error = r.Error, HttpStatus = r.HttpStatus, Offline = r.Offline, Email = r.Email };
     }
 
     /// <summary>邮箱验证码验码换重置令牌（公开；服务端经萝卜芽代验）。</summary>

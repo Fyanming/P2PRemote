@@ -509,7 +509,7 @@ public static class HostProvisioner
         {
             if (register)
             {
-                AuthResult reg = await auth.RegisterAsync(username, accountPassword, ct).ConfigureAwait(false);
+                AuthResult reg = await auth.RegisterAsync(username, accountPassword, null, null, ct).ConfigureAwait(false);
                 if (!reg.Ok && !string.IsNullOrEmpty(reg.Error) && !reg.Error.Contains("已存在", StringComparison.Ordinal))
                 {
                     return new HostProvisionResult { Ok = false, Error = reg.Error };

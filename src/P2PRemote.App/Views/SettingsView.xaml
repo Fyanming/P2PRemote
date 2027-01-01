@@ -401,13 +401,23 @@
                                     </Grid>
 
                                     <Grid Margin="0,14,0,0">
-                                        <StackPanel Margin="0,0,70,0">
-                                            <TextBlock Text="绑定邮箱（找回密码）" Style="{StaticResource RowTitle}"/>
+                                        <StackPanel Margin="0,0,170,0">
+                                            <TextBlock Text="绑定邮箱（找回密码 / 验证码登录）" Style="{StaticResource RowTitle}"/>
                                             <TextBlock Text="{Binding BoundEmailText, StringFormat=当前绑定：{0}}" Style="{StaticResource RowDesc}"/>
-                                            <TextBlock Text="绑定后可通过邮箱验证码找回密码；邮箱需绑定过萝卜芽账号。" Style="{StaticResource RowDesc}"/>
+                                            <TextBlock Text="绑定后可通过邮箱验证码找回密码；邮箱需注册过萝卜芽账号。" Style="{StaticResource RowDesc}"/>
                                         </StackPanel>
                                         <Button Style="{StaticResource BtnSecondary}" Content="绑定 / 更换" Height="30" Padding="12,0"
                                                 HorizontalAlignment="Right" VerticalAlignment="Center" Command="{Binding BindEmailCommand}"/>
+                                    </Grid>
+                                    <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
+                                    <Grid Margin="0,12,0,0">
+                                        <StackPanel Margin="0,0,170,0">
+                                            <TextBlock Text="绑定手机号（找回密码 / 验证码登录）" Style="{StaticResource RowTitle}"/>
+                                            <TextBlock Text="{Binding BoundPhoneText, StringFormat=当前绑定：{0}}" Style="{StaticResource RowDesc}"/>
+                                            <TextBlock Text="绑定后可通过短信验证码找回密码；手机号需注册过萝卜芽账号。" Style="{StaticResource RowDesc}"/>
+                                        </StackPanel>
+                                        <Button Style="{StaticResource BtnSecondary}" Content="绑定 / 更换" Height="30" Padding="12,0"
+                                                HorizontalAlignment="Right" VerticalAlignment="Center" Command="{Binding BindPhoneCommand}"/>
                                     </Grid>
                                     <Border Height="1" Background="{StaticResource Brush.Line}" Margin="0,12,0,0"/>
                                     <Grid Margin="0,12,0,0">

@@ -72,6 +72,7 @@ test('00 启动测试服务器', async () => {
       P2P_RESET_REQ_MAX_ACCOUNT: '3',   // 压低申请限速便于测试 429
       P2P_RESET_REQ_MAX_IP: '10',
       P2P_RESET_FAIL_MAX: '5',
+      P2P_LUOBYA_ENABLED: '0',   // 旧套件走本地注册/登录（萝卜芽关停降级模式）
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });

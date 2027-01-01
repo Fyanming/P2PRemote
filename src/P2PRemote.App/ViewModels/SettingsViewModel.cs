@@ -122,7 +122,8 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         RefreshLanCommand = new AsyncRelayCommand(RefreshLanAsync);
         OpenNetworkSettingsCommand = new RelayCommand(OpenNetworkSettings);
         BindEmailCommand = new RelayCommand(OpenBindEmail);
-        _ = LoadBoundEmailAsync();
+        BindPhoneCommand = new RelayCommand(OpenBindPhone);
+        _ = LoadBoundContactsAsync();
         FeedbackCommand = new AsyncRelayCommand(FeedbackAsync, () => !IsExportingDiagnostics);
         HelpCommand = new RelayCommand(() => _toast.Show("设置说明：修改后点击「应用设置」保存；分辨率在远控会话内即时应用到被控端并回执（临时模式、会话结束自动恢复）", ToastKind.Info));
 
@@ -976,40 +977,51 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
     public string AccountText => string.IsNullOrEmpty(_auth.Session?.Username) ? "-" : _auth.Session!.Username;
 
     private string? _boundEmail;
+    private string? _boundPhone;
     /// <summary>当前账号绑定的邮箱（异步加载，未绑定为 null）。</summary>
     public string BoundEmailText => _boundEmail ?? "未绑定";
+    /// <summary>当前账号绑定的手机号（异步加载，未绑定为 null）。</summary>
+    public string BoundPhoneText => _boundPhone ?? "未绑定";
 
     public RelayCommand BindEmailCommand { get; }
+    public RelayCommand BindPhoneCommand { get; }
 
-    private void OpenBindEmail()
+    private void OpenBindContact(string kind)
     {
         string? token = _auth.Session?.Token;
         if (string.IsNullOrEmpty(token))
         {
-            _toast.Show("请先登录后再绑定邮箱", ToastKind.Warning, 3200);
+            _toast.Show("请先登录后再绑定", ToastKind.Warning, 3200);
             return;
         }
-        var vm = new Views.BindEmailViewModel(token);
-        vm.OnBound = email =>
+        var vm = new Views.BindEmailViewModel(token, kind);
+        vm.OnBound = contact =>
         {
-            _boundEmail = email;
+            if (kind == "phone") _boundPhone = contact;
+            else _boundEmail = contact;
             OnPropertyChanged(nameof(BoundEmailText));
-            _toast.Show($"邮箱绑定成功：{email}，可用于找回密码", ToastKind.Success, 4200);
+            OnPropertyChanged(nameof(BoundPhoneText));
+            _toast.Show($"{(kind == "phone" ? "手机号" : "邮箱")}绑定成功：{contact}，可用于找回密码和验证码登录", ToastKind.Success, 4200);
         };
         new Views.BindEmailWindow(vm).ShowDialog();
     }
 
-    private async Task LoadBoundEmailAsync()
+    private void OpenBindEmail() => OpenBindContact("email");
+    private void OpenBindPhone() => OpenBindContact("phone");
+
+    private async Task LoadBoundContactsAsync()
     {
         string? token = _auth.Session?.Token;
         if (string.IsNullOrEmpty(token)) return;
         try
         {
-            var r = await new ApiClient().GetAccountEmailAsync(token).ConfigureAwait(true);
+            var r = await new ApiClient().GetAccountContactAsync(token).ConfigureAwait(true);
             if (r.Ok)
             {
                 _boundEmail = r.Email;
+                _boundPhone = r.Phone;
                 OnPropertyChanged(nameof(BoundEmailText));
+                OnPropertyChanged(nameof(BoundPhoneText));
             }
         }
         catch { /* 展示性数据，失败静默保持"未绑定"文案不阻塞设置页 */ }

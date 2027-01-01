@@ -38,8 +38,18 @@ public sealed class AuthModels
     [JsonPropertyName("retry_after")]
     public int? RetryAfter { get; set; }
 
+    // user 字段双形态：/api/verify 返回字符串用户名；登录接口返回 {username,...} 对象
     [JsonPropertyName("user")]
-    public string? User { get; set; }
+    public System.Text.Json.JsonElement? UserRaw { get; set; }
+
+    [JsonIgnore]
+    public string? UserAsString => UserRaw.HasValue && UserRaw.Value.ValueKind == System.Text.Json.JsonValueKind.String
+        ? UserRaw.Value.GetString() : null;
+
+    [JsonIgnore]
+    public string? UserUsername => UserRaw.HasValue && UserRaw.Value.ValueKind == System.Text.Json.JsonValueKind.Object
+        && UserRaw.Value.TryGetProperty("username", out var un) && un.ValueKind == System.Text.Json.JsonValueKind.String
+            ? un.GetString() : null;
 
     [JsonPropertyName("owner")]
     public string? Owner { get; set; }
@@ -81,6 +91,9 @@ public sealed class LoginResult
     public bool Ok { get; init; }
     public string? Error { get; init; }
     public string? Token { get; init; }
+
+    /// <summary>服务端解析出的账号名（验证码登录/萝卜芽代验登录时可能与入参不同，如手机号→用户名）。</summary>
+    public string? Username { get; init; }
     public IReadOnlyList<DeviceInfo> Devices { get; init; } = Array.Empty<DeviceInfo>();
 }
 
@@ -160,15 +173,59 @@ public sealed class AuthClient : IAsyncDisposable
         _http.Timeout = TimeSpan.FromSeconds(15);
     }
 
-    /// <summary>注册用户（POST /api/register，服务端仅接受 username/password）。</summary>
-    public async Task<AuthResult> RegisterAsync(string username, string password, CancellationToken ct = default)
+    /// <summary>注册用户（POST /api/register；2027-01-01 起全面接入萝卜芽：需手机号+短信验证码）。</summary>
+    public async Task<AuthResult> RegisterAsync(string username, string password, string? phone = null, string? smsCode = null, CancellationToken ct = default)
     {
         using var request = BuildJsonRequest(HttpMethod.Post, "api/register", new Dictionary<string, object?>
         {
             ["username"] = username,
             ["password"] = password,
+            ["phone"] = phone,
+            ["code"] = smsCode,
         });
         return ToAuthResult(await SendAsync(request, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>注册发码（POST /api/register/send-code：经萝卜芽 register sendCode 发短信验证码）。</summary>
+    public async Task<AuthResult> RegisterSendCodeAsync(string phone, CancellationToken ct = default)
+    {
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/register/send-code", new Dictionary<string, object?>
+        {
+            ["phone"] = phone,
+        });
+        return ToAuthResult(await SendAsync(request, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>通用发码（POST /api/account/contact/send-code：contact=手机号/邮箱；bind 需登录态）。</summary>
+    public async Task<AuthResult> ContactSendCodeAsync(string contact, string purpose, string? token = null, CancellationToken ct = default)
+    {
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/account/contact/send-code", new Dictionary<string, object?>
+        {
+            ["contact"] = contact,
+            ["purpose"] = purpose,
+        });
+        if (!string.IsNullOrEmpty(token))
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        return ToAuthResult(await SendAsync(request, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>验证码登录（POST /api/login-code：手机号/邮箱 + 验证码，经萝卜芽代验，自动映射/建号）。</summary>
+    public async Task<LoginResult> LoginCodeAsync(string contact, string code, CancellationToken ct = default)
+    {
+        using var request = BuildJsonRequest(HttpMethod.Post, "api/login-code", new Dictionary<string, object?>
+        {
+            ["account"] = contact,
+            ["code"] = code,
+        });
+        var response = await SendAsync(request, ct).ConfigureAwait(false);
+        return new LoginResult
+        {
+            Ok = response.Ok,
+            Error = response.Error,
+            Token = response.Token,
+            Username = response.UserUsername,
+            Devices = response.Devices ?? new List<DeviceInfo>(),
+        };
     }
 
     /// <summary>登录并获取 token 与已有设备列表（POST /api/login）。</summary>
@@ -185,6 +242,7 @@ public sealed class AuthClient : IAsyncDisposable
             Ok = response.Ok,
             Error = response.Error,
             Token = response.Token,
+            Username = response.UserUsername,
             Devices = response.Devices ?? new List<DeviceInfo>(),
         };
     }
@@ -219,7 +277,7 @@ public sealed class AuthClient : IAsyncDisposable
         return new TokenVerifyResult
         {
             Ok = response.Ok,
-            User = response.User,
+            User = response.UserAsString,
             Error = response.Error,
             HttpStatus = response.HttpStatus,
         };

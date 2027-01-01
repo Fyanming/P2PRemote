@@ -29,31 +29,43 @@
 - 设备级接口使用创建设备时返回的 `device_id` + `device_secret` 认证。
 - 服务端日志与审计不记录密码明文、设备密钥明文、token 或票据明文。
 
-### 2.1 既有接口（行为保持不变）
+### 2.1 既有接口（2027-01-01 起全面接入萝卜芽，行为变更）
+
+> **账号体系**：萝卜芽是注册与凭据的权威源；本地 `db.users` 负责设备归属与会话 token，
+> 本地 scrypt 哈希为**离线降级缓存**（萝卜芽不可达时本地密码登录仍可用，登录成功即同步）。
+> 环境变量 `P2P_LUOBYA_ENABLED=0` 可整体关停回退纯本地账号模式。
+
+#### POST /api/register/send-code（新增）
+
+注册发码（公开）：`{"phone":"139xxxxxxxx"}` → 经萝卜芽 register sendCode 发短信验证码。
+成功 `{ok:true, expireIn:300, resendAfter:60}`；错误 `INVALID_PHONE`(400)、`LBY_SEND_FAILED`/`LBY_UNAVAILABLE`(502)、`RATE_LIMITED`(429，每手机号 5 次/小时 + 每 IP 20 次/小时)。
 
 #### POST /api/register
 
-注册账号。
+注册账号（**必须手机号 + 短信验证码**，经萝卜芽 submit 代注册）。
 
-请求：`{"username":"alice_01","password":"******"}`
+请求：`{"username":"alice_01","password":"******","phone":"139xxxxxxxx","code":"123456"}`
 
-- 用户名：3–32 位字母/数字/下划线/横线。
-- 密码：至少 6 位。
-- 成功 `200 {"ok":true}`；重复 `409`；参数错误 `400`。
+- 用户名：3–32 位字母/数字/下划线/横线（须与萝卜芽用户名规则一致）；密码至少 6 位。
+- 萝卜芽校验失败透传：`LBY_ALREADY_EXISTS`(409 用户名/手机号已存在)、`LBY_WEAK_PASSWORD`(400)、`LBY_CODE_INVALID`(400)；萝卜芽不可达 `LBY_UNAVAILABLE`(502)。
+- 成功：萝卜芽建号 + 本地建号（scrypt + phone 字段）→ `200 {"ok":true, username, phone}`；重复本地 `409`。
+- 降级模式（`P2P_LUOBYA_ENABLED=0`）：退回本地直注册 `{username,password}`（phone 可选仅记录）。
+- 限速：每来源 IP 10 次/小时。
 
 #### POST /api/login
 
-登录并返回账号 token 与名下设备列表。
+密码登录。请求：`{"username":"alice_01 或手机号或邮箱","password":"******"}`
 
-请求：`{"username":"alice_01","password":"******"}`
+- ① 本地 scrypt 快路径（与降级缓存比对）；
+- ② 失败或本地无账号 → 萝卜芽密码登录代验：验证通过即**同步本地哈希 / 自动建号**（补全 phone/email），任何萝卜芽账号可直接登录 P2PRemote；
+- 萝芽判定密码错误 → `401`（原语义）；萝芽不可达且本地无账号 → `502 LBY_UNAVAILABLE`。
+- 成功 `200 {"ok":true, token, user:{username}, devices:[...]}`。
 
-成功 `200`：
+#### POST /api/login-code（新增）
 
-```json
-{"ok":true,"token":"<48位hex>","devices":[{"device_id":"123456789","created":1798000000000}]}
-```
-
-失败 `401 {"ok":false,"error":"用户名或密码错误"}`。
+验证码登录：`{"account":"139xxxxxxxx 或 user@example.com","code":"123456"}` → 经萝卜芽 `action=code` 代验，
+通过后映射/自动建号（无密码，本地哈希为随机值——密码登录走萝芽代验路径）并签发本地 token。
+成功 `200 {"ok":true, token, user:{username}, devices:[...]}`；错误 `INVALID_CONTACT`/`INVALID_BODY`(400)、`LBY_CODE_INVALID`/`LBY_CONTACT_NOT_BOUND`(401)、`RATE_LIMITED`(429)、`LUOBYA_DISABLED`(503)。
 
 #### POST /api/device
 
@@ -268,22 +280,22 @@ resets[sha256(token)]  = { user, created, expires }              # 密码重置�
   - **用户名**：旧 DEV 通道（令牌写日志，见下方红线）。返回 `{ok:true, resetTokenSent:<账号是否存在>}`。
 - 限速：邮箱维度 5 次/小时（`P2P_RESET_REQ_MAX_ACCOUNT` / `P2P_EMAIL_REQ_MAX`）+ 每来源 IP 20 次/小时（`P2P_RESET_REQ_MAX_IP`），超限 `RATE_LIMITED`(429)。
 
-#### POST /api/account/email/send-code（2027-01-01，萝卜芽代发）
-- body `{email, purpose}`；`purpose ∈ bind|reset`（bind 需登录态；reset 公开，等同 reset-request 的邮箱路径）。
+#### POST /api/account/contact/send-code（2027-01-01，萝卜芽代发；`/api/account/email/send-code` 为兼容别名）
+- body `{contact, purpose}`；contact 为手机号或邮箱；`purpose ∈ bind|reset|login|register`（bind 需登录态，其余公开）。
 - 经萝卜芽 `action=sendCode`（模板 bind/forgot）发码。成功 `{ok:true, expireIn, resendAfter}`。
 - 限速：每邮箱 5 次/小时（`P2P_EMAIL_REQ_MAX`）+ 每 IP 20 次/小时。错误 `INVALID_EMAIL`、`INVALID_PURPOSE`(400)、`AUTH_INVALID`(401)、`RATE_LIMITED`(429)、`EMAIL_CHANNEL_DISABLED`(503)、`LBY_SEND_FAILED`/`LBY_UNAVAILABLE`(502)。
 
-#### POST /api/account/email/bind-confirm（2027-01-01，需登录态）
-- body `{email, code}`。服务端经萝卜芽 `action=code` 代验（code=0 即证明邮箱所有权），写入 `db.users[<user>].email`（小写归一）。
-- 成功 `{ok:true, email}` 并产生通知。错误 `LBY_CODE_INVALID`（萝卜芽 1004）、`LBY_EMAIL_NOT_BOUND`（萝卜芽 2003：该邮箱未绑定萝卜芽账号）、`LBY_UNAVAILABLE`(400)、`EMAIL_TAKEN`(409，邮箱已绑定其他 P2PRemote 账号)、`INVALID_EMAIL`/`INVALID_BODY`(400)、`RATE_LIMITED`(429)。
+#### POST /api/account/contact/bind-confirm（2027-01-01，需登录态；`/api/account/email/bind-confirm` 为兼容别名）
+- body `{contact, code}`。服务端经萝卜芽 `action=code` 代验（code=0 即证明所有权），手机号写 `db.users[<user>].phone`、邮箱写 `email`（小写归一）。
+- 成功 `{ok:true, contact}` 并产生通知。错误 `LBY_CODE_INVALID`（萝卜芽 1004）、`LBY_CONTACT_NOT_BOUND`（萝卜芽 2003：未注册萝卜芽）、`LBY_UNAVAILABLE`(400)、`CONTACT_TAKEN`(409，已绑定其他 P2PRemote 账号)、`INVALID_CONTACT`/`INVALID_BODY`(400)、`RATE_LIMITED`(429)。
 - 同一邮箱换绑到新账号：直接覆盖（先删旧账号的 email 由冲突检查兜底——旧账号的 email 保留，需用户自行换绑）。
 
-#### GET /api/account/email（2027-01-01，需登录态）
-- 返回 `{ok:true, email:<绑定邮箱|null>}`。
+#### GET /api/account/contact（2027-01-01，需登录态；`/api/account/email` 兼容）
+- 返回 `{ok:true, email:<绑定邮箱|null>, phone:<绑定手机号|null>}`。
 
 #### POST /api/account/password-reset-verify-code（2027-01-01，公开）
-- body `{email, code}`。萝卜芽代验通过 → 按 email 解析 P2PRemote 账号 → 签发重置令牌（SHA-256 落库，10 分钟、单次、同账号仅保留最新）。令牌经 HTTPS 返回给刚证明拥有该邮箱的请求方，等价于邮件投递。
-- 成功 `{ok:true, account, resetToken(64hex), expiresInMs}`。错误 `LBY_CODE_INVALID`/`LBY_EMAIL_NOT_BOUND`/`LBY_UNAVAILABLE`、`EMAIL_NOT_BOUND_P2P`（邮箱真实存在但未绑定 P2PRemote 账号）(400)、`INVALID_EMAIL`/`INVALID_BODY`(400)、`RATE_LIMITED`/`LOCKED`(429，失败 5 次锁 15 分钟，与 confirm 同一套锁定但键为 `email:<addr>`)。
+- body `{contact, code}`（contact=手机号或邮箱）。萝卜芽代验通过 → 按手机号/邮箱解析 P2PRemote 账号 → 签发重置令牌（SHA-256 落库，10 分钟、单次、同账号仅保留最新）。令牌经 HTTPS 返回给刚证明拥有该邮箱的请求方，等价于邮件投递。
+- 成功 `{ok:true, account, resetToken(64hex), expiresInMs}`。错误 `LBY_CODE_INVALID`/`LBY_CONTACT_NOT_BOUND`/`LBY_UNAVAILABLE`、`CONTACT_NOT_BOUND_P2P`（真实存在但未绑定 P2PRemote 账号）(400)、`INVALID_EMAIL`/`INVALID_BODY`(400)、`RATE_LIMITED`/`LOCKED`(429，失败 5 次锁 15 分钟，与 confirm 同一套锁定但键为 `email:<addr>`)。
 - 通知：验码通过即向该账号推送"密码重置验证通过"提醒。
 
 #### POST /api/account/password-reset-confirm

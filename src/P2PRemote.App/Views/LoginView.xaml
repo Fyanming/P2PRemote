@@ -219,7 +219,7 @@
                             <Grid.RenderTransform><TranslateTransform x:Name="UsernameShake" X="0"/></Grid.RenderTransform>
                             <TextBox Style="{StaticResource InputBox}" Height="44"
                                      Text="{Binding Username, UpdateSourceTrigger=PropertyChanged}"
-                                     infra:TextBoxHelper.Placeholder="输入账号（3-32 位字母/数字/下划线/横线）"
+                                     infra:TextBoxHelper.Placeholder="{Binding UsernamePlaceholder}"
                                      IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
                             <Path Data="{StaticResource Icon.User}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Text3}"
                                   HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,0" IsHitTestVisible="False"/>
@@ -229,13 +229,64 @@
                             <TextBlock Text="{Binding UsernameError}" Foreground="{StaticResource Brush.Danger}" FontSize="12" Margin="5,0,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
 
-                        <!-- 密码 -->
-                        <Grid Margin="0,12,0,0">
+                        <!-- 手机号 + 短信验证码（注册模式，萝卜芽代验） -->
+                        <StackPanel Visibility="{Binding IsRegisterMode, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="手机号" Style="{StaticResource FieldLabel}" Margin="0,14,0,5"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Style="{StaticResource InputBox}" Height="44"
+                                         Text="{Binding Phone, UpdateSourceTrigger=PropertyChanged}"
+                                         infra:TextBoxHelper.Placeholder="输入 11 位中国大陆手机号"
+                                         IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
+                                <Button Grid.Column="1" Style="{StaticResource BtnSecondary}" Content="{Binding SendCodeButtonText}"
+                                        Height="44" Margin="8,0,0,0" Padding="12,0" Command="{Binding SendCodeCommand}"/>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="2,6,0,0" Visibility="{Binding HasPhoneError, Converter={StaticResource BoolToVis}}">
+                                <Path Data="{StaticResource Icon.Warn}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Danger}" VerticalAlignment="Top" Margin="0,1,0,0"/>
+                                <TextBlock Text="{Binding PhoneError}" Foreground="{StaticResource Brush.Danger}" FontSize="12" Margin="5,0,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <TextBlock Text="短信验证码" Style="{StaticResource FieldLabel}" Margin="0,14,0,5"/>
+                            <TextBox Style="{StaticResource InputBox}" Height="44" MaxLength="8"
+                                     Text="{Binding SmsCode, UpdateSourceTrigger=PropertyChanged}"
+                                     infra:TextBoxHelper.Placeholder="输入短信验证码"
+                                     IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
+                            <StackPanel Orientation="Horizontal" Margin="2,6,0,0" Visibility="{Binding HasSmsCodeError, Converter={StaticResource BoolToVis}}">
+                                <Path Data="{StaticResource Icon.Warn}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Danger}" VerticalAlignment="Top" Margin="0,1,0,0"/>
+                                <TextBlock Text="{Binding SmsCodeError}" Foreground="{StaticResource Brush.Danger}" FontSize="12" Margin="5,0,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- 验证码（验证码登录模式） -->
+                        <StackPanel Visibility="{Binding IsCodeLoginMode, Converter={StaticResource BoolToVis}}">
+                            <Grid Margin="0,12,0,0">
+                                <TextBlock Text="验证码" Style="{StaticResource FieldLabel}"/>
+                                <Button Style="{StaticResource LinkButton}" Content="{Binding SendCodeButtonText}" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                        FontSize="11.5" FontWeight="Normal" Command="{Binding SendCodeCommand}" Margin="0,-1,0,0"/>
+                            </Grid>
+                            <TextBox Style="{StaticResource InputBox}" Height="44" MaxLength="8"
+                                     Text="{Binding SmsCode, UpdateSourceTrigger=PropertyChanged}"
+                                     infra:TextBoxHelper.Placeholder="输入验证码"
+                                     IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
+                            <StackPanel Orientation="Horizontal" Margin="2,6,0,0" Visibility="{Binding HasSmsCodeError, Converter={StaticResource BoolToVis}}">
+                                <Path Data="{StaticResource Icon.Warn}" Style="{StaticResource IconPathSmall}" Stroke="{StaticResource Brush.Danger}" VerticalAlignment="Top" Margin="0,1,0,0"/>
+                                <TextBlock Text="{Binding SmsCodeError}" Foreground="{StaticResource Brush.Danger}" FontSize="12" Margin="5,0,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- 密码（仅密码登录模式） -->
+                        <Grid Margin="0,12,0,0" Visibility="{Binding IsPasswordLoginMode, Converter={StaticResource BoolToVis}}">
                             <TextBlock Text="密码" Style="{StaticResource FieldLabel}"/>
-                            <Button Style="{StaticResource LinkButton}" Content="忘记密码？" HorizontalAlignment="Right" VerticalAlignment="Top"
-                                    FontSize="11.5" FontWeight="Normal" Command="{Binding ForgotPasswordCommand}" Margin="0,-1,0,0"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+                                <Button Style="{StaticResource LinkButton}" Content="忘记密码？" FontSize="11.5" FontWeight="Normal"
+                                        Command="{Binding ForgotPasswordCommand}" Margin="0,-1,0,0"/>
+                                <Button Style="{StaticResource LinkButton}" Content="{Binding LoginSwitchText}" FontSize="11.5" FontWeight="Normal"
+                                        Command="{Binding ToggleCodeLoginCommand}" Margin="10,-1,0,0"/>
+                            </StackPanel>
                         </Grid>
-                        <Grid>
+                        <Grid Visibility="{Binding IsPasswordLoginMode, Converter={StaticResource BoolToVis}}">
                             <Grid.RenderTransform><TranslateTransform x:Name="PasswordShake" X="0"/></Grid.RenderTransform>
                             <PasswordBox Style="{StaticResource InputPassword}" Height="44" Padding="40,0,44,0"
                                          Visibility="{Binding IsPasswordHidden, Converter={StaticResource BoolToVis}}"

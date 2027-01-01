@@ -65,17 +65,19 @@ public sealed class AuthService : IAsyncDisposable
                 return (false, string.IsNullOrWhiteSpace(login.Error) ? "登录失败，请检查账号与密码" : login.Error);
             }
 
+            // 服务端可能解析出与入参不同的账号名（手机号→用户名映射/萝卜芽代验建号）
+            var resolvedName = string.IsNullOrWhiteSpace(login.Username) ? username : login.Username!;
             var saved = _store.Load();
             var session = new AccountSession
             {
                 Token = login.Token,
-                Username = username,
+                Username = resolvedName,
                 Remember = remember,
-                DeviceId = saved is not null && string.Equals(saved.Username, username, StringComparison.Ordinal) ? saved.DeviceId : string.Empty,
-                DeviceSecret = saved is not null && string.Equals(saved.Username, username, StringComparison.Ordinal) ? saved.DeviceSecret : string.Empty,
-                LocalPasswordSet = saved is not null && string.Equals(saved.Username, username, StringComparison.Ordinal) && saved.LocalPasswordSet,
+                DeviceId = saved is not null && string.Equals(saved.Username, resolvedName, StringComparison.Ordinal) ? saved.DeviceId : string.Empty,
+                DeviceSecret = saved is not null && string.Equals(saved.Username, resolvedName, StringComparison.Ordinal) ? saved.DeviceSecret : string.Empty,
+                LocalPasswordSet = saved is not null && string.Equals(saved.Username, resolvedName, StringComparison.Ordinal) && saved.LocalPasswordSet,
             };
-            if (string.IsNullOrEmpty(session.DeviceId) && HostIdentityLookup?.Invoke(username) is { } preferred)
+            if (string.IsNullOrEmpty(session.DeviceId) && HostIdentityLookup?.Invoke(resolvedName) is { } preferred)
             {
                 session.DeviceId = preferred.DeviceId;
                 session.DeviceSecret = preferred.DeviceSecret;
@@ -97,14 +99,95 @@ public sealed class AuthService : IAsyncDisposable
         }
     }
 
-    public async Task<(bool Ok, string? Error)> RegisterAsync(string username, string password, CancellationToken ct = default)
+    public async Task<(bool Ok, string? Error)> RegisterAsync(string username, string password, string phone, string smsCode, CancellationToken ct = default)
     {
         try
         {
-            var result = await _client.RegisterAsync(username, password, ct).ConfigureAwait(false);
+            var result = await _client.RegisterAsync(username, password, phone, smsCode, ct).ConfigureAwait(false);
             return result.Ok
                 ? (true, null)
                 : (false, string.IsNullOrWhiteSpace(result.Error) ? "注册失败" : result.Error);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, $"无法连接认证服务：{ex.Message}");
+        }
+    }
+
+    /// <summary>注册发码（经萝卜芽发短信验证码到手机号）。</summary>
+    public async Task<(bool Ok, string? Error)> RegisterSendCodeAsync(string phone, CancellationToken ct = default)
+    {
+        try
+        {
+            var result = await _client.RegisterSendCodeAsync(phone, ct).ConfigureAwait(false);
+            return result.Ok
+                ? (true, null)
+                : (false, string.IsNullOrWhiteSpace(result.Error) ? "验证码发送失败" : result.Error);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, $"无法连接认证服务：{ex.Message}");
+        }
+    }
+
+    /// <summary>验证码登录（手机号/邮箱 + 验证码，经萝卜芽代验；账号不存在时服务端自动建号）。</summary>
+    public async Task<(bool Ok, string? Error)> LoginCodeAsync(string contact, string code, bool remember, CancellationToken ct = default)
+    {
+        try
+        {
+            var login = await _client.LoginCodeAsync(contact, code, ct).ConfigureAwait(false);
+            if (!login.Ok || string.IsNullOrEmpty(login.Token))
+            {
+                return (false, string.IsNullOrWhiteSpace(login.Error) ? "验证码登录失败" : login.Error);
+            }
+            var resolvedName = string.IsNullOrWhiteSpace(login.Username) ? contact : login.Username!;
+            var saved = _store.Load();
+            var session = new AccountSession
+            {
+                Token = login.Token,
+                Username = resolvedName,
+                Remember = remember,
+                DeviceId = saved is not null && string.Equals(saved.Username, resolvedName, StringComparison.Ordinal) ? saved.DeviceId : string.Empty,
+                DeviceSecret = saved is not null && string.Equals(saved.Username, resolvedName, StringComparison.Ordinal) ? saved.DeviceSecret : string.Empty,
+                LocalPasswordSet = saved is not null && string.Equals(saved.Username, resolvedName, StringComparison.Ordinal) && saved.LocalPasswordSet,
+            };
+            if (string.IsNullOrEmpty(session.DeviceId) && HostIdentityLookup?.Invoke(resolvedName) is { } preferred)
+            {
+                session.DeviceId = preferred.DeviceId;
+                session.DeviceSecret = preferred.DeviceSecret;
+            }
+            await EnsureLocalDeviceAsync(session, login.Devices, ct).ConfigureAwait(false);
+            EnsureLanIdentity(session);
+            _store.Save(session, persist: remember);
+            return (true, null);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, $"无法连接认证服务：{ex.Message}");
+        }
+    }
+
+    /// <summary>发验证码（contact=手机号/邮箱；purpose=register/login 公开，bind 需登录态传 token）。</summary>
+    public async Task<(bool Ok, string? Error)> SendCodeAsync(string contact, string purpose, string? token = null, CancellationToken ct = default)
+    {
+        try
+        {
+            var result = await _client.ContactSendCodeAsync(contact, purpose, token, ct).ConfigureAwait(false);
+            return result.Ok
+                ? (true, null)
+                : (false, string.IsNullOrWhiteSpace(result.Error) ? "验证码发送失败" : result.Error);
         }
         catch (OperationCanceledException)
         {

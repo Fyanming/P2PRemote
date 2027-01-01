@@ -15,6 +15,11 @@ public sealed partial class LoginViewModel : ObservableObject
     private bool _isRegisterMode;
     private string _username = string.Empty;
     private string _password = string.Empty;
+    private string _phone = string.Empty;
+    private string _smsCode = string.Empty;
+    private bool _isCodeLogin;
+    private bool _codeSending;
+    private bool _codeSent;
     private string _confirmPassword = string.Empty;
     private bool _rememberMe = true;
     private bool _isPasswordVisible;
@@ -37,6 +42,8 @@ public sealed partial class LoginViewModel : ObservableObject
 
         SubmitCommand = new AsyncRelayCommand(SubmitAsync, () => !IsLoading);
         ToggleModeCommand = new RelayCommand(ToggleMode);
+        SendCodeCommand = new AsyncRelayCommand(SendCodeAsync, () => !IsLoading && !_codeSending);
+        ToggleCodeLoginCommand = new RelayCommand(() => IsCodeLogin = !IsCodeLogin);
         TogglePasswordVisibilityCommand = new RelayCommand(() => IsPasswordVisible = !IsPasswordVisible);
         OpenAssistCommand = new RelayCommand(_onOpenAssistRequested);
         ForgotPasswordCommand = new RelayCommand(() =>
@@ -50,6 +57,8 @@ public sealed partial class LoginViewModel : ObservableObject
     }
 
     public AsyncRelayCommand SubmitCommand { get; }
+    public AsyncRelayCommand SendCodeCommand { get; }
+    public RelayCommand ToggleCodeLoginCommand { get; }
     public RelayCommand ToggleModeCommand { get; }
     public RelayCommand TogglePasswordVisibilityCommand { get; }
     public RelayCommand OpenAssistCommand { get; }
@@ -74,6 +83,31 @@ public sealed partial class LoginViewModel : ObservableObject
     }
 
     public bool IsLoginMode => !IsRegisterMode;
+
+    /// <summary>登录模式下使用短信/邮箱验证码登录（萝卜芽代验）。</summary>
+    public bool IsCodeLogin
+    {
+        get => _isCodeLogin;
+        set
+        {
+            if (SetProperty(ref _isCodeLogin, value))
+            {
+                UsernameError = string.Empty;
+                PasswordError = string.Empty;
+                SmsCodeError = string.Empty;
+                GeneralError = string.Empty;
+                OnPropertyChanged(nameof(IsPasswordLoginMode));
+                OnPropertyChanged(nameof(IsCodeLoginMode));
+                OnPropertyChanged(nameof(LoginSwitchText));
+                OnPropertyChanged(nameof(SubmitText));
+                OnPropertyChanged(nameof(UsernamePlaceholder));
+            }
+        }
+    }
+
+    public bool IsCodeLoginMode => IsLoginMode && IsCodeLogin;
+    public bool IsPasswordLoginMode => IsLoginMode && !IsCodeLogin;
+    public string LoginSwitchText => IsCodeLogin ? "密码登录" : "短信验证码登录";
     public string Title => IsRegisterMode ? "创建账号" : "欢迎回来";
     public string Subtitle => IsRegisterMode
         ? "注册 P2PRemote 账号，登录后自动发现同账号设备。"
@@ -106,6 +140,95 @@ public sealed partial class LoginViewModel : ObservableObject
                 GeneralError = string.Empty;
                 OnPropertyChanged(nameof(IsPasswordEmpty));
             }
+        }
+    }
+
+    public string Phone
+    {
+        get => _phone;
+        set
+        {
+            if (SetProperty(ref _phone, value))
+            {
+                PhoneError = string.Empty;
+            }
+        }
+    }
+
+    public string SmsCode
+    {
+        get => _smsCode;
+        set
+        {
+            if (SetProperty(ref _smsCode, value))
+            {
+                SmsCodeError = string.Empty;
+            }
+        }
+    }
+
+    private string _phoneError = string.Empty;
+    public string PhoneError
+    {
+        get => _phoneError;
+        private set { if (SetProperty(ref _phoneError, value)) OnPropertyChanged(nameof(HasPhoneError)); }
+    }
+    public bool HasPhoneError => !string.IsNullOrEmpty(PhoneError);
+
+    private string _smsCodeError = string.Empty;
+    public string SmsCodeError
+    {
+        get => _smsCodeError;
+        private set { if (SetProperty(ref _smsCodeError, value)) OnPropertyChanged(nameof(HasSmsCodeError)); }
+    }
+    public bool HasSmsCodeError => !string.IsNullOrEmpty(SmsCodeError);
+
+    public string SendCodeButtonText => _codeSending ? "发送中…" : _codeSent ? "重新发送" : "发送验证码";
+
+    public string UsernamePlaceholder => IsCodeLoginMode ? "输入注册萝卜芽的手机号 / 邮箱" : "输入账号（3-32 位字母/数字/下划线/横线）";
+
+    /// <summary>发送验证码：注册模式发手机号；验证码登录模式发 Username 中的手机号/邮箱。</summary>
+    private async Task SendCodeAsync()
+    {
+        string contact = IsRegisterMode ? Phone.Trim() : Username.Trim();
+        bool isPhone = System.Text.RegularExpressions.Regex.IsMatch(contact, @"^1[3-9]\d{9}$");
+        if (IsRegisterMode)
+        {
+            if (!isPhone)
+            {
+                PhoneError = "请输入 11 位中国大陆手机号";
+                return;
+            }
+        }
+        else if (!isPhone && !contact.Contains('@'))
+        {
+            SmsCodeError = "请输入手机号或邮箱";
+            return;
+        }
+        _codeSending = true;
+        OnPropertyChanged(nameof(SendCodeButtonText));
+        SendCodeCommand.RaiseCanExecuteChanged();
+        try
+        {
+            var (ok, error) = await _auth.SendCodeAsync(contact, IsRegisterMode ? "register" : "login").ConfigureAwait(true);
+            if (!ok)
+            {
+                GeneralError = error ?? "验证码发送失败";
+                return;
+            }
+            _codeSent = true;
+            OnPropertyChanged(nameof(SendCodeButtonText));
+            GeneralError = $"验证码已发送至 {contact}（5 分钟内有效，60 秒后可重发）";
+        }
+        catch (Exception ex)
+        {
+            GeneralError = $"发送失败：{ex.Message}";
+        }
+        finally
+        {
+            _codeSending = false;
+            OnPropertyChanged(nameof(SendCodeButtonText));
+            SendCodeCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -169,6 +292,7 @@ public sealed partial class LoginViewModel : ObservableObject
         }
     }
 
+
     public string ConfirmPasswordError
     {
         get => _confirmPasswordError;
@@ -214,6 +338,9 @@ public sealed partial class LoginViewModel : ObservableObject
     private void ToggleMode()
     {
         IsRegisterMode = !IsRegisterMode;
+        IsCodeLogin = false;
+        Phone = string.Empty;
+        SmsCode = string.Empty;
         UsernameError = string.Empty;
         PasswordError = string.Empty;
         ConfirmPasswordError = string.Empty;
@@ -261,6 +388,31 @@ public sealed partial class LoginViewModel : ObservableObject
             valid = false;
         }
 
+        // 注册模式：手机号 + 短信验证码（萝卜芽代验）
+        if (IsRegisterMode)
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(Phone.Trim(), @"^1[3-9]\d{9}$"))
+            {
+                PhoneError = "请输入 11 位中国大陆手机号";
+                valid = false;
+            }
+            if (string.IsNullOrWhiteSpace(SmsCode))
+            {
+                SmsCodeError = "请输入短信验证码";
+                valid = false;
+            }
+        }
+
+        // 验证码登录模式：账号框作为手机号/邮箱
+        if (IsCodeLoginMode)
+        {
+            if (string.IsNullOrWhiteSpace(SmsCode))
+            {
+                SmsCodeError = "请输入验证码";
+                valid = false;
+            }
+        }
+
         if (!valid)
         {
             return;
@@ -271,12 +423,24 @@ public sealed partial class LoginViewModel : ObservableObject
         {
             if (IsRegisterMode)
             {
-                var register = await _auth.RegisterAsync(username, Password).ConfigureAwait(true);
+                var register = await _auth.RegisterAsync(username, Password, Phone.Trim(), SmsCode.Trim()).ConfigureAwait(true);
                 if (!register.Ok)
                 {
                     GeneralError = register.Error ?? "注册失败";
                     return;
                 }
+            }
+
+            if (IsCodeLoginMode)
+            {
+                var codeLogin = await _auth.LoginCodeAsync(username, SmsCode.Trim(), RememberMe).ConfigureAwait(true);
+                if (!codeLogin.Ok || _auth.Session is null)
+                {
+                    GeneralError = codeLogin.Error ?? "验证码登录失败";
+                    return;
+                }
+                _onLoggedIn(_auth.Session);
+                return;
             }
 
             var login = await _auth.LoginAsync(username, Password, RememberMe).ConfigureAwait(true);

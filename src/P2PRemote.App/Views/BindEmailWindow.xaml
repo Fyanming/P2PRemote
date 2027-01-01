@@ -6,11 +6,11 @@
         Background="White" FontFamily="{StaticResource Font.Sans}"
         TextOptions.TextFormattingMode="Display" UseLayoutRounding="True">
     <StackPanel Margin="22,18">
-        <TextBlock Text="绑定邮箱" FontSize="16" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
-        <TextBlock Text="{Binding StepHint}" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+        <TextBlock Text="{Binding KindNoun, StringFormat=绑定{0}}" FontSize="16" FontWeight="Bold" Foreground="{StaticResource Brush.Ink900}"/>
+        <TextBlock Text="{Binding ContactInputHint}" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
         <StackPanel Visibility="{Binding IsStepEmail, Converter={StaticResource BoolToVis}}">
-            <TextBlock Text="邮箱地址" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,14,0,6"/>
+            <TextBlock Text="{Binding FieldLabel}" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,14,0,6"/>
             <TextBox Height="38" Text="{Binding Email, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" Padding="10,0"/>
             <Button Style="{StaticResource BtnInk}" Content="发送验证码" Height="38" Margin="0,14,0,0"
                     Command="{Binding SendCodeCommand}"/>
@@ -20,7 +20,7 @@
             <TextBlock Text="邮箱验证码" FontSize="12" Foreground="{StaticResource Brush.Text3}" Margin="0,14,0,6"/>
             <TextBox Height="38" Text="{Binding Code, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" VerticalContentAlignment="Center" Padding="10,0"
                      FontFamily="{StaticResource Font.Mono}" MaxLength="8"/>
-            <Button Style="{StaticResource BtnInk}" Content="确认绑定" Height="38" Margin="0,14,0,0"
+            <Button Style="{StaticResource BtnInk}" Content="{Binding ConfirmButtonText}" Height="38" Margin="0,14,0,0"
                     Command="{Binding ConfirmCommand}"/>
         </StackPanel>
 
