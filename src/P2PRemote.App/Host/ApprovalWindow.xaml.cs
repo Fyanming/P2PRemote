@@ -15,6 +15,7 @@ public partial class ApprovalWindow : Window, INotifyPropertyChanged
     public ApprovalWindow(string title, string message, TimeSpan timeout, CancellationToken ct)
     {
         InitializeComponent();
+        Services.AppIcon.ApplyToWindow(this);
         Title = title;
         Message = message;
         _remainingSeconds = Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds));

@@ -22,6 +22,7 @@ public partial class MainWindow : Window
     {
         _settings = settings;
         InitializeComponent();
+        AppIcon.ApplyToWindow(this);
         DataContextChanged += OnDataContextChanged;
         SourceInitialized += (_, _) => RestoreInitialPlacement();
         Loaded += (_, _) =>

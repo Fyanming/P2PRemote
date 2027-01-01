@@ -7,6 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Controls;
 using System.Windows.Threading;
+using P2PRemote.App.Services;
 using P2PRemote.App.ViewModels;
 using P2PRemote.Session.Input;
 using InputMouseButton = P2PRemote.Session.Input.MouseButton;
@@ -185,6 +186,7 @@ public partial class RemoteWindow : Window
     public RemoteWindow()
     {
         InitializeComponent();
+        AppIcon.ApplyToWindow(this);
         Loaded += OnLoaded;
         Closing += OnWindowClosing;
         Closed += OnClosed;
