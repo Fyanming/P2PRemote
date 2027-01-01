@@ -1151,7 +1151,13 @@ public sealed class ConnectionNegotiator : IAsyncDisposable
     /// </summary>
     private static IReadOnlyList<IPEndPoint> BuildProbeTargets(IPEndPoint peer)
     {
-        var targets = new List<IPEndPoint>(1 + PunchProbePortSweep * 2) { peer };
+        var targets = new List<IPEndPoint>(2 + PunchProbePortSweep * 2) { peer };
+        // 对端公网 IP 的默认 LAN 端口：家里路由器若为被控端做了 UDP 47820 端口转发/UPnP/DMZ，
+        // 探测包直接命中被控端（无需 NAT 双向会合），是端口映射场景下的必中直连路径。
+        if (peer.Port != LanConstants.DefaultPort)
+        {
+            targets.Add(new IPEndPoint(peer.Address, LanConstants.DefaultPort));
+        }
         for (int i = 1; i <= PunchProbePortSweep; i++)
         {
             targets.Add(new IPEndPoint(peer.Address, peer.Port + i));

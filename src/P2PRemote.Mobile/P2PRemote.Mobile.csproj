@@ -8,7 +8,7 @@
     <ApplicationId>com.fyanming.p2premote</ApplicationId>
     <ApplicationTitle>P2P 远控</ApplicationTitle>
     <ApplicationVersion>1</ApplicationVersion>
-    <ApplicationDisplayVersion>0.2.3</ApplicationDisplayVersion>
+    <ApplicationDisplayVersion>0.2.4</ApplicationDisplayVersion>
     <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
     <MinSupportedAndroid>24.0</MinSupportedAndroid>
     <TargetAndroidSdkVersion>34</TargetAndroidSdkVersion>
@@ -20,7 +20,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- 控制端，不做被控端；APK 发布配置 -->
     <AndroidPackageFormat>apk</AndroidPackageFormat>
-    <Version>0.2.3</Version>
+    <Version>0.2.4</Version>
   </PropertyGroup>
 
   <ItemGroup>

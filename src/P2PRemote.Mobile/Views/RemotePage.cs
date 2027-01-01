@@ -28,6 +28,7 @@ public class RemotePage : ContentPage
     private readonly Grid _root;
     private readonly Label _fpsLabel = new();
     private readonly Label _diagText = new();
+    private readonly Label _diagSummary = new();
     private Button _diagToggleButton = new();
     private Border _diagBorder = new();
     private bool _diagVisible;
@@ -121,6 +122,9 @@ public class RemotePage : ContentPage
         _diagText.FontSize = 10;
         _diagText.TextColor = Theme.Text3;
         _diagText.LineBreakMode = LineBreakMode.NoWrap;
+        _diagSummary.FontSize = 12;
+        _diagSummary.TextColor = Theme.Text1;
+        _diagSummary.LineBreakMode = LineBreakMode.WordWrap;
         var diagCopy = new Button
         {
             Text = "复制诊断",
@@ -133,14 +137,13 @@ public class RemotePage : ContentPage
         };
         diagCopy.Clicked += async (_, _) =>
         {
-            await Clipboard.SetTextAsync(_diagText.Text ?? "");
+            await Clipboard.SetTextAsync((_diagSummary.Text ?? "") + "\n----\n" + (_diagText.Text ?? ""));
             await DisplayAlert("已复制", "诊断信息已复制到剪贴板", "好");
         };
         var diagScroll = new ScrollView
         {
-            Content = _diagText,
-            MaximumHeightRequest = 180,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Default,
+            Content = new VerticalStackLayout { Children = { _diagSummary, _diagText } },
+            MaximumHeightRequest = 300,
         };
         var diagBorder = new Border
         {
@@ -149,7 +152,7 @@ public class RemotePage : ContentPage
             Stroke = Theme.Stroke,
             StrokeThickness = 1,
             Padding = new Thickness(8, 6),
-            MaximumWidthRequest = 620,
+            MaximumWidthRequest = 660,
             IsVisible = false,
         };
         _diagBorder = diagBorder;
@@ -178,7 +181,7 @@ public class RemotePage : ContentPage
         _overlay.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
         _overlay.Children.Add(_spinner);
         _overlay.Children.Add(_stateTitle);
-        var detailStack = new VerticalStackLayout { Spacing = 12, Children = { _stateDetail, _retryButton, _diagToggleButton } };
+        var detailStack = new VerticalStackLayout { Spacing = 12, Children = { _stateDetail, _retryButton, diagCopy, _diagToggleButton } };
         _overlay.Children.Add(detailStack);
         Grid.SetRow(_spinner, 0);
         Grid.SetRow(_stateTitle, 1);
@@ -319,11 +322,16 @@ public class RemotePage : ContentPage
         catch (Exception ex)
         {
             OnLog($"[mobile] 连接失败: {ex.GetType().Name}: {ex.Message}");
+            string summary = await Task.Run(() => DiagTail.Summarize()).ConfigureAwait(false);
             string diag = await Task.Run(() => DiagTail.LoadTail(60)).ConfigureAwait(false);
             MainThread.BeginInvokeOnMainThread(() =>
             {
                 ShowOverlay(connected: false, "连接失败", ex.Message, showRetry: true);
+                _diagSummary.Text = summary;
                 _diagText.Text = diag;
+                _diagVisible = true;
+                _diagBorder.IsVisible = true;
+                _diagToggleButton.Text = "隐藏诊断 ▾";
                 UpdateSpinner(false);
             });
         }
