@@ -155,6 +155,22 @@ public sealed class UpdateJob
     [JsonPropertyName("result_file")]
     public string ResultFile { get; set; } = string.Empty;
 
+    /// <summary>UI 模式：辅助进程显示更新进度窗口（下载 → 校验 → 替换 → 启动新版）。</summary>
+    [JsonPropertyName("ui_mode")]
+    public bool UiMode { get; set; }
+
+    /// <summary>UI 模式下载源（manifest release download_url，https）；为空表示 staged 文件已就绪无需下载。</summary>
+    [JsonPropertyName("download_url")]
+    public string? DownloadUrl { get; set; }
+
+    /// <summary>下载用信任配置基址（与父进程一致的自定义更新服务地址，可选）。</summary>
+    [JsonPropertyName("trust_base_uri")]
+    public string? TrustBaseUri { get; set; }
+
+    /// <summary>下载文件预期大小（字节，可选，用于进度条总量）。</summary>
+    [JsonPropertyName("download_size_bytes")]
+    public long? DownloadSizeBytes { get; set; }
+
     [JsonPropertyName("log_file")]
     public string? LogFile { get; set; }
 }
