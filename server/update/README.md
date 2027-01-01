@@ -293,3 +293,26 @@ Remove-NetFirewallRule -DisplayName 'P2P-Update' -ErrorAction SilentlyContinue
 
 - 看门狗每天记录 `certDays=...`，≤30 天写 `WARN`；证书有效期 10 年（至 2036-12-25）。
 - 轮换步骤：`tools/generate-trust.js` 生成新证书/密钥 → 发布支持新 `key_id`/公钥（或同时信任新旧）的客户端 → 服务端以 `deploy-update.ps1 -ReplaceKeys -ReplaceConfig` 切换并在维护窗口重启 `P2P-UpdateServer` → 验证新指纹与签名 → 旧私钥备份按安全要求清理。仅换证书（同 Ed25519 密钥）只需更新客户端 SPKI 指纹。
+
+## 10. 发布新版本（自动轮换：只保留最新版 + 上一版回退）
+
+**发布契约**：更新服务器每个 channel 物理只保留两个版本包——最新版（active，灰度 100%）+ 上一版（自动停用，作回退目标）；更旧的包目录与配置条目由脚本自动删除。发布后同步上传 GitHub Release。
+
+### 10.1 服务器侧（一条命令）
+```powershell
+node C:\p2p-update\tools\apply-new-release.js `
+  --channel stable --platform win-x64 --version 0.2.8 `
+  --file C:\path\to\P2PRemote.App-0.2.8-win-x64.exe `
+  --notes-file C:\path\notes.md
+```
+脚本行为：备份 config → 复制 exe 进 packages 并计算 sha256/size → 新条目插入头部（active=true, percent=100）→ 只保留最新 + 上一版（上一版自动 active=false）→ 物理删除更旧的包目录 → 结构自检后写回（热加载约 1 秒）。失败时不动现有 config（退出码非 0）。
+
+### 10.2 发布后验证
+```powershell
+node C:\p2p-update\tools\validate-config.js
+curl.exe -sk "https://127.0.0.1:10443/api/update/manifest?channel=stable&platform=win-x64&current_version=<上一版>&install_id=<测试ID>"
+```
+期望：`update_available:true`、`latest_version` 为新版本、灰度 `eligible:true`。
+
+### 10.3 GitHub 侧（自动化）
+`scripts/release/release.sh` 负责：从 csproj 读版本 → 构建单文件 → 打 annotated tag → 生成说明 → 上传 Release 资产（`GH_TOKEN` 必需，资产命名 `P2PRemote.App.exe`）。同版本 tag 已存在时禁止重发。
