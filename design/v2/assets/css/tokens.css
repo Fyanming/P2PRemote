@@ -1,0 +1,252 @@
+/* ==========================================================================
+   P2PRemote · Design Tokens v2.0（2027-01）
+   基线：v1.0（design/assets/css/tokens.css），完全向后兼容。
+   视觉参照：网易 UU 远程（冷调浅灰蓝底 / 墨黑主行动 / 壁纸大卡 / 蓝色只给焦点）。
+   v2 仅新增：工作台 / 终端 / 被控锁定场景色、动效时长、层级与少量布局常量。
+   页面与组件只消费变量，不直接写色值（壁纸与场景插画除外）。
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* ---------- v1 品牌蓝（焦点色） ---------- */
+  --brand-700: #0b55cc;
+  --brand-600: #2c6bf2;
+  --brand-500: #3a7bfc;
+  --brand-400: #5d93ff;
+  --brand-300: #7ba7ff;
+  --brand-200: #b9d2ff;
+  --brand-100: #dce9ff;
+  --brand-50: #edf4ff;
+
+  /* ---------- v1 墨色与文本 ---------- */
+  --ink-950: #0d1014;
+  --ink-900: #18181a;
+  --ink-800: #242424;
+  --ink-700: #363b42;
+  --text-1: #242424;
+  --text-2: #5a6672;
+  --text-3: #6e7a86;
+  --text-4: #9aa5af;
+
+  /* ---------- v1 中性面 ---------- */
+  --canvas: #e8edf2;
+  --bg-window: #f0f5f8;
+  --bg-panel: #f8fbfd;
+  --bg-card: #ffffff;
+  --bg-subtle: #f3f7fa;
+  --bg-hover: #e9eff4;
+  --bg-active: #e3e9ee;
+  --bg-pressed: #dce4ea;
+  --line: #e4ebf0;
+  --line-2: #d8e0e7;
+  --line-3: #c8d2dc;
+
+  /* ---------- v1 语义色 ---------- */
+  --online: #2ed63b;
+  --online-600: #18b92a;
+  --online-soft: #e8faeb;
+  --warn: #ffb200;
+  --warn-600: #d99400;
+  --warn-ink: #b27b00;
+  --warn-soft: #fff6de;
+  --danger: #e5484d;
+  --danger-600: #cc3b40;
+  --danger-soft: #fdecec;
+  --violet: #7b5cff;
+
+  /* ---------- v1 壁纸遮罩与玻璃 ---------- */
+  --scrim-card: linear-gradient(180deg, rgba(9, 15, 26, .42) 0%, rgba(9, 15, 26, .04) 34%, rgba(9, 15, 26, .04) 56%, rgba(9, 15, 26, .68) 100%);
+  --scrim-hero: linear-gradient(180deg, rgba(9, 15, 26, .28) 0%, rgba(9, 15, 26, 0) 30%, rgba(9, 15, 26, 0) 62%, rgba(9, 15, 26, .42) 100%);
+  --glass-dark: rgba(15, 23, 36, .40);
+  --glass-dark-strong: rgba(15, 23, 36, .58);
+  --glass-light: rgba(255, 255, 255, .82);
+  --glass-light-strong: rgba(255, 255, 255, .96);
+  --glass-border: rgba(255, 255, 255, .46);
+  --glass-border-soft: rgba(255, 255, 255, .24);
+
+  /* ---------- v2 新增：工作台 / 覆盖层 ---------- */
+  --overlay-scrim: rgba(8, 14, 24, .56);
+  --overlay-scrim-strong: rgba(6, 11, 20, .80);
+  --surface-workbench: #f6fafc;
+  --surface-workbench-head: #ffffff;
+  --surface-rail: #eef4f8;
+  --scrim-lock: linear-gradient(180deg, rgba(6, 11, 20, .62) 0%, rgba(6, 11, 20, .74) 100%);
+  --lock-glass: rgba(15, 24, 40, .72);
+  --lock-glass-2: rgba(255, 255, 255, .07);
+  --lock-line: rgba(255, 255, 255, .14);
+  --lock-text: rgba(255, 255, 255, .94);
+  --lock-text-2: rgba(255, 255, 255, .66);
+  --lock-text-3: rgba(255, 255, 255, .44);
+
+  /* ---------- v2 新增：远程命令行（深色工作区） ---------- */
+  --term-bg: #0a1120;
+  --term-panel: #0e1728;
+  --term-panel-2: #131f34;
+  --term-line: rgba(163, 190, 228, .12);
+  --term-text: #d8e3f2;
+  --term-text-2: #93a7c2;
+  --term-text-3: #667a96;
+  --term-prompt: #74abff;
+  --term-green: #5ad7a4;
+  --term-cyan: #6ecbff;
+  --term-yellow: #f0c65c;
+  --term-red: #ff8181;
+
+  /* ---------- v2 新增：渐变 / 占位 ---------- */
+  --gradient-brand: linear-gradient(135deg, #0b1e4a 0%, #1f5bff 56%, #7ba7ff 100%);
+  --gradient-brand-soft: linear-gradient(135deg, #edf4ff 0%, #dce9ff 48%, #f5f9ff 100%);
+  --gradient-toolbar: linear-gradient(180deg, rgba(249, 252, 253, .94) 0%, rgba(243, 247, 250, .86) 100%);
+  --gradient-panel-glass: linear-gradient(180deg, rgba(249, 251, 252, .97) 0%, rgba(244, 247, 249, .95) 100%);
+  --gradient-lock: linear-gradient(160deg, #0d1a33 0%, #102a56 46%, #0a1528 100%);
+  --gradient-workbench-head: linear-gradient(180deg, #ffffff 0%, #fbfdfe 100%);
+
+  /* ---------- 字体 ---------- */
+  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "HarmonyOS Sans SC", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", "SF Mono", "JetBrains Mono", Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei UI", monospace;
+
+  --fs-display: 34px;
+  --fs-h1: 25px;
+  --fs-h2: 21px;
+  --fs-h3: 15px;
+  --fs-body: 14px;
+  --fs-sm: 13px;
+  --fs-xs: 12px;
+  --fs-2xs: 11px;
+  --fs-3xs: 10px;
+
+  --lh-tight: 1.25;
+  --lh-base: 1.55;
+
+  /* ---------- 圆角（v1 基线） ---------- */
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r-md: 10px;
+  --r-lg: 12px;
+  --r-xl: 14px;
+  --r-2xl: 16px;
+  --r-window: 18px;
+  --r-xl2: 20px;
+  --r-22: 22px;
+  --r-pill: 999px;
+
+  /* ---------- 阴影（v1 基线） ---------- */
+  --shadow-window: 0 28px 72px rgba(16, 38, 64, .18), 0 4px 14px rgba(16, 38, 64, .06);
+  --shadow-card: 0 1px 2px rgba(20, 41, 68, .04), 0 6px 18px rgba(20, 41, 68, .05);
+  --shadow-card-hover: 0 18px 38px rgba(16, 38, 64, .20), 0 4px 10px rgba(16, 38, 64, .08);
+  --shadow-pop: 0 16px 44px rgba(13, 26, 46, .16), 0 2px 8px rgba(13, 26, 46, .06), 0 0 0 1px rgba(13, 26, 46, .04);
+  --shadow-cta: 0 12px 30px rgba(6, 14, 28, .24);
+  --shadow-brand: 0 8px 22px rgba(58, 123, 252, .28);
+  --shadow-ink: 0 10px 24px rgba(20, 20, 22, .22);
+  --ring: 0 0 0 3px rgba(58, 123, 252, .28);
+  --ring-danger: 0 0 0 3px rgba(229, 72, 77, .22);
+  --shadow-workbench: 0 34px 90px rgba(4, 10, 20, .46), 0 6px 22px rgba(4, 10, 20, .26);
+  --shadow-lock-card: 0 36px 90px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .10);
+  --shadow-toolbar: 0 1px 0 rgba(13, 26, 46, .06), 0 8px 24px rgba(13, 26, 46, .08);
+
+  /* ---------- 间距（4pt 栅格） ---------- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-7: 28px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+  --sp-14: 56px;
+  --sp-16: 64px;
+
+  /* ---------- 布局尺寸（v2 统一后的外壳尺寸） ---------- */
+  --win-w: 1280px;
+  --win-h: 860px;
+  --sidebar-w: 220px;
+  --titlebar-h: 52px;
+  --content-pad-x: 24px;
+  --content-pad-y: 18px;
+  --hero-h: 302px;
+  --strip-h: 54px;
+  --toolbar-h: 48px;
+  --taskbar-h: 44px;
+  --workbench-files-w: 1040px;
+  --workbench-files-h: 656px;
+  --workbench-ports-w: 900px;
+  --workbench-ports-h: 552px;
+  --workbench-term-w: 980px;
+  --workbench-term-h: 620px;
+  --drawer-w: 380px;
+
+  /* ---------- 动效（v1 保留 + v2 增补） ---------- */
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --ease-std: cubic-bezier(.2, .8, .2, 1);
+  --ease-in: cubic-bezier(.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --ease-snap: cubic-bezier(.2, 0, 0, 1);
+  --dur-instant: 70ms;
+  --dur-press: 90ms;
+  --dur-fast: 160ms;
+  --dur-base: 200ms;
+  --dur-panel: 240ms;
+  --dur-modal: 280ms;
+  --dur-sheet: 300ms;
+  --dur-scene: 360ms;
+  --dur-slow: 360ms;
+  --dur-wallpaper: 700ms;
+  --dur-hold: 900ms;
+  --dur-breathe: 2400ms;
+  --dur-skeleton: 1200ms;
+
+  /* ---------- 层级 ---------- */
+  --z-strip: 10;
+  --z-titlebar: 20;
+  --z-sidebar: 25;
+  --z-topbar: 40;
+  --z-cc: 50;
+  --z-update-banner: 56;
+  --z-overlay: 70;
+  --z-dropdown: 80;
+  --z-drawer: 90;
+  --z-workbench: 95;
+  --z-modal: 100;
+  --z-toast: 120;
+  --z-tooltip: 130;
+
+  /* ---------- 软件更新 / 远控更新横幅（v1.1 兼容保留） ---------- */
+  --update-track: #eaf0f5;
+  --update-fill: #3a7bfc;
+  --update-fill-end: #5d93ff;
+  --update-banner-bg: rgba(12, 19, 31, .76);
+  --update-banner-border: rgba(255, 255, 255, .16);
+  --update-banner-shadow: 0 14px 34px rgba(0, 0, 0, .30), 0 2px 8px rgba(0, 0, 0, .22);
+  --update-banner-accent: #7ba7ff;
+  --update-banner-muted: rgba(255, 255, 255, .66);
+  --update-banner-chip: rgba(255, 255, 255, .12);
+  --update-ok-banner-bg: rgba(12, 46, 28, .82);
+  --update-ok-banner-border: rgba(106, 226, 121, .34);
+}
+
+/* 原型演示舞台（非产品 Token） */
+:root {
+  --stage-bg: #dfe7ee;
+  --stage-dot: rgba(36, 62, 92, .11);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 1ms;
+    --dur-press: 1ms;
+    --dur-fast: 1ms;
+    --dur-base: 1ms;
+    --dur-panel: 1ms;
+    --dur-modal: 1ms;
+    --dur-sheet: 1ms;
+    --dur-scene: 1ms;
+    --dur-slow: 1ms;
+    --dur-wallpaper: 1ms;
+    --dur-hold: 1ms;
+    --dur-breathe: 1ms;
+    --dur-skeleton: 1ms;
+  }
+}

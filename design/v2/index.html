@@ -1,0 +1,1325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P2PRemote UI v2 · 高保真交互原型</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/css/tokens.css">
+<link rel="stylesheet" href="assets/css/base.css">
+<link rel="stylesheet" href="assets/css/shell.css">
+<link rel="stylesheet" href="assets/css/remote.css">
+</head>
+<body>
+
+<!-- ============================ 图标库（1.7px 线性，24 视窗） ============================ -->
+<svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-logo" viewBox="0 0 24 24"><path d="M13.2 2.2 4.6 13.4h5.9L9.1 22l8.6-11.8h-6L13.2 2.2Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2.2"/><path d="M8.5 20.5h7M12 16.5v4"/></symbol>
+  <symbol id="i-desktop" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="11.5" rx="2"/><path d="M2 19.5h20"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19.5h20"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.2 4.2 0 0 0 6 0l3-3a4.2 4.2 0 0 0-6-6l-1.5 1.5"/><path d="M14 10a4.2 4.2 0 0 0-6 0l-3 3a4.2 4.2 0 0 0 6 6l1.5-1.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.2 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17.1 6.6 20l1-6.1-4.4-4.3 6.1-.9L12 3.2Z"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1"/><path d="M3.5 4.5v4.8h4.8M12 7.5V12l3 1.8"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.4a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08A1.7 1.7 0 0 0 10.12 2.5V2a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51.98Z"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-3.8L4 9.5M4 5v4.5h4.5M4 13a8 8 0 0 0 14.6 3.8L20 14.5M20 19v-4.5h-4.5"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10.3 21a2 2 0 0 0 3.4 0"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-maximize" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.2"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-more-v" viewBox="0 0 24 24"><circle cx="12" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="18" r="1.4" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.2 12S5.5 5.8 12 5.8 21.8 12 21.8 12 18.5 18.2 12 18.2 2.2 12 2.2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.1A10 10 0 0 1 12 6c6.5 0 9.8 6 9.8 6a16.7 16.7 0 0 1-3.3 4.1M6.1 7.6A16.3 16.3 0 0 0 2.2 12S5.5 18 12 18c1.2 0 2.3-.2 3.3-.5"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2.2"/><path d="M8 10.5v-3a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 7.5 3v5.4c0 4.6-3.1 8.1-7.5 9.6-4.4-1.5-7.5-5-7.5-9.6V6L12 3Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M5.5 15.5h-1a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h7.5L19 8.5V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M13.5 3v5.5H19"/></symbol>
+  <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M6 3h7.5L19 8.5V19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M13.5 3v5.5H19M8 12h8M8 15.5h8M8 8.5h3"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="4.5" rx="1.2"/><path d="M5.5 8.5V19A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8.5M10 12.5h4"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/></symbol>
+  <symbol id="i-port" viewBox="0 0 24 24"><path d="M9 7V3.5M15 7V3.5M7 7h10v4.5a5 5 0 0 1-10 0V7ZM12 16.5V21"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></symbol>
+  <symbol id="i-mouse" viewBox="0 0 24 24"><rect x="6.5" y="3" width="11" height="18" rx="5.5"/><path d="M12 3v7"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4v-5Z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></symbol>
+  <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4v-5Z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol>
+  <symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="5" y="4.5" width="14" height="16.5" rx="2.2"/><rect x="9" y="2.5" width="6" height="4" rx="1.3"/><path d="M8.5 11h7M8.5 15h5"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3.5h6l-.8 5.2 3.3 3.1v1.7h-11v-1.7l3.3-3.1L9 3.5ZM12 13.5V21"/></symbol>
+  <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3.5v8"/><path d="M7 6.5a7 7 0 1 0 10 0"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M3.5 9.5a12 12 0 0 1 17 0M6.8 13a7.4 7.4 0 0 1 10.4 0M10 16.4a2.8 2.8 0 0 1 4 0"/><circle cx="12" cy="19.4" r=".9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-signal" viewBox="0 0 24 24"><path d="M4 20v-4M9.3 20v-7M14.6 20V10M20 20V5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4.5 4.5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5M4 20h16"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 20.5v-11M7.5 13.5 12 9l4.5 4.5M4 4h16"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="7" y="5" width="3.4" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.6" y="5" width="3.4" height="14" rx="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5 19 12 8 18.5v-13Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.2 2"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 3.5 21.5 20h-19L12 3.5Z"/><path d="M12 9.5v4.5"/><circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19a6.5 6.5 0 0 1 13 0M16 4.8a3.5 3.5 0 0 1 0 6.8M17.5 14.4a6.2 6.2 0 0 1 4 4.6"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="m14 6 4 4"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h6.5M14.5 7H20M4 12h.5M8.5 12H20M4 17h9.5M17.5 17H20"/><circle cx="12.5" cy="7" r="2.1"/><circle cx="6.5" cy="12" r="2.1"/><circle cx="15.5" cy="17" r="2.1"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-display-off" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2.2"/><path d="M8.5 20.5h7M12 16.5v4M3 3l18 18"/></symbol>
+  <symbol id="i-virtual" viewBox="0 0 24 24"><rect x="3" y="5.5" width="13" height="9.5" rx="2"/><path d="M7 19h5.5M9.5 15v4"/><rect x="9.5" y="10.5" width="11.5" height="7.6" rx="1.8" fill="#fff"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l1.5-2.2h7L17 8h3a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18v-8.5A1.5 1.5 0 0 1 4 8Z"/><circle cx="12" cy="13.2" r="3.3"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5 21 3Z"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3.5 5h17l-6.5 8v5.5l-4 2V13L3.5 5Z"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="7" rx="2"/><rect x="4" y="13" width="16" height="7" rx="2"/><path d="M8 7.5h.01M8 16.5h.01M13 7.5h4M13 16.5h4"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.2"/><path d="m4 7 8 6 8-6"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="3.5"/><path d="M11.5 12H21M17 12v3.5M20 12v2.5"/></symbol>
+  <symbol id="i-floppy" viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5V4Z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></symbol>
+  <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="M12 11v5M9.5 13.5h5"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 4H4v5M15 4h5v5M20 15v5h-5M4 15v5h5"/></symbol>
+  <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 9V6.5A2.5 2.5 0 1 0 6.5 9H9Zm0 0v6m0 0v2.5A2.5 2.5 0 1 1 6.5 15H9Zm6-6V6.5A2.5 2.5 0 1 1 17.5 9H15Zm0 0v6m0 0v2.5a2.5 2.5 0 1 0 2.5-2.5H15Z"/></symbol>
+  <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.6-3.8L4 9.5M4 5v4.5h4.5M4 13a8 8 0 0 0 14.6 3.8L20 14.5M20 19v-4.5h-4.5"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9.5 4 8 20M16 4l-1.5 16M4.5 9h15M4 15h15"/></symbol>
+  <symbol id="i-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/></symbol>
+</svg>
+
+<div class="stage">
+  <!-- 原型演示导航（不属于产品 UI） -->
+  <nav class="proto-dock" id="protoDock" aria-label="原型页面导航">
+    <div class="proto-mark"><span class="proto-mark-dot"></span><b>P2PRemote UI v2</b><em>原型导航</em></div>
+    <span class="proto-sep"></span>
+    <button data-route="devices" class="is-active">设备列表</button>
+    <button data-route="host">本机被控</button>
+    <button data-route="connect">设备码连接</button>
+    <button data-route="remote">远控窗口</button>
+    <button data-route="remote/files">文件传输</button>
+    <button data-route="remote/ports">端口映射</button>
+    <button data-route="remote/terminal">远程命令行</button>
+    <button data-route="locked">被控锁定</button>
+    <button data-route="settings">设置</button>
+    <span class="proto-spacer"></span>
+    <button class="proto-action" id="dockDemoHost"><svg class="ico"><use href="#i-monitor"></use></svg> 模拟被控接入</button>
+  </nav>
+
+  <div class="app-window" id="appWindow" data-view="devices" data-remote-mode="control">
+
+    <!-- ======================================================================
+         外壳：侧边栏 + 标题栏 + 内容面板
+         ====================================================================== -->
+    <div class="shell" id="shell">
+      <aside class="sidebar" aria-label="主导航">
+        <div class="brand">
+          <span class="brand-mark"><svg class="ico"><use href="#i-logo"></use></svg></span>
+          <span class="brand-name">P2PRemote</span>
+          <span class="brand-tag">Beta</span>
+        </div>
+
+        <div class="side-scroll">
+          <button class="side-group" id="sideGroupToggle" aria-expanded="true">
+            <span class="side-group-left"><svg class="ico"><use href="#i-monitor"></use></svg><span>我的设备</span></span>
+            <svg class="ico side-chevron"><use href="#i-chevron-down"></use></svg>
+          </button>
+          <div class="side-devices" id="sideDeviceList">
+            <!-- JS 渲染 -->
+          </div>
+          <button class="side-row side-row--all" data-nav="all" id="sideAllDevices">
+            <span class="side-row-main"><svg class="ico"><use href="#i-grid"></use></svg><span>全部设备</span></span>
+            <span class="side-count">4</span>
+          </button>
+
+          <div class="side-sep"></div>
+          <button class="side-row" data-nav="host" id="sideHost">
+            <span class="side-row-main"><svg class="ico"><use href="#i-desktop"></use></svg><span>本机被控</span></span>
+            <span class="side-status"><i class="dot online"></i><span>在线</span></span>
+          </button>
+
+          <div class="side-label"><svg class="ico"><use href="#i-link"></use></svg><span>远程协助</span></div>
+          <button class="side-row" data-nav="connect" id="sideConnect"><span class="side-row-main"><svg class="ico"><use href="#i-plus"></use></svg><span>开始协助</span></span></button>
+          <button class="side-row" data-nav="favorites" id="sideFavorites"><span class="side-row-main"><svg class="ico"><use href="#i-star"></use></svg><span>收藏设备</span></span></button>
+          <button class="side-row" data-nav="history" id="sideHistory"><span class="side-row-main"><svg class="ico"><use href="#i-history"></use></svg><span>连接记录</span></span></button>
+        </div>
+
+        <div class="side-foot">
+          <div class="side-sync"><i class="dot online"></i><span>设备列表已同步 · 21:06</span></div>
+          <button class="side-row side-row--settings" data-nav="settings" id="sideSettings">
+            <span class="side-row-main"><svg class="ico"><use href="#i-gear"></use></svg><span>设置</span></span>
+          </button>
+        </div>
+      </aside>
+
+      <header class="titlebar">
+        <div class="titlebar-crumb" id="titlebarCrumb">设备</div>
+        <div class="titlebar-actions">
+          <button class="icon-btn" id="btnRefresh" data-tip="刷新设备列表" aria-label="刷新设备列表"><svg class="ico"><use href="#i-refresh"></use></svg></button>
+          <button class="icon-btn has-dot" id="btnNotify" data-tip="通知" aria-label="通知"><svg class="ico"><use href="#i-bell"></use></svg></button>
+          <button class="avatar-btn" id="btnAccount" aria-label="账号菜单">林</button>
+          <span class="titlebar-sep"></span>
+          <button class="win-btn" data-win="min" aria-label="最小化"><svg class="ico"><use href="#i-minus"></use></svg></button>
+          <button class="win-btn" data-win="max" aria-label="最大化"><svg class="ico"><use href="#i-maximize"></use></svg></button>
+          <button class="win-btn win-close" data-win="close" aria-label="关闭"><svg class="ico"><use href="#i-close"></use></svg></button>
+        </div>
+      </header>
+
+      <main class="content" id="content">
+
+        <!-- ============================================================
+             1. 设备列表
+             ============================================================ -->
+        <section class="view is-active" id="view-devices" data-view="devices" aria-label="设备列表">
+          <div class="devices-wrap">
+            <div class="page-head page-head--devices">
+              <div class="device-title">
+                <span class="capsule capsule--online" id="heroStatusCapsule"><i class="dot"></i><span id="heroStatusText">在线</span></span>
+                <h1 id="heroName">家里电脑</h1>
+                <button class="icon-btn icon-btn--sm" id="heroMore" data-tip="设备操作" aria-label="设备操作"><svg class="ico"><use href="#i-more"></use></svg></button>
+                <span class="device-spec" id="heroSpec">Windows 11 · 2560 × 1600</span>
+              </div>
+              <button class="btn btn--secondary btn--sm" id="btnConnectPage"><svg class="ico"><use href="#i-link"></use></svg><span>设备码连接</span></button>
+            </div>
+
+            <section class="hero-card" id="heroCard">
+              <div class="hero-media" id="heroMedia">
+                <div class="hero-fallback" id="heroFallback">
+                  <div class="fb-grid"></div>
+                  <div class="fb-orb fb-orb--a"></div>
+                  <div class="fb-orb fb-orb--b"></div>
+                  <svg class="ico fb-glyph"><use href="#i-monitor"></use></svg>
+                  <span class="fb-letter" id="heroFallbackLetter">工</span>
+                </div>
+                <img id="heroImg" alt="" draggable="false">
+              </div>
+              <div class="hero-scrim"></div>
+              <div class="hero-top">
+                <span class="glass-capsule hero-route" id="heroRoute"><i class="dot online"></i><span id="heroRouteText">P2P 直连 · 14 ms</span></span>
+              </div>
+              <div class="hero-center">
+                <button class="hero-cta" id="heroCta"><span id="heroCtaText">进入桌面</span><svg class="ico"><use href="#i-arrow-right"></use></svg></button>
+              </div>
+              <div class="hero-badges" id="heroBadges"></div>
+              <div class="hero-strip" id="heroStrip" role="toolbar" aria-label="设备功能">
+                <button class="strip-item" data-action="control"><svg class="ico"><use href="#i-monitor"></use></svg><span>远程控制</span></button>
+                <button class="strip-item" data-action="view"><svg class="ico"><use href="#i-eye"></use></svg><span>远程观看</span></button>
+                <button class="strip-item" data-action="terminal"><svg class="ico"><use href="#i-terminal"></use></svg><span>远程命令行</span></button>
+                <button class="strip-item" data-action="files"><svg class="ico"><use href="#i-folder"></use></svg><span>文件传输</span></button>
+                <button class="strip-item strip-toggle" data-toggle="virtual" role="switch" aria-checked="false"><i class="strip-dot"></i><svg class="ico"><use href="#i-virtual"></use></svg><span>虚拟屏</span></button>
+                <button class="strip-item strip-toggle" data-toggle="displayOff" role="switch" aria-checked="false"><i class="strip-dot"></i><svg class="ico"><use href="#i-display-off"></use></svg><span>关闭被控显示器</span></button>
+              </div>
+            </section>
+
+            <div class="local-strip" id="localStrip" role="button" tabindex="0" aria-label="本机被控管理">
+              <span class="local-ico"><svg class="ico"><use href="#i-desktop"></use></svg></span>
+              <span class="local-title">本机</span>
+              <span class="local-code">859 302 117</span>
+              <span class="local-sep"></span>
+              <span class="local-status"><i class="dot online"></i>在线 · 可被控</span>
+              <span class="local-meta">连接密码 <code>••••••••</code></span>
+              <span class="local-link">本机被控管理 <svg class="ico"><use href="#i-chevron-right"></use></svg></span>
+            </div>
+
+            <div class="others-head">
+              <div class="section-title">其他设备 <span class="count-badge" id="otherCount">3</span></div>
+              <div class="segmented segmented--sm" id="deviceFilter" role="tablist" aria-label="筛选设备">
+                <button class="is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
+                <button data-filter="online" role="tab" aria-selected="false">在线</button>
+                <button data-filter="offline" role="tab" aria-selected="false">离线</button>
+              </div>
+            </div>
+            <div class="device-grid" id="deviceGrid"><!-- JS 渲染 --></div>
+
+            <div class="cross-hint">
+              <span class="cross-ico"><svg class="ico"><use href="#i-link"></use></svg></span>
+              <p><b>跨账号协助</b> 输入对方 9 位设备码与连接密码，无需登录同一账号。</p>
+              <button class="link-btn" id="btnCrossConnect">设备码连接 <svg class="ico"><use href="#i-arrow-right"></use></svg></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================================================
+             2. 本机被控
+             ============================================================ -->
+        <section class="view" id="view-host" data-view="host" aria-label="本机被控">
+          <div class="page-scroll host-wrap">
+            <div class="page-head page-head--host">
+              <div>
+                <h1>本机被控</h1>
+                <p class="page-sub">本机同时作为被控端在线：设备码、连接密码、准入策略与会话状态。</p>
+              </div>
+              <div class="host-head-right">
+                <button class="btn btn--ghost btn--sm" id="hostAdvSettings"><svg class="ico"><use href="#i-gear"></use></svg><span>被控设置</span></button>
+                <span class="capsule capsule--online capsule--lg" id="hostStatusCapsule"><i class="dot breathing"></i><span id="hostStatusLabel">在线 · 等待连接</span></span>
+              </div>
+            </div>
+
+            <section class="host-identity">
+              <div class="host-id-main">
+                <div class="host-id-head">
+                  <span class="kicker">本机设备码</span>
+                  <span class="badge badge--green"><i class="dot"></i>服务运行中</span>
+                </div>
+                <div class="host-code-row">
+                  <div class="host-code" id="hostCode">859 302 117</div>
+                  <button class="icon-btn icon-btn--soft" id="btnCopyHostCode" data-tip="复制设备码" aria-label="复制设备码"><svg class="ico"><use href="#i-copy"></use></svg></button>
+                </div>
+                <div class="host-pass-row">
+                  <div class="host-pass-block">
+                    <span class="kicker">连接密码</span>
+                    <div class="host-pass-line">
+                      <span class="host-pass" id="hostPass">p2p-2026</span>
+                      <button class="mini-link" id="btnToggleHostPass">隐藏</button>
+                    </div>
+                  </div>
+                  <button class="icon-btn icon-btn--soft" id="btnCopyHostPass" data-tip="复制连接密码" aria-label="复制连接密码"><svg class="ico"><use href="#i-copy"></use></svg></button>
+                  <p class="host-pass-note">对方在「设备码连接」中输入设备码与密码，即可跨账号协助。</p>
+                </div>
+                <div class="host-id-foot">
+                  <span class="host-meta"><i class="dot online"></i>账号 LaoFei · 设备 家里电脑</span>
+                  <button class="link-btn" id="btnChangePassInline">修改连接密码 <svg class="ico"><use href="#i-edit"></use></svg></button>
+                </div>
+              </div>
+              <div class="host-preview">
+                <img src="assets/img/wallpapers/wallpaper-home.jpg" alt="本机桌面壁纸">
+                <div class="host-preview-scrim"></div>
+                <span class="glass-capsule host-preview-chip"><svg class="ico"><use href="#i-monitor"></use></svg>本机桌面</span>
+                <span class="glass-capsule host-preview-chip host-preview-chip--right"><i class="dot online"></i>壁纸已同步</span>
+                <div class="host-preview-foot"><span>Windows 11 · 2560 × 1600</span><span>主显示器 1</span></div>
+              </div>
+            </section>
+
+            <div class="host-lower">
+              <div class="host-col">
+                <section class="card pad-card host-policy-card">
+                  <div class="card-head">
+                    <h2>会话准入</h2>
+                    <button class="link-btn" id="linkAdvPolicy">更多策略 <svg class="ico"><use href="#i-chevron-right"></use></svg></button>
+                  </div>
+                  <div class="segmented segmented--wide" id="hostPolicy" role="radiogroup" aria-label="会话准入策略">
+                    <button data-policy="off" role="radio" aria-checked="false">关闭</button>
+                    <button data-policy="ask" class="is-active" role="radio" aria-checked="true">询问</button>
+                    <button data-policy="allow" role="radio" aria-checked="false">允许</button>
+                  </div>
+                  <p class="card-desc" id="hostPolicyDesc">收到远控请求时，本机弹出确认窗口；30 秒未操作自动拒绝。</p>
+                  <div class="policy-facts">
+                    <span class="fact-chip"><svg class="ico"><use href="#i-shield"></use></svg>同账号免密</span>
+                    <span class="fact-chip"><svg class="ico"><use href="#i-key"></use></svg>跨账号：设备码 + 密码</span>
+                    <span class="fact-chip"><svg class="ico"><use href="#i-wifi"></use></svg>LAN 直连优先</span>
+                  </div>
+                </section>
+
+                <section class="card pad-card host-recent-card">
+                  <div class="card-head">
+                    <h2>最近会话</h2>
+                    <button class="link-btn" id="linkHistoryFromHost">全部记录 <svg class="ico"><use href="#i-chevron-right"></use></svg></button>
+                  </div>
+                  <div class="recent-list">
+                    <div class="recent-row">
+                      <span class="avatar avatar--sm">林</span>
+                      <div class="recent-main"><b>林知远 · 公司电脑</b><span>今天 21:06 · 远程控制 · P2P 直连 12 ms</span></div>
+                      <em>8 分 12 秒</em>
+                    </div>
+                    <div class="recent-row">
+                      <span class="avatar avatar--sm avatar--violet">周</span>
+                      <div class="recent-main"><b>周予安 · 工作室主机</b><span>昨天 19:42 · 远程观看 · 中继转发</span></div>
+                      <em>2 分 05 秒</em>
+                    </div>
+                    <div class="recent-row">
+                      <span class="avatar avatar--sm avatar--teal">陈</span>
+                      <div class="recent-main"><b>陈默 · 书房电脑</b><span>12 月 24 日 · 远程控制 · LAN 直连 4 ms</span></div>
+                      <em>14 分 38 秒</em>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div class="host-col">
+                <section class="card pad-card session-card" id="hostSessionCard">
+                  <div class="card-head">
+                    <h2>当前会话</h2>
+                    <span class="badge badge--neutral" id="hostSessionBadge">空闲</span>
+                  </div>
+                  <div class="session-empty" id="hostSessionEmpty">
+                    <span class="session-empty-ico"><svg class="ico"><use href="#i-shield"></use></svg></span>
+                    <div><b>当前没有被控会话</b><p>本机已上线并保持心跳，等待受信任的设备发起连接。</p></div>
+                  </div>
+                  <div class="session-active" id="hostSessionActive" hidden>
+                    <div class="session-active-top">
+                      <span class="avatar">林</span>
+                      <div><b>林知远 · 公司电脑</b><span>远程控制 · P2P 直连 · 12 ms</span></div>
+                      <em class="mono" id="hostSessionTimer">00:00:00</em>
+                    </div>
+                    <div class="session-active-acts">
+                      <button class="btn btn--secondary btn--sm" id="btnHostToLock">查看锁定页</button>
+                      <button class="btn btn--danger-ghost btn--sm" id="btnHostDisconnect">断开当前会话</button>
+                    </div>
+                  </div>
+                  <div class="session-foot">
+                    <span><i class="dot online"></i>心跳正常 · 10 秒</span>
+                    <button class="link-btn" id="btnHostLogs">运行日志 <svg class="ico"><use href="#i-external"></use></svg></button>
+                  </div>
+                </section>
+
+                <section class="card pad-card capability-card">
+                  <div class="card-head">
+                    <h2>被控能力</h2>
+                    <span class="card-note">策略与白名单在设置中管理</span>
+                  </div>
+                  <div class="capability-grid">
+                    <div class="capability">
+                      <span class="cap-ico"><svg class="ico"><use href="#i-folder"></use></svg></span>
+                      <div class="cap-main"><b>文件传输</b><small>根目录：文档</small></div>
+                      <button class="switch is-on" role="switch" aria-checked="true" data-cap="file" aria-label="文件传输"></button>
+                    </div>
+                    <div class="capability">
+                      <span class="cap-ico"><svg class="ico"><use href="#i-terminal"></use></svg></span>
+                      <div class="cap-main"><b>远程命令行</b><small>策略：询问</small></div>
+                      <button class="switch is-on" role="switch" aria-checked="true" data-cap="shell" aria-label="远程命令行"></button>
+                    </div>
+                    <div class="capability">
+                      <span class="cap-ico"><svg class="ico"><use href="#i-clipboard"></use></svg></span>
+                      <div class="cap-main"><b>剪贴板同步</b><small>自动：同账号允许</small></div>
+                      <button class="switch is-on" role="switch" aria-checked="true" data-cap="clipboard" aria-label="剪贴板同步"></button>
+                    </div>
+                    <div class="capability">
+                      <span class="cap-ico"><svg class="ico"><use href="#i-virtual"></use></svg></span>
+                      <div class="cap-main"><b>虚拟屏</b><small>IddCx 驱动就绪</small></div>
+                      <button class="switch is-on" role="switch" aria-checked="true" data-cap="virtual" aria-label="虚拟屏"></button>
+                    </div>
+                    <div class="capability">
+                      <span class="cap-ico"><svg class="ico"><use href="#i-display-off"></use></svg></span>
+                      <div class="cap-main"><b>关屏保持画面</b><small>关闭物理屏，画面继续</small></div>
+                      <button class="switch is-on" role="switch" aria-checked="true" data-cap="keepCapture" aria-label="关屏保持画面"></button>
+                    </div>
+                    <div class="capability">
+                      <span class="cap-ico"><svg class="ico"><use href="#i-wifi"></use></svg></span>
+                      <div class="cap-main"><b>局域网直连</b><small>专用网络 · 自动</small></div>
+                      <button class="switch is-on" role="switch" aria-checked="true" data-cap="lan" aria-label="局域网直连"></button>
+                    </div>
+                  </div>
+                  <div class="capability-foot">
+                    <button class="link-btn" id="linkHostSettings">管理策略与权限 <svg class="ico"><use href="#i-arrow-right"></use></svg></button>
+                    <span>会话结束自动清理进程与输入状态</span>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================================================
+             3. 设备码连接
+             ============================================================ -->
+        <section class="view" id="view-connect" data-view="connect" aria-label="设备码连接">
+          <div class="page-scroll connect-wrap">
+            <div class="page-head connect-page-head">
+              <div>
+                <h1>设备码连接</h1>
+                <p class="page-sub">无需登录同一账号，输入对方设备的 9 位设备码与连接密码发起远程协助。</p>
+              </div>
+              <button class="btn btn--ghost btn--sm" id="btnConnectHistory"><svg class="ico"><use href="#i-history"></use></svg><span>连接记录</span></button>
+            </div>
+
+            <div class="connect-layout">
+              <section class="card connect-card">
+                <!-- 表单态 -->
+                <div class="connect-form" id="connectForm">
+                  <div class="connect-form-head">
+                    <div>
+                      <span class="kicker">跨账号协助</span>
+                      <h2>连接到一台设备</h2>
+                    </div>
+                    <button class="link-btn" id="btnDemoFill">填入演示数据</button>
+                  </div>
+
+                  <div class="field-block" id="fieldCode">
+                    <div class="field-label-row"><label for="connectCode">设备码</label><span>9 位数字</span></div>
+                    <div class="input-wrap input-wrap--code">
+                      <span class="input-ico"><svg class="ico"><use href="#i-monitor"></use></svg></span>
+                      <input id="connectCode" inputmode="numeric" maxlength="11" placeholder="000 000 000" autocomplete="off" spellcheck="false">
+                      <span class="input-ok" id="connectCodeOk" hidden><svg class="ico"><use href="#i-check"></use></svg></span>
+                    </div>
+                    <p class="field-error" id="connectCodeError" role="alert"></p>
+                  </div>
+
+                  <div class="field-block" id="fieldPass">
+                    <div class="field-label-row"><label for="connectPassword">连接密码</label><span>6–128 位</span></div>
+                    <div class="input-wrap">
+                      <span class="input-ico"><svg class="ico"><use href="#i-lock"></use></svg></span>
+                      <input id="connectPassword" type="password" maxlength="128" placeholder="请输入对方提供的连接密码" autocomplete="off">
+                      <button type="button" class="input-trail" id="btnToggleConnectPass" aria-label="显示密码"><svg class="ico"><use href="#i-eye"></use></svg></button>
+                    </div>
+                    <p class="field-error" id="connectPassError" role="alert"></p>
+                  </div>
+
+                  <div class="field-block">
+                    <div class="field-label-row"><span>连接方式</span><span>随时可在会话内切换</span></div>
+                    <div class="mode-cards" id="connectMode" role="radiogroup" aria-label="连接方式">
+                      <button type="button" class="mode-card is-active" data-mode="control" role="radio" aria-checked="true">
+                        <span class="mode-ico"><svg class="ico"><use href="#i-mouse"></use></svg></span>
+                        <span class="mode-text"><b>远程控制</b><small>查看画面并操作键鼠</small></span>
+                        <span class="radio-mark"></span>
+                      </button>
+                      <button type="button" class="mode-card" data-mode="view" role="radio" aria-checked="false">
+                        <span class="mode-ico"><svg class="ico"><use href="#i-eye"></use></svg></span>
+                        <span class="mode-text"><b>远程观看</b><small>仅查看画面，不发送键鼠</small></span>
+                        <span class="radio-mark"></span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <label class="check-row" id="rememberRow">
+                    <span class="checkbox is-checked" id="connectRememberBox"><svg class="ico"><use href="#i-check"></use></svg></span>
+                    <span>记住此设备（仅保存设备码与备注，不保存连接密码）</span>
+                  </label>
+
+                  <button class="btn btn--ink btn--lg btn--block" id="btnConnectSubmit" disabled>
+                    <span class="btn-label">发起连接</span>
+                    <svg class="ico btn-arrow"><use href="#i-arrow-right"></use></svg>
+                  </button>
+                  <p class="connect-legal"><svg class="ico"><use href="#i-shield"></use></svg><span>连接前需对方确认；建立连接前不会展示对方壁纸与设备信息。</span></p>
+                </div>
+
+                <!-- 连接进度态 -->
+                <div class="connect-progress" id="connectProgress" hidden>
+                  <div class="progress-top">
+                    <span class="progress-visual" id="progressVisual">
+                      <span class="radar-ring"></span><span class="radar-ring"></span>
+                      <span class="radar-core"><svg class="ico"><use href="#i-link"></use></svg></span>
+                    </span>
+                    <div>
+                      <span class="kicker">远程协助</span>
+                      <h2 id="progressTitle">正在等待对方接受</h2>
+                      <p id="progressDesc">已向设备 482 119 605 发送协助请求，请在对方设备上点击「接受」。</p>
+                    </div>
+                  </div>
+                  <ol class="progress-steps" id="progressSteps">
+                    <li class="is-done" data-step="1"><span class="step-dot"><svg class="ico"><use href="#i-check"></use></svg></span><div><b>校验设备码与一次性票据</b><small>票据有效期 120 秒，仅可使用一次</small></div></li>
+                    <li class="is-active" data-step="2"><span class="step-dot"><span class="spinner"></span></span><div><b>等待对方接受</b><small>对方可在被控端选择「允许本次协助」</small></div></li>
+                    <li data-step="3"><span class="step-dot"></span><div><b>建立加密连接</b><small>LAN 直连 → P2P 直连 → 中继回退</small></div></li>
+                  </ol>
+                  <div class="route-bench" id="routeBench">
+                    <div class="route-row" data-route="lan"><span class="route-ico"><svg class="ico"><use href="#i-wifi"></use></svg></span><div><b>LAN 直连</b><small>同一局域网 · 毫秒级</small></div><span class="route-state">待探测</span></div>
+                    <div class="route-row" data-route="p2p"><span class="route-ico"><svg class="ico"><use href="#i-link"></use></svg></span><div><b>P2P 直连</b><small>UDP 打洞 · 加密 ARQ</small></div><span class="route-state">待探测</span></div>
+                    <div class="route-row" data-route="relay"><span class="route-ico"><svg class="ico"><use href="#i-globe"></use></svg></span><div><b>中继转发</b><small>直连失败时自动回退</small></div><span class="route-state">备用</span></div>
+                  </div>
+                  <div class="progress-actions">
+                    <span class="progress-note" id="progressNote">原型演示：1.6 秒后模拟对方接受</span>
+                    <button class="btn btn--secondary" id="btnConnectCancel">取消连接</button>
+                  </div>
+                </div>
+              </section>
+
+              <aside class="connect-aside">
+                <div class="connect-visual" aria-hidden="true">
+                  <div class="cv-grid"></div>
+                  <span class="cv-pill">端到端加密 · 一次性票据</span>
+                  <div class="cv-node cv-node--a"><span class="cv-node-ico"><svg class="ico"><use href="#i-laptop"></use></svg></span><b>本机</b><small>发起协助</small></div>
+                  <div class="cv-tunnel"><span class="cv-line"><i></i><i></i><i></i></span><span class="cv-lock"><svg class="ico"><use href="#i-lock"></use></svg></span></div>
+                  <div class="cv-node cv-node--b"><span class="cv-node-ico"><svg class="ico"><use href="#i-desktop"></use></svg></span><b>对方设备</b><small>等待确认</small></div>
+                </div>
+
+                <section class="card pad-card connect-side-card">
+                  <h3 class="side-card-title">协助如何进行</h3>
+                  <ol class="how-list">
+                    <li><span>1</span><div><b>输入 9 位设备码与连接密码</b><small>设备码可在对方「本机被控」页查看</small></div></li>
+                    <li><span>2</span><div><b>对方确认本次协助</b><small>被控端按「询问 / 允许」策略决定是否放行</small></div></li>
+                    <li><span>3</span><div><b>自动选择最快链路</b><small>局域网直连优先，其次 P2P，最后中继回退</small></div></li>
+                  </ol>
+                </section>
+
+                <section class="my-code-card">
+                  <div><span>我的设备码</span><b class="mono">859 302 117</b></div>
+                  <button class="btn btn--secondary btn--sm" id="btnCopyMyCode"><svg class="ico"><use href="#i-copy"></use></svg><span>复制</span></button>
+                </section>
+              </aside>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================================================
+             4. 设置
+             ============================================================ -->
+        <section class="view" id="view-settings" data-view="settings" aria-label="设置">
+          <div class="settings-wrap">
+            <div class="page-head settings-head">
+              <div>
+                <h1>设置</h1>
+                <p class="page-sub">偏好会自动保存并同步到当前账号，下次远控自动生效。</p>
+              </div>
+              <button class="btn btn--ghost btn--sm" id="btnSettingsHelp"><svg class="ico"><use href="#i-info"></use></svg><span>设置说明</span></button>
+            </div>
+
+            <div class="settings-tabs" role="tablist" aria-label="设置分类">
+              <button class="settings-tab is-active" data-tab="display" role="tab" aria-selected="true">显示与画质</button>
+              <button class="settings-tab" data-tab="security" role="tab" aria-selected="false">被控与安全</button>
+              <button class="settings-tab" data-tab="shortcuts" role="tab" aria-selected="false">快捷键</button>
+              <button class="settings-tab" data-tab="about" role="tab" aria-selected="false">关于</button>
+              <button class="settings-tab" data-tab="update" role="tab" aria-selected="false">软件更新</button>
+              <span class="tabs-ink" id="settingsInk"></span>
+            </div>
+
+            <div class="settings-panes">
+              <!-- ============ Tab 1：显示与画质 ============ -->
+              <div class="settings-pane is-active" data-pane="display" role="tabpanel">
+                <div class="settings-grid">
+                  <div class="settings-left">
+                    <section class="card pad-card">
+                      <div class="card-head">
+                        <h2><svg class="ico"><use href="#i-monitor"></use></svg>显示</h2>
+                        <span class="card-note">当前设备：家里电脑 · 2560 × 1600</span>
+                      </div>
+                      <div class="setting-group">
+                        <div class="setting-label">
+                          <div><b>分辨率</b><small>被控端输出给本机的画面尺寸，在码流重新协商后生效</small></div>
+                          <span class="badge badge--green">● 4K 60fps 就绪</span>
+                        </div>
+                        <div class="ratio-grid" id="resCards" role="radiogroup" aria-label="分辨率">
+                          <button class="ratio-card is-active" data-res="adaptive" role="radio" aria-checked="true">
+                            <span class="ratio-top"><i class="ratio-glyph ratio-glyph--adaptive"></i><i class="ratio-radio"></i></span>
+                            <span class="ratio-tag">推荐</span><b>自适应</b><small>跟随被控端</small>
+                          </button>
+                          <button class="ratio-card" data-res="1080p" role="radio" aria-checked="false">
+                            <span class="ratio-top"><i class="ratio-glyph ratio-glyph--169"></i><i class="ratio-radio"></i></span>
+                            <span class="ratio-tag ratio-tag--ghost"></span><b>1920 × 1080</b><small>16:9 全高清</small>
+                          </button>
+                          <button class="ratio-card" data-res="1600p" role="radio" aria-checked="false">
+                            <span class="ratio-top"><i class="ratio-glyph ratio-glyph--1610"></i><i class="ratio-radio"></i></span>
+                            <span class="ratio-tag ratio-tag--ghost"></span><b>2560 × 1600</b><small>16:10 2K+</small>
+                          </button>
+                          <button class="ratio-card" data-res="4k" role="radio" aria-checked="false">
+                            <span class="ratio-top"><i class="ratio-glyph ratio-glyph--169"></i><i class="ratio-radio"></i></span>
+                            <span class="ratio-tag ratio-tag--ghost"></span><b>3840 × 2160</b><small>16:9 4K UHD</small>
+                          </button>
+                        </div>
+                      </div>
+                      <div class="setting-group setting-group--line">
+                        <div class="setting-label">
+                          <div><b>画面缩放</b><small>仅影响本机显示比例，不改变被控端输出分辨率</small></div>
+                          <span class="badge badge--soft">本机即时生效</span>
+                        </div>
+                        <div class="segmented segmented--wide" id="zoomSeg" role="radiogroup" aria-label="画面缩放">
+                          <button data-zoom="fit" class="is-active" role="radio" aria-checked="true">适应窗口</button>
+                          <button data-zoom="100" role="radio" aria-checked="false">100%</button>
+                          <button data-zoom="125" role="radio" aria-checked="false">125%</button>
+                          <button data-zoom="150" role="radio" aria-checked="false">150%</button>
+                          <button data-zoom="200" role="radio" aria-checked="false">200%</button>
+                        </div>
+                      </div>
+                    </section>
+
+                    <section class="card pad-card">
+                      <div class="card-head">
+                        <h2><svg class="ico"><use href="#i-sliders"></use></svg>画质与性能</h2>
+                        <span class="card-note">4K 60fps · 硬件加速优先</span>
+                      </div>
+                      <div class="setting-row">
+                        <div class="setting-row-text"><b>帧率上限</b><small>4K 下最高 60 fps；120 fps 需被控端与网络同时支持</small></div>
+                        <div class="pill-group" id="fpsPills" role="radiogroup" aria-label="帧率上限">
+                          <button data-fps="30" role="radio" aria-checked="false">30</button>
+                          <button data-fps="60" class="is-active" role="radio" aria-checked="true">60 <em>推荐</em></button>
+                          <button data-fps="120" role="radio" aria-checked="false">120</button>
+                        </div>
+                      </div>
+                      <p class="inline-warn" id="fpsWarn" hidden><svg class="ico"><use href="#i-info"></use></svg><span>4K 分辨率下最高支持 60 fps，已自动限制 120 fps 选项。</span></p>
+                      <div class="setting-row setting-row--line">
+                        <div class="setting-row-text"><b>画质模式</b><small>自动按带宽调节；真彩为 4:4:4 采样，文字更锐利，适合设计审稿</small></div>
+                        <div class="pill-group" id="qualityPills" role="radiogroup" aria-label="画质模式">
+                          <button data-quality="auto" role="radio" aria-checked="false">自动</button>
+                          <button data-quality="smooth" role="radio" aria-checked="false">流畅</button>
+                          <button data-quality="hd" class="is-active" role="radio" aria-checked="true">高清 <em>推荐</em></button>
+                          <button data-quality="true" role="radio" aria-checked="false">真彩</button>
+                        </div>
+                      </div>
+                      <div class="setting-row setting-row--line">
+                        <div class="setting-row-text"><b>硬件加速</b><small>优先使用 Media Foundation 硬编 / 硬解，失败时自动回退软编</small></div>
+                        <button class="switch is-on" id="swHw" role="switch" aria-checked="true" aria-label="硬件加速"></button>
+                      </div>
+                    </section>
+                  </div>
+
+                  <aside class="card preview-card">
+                    <div class="card-head">
+                      <h2><svg class="ico"><use href="#i-eye"></use></svg>实时预览</h2>
+                      <span class="live-tag"><i class="dot online"></i>联动中</span>
+                    </div>
+                    <div class="preview-stage">
+                      <div class="preview-screen" id="previewScreen">
+                        <img src="assets/img/wallpapers/wallpaper-home.jpg" alt="">
+                      </div>
+                      <span class="preview-chip preview-chip--res mono" id="previewResChip">2560×1600</span>
+                      <span class="preview-chip preview-chip--zoom" id="previewZoomChip">适应窗口</span>
+                    </div>
+                    <dl class="preview-meta">
+                      <div><dt>分辨率</dt><dd id="metaRes">2560 × 1600 · 自适应</dd></div>
+                      <div><dt>本机显示</dt><dd id="metaZoom">适应窗口</dd></div>
+                      <div><dt>帧率</dt><dd id="metaFps">60 fps</dd></div>
+                      <div><dt>画质</dt><dd id="metaQuality">高清 · H.264 高码率</dd></div>
+                      <div><dt>编码</dt><dd id="metaEncoder">硬编优先 · Media Foundation</dd></div>
+                      <div><dt>预估码率</dt><dd id="metaBitrate">约 12.4 Mbps</dd></div>
+                    </dl>
+                    <div class="preview-note"><svg class="ico"><use href="#i-shield"></use></svg><span>4K 60fps 需要被控端 GPU 支持 HEVC / H.264 硬编；不支持时自动回退至 60fps 软编或较低分辨率。</span></div>
+                    <div class="preview-actions">
+                      <button class="btn btn--secondary" id="btnResetDisplay">恢复推荐</button>
+                      <button class="btn btn--ink" id="btnApplyDisplay"><span>应用设置</span><svg class="ico btn-arrow"><use href="#i-arrow-right"></use></svg></button>
+                    </div>
+                  </aside>
+                </div>
+              </div>
+
+              <!-- ============ Tab 2：被控与安全 ============ -->
+              <div class="settings-pane" data-pane="security" role="tabpanel">
+                <div class="security-grid">
+                  <div class="security-col">
+                    <section class="card pad-card">
+                      <div class="card-head"><h2><svg class="ico"><use href="#i-user"></use></svg>连接与协助</h2><span class="card-note">账号：LaoFei</span></div>
+                      <div class="link-row">
+                        <div><b>绑定邮箱</b><small>当前绑定：laofei@example.com · 用于找回密码</small></div>
+                        <button class="btn btn--secondary btn--xs" data-toast="邮箱绑定弹窗（沿用现有窗口）">更换</button>
+                      </div>
+                      <div class="link-row link-row--line">
+                        <div><b>绑定手机号</b><small>当前绑定：138 **** 8000 · 用于找回密码</small></div>
+                        <button class="btn btn--secondary btn--xs" data-toast="手机号绑定弹窗（沿用现有窗口）">更换</button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>同账号设备免密远控</b><small>同一账号下的在线设备无需输入密码，直接发起远控</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="sameAccount"></button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>跨账号设备码连接</b><small>允许他人通过 9 位设备码 + 6–128 位连接密码发起协助</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="crossAccount"></button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>远控前需本机确认</b><small>任何远控请求都需要本机点击「允许」才能建立连接</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="confirmBefore"></button>
+                      </div>
+                      <div class="link-row link-row--line">
+                        <div><b>本机设备码与连接密码</b><small class="mono">859 302 117 · p2p-2026</small></div>
+                        <button class="btn btn--secondary btn--xs" data-nav="host">管理</button>
+                      </div>
+                    </section>
+
+                    <section class="card pad-card">
+                      <div class="card-head"><h2><svg class="ico"><use href="#i-sliders"></use></svg>远控体验</h2><span class="badge badge--green">核心能力已接线</span></div>
+                      <div class="toggle-row">
+                        <div><b>关闭被控显示器时保持远控画面</b><small>仅关闭被控端物理屏；远控画面、虚拟屏与声音继续输出</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="keepCapture"></button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>虚拟屏</b><small>允许在会话中创建独立虚拟显示屏，并可在控制中心切换</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="virtual"></button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>设备卡片展示桌面壁纸</b><small>同步 1600×900 缩略图作为卡片背景；关闭后停止上传并回退品牌渐变</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="wallpaper"></button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>文件传输</b><small>经信道 5 浏览 / 上传 / 下载，单文件上限 4 GiB，支持断点续传</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="fileTransfer"></button>
+                      </div>
+                      <div class="toggle-row toggle-row--stack">
+                        <div class="toggle-line"><div><b>剪贴板同步</b><small>经信道 3 双向同步文本与 PNG，不落盘、不记日志</small></div><button class="switch is-on" role="switch" aria-checked="true" data-switch="clipboard"></button></div>
+                        <div class="pill-group pill-group--sm" data-group="clipboardPolicy" role="radiogroup" aria-label="剪贴板接收策略">
+                          <button data-value="auto" class="is-active">自动</button><button data-value="allow">始终允许</button><button data-value="ask">始终询问</button><button data-value="off">关闭</button>
+                        </div>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>自动发送敏感剪贴板内容</b><small>默认关闭：检测到口令、私钥、JWT、银行卡号时不自动发送</small></div>
+                        <button class="switch" role="switch" aria-checked="false" data-switch="sensitiveClip"></button>
+                      </div>
+                      <div class="toggle-row toggle-row--stack">
+                        <div class="toggle-line"><div><b>端口映射允许非回环</b><small>默认仅监听 / 访问 127.0.0.1；非回环需显式授权并命中白名单</small></div><button class="switch" role="switch" aria-checked="false" data-switch="portNonLoopback"></button></div>
+                        <div class="inline-input-row"><span>白名单</span><input type="text" value="192.168.1.20, 10.0.0.5" aria-label="端口映射白名单" spellcheck="false"><small>逗号分隔 · 最多 16 个地址</small></div>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>远控结束自动锁定被控端</b><small>会话断开后立即锁定被控端 Windows，避免他人直接操作</small></div>
+                        <button class="switch" role="switch" aria-checked="false" data-switch="lockAfter"></button>
+                      </div>
+                    </section>
+                  </div>
+
+                  <div class="security-col">
+                    <section class="card pad-card">
+                      <div class="card-head"><h2><svg class="ico"><use href="#i-wifi"></use></svg>局域网直连</h2><span class="card-note" id="lanProfile">专用网络 · 192.168.31.0/24</span></div>
+                      <div class="setting-row">
+                        <div class="setting-row-text"><b>LAN 直连开关</b><small>自动：专用网络开启；选路 LAN Direct &gt; WAN Direct &gt; Relay</small></div>
+                        <div class="segmented segmented--sm" id="lanMode" role="radiogroup" aria-label="LAN 直连开关">
+                          <button class="is-active" data-lan="auto">自动</button><button data-lan="on">开启</button><button data-lan="off">关闭</button>
+                        </div>
+                      </div>
+                      <div class="setting-row setting-row--line">
+                        <div class="setting-row-text"><b>LAN 准入策略</b><small>先校验被控端公钥，再发送票据或密码；被拒不回退</small></div>
+                        <div class="pill-group pill-group--sm" id="lanPolicy" role="radiogroup" aria-label="LAN 准入策略">
+                          <button data-lanpolicy="off">关闭</button><button data-lanpolicy="same">仅同账号</button><button data-lanpolicy="code" class="is-active">同账号+设备码</button>
+                        </div>
+                      </div>
+                      <div class="status-row"><i class="dot online"></i><span>防火墙已放行 UDP 47820 · 广播与组播发现正常</span></div>
+                      <div class="lan-warn" id="lanWarn">
+                        <div><svg class="ico"><use href="#i-warning"></use></svg><span>当前 Wi-Fi 被识别为「公用网络」，LAN 直连已自动关闭。</span></div>
+                        <button class="btn btn--ink btn--xs" id="btnEnableLan">一键启用</button>
+                      </div>
+                    </section>
+
+                    <section class="card pad-card">
+                      <div class="card-head"><h2><svg class="ico"><use href="#i-globe"></use></svg>网络</h2><span class="card-note">端点来自 ServerEndpoints 配置</span></div>
+                      <div class="toggle-row">
+                        <div><b>允许中继回退</b><small>直连不可用时自动经中继转发，保证跨网络可达</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="relayFallback"></button>
+                      </div>
+                      <dl class="endpoint-list">
+                        <div><dt>认证服务</dt><dd class="mono">8.163.29.60 : 10163</dd></div>
+                        <div><dt>打洞协调</dt><dd class="mono">47.114.87.165 : 3478</dd></div>
+                        <div><dt>中继回退</dt><dd class="mono">8.163.29.60 : 63187</dd></div>
+                        <div><dt>选路策略</dt><dd>LAN 直连 → P2P 直连 → 中继</dd></div>
+                      </dl>
+                    </section>
+
+                    <section class="card pad-card">
+                      <div class="card-head"><h2><svg class="ico"><use href="#i-power"></use></svg>开机自启</h2><span class="badge badge--green"><i class="dot"></i>服务运行中</span></div>
+                      <div class="toggle-row">
+                        <div><b>随 Windows 启动（系统服务）</b><small>SCM LocalSystem 服务 + 控制台助手，开机即可被控</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="autostart"></button>
+                      </div>
+                      <div class="capability-foot">
+                        <button class="link-btn" data-toast="开机自启高级设置（沿用 AUTOSTART_DESIGN_SPEC）">开机自启高级设置 <svg class="ico"><use href="#i-arrow-right"></use></svg></button>
+                        <span>上次检查：今天 21:04</span>
+                      </div>
+                    </section>
+                  </div>
+                </div>
+              </div>
+
+              <!-- ============ Tab 3：快捷键 ============ -->
+              <div class="settings-pane" data-pane="shortcuts" role="tabpanel">
+                <div class="shortcut-layout">
+                  <section class="card pad-card">
+                    <div class="card-head"><h2><svg class="ico"><use href="#i-keyboard"></use></svg>远控快捷键</h2><span class="card-note">点击右侧铅笔录制新的组合键</span></div>
+                    <div class="shortcut-list" id="shortcutList">
+                      <div class="shortcut-row" data-action="全屏 / 退出全屏"><span>全屏 / 退出全屏</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>F</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                      <div class="shortcut-row" data-action="显示 / 隐藏控制中心"><span>显示 / 隐藏控制中心</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>C</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                      <div class="shortcut-row" data-action="切换显示屏"><span>切换显示屏</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>→</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                      <div class="shortcut-row" data-action="创建 / 切换虚拟屏"><span>创建 / 切换虚拟屏</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>V</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                      <div class="shortcut-row" data-action="锁定被控端键鼠"><span>锁定被控端键鼠</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>L</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                      <div class="shortcut-row" data-action="静音 / 取消静音"><span>静音 / 取消静音</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>M</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                      <div class="shortcut-row" data-action="截取远程屏幕"><span>截取远程屏幕</span><div class="keys"><kbd>Ctrl</kbd><i>+</i><kbd>Alt</kbd><i>+</i><kbd>S</kbd></div><button class="icon-btn icon-btn--sm shortcut-edit" data-tip="录制快捷键" aria-label="录制快捷键"><svg class="ico"><use href="#i-edit"></use></svg></button></div>
+                    </div>
+                    <p class="settings-note"><svg class="ico"><use href="#i-info"></use></svg> 仅在本机远控窗口获得焦点时生效；与系统或其他应用冲突时会提示重新录制。快捷键仅在控制模式下触发控制类操作。</p>
+                  </section>
+                </div>
+              </div>
+
+              <!-- ============ Tab 4：关于 ============ -->
+              <div class="settings-pane" data-pane="about" role="tabpanel">
+                <div class="about-layout">
+                  <section class="card pad-card about-main">
+                    <div class="about-brand-row">
+                      <span class="about-logo"><svg class="ico"><use href="#i-logo"></use></svg></span>
+                      <div>
+                        <h2>P2PRemote 客户端</h2>
+                        <p>基于 RustDesk 内核改造 · .NET 10 自包含部署</p>
+                        <div class="about-tags"><span class="badge badge--blue">v0.3.0</span><span class="badge badge--green">M2c 已联调</span><span class="badge badge--neutral">Windows x64</span></div>
+                      </div>
+                    </div>
+                    <dl class="about-meta">
+                      <div><dt>当前版本</dt><dd>0.3.0（2027-01-02）</dd></div>
+                      <div><dt>传输内核</dt><dd>M1 ARQ 可靠 UDP + mux</dd></div>
+                      <div><dt>视频管线</dt><dd>DXGI 抓屏 · 硬编优先 / 软编回退 · H.264 硬解</dd></div>
+                      <div><dt>画质能力</dt><dd>4K 60fps（需硬件支持）· 4:4:4 真彩</dd></div>
+                      <div><dt>本机设备码</dt><dd class="mono strong">859 302 117</dd></div>
+                      <div><dt>渲染后端</dt><dd>D3D11 Video Processor · DirectComposition</dd></div>
+                    </dl>
+                    <div class="about-actions">
+                      <button class="btn btn--ink" id="btnCheckUpdateAbout"><span>检查更新</span><svg class="ico btn-arrow"><use href="#i-arrow-right"></use></svg></button>
+                      <button class="btn btn--secondary" data-toast="日志目录已打开（原型）">查看日志</button>
+                      <button class="btn btn--secondary" data-toast="诊断日志已导出到 下载 文件夹（原型）">导出诊断日志</button>
+                      <button class="btn btn--ghost" data-toast="反馈问题：将附带最近日志与诊断信息（原型）">反馈问题</button>
+                    </div>
+                  </section>
+                  <aside class="about-side">
+                    <section class="card pad-card">
+                      <div class="card-head"><h2>版本状态</h2><span class="badge badge--green"><i class="dot"></i>已是最新</span></div>
+                      <p class="about-side-text">当前为稳定版通道。新版本会先提示，再由您确认下载与安装；远控进行中不会自动重启。</p>
+                      <div class="about-links">
+                        <button class="link-btn" data-toast="更新日志已打开（原型）">查看更新日志 <svg class="ico"><use href="#i-chevron-right"></use></svg></button>
+                        <button class="link-btn" data-nav="settings:update">前往软件更新 <svg class="ico"><use href="#i-chevron-right"></use></svg></button>
+                      </div>
+                    </section>
+                    <section class="card pad-card about-license">
+                      <h3 class="side-card-title">开源与许可</h3>
+                      <p>本客户端基于 RustDesk 内核改造，遵循相应开源许可；虚拟屏驱动使用 RustDeskIddDriver 许可。</p>
+                    </section>
+                  </aside>
+                </div>
+              </div>
+
+              <!-- ============ Tab 5：软件更新 ============ -->
+              <div class="settings-pane" data-pane="update" role="tabpanel">
+                <div class="update-layout">
+                  <section class="card pad-card update-main">
+                    <div class="update-version-row">
+                      <span class="update-ico"><svg class="ico"><use href="#i-download"></use></svg></span>
+                      <div><span class="kicker">当前版本</span><h2>P2PRemote 0.3.0</h2><p>发布于 2027-01-02 · 稳定版通道</p></div>
+                      <span class="badge badge--green update-state"><i class="dot"></i>已是最新版本</span>
+                    </div>
+                    <div class="update-actions-row">
+                      <button class="btn btn--ink" id="btnCheckUpdateTab"><span>检查更新</span><svg class="ico btn-arrow"><use href="#i-refresh"></use></svg></button>
+                      <span class="card-note">上次检查：今天 21:04</span>
+                    </div>
+                    <div class="update-note-card">
+                      <svg class="ico"><use href="#i-info"></use></svg>
+                      <div><b>更新不会打断正在进行的远控</b><p>发现新版本后会先展示更新说明，由您确认后下载；安装与重启将在会话结束后进行。</p></div>
+                    </div>
+                    <div class="update-section">
+                      <h3>0.3.0 更新内容</h3>
+                      <ul class="release-notes">
+                        <li><span class="badge badge--blue">性能</span>修复远控操作卡顿：输入优先调度与拥塞自适应码率</li>
+                        <li><span class="badge badge--green">显示</span>分辨率 / 缩放 / 帧率 / 画质实时重协商，失败自动回退</li>
+                        <li><span class="badge badge--neutral">协作</span>文件传输、端口映射、远程命令行与剪贴板同步稳定接入</li>
+                      </ul>
+                    </div>
+                  </section>
+                  <aside class="about-side">
+                    <section class="card pad-card">
+                      <div class="card-head"><h2>更新设置</h2></div>
+                      <div class="toggle-row">
+                        <div><b>自动下载更新</b><small>在空闲时后台下载，安装前仍会询问</small></div>
+                        <button class="switch is-on" role="switch" aria-checked="true" data-switch="autoDownload"></button>
+                      </div>
+                      <div class="toggle-row">
+                        <div><b>接收 Beta 版本</b><small>优先体验新功能，稳定性略低</small></div>
+                        <button class="switch" role="switch" aria-checked="false" data-switch="betaChannel"></button>
+                      </div>
+                      <div class="link-row link-row--line"><div><b>更新通道</b><small>稳定版</small></div><button class="btn btn--secondary btn--xs" data-toast="通道切换（沿用 UPDATE_DESIGN_SPEC）">切换</button></div>
+                    </section>
+                  </aside>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- 壳层浮层 -->
+      <div class="popover account-pop" id="accountPop" aria-hidden="true">
+        <div class="pop-head">
+          <span class="avatar">林</span>
+          <div><b>LaoFei</b><span>138 **** 8000 · 个人账号</span></div>
+        </div>
+        <div class="pop-sep"></div>
+        <button class="pop-item" data-toast="账号与安全（沿用现有弹窗）">账号与安全</button>
+        <button class="pop-item" data-toast="设备管理（沿用现有弹窗）">设备管理</button>
+        <button class="pop-item" data-nav="settings">设置</button>
+        <div class="pop-sep"></div>
+        <button class="pop-item" data-toast="将最小化到托盘并保持被控端在线">最小化到托盘（保持被控）</button>
+        <button class="pop-item pop-item--danger" data-toast="原型演示：不会真正退出登录">退出登录</button>
+      </div>
+
+      <div class="popover notify-pop" id="notifyPop" aria-hidden="true">
+        <div class="pop-head pop-head--between"><b>通知</b><button class="mini-link" id="btnReadAll">全部已读</button></div>
+        <div class="pop-sep"></div>
+        <div class="notify-list" id="notifyList">
+          <button class="notify-item is-unread"><span class="notify-ico notify-ico--blue"><svg class="ico"><use href="#i-folder"></use></svg></span><div><b>文件传输已完成</b><p>「发布说明_v2.md」已上传到 家里电脑</p><span>2 分钟前</span></div></button>
+          <button class="notify-item is-unread"><span class="notify-ico notify-ico--green"><svg class="ico"><use href="#i-desktop"></use></svg></span><div><b>设备已上线</b><p>工作室主机 已通过局域网发现</p><span>18 分钟前</span></div></button>
+          <button class="notify-item"><span class="notify-ico notify-ico--gray"><svg class="ico"><use href="#i-download"></use></svg></span><div><b>已是最新版本</b><p>P2PRemote 0.3.0 已安装</p><span>今天 20:58</span></div></button>
+        </div>
+      </div>
+    </div><!-- /shell -->
+
+    <!-- ======================================================================
+         5. 远控窗口（沉浸式）
+         ====================================================================== -->
+    <section class="remote" id="view-remote" data-view="remote" aria-hidden="true">
+      <!-- 被控端桌面画面 -->
+      <div class="remote-scene" id="remoteScene">
+        <div class="scene-wallpaper" id="sceneWallpaper"></div>
+        <div class="scene-scrim"></div>
+        <div class="desktop-icons" aria-hidden="true">
+          <div class="desk-icon"><span class="desk-ico desk-ico--pc"><svg class="ico"><use href="#i-monitor"></use></svg></span><span>此电脑</span></div>
+          <div class="desk-icon"><span class="desk-ico desk-ico--folder"><svg class="ico"><use href="#i-folder"></use></svg></span><span>项目文件</span></div>
+          <div class="desk-icon"><span class="desk-ico desk-ico--image"><svg class="ico"><use href="#i-image"></use></svg></span><span>设计稿</span></div>
+          <div class="desk-icon"><span class="desk-ico desk-ico--trash"><svg class="ico"><use href="#i-trash"></use></svg></span><span>回收站</span></div>
+        </div>
+        <div class="scene-taskbar" aria-hidden="true">
+          <div class="task-weather"><svg class="ico"><use href="#i-wifi"></use></svg><div><b>12°C</b><span>晴</span></div></div>
+          <div class="task-center">
+            <span class="task-ico task-ico--win"><i></i><i></i><i></i><i></i></span>
+            <span class="task-ico"><svg class="ico"><use href="#i-search"></use></svg></span>
+            <span class="task-ico"><svg class="ico"><use href="#i-grid"></use></svg></span>
+            <span class="task-ico"><svg class="ico"><use href="#i-folder"></use></svg></span>
+            <span class="task-ico"><svg class="ico"><use href="#i-globe"></use></svg></span>
+            <span class="task-ico is-running"><svg class="ico"><use href="#i-terminal"></use></svg></span>
+            <span class="task-ico"><svg class="ico"><use href="#i-gear"></use></svg></span>
+          </div>
+          <div class="task-tray"><span class="tray-time"><b>21:08</b><small>2027/01/02</small></span></div>
+        </div>
+      </div>
+
+      <!-- 连接中状态 -->
+      <div class="remote-connecting" id="remoteConnecting" hidden>
+        <div class="connecting-card">
+          <span class="connecting-visual"><span class="conn-ring conn-ring--1"></span><span class="conn-ring conn-ring--2"></span><span class="conn-ring conn-ring--3"></span><span class="conn-core"><svg class="ico"><use href="#i-link"></use></svg></span></span>
+          <b class="conn-title">正在建立安全连接</b>
+          <p class="conn-sub" id="connectingDevice">正在连接 家里电脑…</p>
+          <ol class="connecting-steps" id="connectingSteps">
+            <li class="is-done"><span><svg class="ico"><use href="#i-check"></use></svg></span>解析设备并申请一次性票据</li>
+            <li class="is-active" id="connStep2"><span><span class="spinner"></span></span>打洞并选择最优链路</li>
+            <li id="connStep3"><span></span>建立加密视频与输入通道</li>
+          </ol>
+          <div class="conn-route" id="connRoute" hidden>已选择 <b>P2P 直连</b> · 14 ms</div>
+          <button class="btn btn--glass btn--sm" id="btnCancelConnecting">取消</button>
+        </div>
+      </div>
+
+      <!-- 断开过渡 -->
+      <div class="remote-ending" id="remoteEnding" hidden>
+        <div class="ending-card"><span class="ending-ico"><svg class="ico"><use href="#i-check"></use></svg></span><b>已结束远控</b><span>正在返回设备列表…</span></div>
+      </div>
+
+      <!-- 顶部工具栏 -->
+      <header class="remote-topbar" id="remoteTopbar">
+        <div class="rt-left">
+          <i class="dot online"></i>
+          <b class="rt-device" id="rtDeviceName">家里电脑</b>
+          <span class="rt-vline"></span>
+          <span class="rt-route" id="rtRoute">P2P 直连</span>
+          <span class="rt-dot">·</span>
+          <span class="rt-latency mono" id="rtLatency">14 ms</span>
+          <span class="rt-chip mono" id="rtResChip">2560×1600</span>
+          <span class="rt-chip mono" id="rtFpsChip">60fps</span>
+        </div>
+        <button class="cc-trigger" id="btnControlCenter" aria-expanded="false"><svg class="ico"><use href="#i-sliders"></use></svg><span>控制中心</span><svg class="ico cc-trigger-caret"><use href="#i-chevron-down"></use></svg></button>
+        <div class="rt-right">
+          <button class="rt-icon-btn" id="rtBtnFiles" data-tip="文件传输" aria-label="文件传输"><svg class="ico"><use href="#i-folder"></use></svg></button>
+          <button class="rt-icon-btn" id="rtBtnTerminal" data-tip="远程命令行" aria-label="远程命令行"><svg class="ico"><use href="#i-terminal"></use></svg></button>
+          <span class="rt-divider"></span>
+          <button class="rt-icon-btn rt-toggle" id="rtBtnVirtual" data-tip="虚拟屏" aria-label="虚拟屏" aria-pressed="false"><svg class="ico"><use href="#i-virtual"></use></svg><i class="rt-on-dot"></i></button>
+          <button class="rt-icon-btn rt-toggle rt-toggle--warn" id="rtBtnDisplayOff" data-tip="关闭被控显示器" aria-label="关闭被控显示器" aria-pressed="false"><svg class="ico"><use href="#i-display-off"></use></svg><i class="rt-on-dot"></i></button>
+          <button class="rt-icon-btn" id="rtBtnQuality" data-tip="分辨率与缩放" aria-label="分辨率与缩放"><svg class="ico"><use href="#i-sliders"></use></svg></button>
+          <span class="rt-divider"></span>
+          <button class="rt-icon-btn" id="rtBtnPin" data-tip="固定工具栏" aria-label="固定工具栏" aria-pressed="true"><svg class="ico"><use href="#i-pin"></use></svg></button>
+          <button class="rt-icon-btn" id="rtBtnFull" data-tip="全屏" aria-label="全屏"><svg class="ico"><use href="#i-fullscreen"></use></svg></button>
+          <button class="rt-icon-btn" id="rtBtnMin" data-tip="最小化到托盘" aria-label="最小化到托盘"><svg class="ico"><use href="#i-minus"></use></svg></button>
+          <button class="rt-icon-btn rt-close" id="rtBtnClose" data-tip="退出远控" aria-label="退出远控"><svg class="ico"><use href="#i-close"></use></svg></button>
+        </div>
+      </header>
+
+      <!-- 顶部唤出把手 -->
+      <div class="remote-reveal" id="remoteReveal" aria-hidden="true"><span></span></div>
+
+      <!-- 左上会话胶囊 + 模式切换 -->
+      <div class="session-wrap" id="sessionWrap">
+        <button class="session-mode" id="sessionModeBtn" aria-haspopup="true" aria-expanded="false">
+          <span class="session-mode-ico"><svg class="ico" id="sessionModeIcon"><use href="#i-mouse"></use></svg></span>
+          <span class="session-mode-text" id="sessionModeText">林知远 · 鼠标控制</span>
+          <svg class="ico session-caret"><use href="#i-chevron-down"></use></svg>
+        </button>
+        <button class="session-disconnect" id="sessionDisconnectBtn">断开</button>
+        <div class="popover mode-menu" id="modeMenu" aria-hidden="true">
+          <div class="mode-menu-title"><b>会话模式</b><span>随时切换，立即生效</span></div>
+          <button class="mode-option is-active" data-remote-mode="control">
+            <span class="mode-option-ico"><svg class="ico"><use href="#i-mouse"></use></svg></span>
+            <span class="mode-option-text"><b>远程控制</b><small>点击画面即可捕获并发送键鼠</small></span>
+            <span class="mode-option-check"><svg class="ico"><use href="#i-check"></use></svg></span>
+          </button>
+          <button class="mode-option" data-remote-mode="view">
+            <span class="mode-option-ico"><svg class="ico"><use href="#i-eye"></use></svg></span>
+            <span class="mode-option-text"><b>远程观看</b><small>只读模式，不发送任何键鼠输入</small></span>
+            <span class="mode-option-check"><svg class="ico"><use href="#i-check"></use></svg></span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 左下网络胶囊 -->
+      <div class="network-capsule" id="networkCapsule" aria-live="polite">
+        <span class="sig-bars"><i></i><i></i><i></i><i></i></span>
+        <span class="net-route" id="netRoute">P2P 直连</span>
+        <span class="net-dot">·</span>
+        <span class="mono" id="netLatency">14 ms</span>
+        <span class="net-dot">·</span>
+        <span class="mono" id="netBitrate">12.4 Mbps</span>
+        <span class="net-dot">·</span>
+        <span class="mono" id="netFps">60fps</span>
+        <span class="net-chip-warn" id="netOffChip" hidden><svg class="ico"><use href="#i-display-off"></use></svg>显示器已关闭 · 画面保持</span>
+        <span class="net-chip-blue" id="netVirtualChip" hidden><svg class="ico"><use href="#i-virtual"></use></svg>虚拟屏 1</span>
+      </div>
+
+      <!-- 控制中心 -->
+      <div class="cc-wrap" id="ccWrap" aria-hidden="true">
+        <div class="cc-menu" id="ccMenu">
+          <button class="cc-item is-open" data-sub="display">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-monitor"></use></svg></span>
+            <span class="cc-item-label">显示屏</span>
+            <span class="cc-item-sum" id="ccSumDisplay">显示屏 1</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <button class="cc-item is-active" data-sub="quality">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-sliders"></use></svg></span>
+            <span class="cc-item-label">画质</span>
+            <span class="cc-item-sum" id="ccSumQuality">高清 · 60 fps</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <button class="cc-item" data-sub="sound">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-volume"></use></svg></span>
+            <span class="cc-item-label">声音</span>
+            <span class="cc-item-sum" id="ccSumSound">已开启</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <button class="cc-item" data-sub="security">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-shield"></use></svg></span>
+            <span class="cc-item-label">安全</span>
+            <span class="cc-item-sum" id="ccSumSecurity">每次询问</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <button class="cc-item" data-sub="peripheral">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-mouse"></use></svg></span>
+            <span class="cc-item-label">外设</span>
+            <span class="cc-item-sum" id="ccSumPeripheral">远程鼠标</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <button class="cc-item" data-sub="tools">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-folder"></use></svg></span>
+            <span class="cc-item-label">工具</span>
+            <span class="cc-item-sum" id="ccSumTools">文件 · 终端 · 端口</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <button class="cc-item" data-sub="more">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-more"></use></svg></span>
+            <span class="cc-item-label">更多</span>
+            <span class="cc-item-sum" id="ccSumMore">2 项</span>
+            <svg class="ico cc-item-caret"><use href="#i-chevron-right"></use></svg>
+          </button>
+          <div class="cc-divider"></div>
+          <button class="cc-item cc-item--action" data-cc-action="fullscreen">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-fullscreen"></use></svg></span>
+            <span class="cc-item-label">全屏</span>
+            <kbd class="cc-kbd">Ctrl+Alt+F</kbd>
+          </button>
+          <button class="cc-item cc-item--action cc-item--danger" data-cc-action="exit">
+            <span class="cc-item-ico"><svg class="ico"><use href="#i-power"></use></svg></span>
+            <span class="cc-item-label">退出远控</span>
+          </button>
+        </div>
+        <div class="cc-sub" id="ccSub">
+          <div id="ccSubInner"><!-- JS 渲染 --></div>
+        </div>
+      </div>
+
+      <!-- ============ 文件传输工作台 ============ -->
+      <div class="workbench-layer" id="wbFiles" data-panel="files" aria-hidden="true">
+        <div class="workbench wb-files" role="dialog" aria-modal="true" aria-label="文件传输">
+          <header class="wb-head">
+            <span class="wb-head-ico"><svg class="ico"><use href="#i-folder"></use></svg></span>
+            <div class="wb-title">
+              <h2>文件传输 <span class="channel-chip">信道 5 · ARQ 加密</span></h2>
+              <p id="filesDeviceLine">与 家里电脑 之间 · 分片重传 / 断点续传 / SHA-256 校验</p>
+            </div>
+            <span class="wb-head-route"><i class="dot online"></i>已连接 · 12 ms</span>
+            <button class="wb-close" data-close-panel aria-label="关闭文件传输"><svg class="ico"><use href="#i-close"></use></svg></button>
+          </header>
+          <div class="files-body">
+            <section class="file-pane" aria-label="被控端文件">
+              <div class="pane-head">
+                <span class="pane-title"><svg class="ico"><use href="#i-desktop"></use></svg>被控端 <em class="mono" id="filesRemoteName">家里电脑</em></span>
+                <span class="pane-path">文档 <i>›</i> 项目资料</span>
+              </div>
+              <div class="file-cols"><span>名称</span><span>大小</span><span>修改时间</span></div>
+              <ul class="file-list" id="remoteFileList"></ul>
+              <div class="pane-foot"><span id="remoteFileCount">7 项</span><span class="pane-secure"><svg class="ico"><use href="#i-lock"></use></svg>路径安全已启用</span></div>
+            </section>
+
+            <div class="transfer-rail">
+              <button class="rail-btn" id="btnUploadFile" data-tip="上传到被控端 →" aria-label="上传到被控端" disabled><svg class="ico"><use href="#i-arrow-up"></use></svg></button>
+              <span class="rail-label">传输</span>
+              <button class="rail-btn" id="btnDownloadFile" data-tip="← 下载到本机" aria-label="下载到本机" disabled><svg class="ico"><use href="#i-arrow-down"></use></svg></button>
+              <span class="rail-shield"><svg class="ico"><use href="#i-shield"></use></svg></span>
+            </div>
+
+            <section class="file-pane" aria-label="本机文件">
+              <div class="pane-head">
+                <span class="pane-title"><svg class="ico"><use href="#i-laptop"></use></svg>本机 <em>此电脑</em></span>
+                <span class="pane-path">下载 <i>›</i> P2PRemote</span>
+              </div>
+              <div class="file-cols"><span>名称</span><span>大小</span><span>修改时间</span></div>
+              <ul class="file-list" id="localFileList"></ul>
+              <div class="pane-foot"><span id="localFileCount">6 项</span><span class="pane-secure"><svg class="ico"><use href="#i-folder"></use></svg>本地目录</span></div>
+            </section>
+          </div>
+          <section class="queue-panel" aria-label="传输队列">
+            <div class="queue-head">
+              <span class="queue-title"><svg class="ico"><use href="#i-swap"></use></svg>传输队列 <em id="queueCount">2</em></span>
+              <span class="queue-summary" id="queueSummary">1 个任务进行中 · ↑ 6.8 MB/s</span>
+              <div class="queue-actions">
+                <button class="text-btn" id="btnClearDone">清除已完成</button>
+                <button class="text-btn" id="btnPauseAll">全部暂停</button>
+              </div>
+            </div>
+            <ul class="queue-list" id="queueList"></ul>
+          </section>
+        </div>
+      </div>
+
+      <!-- ============ 端口映射工作台 ============ -->
+      <div class="workbench-layer" id="wbPorts" data-panel="ports" aria-hidden="true">
+        <div class="workbench wb-ports" role="dialog" aria-modal="true" aria-label="端口映射">
+          <header class="wb-head">
+            <span class="wb-head-ico wb-head-ico--port"><svg class="ico"><use href="#i-port"></use></svg></span>
+            <div class="wb-title">
+              <h2>端口映射 <span class="channel-chip">信道 7 · ARQ 加密</span></h2>
+              <p id="portsDeviceLine">本机 TCP 监听 → 加密隧道 → 被控端目标（默认两端 127.0.0.1）</p>
+            </div>
+            <span class="wb-head-route"><i class="dot online"></i>隧道就绪</span>
+            <button class="wb-close" data-close-panel aria-label="关闭端口映射"><svg class="ico"><use href="#i-close"></use></svg></button>
+          </header>
+          <div class="ports-body">
+            <div class="ports-overview">
+              <span class="ports-count"><b id="portActiveCount">2</b> 个映射运行中</span>
+              <span class="ports-total">本会话 <b id="portTotalCount">3</b> / 16 · 累计流量 <b id="portTraffic">1.8 MB</b></span>
+            </div>
+
+            <form class="port-form" id="portForm" novalidate>
+              <div class="port-endpoint">
+                <span class="endpoint-label">本机监听地址</span>
+                <div class="endpoint-box">
+                  <span class="ep-fixed">127.0.0.1</span><span class="ep-colon">:</span>
+                  <input id="newLocalPort" inputmode="numeric" maxlength="5" placeholder="自动" aria-label="本机监听端口" autocomplete="off">
+                </div>
+              </div>
+              <span class="port-flow"><i></i><svg class="ico"><use href="#i-arrow-right"></use></svg><i></i></span>
+              <div class="port-endpoint">
+                <span class="endpoint-label">被控端目标</span>
+                <div class="endpoint-box endpoint-box--target">
+                  <input id="newTargetHost" value="127.0.0.1" aria-label="目标主机" spellcheck="false" autocomplete="off">
+                  <span class="ep-colon">:</span>
+                  <input id="newTargetPort" inputmode="numeric" maxlength="5" placeholder="3389" aria-label="目标端口" autocomplete="off">
+                </div>
+              </div>
+              <button type="submit" class="btn btn--ink" id="btnAddPort"><svg class="ico"><use href="#i-plus"></use></svg><span>新建映射</span></button>
+            </form>
+            <p class="form-error" id="portFormError" role="alert"></p>
+
+            <div class="port-list-head"><span>本机地址</span><span>被控端目标</span><span>状态</span><span>流量</span><span></span></div>
+            <ul class="port-list" id="portList"></ul>
+
+            <div class="ports-foot">
+              <span><svg class="ico"><use href="#i-shield"></use></svg>默认仅监听 127.0.0.1，不向局域网或公网暴露；非回环目标需在设置中授权白名单。</span>
+              <button class="link-btn" id="linkPortSettings">端口映射设置 <svg class="ico"><use href="#i-arrow-right"></use></svg></button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ============ 远程命令行工作台 ============ -->
+      <div class="workbench-layer" id="wbTerminal" data-panel="terminal" aria-hidden="true">
+        <div class="workbench wb-term" role="dialog" aria-modal="true" aria-label="远程命令行">
+          <header class="term-head">
+            <span class="term-head-ico"><svg class="ico"><use href="#i-terminal"></use></svg></span>
+            <div class="term-title">
+              <h2>远程命令行 <span class="term-chip">信道 4 · ARQ 加密</span></h2>
+              <p id="termDeviceLine">家里电脑 · PowerShell 7.4 · UTF-8</p>
+            </div>
+            <span class="term-latency"><i class="dot online"></i><span id="termLatency">P2P 直连 · 14 ms</span></span>
+            <button class="wb-close wb-close--dark" data-close-panel aria-label="关闭远程命令行"><svg class="ico"><use href="#i-close"></use></svg></button>
+          </header>
+          <div class="term-toolbar">
+            <span class="quick-label">常用命令</span>
+            <button class="quick-chip" data-cmd="systeminfo | Select-Object -First 6">系统信息</button>
+            <button class="quick-chip" data-cmd='ipconfig | findstr /i "IPv4"'>网络配置</button>
+            <button class="quick-chip" data-cmd="Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize">磁盘空间</button>
+            <button class="quick-chip" data-cmd="Get-Process | Sort-Object CPU -Descending | Select-Object -First 5">进程列表</button>
+            <span class="term-toolbar-right"><span class="term-shell-pill">PowerShell 7.4</span><svg class="ico"><use href="#i-chevron-down"></use></svg></span>
+          </div>
+          <div class="term-output" id="termOutput" role="log" aria-live="polite"></div>
+          <form class="term-input-row" id="termForm">
+            <span class="term-prompt">PS C:\Users\LaoFei&gt;</span>
+            <input id="termInput" class="term-input" autocomplete="off" spellcheck="false" placeholder="输入命令并按 Enter 发送…" aria-label="远程命令行输入">
+            <button type="submit" class="term-send" aria-label="执行命令"><svg class="ico"><use href="#i-send"></use></svg></button>
+          </form>
+          <footer class="term-foot">
+            <span><i class="dot online"></i>已连接 · 会话加密 · 会话结束自动清理进程</span>
+            <span>策略：Ask（已允许本次会话）<em>原型演示 · 输出为模拟回显</em></span>
+          </footer>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
+         6. 被控锁定页面（被控端）
+         ====================================================================== -->
+    <section class="locked" id="view-locked" data-view="locked" aria-hidden="true">
+      <div class="locked-bg"><img src="assets/img/wallpapers/wallpaper-home.jpg" alt=""></div>
+      <div class="locked-scrim"></div>
+      <header class="locked-top">
+        <span class="locked-brand"><span class="brand-mark"><svg class="ico"><use href="#i-logo"></use></svg></span><b>P2PRemote</b><em>被控端</em></span>
+        <span class="locked-chip"><svg class="ico"><use href="#i-lock"></use></svg>会话已加密 · 端到端 ARQ</span>
+      </header>
+      <main class="locked-main">
+        <div class="lock-card" id="lockCard">
+          <div class="lock-status" id="lockStatus"><span class="pulse-dot"><i></i><i></i><b></b></span><span id="lockStatusText">正在被远程控制</span></div>
+          <div class="lock-avatar-wrap">
+            <span class="pulse-ring"></span><span class="pulse-ring pulse-ring--2"></span>
+            <span class="lock-avatar">林</span>
+            <span class="lock-avatar-badge"><svg class="ico"><use href="#i-lock"></use></svg></span>
+          </div>
+          <h1 class="lock-name">林知远</h1>
+          <p class="lock-sub">来自 公司电脑 · 设备码 482 119 605</p>
+          <div class="lock-route">
+            <span><svg class="ico"><use href="#i-link"></use></svg>P2P 直连</span><i>·</i>
+            <span><svg class="ico"><use href="#i-wifi"></use></svg>12 ms</span><i>·</i>
+            <span><svg class="ico"><use href="#i-clock"></use></svg>已持续 <b class="mono" id="lockTimer">00:12:48</b></span>
+          </div>
+          <div class="lock-caps" id="lockCaps">
+            <span class="cap-pill" data-cap-pill="screen"><svg class="ico"><use href="#i-monitor"></use></svg>屏幕共享</span>
+            <span class="cap-pill" data-cap-pill="input"><svg class="ico"><use href="#i-mouse"></use></svg><span id="capInputText">键鼠控制</span></span>
+            <span class="cap-pill" data-cap-pill="clipboard"><svg class="ico"><use href="#i-clipboard"></use></svg>剪贴板</span>
+            <span class="cap-pill" data-cap-pill="files"><svg class="ico"><use href="#i-folder"></use></svg>文件传输</span>
+          </div>
+          <div class="lock-paused-note" id="lockPausedNote" hidden><svg class="ico"><use href="#i-pause"></use></svg><span>已暂停对方键鼠输入 · 对方仍可观看屏幕</span></div>
+          <div class="lock-actions">
+            <button class="btn btn--lock-pause" id="btnPauseHostInput">
+              <span class="lock-pause-ico"><svg class="ico" id="lockPauseIcon"><use href="#i-pause"></use></svg></span>
+              <span class="lock-pause-text"><b id="lockPauseTitle">暂停对方键鼠</b><small id="lockPauseDesc">暂停本机输入注入，画面保持</small></span>
+              <span class="mini-switch"><i></i></span>
+            </button>
+            <button class="btn btn--lock-end" id="btnEndHostSession"><span>结束远控</span><svg class="ico"><use href="#i-power"></use></svg></button>
+          </div>
+          <p class="lock-note"><svg class="ico"><use href="#i-info"></use></svg><span>对方可以看到此屏幕并操作键鼠。结束远控后立即断开，且不会自动重连。</span></p>
+        </div>
+        <p class="lock-footnote">如非本人授权，请立即点击「结束远控」，并在「本机被控」页修改连接密码。</p>
+      </main>
+    </section>
+
+    <!-- 侧边抽屉：连接记录 -->
+    <div class="drawer-layer" id="drawerLayer" aria-hidden="true">
+      <div class="drawer-scrim" data-close-drawer></div>
+      <aside class="drawer" role="dialog" aria-modal="true" aria-label="连接记录">
+        <header class="drawer-head">
+          <div><h2>连接记录</h2><p>最近 30 天 · 仅保存在本机</p></div>
+          <button class="icon-btn" data-close-drawer aria-label="关闭连接记录"><svg class="ico"><use href="#i-close"></use></svg></button>
+        </header>
+        <div class="segmented segmented--sm drawer-filter" id="historyFilter" role="tablist" aria-label="筛选连接记录">
+          <button class="is-active" data-history="all">全部</button>
+          <button data-history="done">已结束</button>
+          <button data-history="missed">未接通</button>
+        </div>
+        <ul class="history-list" id="historyList"></ul>
+        <footer class="drawer-foot"><svg class="ico"><use href="#i-shield"></use></svg><span>连接记录不包含密码与剪贴板内容；登录状态变更时清空。</span></footer>
+      </aside>
+    </div>
+
+    <!-- 全局模态与 Toast -->
+    <div class="modal-host" id="modalHost"></div>
+    <div class="toast-host" id="toastHost" aria-live="polite" aria-atomic="false"></div>
+  </div><!-- /app-window -->
+</div><!-- /stage -->
+
+<script src="assets/js/app.js"></script>
+</body>
+</html>
