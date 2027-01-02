@@ -386,9 +386,9 @@
                                             </ToggleButton.Template>
                                         </ToggleButton>
                                     </Border>
-                                    <Popup IsOpen="{Binding IsChecked, ElementName=MoreMenuToggle, Mode=TwoWay}"
+                                    <Popup x:Name="MoreMenuPopup" IsOpen="{Binding IsChecked, ElementName=MoreMenuToggle, Mode=TwoWay}"
                                            PlacementTarget="{Binding ElementName=MoreMenuToggle}" Placement="Top"
-                                           HorizontalOffset="-170" VerticalOffset="-8" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                                           Opened="OnMoreMenuOpened" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
                                         <Border Background="White" BorderBrush="{StaticResource Brush.Line}" BorderThickness="1" CornerRadius="14"
                                                 Padding="6" MinWidth="236" Margin="8" Effect="{StaticResource Shadow.Pop}">
                                             <StackPanel>

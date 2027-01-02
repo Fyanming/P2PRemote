@@ -9,7 +9,7 @@
     <StartupObject>P2PRemote.App.Program</StartupObject>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <!-- 版本号唯一来源：修改此处即可，更新器与关于页通过 BuildInfo 读取同一值 -->
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Product>P2PRemote</Product>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Platforms>AnyCPU;x64</Platforms>

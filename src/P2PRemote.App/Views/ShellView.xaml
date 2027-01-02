@@ -293,14 +293,19 @@
 
                     <!-- 本机被控 -->
                     <Button Style="{StaticResource HostNavButton}" Command="{Binding ShowHostCommand}" Margin="0,8,0,0" ToolTip="本机被控端：设备码 / 连接密码 / 准入策略 / 会话状态">
+                        <!-- 双列布局：状态列占满剩余宽度并右对齐，避免侧栏窄时状态文字压到标题 -->
                         <Grid>
-                            <StackPanel Orientation="Horizontal">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal">
                                 <Path Data="{StaticResource Icon.Desktop}" Width="16" Height="16" Stretch="Uniform" Stroke="{StaticResource Brush.Ink700}" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" VerticalAlignment="Center" Margin="2,0,0,0"/>
                                 <TextBlock Text="本机被控" Margin="10,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
-                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                                 <Ellipse Width="6" Height="6" Fill="{Binding HostPage.StatusBrush}" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding HostStatusText}" FontSize="10.5" FontWeight="Normal" Foreground="{StaticResource Brush.Text3}" Margin="5,0,2,0" MaxWidth="88" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding HostStatusText}" FontSize="10.5" FontWeight="Normal" Foreground="{StaticResource Brush.Text3}" Margin="5,0,2,0" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Grid>
                     </Button>

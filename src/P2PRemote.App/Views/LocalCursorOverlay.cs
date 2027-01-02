@@ -36,10 +36,11 @@ public sealed class LocalCursorOverlay : Window
 
         var arrow = new Path
         {
+            // 与 Windows 标准箭头一致的白底黑边（与视频里远端光标同款，避免"本地黑色大箭头"的观感割裂）。
             Data = Geometry.Parse("M 0,0 L 0,19 L 4.6,14.8 L 7.6,21.8 L 10.4,20.5 L 7.4,13.6 L 13.6,13.6 Z"),
-            Fill = Brushes.Black,
-            Stroke = Brushes.White,
-            StrokeThickness = 1.2,
+            Fill = Brushes.White,
+            Stroke = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
+            StrokeThickness = 1.4,
             StrokeLineJoin = PenLineJoin.Round,
             SnapsToDevicePixels = true,
         };

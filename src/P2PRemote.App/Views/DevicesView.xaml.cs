@@ -101,4 +101,15 @@ public partial class DevicesView : UserControl
             _vm.IsDeviceOpsOpen = false;
         }
     }
+
+    /// <summary>卡片「更多」菜单打开时右对齐到按钮（固定 -170 偏移在不同卡片宽度下会错位）。</summary>
+    private void OnMoreMenuOpened(object? sender, EventArgs e)
+    {
+        if (MoreMenuPopup.Child is Border border && MoreMenuToggle.ActualWidth > 0)
+        {
+            double totalWidth = border.ActualWidth + border.Margin.Left + border.Margin.Right;
+            MoreMenuPopup.HorizontalOffset = MoreMenuToggle.ActualWidth - totalWidth;
+            MoreMenuPopup.VerticalOffset = -4;
+        }
+    }
 }

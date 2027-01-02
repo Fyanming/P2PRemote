@@ -30,8 +30,9 @@ internal static class WasapiInterop
     {
         if (hr < 0)
         {
-            Marshal.ThrowExceptionForHR(hr, new IntPtr(-1));
-            throw new InvalidOperationException($"{context} 失败 (HRESULT=0x{hr:X8})");
+            // 带上下文抛出（Marshal.ThrowExceptionForHR 会丢失 context，且 E_INVALIDARG 只给英文泛化文案）。
+            string detail = Marshal.GetExceptionForHR(hr)?.Message ?? string.Empty;
+            throw new InvalidOperationException($"{context} 失败 (HRESULT=0x{hr:X8} {detail})");
         }
     }
 

@@ -18,6 +18,7 @@ public sealed class WasapiAudioPlayer : IAsyncDisposable
     private IAudioRenderClient? _renderClient;
     private int _mixRate;
     private int _mixChannels;
+    private bool _mixFloat;
     private Task? _playTask;
     private bool _playing;
 
@@ -40,20 +41,22 @@ public sealed class WasapiAudioPlayer : IAsyncDisposable
             }
             IAudioClient client = WasapiInterop.ActivateDefaultEndpoint<IAudioClient>(WasapiInterop.IID_IAudioClient);
             (WaveFormatEx mix, IntPtr mixPtr) = WasapiInterop.GetMixFormatInfo(client);
-            WasapiInterop.FreeFormat(mixPtr);
             _mixRate = mix.SamplesPerSec;
-            _mixChannels = Math.Max(1, Math.Min(2, (int)mix.Channels));
+            _mixChannels = Math.Max(1, (int)mix.Channels);
+            _mixFloat = mix.BitsPerSample == 32; // 共享引擎标准混音为 float32；PCM16 混音（罕见）走 s16 路径
             long bufferDuration = 200 * WasapiInterop.HnsReferenceTimeUnit / 1000;
-            IntPtr fmtPtr = WasapiInterop.AllocFormat(mix);
             try
             {
+                // 直接把 GetMixFormat 返回的原生格式（WAVEFORMATEXTENSIBLE）原样传回 Initialize。
+                // 之前重建 18 字节裸 WAVEFORMATEX：EXTENSIBLE 混音（尤其 >2 声道设备）会 E_INVALIDARG
+                // （"Value does not fall within the expected range"），导致播放设备启动失败。
                 WasapiInterop.ThrowIfFailed(
-                    client.Initialize(WasapiInterop.AUDCLNT_SHAREMODE_SHARED, 0, bufferDuration, 0, fmtPtr, IntPtr.Zero),
+                    client.Initialize(WasapiInterop.AUDCLNT_SHAREMODE_SHARED, 0, bufferDuration, 0, mixPtr, IntPtr.Zero),
                     "初始化渲染");
             }
             finally
             {
-                WasapiInterop.FreeFormat(fmtPtr);
+                WasapiInterop.FreeFormat(mixPtr);
             }
             Guid renderIid = WasapiInterop.IID_IAudioRenderClient;
             WasapiInterop.ThrowIfFailed(client.GetService(ref renderIid, out object service), "获取 IAudioRenderClient");
@@ -130,27 +133,55 @@ public sealed class WasapiAudioPlayer : IAsyncDisposable
         {
             unsafe
             {
-                float* dst = (float*)bufferPtr;
                 int dstSamples = mixFrames * _mixChannels;
-                for (int i = 0; i < dstSamples; i++)
+                if (_mixFloat)
                 {
-                    dst[i] = 0f;
-                }
-                if (pcm is not null && pcm.Length >= srcFrames * 2 * 2)
-                {
-                    double step = 48000.0 / _mixRate;
-                    for (int f = 0; f < mixFrames; f++)
+                    float* dst = (float*)bufferPtr;
+                    for (int i = 0; i < dstSamples; i++)
                     {
-                        int srcIndex = (int)(f * step);
-                        if (srcIndex >= srcFrames)
+                        dst[i] = 0f;
+                    }
+                    if (pcm is not null && pcm.Length >= srcFrames * 2 * 2)
+                    {
+                        double step = 48000.0 / _mixRate;
+                        for (int f = 0; f < mixFrames; f++)
                         {
-                            break;
+                            int srcIndex = (int)(f * step);
+                            if (srcIndex >= srcFrames)
+                            {
+                                break;
+                            }
+                            for (int ch = 0; ch < _mixChannels && ch < 2; ch++)
+                            {
+                                int offset = (srcIndex * 2 + ch) * 2;
+                                short v = (short)(pcm[offset] | (pcm[offset + 1] << 8));
+                                dst[f * _mixChannels + ch] = v / (float)short.MaxValue;
+                            }
                         }
-                        for (int ch = 0; ch < _mixChannels && ch < 2; ch++)
+                    }
+                }
+                else
+                {
+                    short* dst = (short*)bufferPtr;
+                    for (int i = 0; i < dstSamples; i++)
+                    {
+                        dst[i] = 0;
+                    }
+                    if (pcm is not null && pcm.Length >= srcFrames * 2 * 2)
+                    {
+                        double step = 48000.0 / _mixRate;
+                        for (int f = 0; f < mixFrames; f++)
                         {
-                            int offset = (srcIndex * 2 + ch) * 2;
-                            short v = (short)(pcm[offset] | (pcm[offset + 1] << 8));
-                            dst[f * _mixChannels + ch] = v / (float)short.MaxValue;
+                            int srcIndex = (int)(f * step);
+                            if (srcIndex >= srcFrames)
+                            {
+                                break;
+                            }
+                            for (int ch = 0; ch < _mixChannels && ch < 2; ch++)
+                            {
+                                int offset = (srcIndex * 2 + ch) * 2;
+                                dst[f * _mixChannels + ch] = (short)(pcm[offset] | (pcm[offset + 1] << 8));
+                            }
                         }
                     }
                 }

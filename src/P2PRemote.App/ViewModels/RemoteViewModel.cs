@@ -1282,6 +1282,12 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
     /// <summary>本机渲染缩放系数：缩放改造后控制端始终按「适应窗口」渲染（原 100-200% 本机缩放已改为被控端屏幕缩放）。</summary>
     public double ScaleFactor => 1.0;
 
+    /// <summary>最近一帧视频宽度（物理像素），供窗口侧等比适配（避免 16:9 帧在 16:10 等不同宽高比屏幕上被裁切）。</summary>
+    public double VideoFrameWidth => _hostWidth;
+
+    /// <summary>最近一帧视频高度（物理像素）。</summary>
+    public double VideoFrameHeight => _hostHeight;
+
     public int ScaleIndex
     {
         get => _scaleIndex;
@@ -3432,6 +3438,8 @@ public sealed class RemoteViewModel : ObservableObject, IAsyncDisposable
             HasVideoFrame = true;
             ResolutionChipText = $"{width}×{height}";
             NotifyDisplayChanged();
+            OnPropertyChanged(nameof(VideoFrameWidth));
+            OnPropertyChanged(nameof(VideoFrameHeight));
             OnPropertyChanged(nameof(ResolutionHeaderText));
             OnPropertyChanged(nameof(DisplaySummary));
         });

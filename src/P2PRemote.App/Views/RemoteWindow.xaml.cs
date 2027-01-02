@@ -363,7 +363,9 @@ public partial class RemoteWindow : Window
                 FocusVideoSurface();
             }
         }
-        else if (e.PropertyName == nameof(RemoteViewModel.ScaleFactor))
+        else if (e.PropertyName == nameof(RemoteViewModel.ScaleFactor)
+                 || e.PropertyName == nameof(RemoteViewModel.VideoFrameWidth)
+                 || e.PropertyName == nameof(RemoteViewModel.VideoFrameHeight))
         {
             UpdateVideoBounds();
         }
@@ -1028,8 +1030,22 @@ public partial class RemoteWindow : Window
             int areaW = Math.Max(1, (int)Math.Round(widthDip * dpi.DpiScaleX));
             int areaH = Math.Max(1, (int)Math.Round(heightDip * dpi.DpiScaleY));
             double factor = _vm?.ScaleFactor ?? 1.0;
-            int w = Math.Max(1, (int)Math.Round(areaW * factor));
-            int h = Math.Max(1, (int)Math.Round(areaH * factor));
+            // 等比适配：按帧宽高比在区域内居中缩放（不拉伸变形、不裁切远端任务栏）；
+            // 本机缩放 >100% 时超出区域的部分经 region 裁剪（放大镜语义）。
+            double frameW = _vm?.VideoFrameWidth ?? 0;
+            double frameH = _vm?.VideoFrameHeight ?? 0;
+            int w, h;
+            if (frameW >= 2 && frameH >= 2)
+            {
+                double scale = Math.Min(areaW / frameW, areaH / frameH) * factor;
+                w = Math.Max(1, (int)Math.Round(frameW * scale));
+                h = Math.Max(1, (int)Math.Round(frameH * scale));
+            }
+            else
+            {
+                w = Math.Max(1, (int)Math.Round(areaW * factor));
+                h = Math.Max(1, (int)Math.Round(areaH * factor));
+            }
             int vx = x + (areaW - w) / 2;
             int vy = y + (areaH - h) / 2;
             if (vx != _lastVideoX || vy != _lastVideoY || w != _lastVideoW || h != _lastVideoH)
